@@ -37,7 +37,7 @@ pub(crate) mod tx;
 pub mod witness;
 
 #[allow(unused_imports, reason = "re-exported for optimizer unit tests")]
-pub use pipeline::optimize;
 pub use pipeline::{
-    observed_carriers, optimize_for_inline_probe, optimize_for_probe, optimize_with_facts, OptStats,
+    observed_carriers, optimize, optimize_for_inline_probe, optimize_for_probe,
+    optimize_with_facts, OptStats,
 };

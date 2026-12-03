@@ -568,28 +568,47 @@ impl<'a> JsCx<'a> {
                 Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
             ) =>
             {
-                let mut keys: Vec<String> = vec![value::TAG.to_owned()];
-                for variant in variants {
-                    for field in &variant.fields {
-                        let Some(k) = value::key_name(self.interns, field.key) else {
-                            return Err((target, value));
-                        };
-                        if k == "__proto__" {
-                            return Err((target, value));
-                        }
-                        if !keys.contains(&k) {
-                            keys.push(k);
+                let (keys, is_uniform_int_tag) = if let Some(payload_keys) =
+                    value::uniform_int_tag_keys(table, self.interns, peeled)
+                {
+                    let mut keys = Vec::with_capacity(1 + payload_keys.len());
+                    keys.push(value::TAG.to_owned());
+                    keys.extend(payload_keys);
+                    (keys, true)
+                } else {
+                    if matches!(
+                        table.enum_repr(peeled),
+                        Some(EnumRepr::IntTag { fieldless: false })
+                    ) && desc.meta.tag_key.is_none()
+                        && variants.len() >= 2
+                    {
+                        return Err((target, value));
+                    }
+                    let mut keys: Vec<String> = vec![value::TAG.to_owned()];
+                    for variant in variants {
+                        for field in &variant.fields {
+                            let Some(k) = value::key_name(self.interns, field.key) else {
+                                return Err((target, value));
+                            };
+                            if k == "__proto__" {
+                                return Err((target, value));
+                            }
+                            if !keys.contains(&k) {
+                                keys.push(k);
+                            }
                         }
                     }
-                }
-                if keys.len() <= 1 || keys.len() > 12 {
-                    return Err((target, value));
-                }
+                    if keys.len() <= 1 || keys.len() > 1 + value::UNIFORM_INT_TAG_MAX_KEYS {
+                        return Err((target, value));
+                    }
+                    (keys, false)
+                };
                 if let Expr::Object(ref entries) = value {
                     let mut unique = std::collections::HashSet::with_capacity(entries.len());
-                    let all_known = entries
-                        .iter()
-                        .all(|(k, _)| keys.contains(k) && unique.insert(k.as_str()));
+                    let all_known = entries.iter().all(|(k, v)| {
+                        (keys.contains(k) || (is_uniform_int_tag && matches!(v, Expr::Undefined)))
+                            && unique.insert(k.as_str())
+                    });
                     if all_known {
                         let Expr::Object(entries) = value else {
                             unreachable!()
@@ -600,6 +619,9 @@ impl<'a> JsCx<'a> {
                             .any(|(_, v)| super::ast_util::expr_has_side_effect(v));
                         let mut by_key = std::collections::HashMap::with_capacity(entries.len());
                         for (k, v) in entries {
+                            if !keys.contains(&k) {
+                                continue;
+                            }
                             let val = self.bind_overwrite_field(v, any_effect, &mut stmts);
                             by_key.insert(k, val);
                         }
@@ -8737,5 +8759,151 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn inline_overwrite_uniform_int_tag_skips_zst_and_allows_12_keys() {
+        use crate::lower::plan::Plan;
+        use crate::opts::{Opts, Profile};
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::jir::repr::{Func, RBlock, RBlockId, RTerm};
+        use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+
+        let mut interns = Interns::new();
+        let t_u32 = TypeId(1);
+        let t_zst = TypeId(2);
+        let t_enum12 = TypeId(3);
+
+        let mut table = TypeTable::new();
+        table.insert(mk_scalar_type_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+        ));
+        let mut zst_d = mk_scalar_type_desc(2, TypeKind::Tuple(Vec::new()), 0);
+        zst_d.layout.zst = true;
+        table.insert(zst_d);
+
+        // 2-variant IntTag enum with 12 non-ZST payload keys + 1 ZST field `_z`.
+        let v0_name = interns.intern_str("Full");
+        let v1_name = interns.intern_str("Empty");
+        let mut v0_fields = Vec::new();
+        for i in 0..12 {
+            let k = interns.intern_str(&format!("k{i}"));
+            v0_fields.push(FieldDescriptor {
+                key: FieldKey::Name(k),
+                ty: t_u32,
+                offset: 4 + (i * 4) as u64,
+            });
+        }
+        v0_fields.push(FieldDescriptor {
+            key: FieldKey::Name(interns.intern_str("_z")),
+            ty: t_zst,
+            offset: 52,
+        });
+        table.insert(TypeDescriptor {
+            id: t_enum12,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 88,
+                },
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: v0_name,
+                        fields: v0_fields,
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: v1_name,
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(56),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_enum12,
+                unsized_tail: None,
+                enum_repr: Some(EnumRepr::IntTag { fieldless: false }),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 89,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![],
+                result: t_zst,
+                abi: AbiSignature::default(),
+            },
+            params: vec![],
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![],
+                plain_ops: vec![],
+                term: RTerm::Return(None),
+            }]),
+        };
+        let opts = Opts {
+            optimizer: crate::opts::OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let summary = mk_test_summary("overwrite_12");
+        let plan = Plan::default();
+        let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
+
+        // Literal overwrite with a dead `_z: undefined` entry still inlines cleanly, writes TAG + k0..k11, and skips `_z`.
+        let stmts = cx
+            .try_inline_overwrite(
+                t_enum12,
+                jsast::id("dst"),
+                jsast::object_of(vec![("TAG", jsast::num(1)), ("_z", jsast::undefined())]),
+            )
+            .expect("12-key IntTag enum must inline overwrite");
+        let rendered = jsast::program_to_string(&stmts);
+        assert!(rendered.contains("dst.TAG = 1;"), "{rendered}");
+        assert!(rendered.contains("dst.k0 = undefined;"), "{rendered}");
+        assert!(rendered.contains("dst.k11 = undefined;"), "{rendered}");
+        assert!(
+            !rendered.contains("dst._z"),
+            "must skip ZST field: {rendered}"
+        );
     }
 }

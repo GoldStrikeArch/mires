@@ -137,7 +137,11 @@ fn forty_arms_stay_one_switch() {
 fn two_hundred_arms_are_split() {
     let cases: Vec<(u128, u32)> = (0..200).map(|v| (v as u128, v % 5 + 1)).collect();
     let cfg = cfg(switch_cfg(&cases, 6, 6));
-    let out = structure(cfg, &Options::default()).unwrap();
+    let opts = Options {
+        switch_max_case: 60,
+        ..Options::default()
+    };
+    let out = structure(cfg, &opts).unwrap();
     expect![[r#"
         blocks: 7
         tests: Le Le Le

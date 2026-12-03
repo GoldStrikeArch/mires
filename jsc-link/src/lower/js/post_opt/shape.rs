@@ -1403,6 +1403,7 @@ pub(super) fn lower_addr_align_mask_locals(
     lower_guarded_lazy_addr_locals(body, params, local_names);
     lower_addr_diff_stmts(body);
     eliminate_dead_ptr_align_mask(body, params);
+    inline_known_slot_sfp(body, params, local_names);
 }
 
 /// Fast-paths `__rt.addr(p, size) [>>> 0] !== K` (and `=== K`) when `K` is an exact `u32`
@@ -4296,6 +4297,900 @@ fn eliminate_dead_ptr_align_mask(body: &mut Vec<Stmt>, params: &[String]) {
     }
 }
 
+// =============================================================================================
+// Inline tiny `__rt.sfp(slot, len)` calls on provably object-backed slot objects
+// =============================================================================================
+
+fn is_proven_obj_buf_rt_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "_nv_ea" | "_nv_et" | "_mk_arr" | "arr_repeat" | "arr_repeat_fn"
+    )
+}
+
+fn is_proven_slot_rt_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "bstr_bytes"
+            | "bstr_bytes_const"
+            | "bstr_bytes_mut"
+            | "str_bytes"
+            | "str_bytes_mut"
+            | "_dangling"
+            | "box"
+    )
+}
+
+fn is_proven_native_vec_rt_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "nv_with_cap_arr"
+            | "nv_zeroed_arr"
+            | "nv_zeroed_arr_fn"
+            | "nv_zeroed_arr_fn_tracked"
+            | "nv_zeroed_arr_p"
+            | "nv_zeroed_arr_fn_p"
+            | "nv_zeroed_arr_fn_tracked_p"
+            | "nv_with_cap_u8"
+            | "nv_with_cap_i8"
+            | "nv_with_cap_u16"
+            | "nv_with_cap_i16"
+            | "nv_with_cap_u32"
+            | "nv_with_cap_i32"
+            | "nv_with_cap_f32"
+            | "nv_with_cap_f64"
+            | "nv_zeroed_u8"
+            | "nv_zeroed_i8"
+            | "nv_zeroed_u16"
+            | "nv_zeroed_i16"
+            | "nv_zeroed_u32"
+            | "nv_zeroed_i32"
+            | "nv_zeroed_f32"
+            | "nv_zeroed_f64"
+    )
+}
+
+fn is_safe_native_vec_mutator(name: &str) -> bool {
+    name.starts_with("nv_grow_")
+        || name.starts_with("nv_reserve_")
+        || name.starts_with("nv_try_reserve_")
+        || name.starts_with("nv_shrink_")
+}
+
+struct SfpProvenance {
+    known_obj_bufs: HashSet<String>,
+    known_native_vecs: HashSet<String>,
+    known_slots: HashSet<String>,
+    single_use_slots: HashSet<String>,
+    declared_in_fn: HashSet<String>,
+}
+
+fn match_sfp_two_args(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    if args.len() == 2 && rt_member(callee) == Some("sfp") {
+        Some((&args[0], &args[1]))
+    } else {
+        None
+    }
+}
+
+/// Matches a plain slot object literal `{ $b: b, $o: o }` (in exact `$b, $o` order), or
+/// `{ $b: b, $o: o, $l: l }` when `allow_drop_len` is true and `l` is droppable (or when only
+/// checking provenance with `!allow_drop_len`).
+fn match_slot_literal(expr: &Expr, require_droppable_len: bool) -> Option<(&Expr, &Expr)> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    match entries.as_slice() {
+        [(k0, b), (k1, o)] if k0 == rcgjs_object::ptr::BUF && k1 == rcgjs_object::ptr::OFF => {
+            Some((b, o))
+        }
+        [(k0, b), (k1, o), (k2, l)]
+            if k0 == rcgjs_object::ptr::BUF
+                && k1 == rcgjs_object::ptr::OFF
+                && k2 == rcgjs_object::ptr::LEN
+                && (!require_droppable_len || jsast::is_droppable(l)) =>
+        {
+            Some((b, o))
+        }
+        _ => None,
+    }
+}
+
+fn is_proven_obj_buf_expr(
+    expr: &Expr,
+    known_obj_bufs: &HashSet<String>,
+    known_slots: &HashSet<String>,
+    known_native_vecs: &HashSet<String>,
+    init: Option<&HashSet<String>>,
+) -> bool {
+    let init_ok = |name: &str| init.is_none_or(|set| set.contains(name));
+    match expr {
+        Expr::Array(..) | Expr::Object(..) | Expr::New(..) => true,
+        Expr::Call(callee, _) => rt_member(callee).is_some_and(is_proven_obj_buf_rt_helper),
+        Expr::Ident(name) => known_obj_bufs.contains(name) && init_ok(name),
+        Expr::Member(obj, prop) if prop == rcgjs_object::ptr::BUF => {
+            is_proven_slot_expr(obj, known_obj_bufs, known_slots, known_native_vecs, init)
+        }
+        Expr::Member(obj, prop) if prop == "buf" => {
+            matches!(obj.as_ref(), Expr::Ident(name) if known_native_vecs.contains(name) && init_ok(name))
+        }
+        Expr::Cond(_, t, e) => {
+            is_proven_obj_buf_expr(t, known_obj_bufs, known_slots, known_native_vecs, init)
+                && is_proven_obj_buf_expr(e, known_obj_bufs, known_slots, known_native_vecs, init)
+        }
+        _ => false,
+    }
+}
+
+fn is_proven_slot_expr(
+    expr: &Expr,
+    known_obj_bufs: &HashSet<String>,
+    known_slots: &HashSet<String>,
+    known_native_vecs: &HashSet<String>,
+    init: Option<&HashSet<String>>,
+) -> bool {
+    let init_ok = |name: &str| init.is_none_or(|set| set.contains(name));
+    if let Some((b, _)) = match_slot_literal(expr, false) {
+        return is_proven_obj_buf_expr(b, known_obj_bufs, known_slots, known_native_vecs, init);
+    }
+    match expr {
+        Expr::Ident(name) => known_slots.contains(name) && init_ok(name),
+        Expr::Call(callee, args) => {
+            if let Some(m) = rt_member(callee) {
+                if is_proven_slot_rt_helper(m) {
+                    return true;
+                }
+                if m == "sfp" && args.len() == 2 {
+                    return is_proven_slot_expr(
+                        &args[0],
+                        known_obj_bufs,
+                        known_slots,
+                        known_native_vecs,
+                        init,
+                    );
+                }
+            }
+            false
+        }
+        Expr::Cond(_, t, e) => {
+            is_proven_slot_expr(t, known_obj_bufs, known_slots, known_native_vecs, init)
+                && is_proven_slot_expr(e, known_obj_bufs, known_slots, known_native_vecs, init)
+        }
+        _ => false,
+    }
+}
+
+fn is_proven_native_vec_expr(
+    expr: &Expr,
+    known_obj_bufs: &HashSet<String>,
+    known_slots: &HashSet<String>,
+    known_native_vecs: &HashSet<String>,
+) -> bool {
+    match expr {
+        Expr::Call(callee, _) => rt_member(callee).is_some_and(is_proven_native_vec_rt_helper),
+        Expr::Object(entries) => match entries.as_slice() {
+            [(k0, b), (k1, _)] if k0 == "buf" && k1 == "len" => {
+                is_proven_obj_buf_expr(b, known_obj_bufs, known_slots, known_native_vecs, None)
+            }
+            _ => false,
+        },
+        Expr::Ident(name) => known_native_vecs.contains(name),
+        Expr::Cond(_, t, e) => {
+            is_proven_native_vec_expr(t, known_obj_bufs, known_slots, known_native_vecs)
+                && is_proven_native_vec_expr(e, known_obj_bufs, known_slots, known_native_vecs)
+        }
+        _ => false,
+    }
+}
+
+/// Scans for slot property mutations (`t.$b = ...`, `t.$o = ...`, `t[...] = ...`) and any
+/// non-`nv_*` escape or property mutation of candidate native-vec locals.
+fn scan_sfp_mutations_and_vec_escapes(body: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
+    struct Scanner {
+        mutated_slots: HashSet<String>,
+        escaped_vecs: HashSet<String>,
+    }
+    impl Visit for Scanner {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    match lhs.as_ref() {
+                        Expr::Member(obj, prop) => {
+                            if let Expr::Ident(name) = obj.as_ref() {
+                                if prop == rcgjs_object::ptr::BUF || prop == rcgjs_object::ptr::OFF
+                                {
+                                    self.mutated_slots.insert(name.clone());
+                                }
+                                if prop == "buf" {
+                                    self.escaped_vecs.insert(name.clone());
+                                }
+                            }
+                            self.visit_expr(lhs);
+                        }
+                        Expr::Index(obj, idx) => {
+                            if let Expr::Ident(name) = obj.as_ref() {
+                                self.mutated_slots.insert(name.clone());
+                                self.escaped_vecs.insert(name.clone());
+                            }
+                            self.visit_expr(obj);
+                            self.visit_expr(idx);
+                        }
+                        Expr::Ident(_) => {
+                            // Direct rebinding of the local is handled by the write collector.
+                        }
+                        other => self.visit_expr(other),
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Member(obj, prop) if prop == "buf" || prop == "len" => {
+                    if !matches!(obj.as_ref(), Expr::Ident(_)) {
+                        self.visit_expr(obj);
+                    }
+                }
+                Expr::Call(callee, args) => {
+                    self.visit_expr(callee);
+                    let safe_first_arg = rt_member(callee).is_some_and(is_safe_native_vec_mutator);
+                    for (idx, arg) in args.iter().enumerate() {
+                        if idx == 0 && safe_first_arg && matches!(arg, Expr::Ident(_)) {
+                            continue;
+                        }
+                        self.visit_expr(arg);
+                    }
+                }
+                Expr::Ident(name) => {
+                    // Any remaining direct reference to a local escapes it as a native vec
+                    // (since `v.buf`, `v.len`, `v = ...`, and `nv_grow_*(v, ...)` were handled above).
+                    self.escaped_vecs.insert(name.clone());
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut s = Scanner {
+        mutated_slots: HashSet::new(),
+        escaped_vecs: HashSet::new(),
+    };
+    s.visit_stmts(body);
+    (s.mutated_slots, s.escaped_vecs)
+}
+
+/// Matches `cond ? p : { $b: p.$b, $o: off }` (or symmetric) where `p` is a definitely-initialized
+/// proven slot local and `cond`/`off` have no side effects.
+fn match_cond_offset_slot(
+    expr: &Expr,
+    ctx: &SfpProvenance,
+    init: &HashSet<String>,
+) -> Option<(String, Expr)> {
+    let Expr::Cond(cond, t_br, e_br) = expr else {
+        return None;
+    };
+    if expr_has_side_effect(cond) {
+        return None;
+    }
+    let match_pair = |ident_arm: &Expr, obj_arm: &Expr| -> Option<(String, Expr)> {
+        let Expr::Ident(p) = ident_arm else {
+            return None;
+        };
+        if !ctx.known_slots.contains(p) || !init.contains(p) {
+            return None;
+        }
+        let (b, o) = match_slot_literal(obj_arm, true)?;
+        let Expr::Member(b_obj, b_prop) = b else {
+            return None;
+        };
+        if b_prop != rcgjs_object::ptr::BUF
+            || !matches!(b_obj.as_ref(), Expr::Ident(bp) if bp == p)
+            || expr_has_side_effect(o)
+        {
+            return None;
+        }
+        Some((p.clone(), o.clone()))
+    };
+    if let Some((p, off)) = match_pair(t_br, e_br) {
+        let off_expr = jsast::cond(
+            (**cond).clone(),
+            jsast::member(jsast::id(p.clone()), rcgjs_object::ptr::OFF),
+            off,
+        );
+        return Some((p, off_expr));
+    }
+    if let Some((p, off)) = match_pair(e_br, t_br) {
+        let off_expr = jsast::cond(
+            (**cond).clone(),
+            off,
+            jsast::member(jsast::id(p.clone()), rcgjs_object::ptr::OFF),
+        );
+        return Some((p, off_expr));
+    }
+    None
+}
+
+fn try_inline_sfp_call(expr: &Expr, ctx: &SfpProvenance, init: &HashSet<String>) -> Option<Expr> {
+    let (arg0, len) = match_sfp_two_args(expr)?;
+    // 1. Direct `{ $b: b, $o: o }` literal where `b` is provably a non-null JS object.
+    if let Some((b, o)) = match_slot_literal(arg0, true) {
+        if is_proven_obj_buf_expr(
+            b,
+            &ctx.known_obj_bufs,
+            &ctx.known_slots,
+            &ctx.known_native_vecs,
+            Some(init),
+        ) {
+            return Some(jsast::object_of(vec![
+                (rcgjs_object::ptr::BUF, b.clone()),
+                (rcgjs_object::ptr::OFF, o.clone()),
+                (rcgjs_object::ptr::LEN, len.clone()),
+            ]));
+        }
+    }
+    // 2. Conditional offset `cond ? p : { $b: p.$b, $o: off }` over a known slot `p`.
+    if let Some((p, off_expr)) = match_cond_offset_slot(arg0, ctx, init) {
+        return Some(jsast::object_of(vec![
+            (
+                rcgjs_object::ptr::BUF,
+                jsast::member(jsast::id(p), rcgjs_object::ptr::BUF),
+            ),
+            (rcgjs_object::ptr::OFF, off_expr),
+            (rcgjs_object::ptr::LEN, len.clone()),
+        ]));
+    }
+    // 3. Proven definitely-initialized slot local `t` with side-effect-free length expression.
+    if let Expr::Ident(t_name) = arg0 {
+        if ctx.known_slots.contains(t_name) && init.contains(t_name) && !expr_has_side_effect(len) {
+            return Some(jsast::object_of(vec![
+                (
+                    rcgjs_object::ptr::BUF,
+                    jsast::member(jsast::id(t_name.clone()), rcgjs_object::ptr::BUF),
+                ),
+                (
+                    rcgjs_object::ptr::OFF,
+                    jsast::member(jsast::id(t_name.clone()), rcgjs_object::ptr::OFF),
+                ),
+                (rcgjs_object::ptr::LEN, len.clone()),
+            ]));
+        }
+    }
+    None
+}
+
+struct SfpExprRewriter<'a> {
+    ctx: &'a SfpProvenance,
+    init: &'a HashSet<String>,
+}
+
+impl VisitMut for SfpExprRewriter<'_> {
+    fn visit_stmt_mut(&mut self, _stmt: &mut Stmt) {}
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if matches!(expr, Expr::Arrow(..)) {
+            return;
+        }
+        if let Expr::Seq(items) = expr {
+            let mut seq_init = self.init.clone();
+            for item in items.iter_mut() {
+                let mut inner = SfpExprRewriter {
+                    ctx: self.ctx,
+                    init: &seq_init,
+                };
+                inner.visit_expr_mut(item);
+                if let Expr::Assign(lhs, _) = item {
+                    if let Expr::Ident(name) = lhs.as_ref() {
+                        seq_init.insert(name.clone());
+                    }
+                }
+            }
+            return;
+        }
+        jsast::walk_expr_mut(self, expr);
+        if let Some(replacement) = try_inline_sfp_call(expr, self.ctx, self.init) {
+            *expr = replacement;
+        }
+    }
+}
+
+fn rewrite_expr_with_sfp(expr: &mut Expr, ctx: &SfpProvenance, init: &HashSet<String>) {
+    let mut rw = SfpExprRewriter { ctx, init };
+    rw.visit_expr_mut(expr);
+}
+
+fn is_non_throwing_pure_expr(expr: &Expr, ctx: &SfpProvenance, init: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null => true,
+        Expr::Ident(name) => ctx.declared_in_fn.contains(name),
+        Expr::Member(obj, prop) => match obj.as_ref() {
+            Expr::Ident(name)
+                if (prop == rcgjs_object::ptr::BUF
+                    || prop == rcgjs_object::ptr::OFF
+                    || prop == rcgjs_object::ptr::LEN)
+                    && ctx.known_slots.contains(name)
+                    && init.contains(name) =>
+            {
+                true
+            }
+            Expr::Ident(name)
+                if (prop == "buf" || prop == "len")
+                    && ctx.known_native_vecs.contains(name)
+                    && init.contains(name) =>
+            {
+                true
+            }
+            _ => false,
+        },
+        Expr::Unary(UnOp::Neg | UnOp::BitNot | UnOp::Not, inner) => {
+            is_non_throwing_pure_expr(inner, ctx, init)
+        }
+        Expr::Binary(
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::BitOr
+            | BinOp::BitAnd
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr
+            | BinOp::StrictEq
+            | BinOp::StrictNe,
+            l,
+            r,
+        ) => is_non_throwing_pure_expr(l, ctx, init) && is_non_throwing_pure_expr(r, ctx, init),
+        Expr::Cond(c, t, e) => {
+            is_non_throwing_pure_expr(c, ctx, init)
+                && is_non_throwing_pure_expr(t, ctx, init)
+                && is_non_throwing_pure_expr(e, ctx, init)
+        }
+        Expr::Object(entries) => entries
+            .iter()
+            .all(|(_, v)| is_non_throwing_pure_expr(v, ctx, init)),
+        Expr::Array(items) => items
+            .iter()
+            .all(|item| is_non_throwing_pure_expr(item, ctx, init)),
+        _ => false,
+    }
+}
+
+fn match_single_local_def(stmt: &Stmt) -> Option<(&str, &Expr)> {
+    match stmt {
+        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match lhs.as_ref() {
+            Expr::Ident(name) => Some((name.as_str(), rhs.as_ref())),
+            _ => None,
+        },
+        Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs) => Some((name.as_str(), rhs)),
+        _ => None,
+    }
+}
+
+fn match_sfp_use_stmt_mut(stmt: &mut Stmt) -> Option<&mut Expr> {
+    match stmt {
+        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(_)) => {
+            Some(rhs.as_mut())
+        }
+        Stmt::Let(_, Some(rhs)) | Stmt::Const(_, rhs) | Stmt::Return(Some(rhs)) => Some(rhs),
+        _ => None,
+    }
+}
+
+fn is_safe_intervening_for_sfp_fusion(stmt: &Stmt, slot_var: &str, rhs: &Expr) -> bool {
+    if matches!(stmt, Stmt::Loc(_) | Stmt::Comment(_)) {
+        return true;
+    }
+    let Some((written, expr)) = match_single_local_def(stmt) else {
+        return false;
+    };
+    written != slot_var
+        && !expr_has_side_effect(expr)
+        && !expr_mentions_ident(expr, slot_var)
+        && !expr_mentions_ident(rhs, written)
+}
+
+enum FusedSlotDef {
+    Direct(Expr, Expr),
+    CondOffset(String, Expr),
+}
+
+fn try_fuse_single_use_slot_in_block(
+    stmts: &mut Vec<Stmt>,
+    idx: usize,
+    ctx: &SfpProvenance,
+    init: &HashSet<String>,
+    eliminated: &mut HashSet<String>,
+) -> bool {
+    let Some((t_name, rhs)) = match_single_local_def(&stmts[idx]) else {
+        return false;
+    };
+    if !ctx.single_use_slots.contains(t_name) {
+        return false;
+    }
+    let fused = if let Some((b, o)) = match_slot_literal(rhs, true) {
+        if !is_proven_obj_buf_expr(
+            b,
+            &ctx.known_obj_bufs,
+            &ctx.known_slots,
+            &ctx.known_native_vecs,
+            Some(init),
+        ) {
+            return false;
+        }
+        FusedSlotDef::Direct(b.clone(), o.clone())
+    } else if let Some((p, off_expr)) = match_cond_offset_slot(rhs, ctx, init) {
+        FusedSlotDef::CondOffset(p, off_expr)
+    } else {
+        return false;
+    };
+    let t_owned = t_name.to_owned();
+    let rhs_clone = rhs.clone();
+    let rhs_can_float = is_non_throwing_pure_expr(&rhs_clone, ctx, init);
+
+    let mut target_idx = None;
+    for j in (idx + 1)..stmts.len() {
+        let is_match = match &stmts[j] {
+            Stmt::ExprStmt(Expr::Assign(lhs, call_rhs))
+                if matches!(lhs.as_ref(), Expr::Ident(_)) =>
+            {
+                match_sfp_two_args(call_rhs).is_some_and(|(a0, len)| {
+                    matches!(a0, Expr::Ident(id) if id == &t_owned)
+                        && !expr_mentions_ident(len, &t_owned)
+                })
+            }
+            Stmt::Let(dst, Some(call_rhs)) | Stmt::Const(dst, call_rhs) => {
+                !expr_mentions_ident(&rhs_clone, dst)
+                    && match_sfp_two_args(call_rhs).is_some_and(|(a0, len)| {
+                        matches!(a0, Expr::Ident(id) if id == &t_owned)
+                            && !expr_mentions_ident(len, &t_owned)
+                    })
+            }
+            Stmt::Return(Some(call_rhs)) => {
+                match_sfp_two_args(call_rhs).is_some_and(|(a0, len)| {
+                    matches!(a0, Expr::Ident(id) if id == &t_owned)
+                        && !expr_mentions_ident(len, &t_owned)
+                })
+            }
+            _ => false,
+        };
+        if is_match {
+            target_idx = Some(j);
+            break;
+        }
+        if matches!(stmts[j], Stmt::Loc(_) | Stmt::Comment(_)) {
+            continue;
+        }
+        if !rhs_can_float || !is_safe_intervening_for_sfp_fusion(&stmts[j], &t_owned, &rhs_clone) {
+            return false;
+        }
+    }
+    let Some(j) = target_idx else {
+        return false;
+    };
+    let Some(rhs_slot) = match_sfp_use_stmt_mut(&mut stmts[j]) else {
+        return false;
+    };
+    let Some((_, len)) = match_sfp_two_args(rhs_slot) else {
+        return false;
+    };
+    let len_cloned = len.clone();
+    *rhs_slot = match fused {
+        FusedSlotDef::Direct(b, o) => jsast::object_of(vec![
+            (rcgjs_object::ptr::BUF, b),
+            (rcgjs_object::ptr::OFF, o),
+            (rcgjs_object::ptr::LEN, len_cloned),
+        ]),
+        FusedSlotDef::CondOffset(p, off_expr) => jsast::object_of(vec![
+            (
+                rcgjs_object::ptr::BUF,
+                jsast::member(jsast::id(p), rcgjs_object::ptr::BUF),
+            ),
+            (rcgjs_object::ptr::OFF, off_expr),
+            (rcgjs_object::ptr::LEN, len_cloned),
+        ]),
+    };
+    stmts.remove(idx);
+    eliminated.insert(t_owned);
+    true
+}
+
+fn rewrite_block_sfp(
+    stmts: &mut Vec<Stmt>,
+    ctx: &SfpProvenance,
+    init: &mut HashSet<String>,
+    eliminated: &mut HashSet<String>,
+) {
+    let mut i = 0;
+    while i < stmts.len() {
+        if try_fuse_single_use_slot_in_block(stmts, i, ctx, init, eliminated) {
+            continue;
+        }
+        match &mut stmts[i] {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::Let(name, Some(rhs)) => {
+                rewrite_expr_with_sfp(rhs, ctx, init);
+                init.insert(name.clone());
+            }
+            Stmt::Const(name, rhs) => {
+                rewrite_expr_with_sfp(rhs, ctx, init);
+                init.insert(name.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (name, opt_rhs) in decls.iter_mut() {
+                    if let Some(rhs) = opt_rhs {
+                        rewrite_expr_with_sfp(rhs, ctx, init);
+                        init.insert(name.clone());
+                    }
+                }
+            }
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                for item in items.iter_mut() {
+                    rewrite_expr_with_sfp(item, ctx, init);
+                    if let Expr::Assign(lhs, _) = item {
+                        if let Expr::Ident(name) = lhs.as_ref() {
+                            init.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            Stmt::ExprStmt(expr) => {
+                rewrite_expr_with_sfp(expr, ctx, init);
+                if let Expr::Assign(lhs, _) = expr {
+                    if let Expr::Ident(name) = lhs.as_ref() {
+                        init.insert(name.clone());
+                    }
+                }
+            }
+            Stmt::Return(Some(expr)) | Stmt::Throw(expr) => {
+                rewrite_expr_with_sfp(expr, ctx, init);
+            }
+            Stmt::If(cond, then_b, else_b) => {
+                rewrite_expr_with_sfp(cond, ctx, init);
+                let mut then_init = init.clone();
+                rewrite_block_sfp(then_b, ctx, &mut then_init, eliminated);
+                if let Some(eb) = else_b {
+                    let mut else_init = init.clone();
+                    rewrite_block_sfp(eb, ctx, &mut else_init, eliminated);
+                    if stmts_definitely_exit(then_b) {
+                        *init = else_init;
+                    } else if stmts_definitely_exit(eb) {
+                        *init = then_init;
+                    } else {
+                        *init = then_init.intersection(&else_init).cloned().collect();
+                    }
+                }
+            }
+            Stmt::Block(inner) => {
+                let mut block_init = init.clone();
+                rewrite_block_sfp(inner, ctx, &mut block_init, eliminated);
+            }
+            Stmt::Labeled(_, inner) => {
+                let mut sub = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
+                let mut lbl_init = init.clone();
+                rewrite_block_sfp(&mut sub, ctx, &mut lbl_init, eliminated);
+                *inner.as_mut() = sub.pop().expect("single labeled stmt");
+            }
+            Stmt::LoopForever(_, body) => {
+                let mut loop_init = init.clone();
+                rewrite_block_sfp(body, ctx, &mut loop_init, eliminated);
+            }
+            Stmt::While(cond, body) => {
+                rewrite_expr_with_sfp(cond, ctx, init);
+                let mut loop_init = init.clone();
+                rewrite_block_sfp(body, ctx, &mut loop_init, eliminated);
+            }
+            Stmt::Switch(disc, cases) => {
+                rewrite_expr_with_sfp(disc, ctx, init);
+                for case in cases.iter_mut() {
+                    let mut case_init = init.clone();
+                    rewrite_block_sfp(&mut case.body, ctx, &mut case_init, eliminated);
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                let mut try_init = init.clone();
+                rewrite_block_sfp(body, ctx, &mut try_init, eliminated);
+                let mut catch_init = init.clone();
+                rewrite_block_sfp(handler, ctx, &mut catch_init, eliminated);
+            }
+            Stmt::Let(_, None)
+            | Stmt::Return(None)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_)
+            | Stmt::Raw(_) => {}
+        }
+        i += 1;
+    }
+}
+
+/// Inlines `__rt.sfp(arg, len)` -> `{ $b, $o, $l }` when `arg` is provably a non-null,
+/// object-backed slot record (`{ $b: <object>, $o }` literal, conditional offset over a proven
+/// slot, or a definitely-initialized local assigned only proven object-backed slots), and fuses
+/// single-use temporary slot locals (`t = { $b, $o }`) directly into `{ $b, $o, $l }` so V8 can
+/// escape-analyze the slice without call overhead.
+///
+/// Conservative on soundness: never rewrites when `$b` could be a numeric dangling pointer, raw
+/// integer address, `null`, `undefined`, or an uninitialized conditional local.
+fn inline_known_slot_sfp(body: &mut Vec<Stmt>, params: &[String], local_names: &HashSet<String>) {
+    let has_sfp = any_local_expr_in_stmts(body, |expr| match_sfp_two_args(expr).is_some());
+    if !has_sfp {
+        return;
+    }
+    let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
+    if local_names.contains("__rt") || param_set.contains("__rt") {
+        return;
+    }
+
+    let unique_locals = collect_unique_declared_locals(body, params);
+    let mut local_writes: HashMap<String, Vec<Expr>> = HashMap::new();
+    let mut invalid_locals: HashSet<String> = HashSet::new();
+    let scan_res = visit_local_writes_stmts(body, |name, kind, ctx| {
+        if ctx.in_closure {
+            invalid_locals.insert(name.to_owned());
+            return;
+        }
+        match kind {
+            LocalWrite::Assign(e) | LocalWrite::LetInit(e) | LocalWrite::ConstInit(e) => {
+                local_writes
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(e.clone());
+            }
+            LocalWrite::CompoundAssign | LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {
+                invalid_locals.insert(name.to_owned());
+            }
+            LocalWrite::LetUninit => {}
+        }
+    });
+    if scan_res.has_raw {
+        return;
+    }
+
+    let candidates: HashSet<String> = local_writes
+        .keys()
+        .filter(|name| {
+            unique_locals.contains(*name)
+                && local_names.contains(*name)
+                && !param_set.contains(name.as_str())
+                && !invalid_locals.contains(*name)
+        })
+        .cloned()
+        .collect();
+    let captured = collect_closure_captured(body, &candidates, ClosureShadowMode::Conservative);
+    let (mutated_slots, escaped_vecs) = scan_sfp_mutations_and_vec_escapes(body);
+
+    let mut known_obj_bufs: HashSet<String> = HashSet::new();
+    let mut known_native_vecs: HashSet<String> = HashSet::new();
+    let mut known_slots: HashSet<String> = HashSet::new();
+    loop {
+        let mut grew = false;
+        for name in &candidates {
+            if captured.contains(name) {
+                continue;
+            }
+            let Some(writes) = local_writes.get(name) else {
+                continue;
+            };
+            if writes.is_empty() {
+                continue;
+            }
+            if !known_obj_bufs.contains(name)
+                && writes.iter().all(|rhs| {
+                    is_proven_obj_buf_expr(
+                        rhs,
+                        &known_obj_bufs,
+                        &known_slots,
+                        &known_native_vecs,
+                        None,
+                    )
+                })
+            {
+                known_obj_bufs.insert(name.clone());
+                grew = true;
+            }
+            if !known_native_vecs.contains(name)
+                && !escaped_vecs.contains(name)
+                && writes.iter().all(|rhs| {
+                    is_proven_native_vec_expr(
+                        rhs,
+                        &known_obj_bufs,
+                        &known_slots,
+                        &known_native_vecs,
+                    )
+                })
+            {
+                known_native_vecs.insert(name.clone());
+                grew = true;
+            }
+            if !known_slots.contains(name)
+                && !mutated_slots.contains(name)
+                && writes.iter().all(|rhs| {
+                    is_proven_slot_expr(
+                        rhs,
+                        &known_obj_bufs,
+                        &known_slots,
+                        &known_native_vecs,
+                        None,
+                    )
+                })
+            {
+                known_slots.insert(name.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    let rw = scan_local_rw_usage(body, Some(&unique_locals));
+    let single_use_slots: HashSet<String> = if rw.has_raw {
+        HashSet::new()
+    } else {
+        known_slots
+            .iter()
+            .filter(|name| {
+                rw.usage
+                    .get(name.as_str())
+                    .is_some_and(|u| u.writes == 1 && u.reads == 1 && !u.in_closure && !u.shadowed)
+            })
+            .cloned()
+            .collect()
+    };
+
+    let mut declared_in_fn: HashSet<String> = local_names.clone();
+    declared_in_fn.extend(params.iter().cloned());
+    let ctx = SfpProvenance {
+        known_obj_bufs,
+        known_native_vecs,
+        known_slots,
+        single_use_slots,
+        declared_in_fn,
+    };
+
+    let mut init: HashSet<String> = HashSet::new();
+    let mut eliminated: HashSet<String> = HashSet::new();
+    rewrite_block_sfp(body, &ctx, &mut init, &mut eliminated);
+
+    if !eliminated.is_empty() {
+        let remaining = tally_ident_mentions_in(body, &eliminated);
+        let dead_decls: HashSet<String> = eliminated
+            .into_iter()
+            .filter(|name| remaining.get(name).copied().unwrap_or(0) == 0)
+            .collect();
+        if !dead_decls.is_empty() {
+            visit_local_blocks_mut(body, false, |block| {
+                let mut kept = Vec::with_capacity(block.len());
+                for stmt in std::mem::take(block) {
+                    match stmt {
+                        Stmt::Let(name, None) if dead_decls.contains(&name) => {}
+                        Stmt::Lets(mut decls) => {
+                            decls.retain(|(name, init)| {
+                                !(init.is_none() && dead_decls.contains(name))
+                            });
+                            if !decls.is_empty() {
+                                kept.push(Stmt::Lets(decls));
+                            }
+                        }
+                        other => kept.push(other),
+                    }
+                }
+                *block = kept;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4867,6 +5762,225 @@ mod tests {
         assert!(
             !jsast::program_to_string(&b_clobber).contains("addr_diff"),
             "intervening clobber must prevent addr_diff sinking"
+        );
+    }
+
+    #[test]
+    fn inline_known_slot_sfp_folds_literals_single_use_and_cond_slots_in_node() {
+        let rt_sfp = |p: Expr, l: Expr| jsast::rt_call("sfp", vec![p, l]);
+
+        // 1. Direct literal `{ $b: [10, 20, 30], $o: 1 }` -> `{ $b: [10, 20, 30], $o: 1, $l: n }`.
+        let mut b_lit = vec![jsast::ret(rt_sfp(
+            jsast::object_of(vec![
+                (
+                    "$b",
+                    jsast::array(vec![jsast::num(10.0), jsast::num(20.0), jsast::num(30.0)]),
+                ),
+                ("$o", jsast::num(1.0)),
+            ]),
+            jsast::id("n"),
+        ))];
+        let p_lit = run_addr_pass(&mut b_lit, &["n"], &[]);
+        assert_eq!(
+            p_lit.trim(),
+            "return { $b: [10, 20, 30], $o: 1, $l: n };",
+            "{p_lit}"
+        );
+
+        // 2. Single-use `t = { $b: a, $o: i }` with pure intervening length calculation fuses & eliminates `t`.
+        let mut b_fuse = vec![
+            Stmt::Lets(vec![
+                ("a".to_owned(), None),
+                ("t".to_owned(), None),
+                ("l".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::id("a"),
+                jsast::array(vec![jsast::num(1.0), jsast::num(2.0), jsast::num(3.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t"),
+                jsast::object_of(vec![("$b", jsast::id("a")), ("$o", jsast::id("i"))]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("l"),
+                jsast::u32_wrap(jsast::binary(BinOp::Sub, jsast::num(3.0), jsast::id("i"))),
+            ),
+            jsast::ret(rt_sfp(jsast::id("t"), jsast::id("l"))),
+        ];
+        let p_fuse = run_addr_pass(&mut b_fuse, &["i"], &["a", "t", "l"]);
+        assert!(!p_fuse.contains("__rt.sfp"), "{p_fuse}");
+        assert!(
+            !p_fuse.contains("t ="),
+            "dead slot temp must be removed:\n{p_fuse}"
+        );
+        assert!(
+            p_fuse.contains("return { $b: a, $o: i, $l: l };"),
+            "{p_fuse}"
+        );
+
+        // 3. Conditional offset `t = c === 0 ? p : { $b: p.$b, $o: p.$o + c }` over `bstr_bytes(s)`.
+        let mut b_cond = vec![
+            Stmt::Lets(vec![("p".to_owned(), None), ("t".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("p"),
+                jsast::rt_call("bstr_bytes", vec![jsast::id("s")]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t"),
+                jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id("c"), jsast::num(0.0)),
+                    jsast::id("p"),
+                    jsast::object_of(vec![
+                        ("$b", jsast::member(jsast::id("p"), "$b")),
+                        (
+                            "$o",
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::member(jsast::id("p"), "$o"),
+                                jsast::id("c"),
+                            ),
+                        ),
+                    ]),
+                ),
+            ),
+            jsast::ret(rt_sfp(jsast::id("t"), jsast::id("len"))),
+        ];
+        let p_cond = run_addr_pass(&mut b_cond, &["s", "c", "len"], &["p", "t"]);
+        assert!(!p_cond.contains("__rt.sfp"), "{p_cond}");
+        assert!(
+            p_cond.contains("return { $b: p.$b, $o: c === 0 ? p.$o : p.$o + c, $l: len };"),
+            "{p_cond}"
+        );
+
+        // 4. `if/else` definite init of proven slot local folds to `{ $b: t.$b, $o: t.$o, $l: n }`.
+        let mut b_if = vec![
+            Stmt::Let("t".to_owned(), None),
+            jsast::if_else(
+                jsast::id("flag"),
+                vec![jsast::assign_stmt(
+                    jsast::id("t"),
+                    jsast::rt_call("bstr_bytes", vec![jsast::id("a")]),
+                )],
+                vec![jsast::assign_stmt(
+                    jsast::id("t"),
+                    jsast::rt_call("bstr_bytes", vec![jsast::id("b")]),
+                )],
+            ),
+            jsast::ret(rt_sfp(jsast::id("t"), jsast::id("n"))),
+        ];
+        let p_if = run_addr_pass(&mut b_if, &["flag", "a", "b", "n"], &["t"]);
+        assert!(!p_if.contains("__rt.sfp"), "{p_if}");
+        assert!(
+            p_if.contains("return { $b: t.$b, $o: t.$o, $l: n };"),
+            "{p_if}"
+        );
+
+        // Execute folded functions against the real runtime shim in Node.
+        let f_fuse = jsast::stmt_to_string(&Stmt::FunctionDecl {
+            name: "f_fuse".to_owned(),
+            params: vec!["i".to_owned()],
+            body: b_fuse,
+        });
+        let f_cond = jsast::stmt_to_string(&Stmt::FunctionDecl {
+            name: "f_cond".to_owned(),
+            params: vec!["s".to_owned(), "c".to_owned(), "len".to_owned()],
+            body: b_cond,
+        });
+        let script = format!(
+            "{shim}\n{f_fuse}\n{f_cond}\n\
+             const r1 = f_fuse(1);\n\
+             if (r1.$b[r1.$o] !== 2 || r1.$l !== 2) throw new Error('f_fuse mismatch');\n\
+             const r2 = f_cond('hello', 2, 3);\n\
+             if (r2.$b[r2.$o] !== 108 || r2.$l !== 3) throw new Error('f_cond mismatch');\n\
+             const r3 = f_cond('hello', 0, 5);\n\
+             if (r3.$b[r3.$o] !== 104 || r3.$l !== 5) throw new Error('f_cond 0 mismatch');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn inline_known_slot_sfp_rejects_dangling_unknown_param_and_uninit_slot() {
+        let rt_sfp = |p: Expr, l: Expr| jsast::rt_call("sfp", vec![p, l]);
+
+        // 1. Numeric dangling `$b: 1` MUST keep `__rt.sfp` (needs `_dangling(1)` normalization).
+        let mut b_dangling = vec![jsast::ret(rt_sfp(
+            jsast::object_of(vec![("$b", jsast::num(1.0)), ("$o", jsast::num(0.0))]),
+            jsast::num(0.0),
+        ))];
+        let p_dangling = run_addr_pass(&mut b_dangling, &[], &[]);
+        assert!(p_dangling.contains("__rt.sfp("), "{p_dangling}");
+
+        // 2. Unknown param `p` and `{ $b: p.$b, $o: p.$o + 1 }` MUST keep `__rt.sfp` (`p.$b` may be raw addr).
+        let mut b_param = vec![jsast::ret(rt_sfp(
+            jsast::object_of(vec![
+                ("$b", jsast::member(jsast::id("p"), "$b")),
+                (
+                    "$o",
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::member(jsast::id("p"), "$o"),
+                        jsast::num(1.0),
+                    ),
+                ),
+            ]),
+            jsast::id("n"),
+        ))];
+        let p_param = run_addr_pass(&mut b_param, &["p", "n"], &[]);
+        assert!(p_param.contains("__rt.sfp("), "{p_param}");
+
+        // 3. Conditionally uninitialized local `t` MUST keep `__rt.sfp` (preserves `sfp(undefined, 0)`).
+        let mut b_uninit = vec![
+            Stmt::Let("t".to_owned(), None),
+            jsast::if_(
+                jsast::id("flag"),
+                vec![jsast::assign_stmt(
+                    jsast::id("t"),
+                    jsast::object_of(vec![
+                        ("$b", jsast::array(vec![jsast::num(1.0)])),
+                        ("$o", jsast::num(0.0)),
+                    ]),
+                )],
+            ),
+            jsast::ret(rt_sfp(jsast::id("t"), jsast::num(0.0))),
+        ];
+        let p_uninit = run_addr_pass(&mut b_uninit, &["flag"], &["t"]);
+        assert!(p_uninit.contains("__rt.sfp("), "{p_uninit}");
+
+        // 4. Intervening mutation of `i` prevents floating `t`'s RHS past `i = i + 1`, while still
+        //    safely folding `__rt.sfp(t, n)` -> `{ $b: t.$b, $o: t.$o, $l: n }`!
+        let mut b_clobber = vec![
+            Stmt::Lets(vec![("a".to_owned(), None), ("t".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("a"),
+                jsast::array(vec![jsast::num(1.0), jsast::num(2.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t"),
+                jsast::object_of(vec![("$b", jsast::id("a")), ("$o", jsast::id("i"))]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("i"),
+                jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+            ),
+            jsast::ret(rt_sfp(jsast::id("t"), jsast::id("n"))),
+        ];
+        let p_clobber = run_addr_pass(&mut b_clobber, &["i", "n"], &["a", "t"]);
+        assert!(
+            p_clobber.contains("t = { $b: a, $o: i };"),
+            "must NOT float `t` past `i = i + 1`:\n{p_clobber}"
+        );
+        assert!(
+            p_clobber.contains("return { $b: t.$b, $o: t.$o, $l: n };"),
+            "must still safely inline __rt.sfp(t, n) using saved `t`:\n{p_clobber}"
         );
     }
 }

@@ -179,7 +179,11 @@ fn nine_siblings_nest() {
 
 #[test]
 fn twelve_siblings_dispatch() {
-    let out = run(siblings(12));
+    let opts = Options {
+        merge_node_max: 10,
+        ..Options::default()
+    };
+    let out = run_opts(cfg(siblings(12)), &opts);
     expect![[r#"
         // dispatch x1
         b0;

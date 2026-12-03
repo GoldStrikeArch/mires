@@ -834,6 +834,8 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
             assert_no_leaks(seed, &["_boxes"]);
         }
+        assert_no_leaks("nstr_ascii_lower", &["nstr_ascii_upper"]);
+        assert_no_leaks("nstr_ascii_upper", &["nstr_ascii_lower"]);
 
         // 5) Tier-A typed heap (`t_*`) helpers must stay isolated from string models,
         //    byte-views, and the slow-path general WeakMap heap.
@@ -863,6 +865,31 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
                 assert_no_leaks(seed, &["_boxes"]);
             }
         }
+
+        // 6) Monomorphic `slice_sort_*` helpers stay mutually isolated and `slice_sort_val`
+        //    must stay completely self-contained (zero `_boxes` or `_blk_get` dependencies).
+        let sort_val = assert_no_leaks(
+            "slice_sort_val",
+            &[
+                "slice_sort",
+                "slice_sort_ind",
+                "slice_sort_str",
+                "_boxes",
+                "_blk_get",
+            ],
+        );
+        assert_eq!(sort_val, BTreeSet::from(["slice_sort_val".to_owned()]));
+        for seed in ["slice_sort_ind", "slice_sort_str"] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(
+                seed,
+                &["alloc", "dealloc", "realloc", "_addrs", "slice_sort"],
+            );
+        }
+        assert_no_leaks("slice_sort_ind", &["slice_sort_val", "slice_sort_str"]);
+        assert_no_leaks("slice_sort_str", &["slice_sort_val", "slice_sort_ind"]);
     }
 
     fn has_non_abort_throw(source: &str) -> bool {

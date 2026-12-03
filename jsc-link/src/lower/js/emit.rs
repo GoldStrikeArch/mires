@@ -569,14 +569,19 @@ impl Emitter<'_, '_> {
             let body = self.region(body)?;
             out.push(jsast::case(vec![jsast::num(value)], body));
         }
-        out.push(jsast::default_case(vec![jsast::throw(jsast::new(
-            jsast::id("Error"),
-            vec![jsast::binary(
-                BinOp::Add,
-                jsast::string("rustc_codegen_js: bad block "),
-                selector.clone(),
-            )],
-        ))]));
+        let default_stmt = if self.cx.opts.is_optimized() {
+            jsast::throw(jsast::rt_call("js_abort", vec![jsast::string("bad block")]))
+        } else {
+            jsast::throw(jsast::new(
+                jsast::id("Error"),
+                vec![jsast::binary(
+                    BinOp::Add,
+                    jsast::string("rustc_codegen_js: bad block "),
+                    selector.clone(),
+                )],
+            ))
+        };
+        out.push(jsast::default_case(vec![default_stmt]));
         let mut body = vec![jsast::switch(selector, out)];
         if trailing_break {
             body.push(Stmt::Break(None));
@@ -2834,70 +2839,10 @@ impl<'a> JsCx<'a> {
         Ok(self.normalize_uniform_enum_expr(ty, expr))
     }
 
-    /// Canonical union of non-ZST payload keys for a `>4`-variant internal
-    /// `EnumRepr::IntTag { fieldless: false }` enum whose variants differ in key set and span
-    /// `1..=6` plain keys, so all variants share a single monomorphic V8 Hidden Class.
-    fn uniform_int_tag_keys(&self, peeled_ty: TypeId) -> Option<Vec<String>> {
-        if !self.opts.is_optimized() {
-            return None;
-        }
-        let desc = self.table.get(peeled_ty)?;
-        if !matches!(
-            desc.js.enum_repr,
-            Some(rcgjs_object::jir::types::EnumRepr::IntTag { fieldless: false })
-        ) || desc.meta.tag_key.is_some()
-        {
-            return None;
-        }
-        let TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
-            ..
-        } = &desc.kind
-        else {
-            return None;
-        };
-        if variants.len() <= 4 {
-            return None;
-        }
-        let mut union_keys: Vec<String> = Vec::new();
-        let mut variant_key_sets: Vec<Vec<String>> = Vec::with_capacity(variants.len());
-        for variant in variants {
-            let mut vkeys: Vec<String> = Vec::new();
-            for field in &variant.fields {
-                if self.table.is_zst(field.ty)
-                    || matches!(field.key, rcgjs_object::jir::types::FieldKey::Transparent)
-                {
-                    continue;
-                }
-                let key = value::key_name(self.interns, field.key)?;
-                if key == "__proto__" || key == "TAG" {
-                    return None;
-                }
-                if !union_keys.contains(&key) {
-                    union_keys.push(key.clone());
-                    if union_keys.len() > 6 {
-                        return None;
-                    }
-                }
-                vkeys.push(key);
-            }
-            variant_key_sets.push(vkeys);
-        }
-        if union_keys.is_empty() {
-            return None;
-        }
-        // Only pad when variants actually differ in shape.
-        if variant_key_sets.iter().all(|ks| ks == &union_keys) {
-            return None;
-        }
-        Some(union_keys)
-    }
-
-    /// Normalizes a `>4`-variant internal `EnumRepr::IntTag { fieldless: false }` variant object
-    /// literal to a single uniform V8 Hidden Class (padding absent payload keys with `undefined`)
-    /// and hoists fieldless variants of deeply immutable (`!needs_clone`) enums into shared
-    /// module-level singletons (`$es_h<hash>`).
+    /// Normalizes an internal `EnumRepr::IntTag { fieldless: false }` variant object literal
+    /// (`variants.len() >= 2`, `1..=12` plain non-ZST payload keys) to a single uniform V8 Hidden
+    /// Class (padding absent payload keys with `undefined`) and hoists fieldless variants of deeply
+    /// immutable (`!needs_clone`) enums into shared module-level singletons (`$es_h<hash>`).
     fn normalize_uniform_enum_expr(&mut self, ty: TypeId, expr: Expr) -> Expr {
         if !self.opts.is_optimized() {
             return expr;
@@ -2916,15 +2861,15 @@ impl<'a> JsCx<'a> {
         {
             return Expr::Object(entries);
         }
-        let is_gt4 = matches!(
+        let is_multi_variant = matches!(
             &desc.kind,
             TypeKind::Adt {
                 form: NominalForm::Enum,
                 variants,
                 ..
-            } if variants.len() > 4
+            } if variants.len() >= 2
         );
-        if !is_gt4 {
+        if !is_multi_variant {
             return Expr::Object(entries);
         }
         let Some((tag_key, tag_val)) = entries.first() else {
@@ -2934,45 +2879,12 @@ impl<'a> JsCx<'a> {
             return Expr::Object(entries);
         }
 
-        let normalized = if let Some(union_keys) = self.uniform_int_tag_keys(peeled) {
-            // Verify every present payload key belongs to `union_keys` and padding never reorders
-            // side-effectful expressions.
-            let mut valid = true;
-            let mut last_pos: Option<usize> = None;
-            let mut order_preserved = true;
-            let mut all_pure = true;
-            for (k, v) in &entries[1..] {
-                let Some(pos) = union_keys.iter().position(|uk| uk == k) else {
-                    valid = false;
-                    break;
-                };
-                if !jsast::is_droppable(v) {
-                    all_pure = false;
-                }
-                if let Some(prev) = last_pos {
-                    if pos <= prev {
-                        order_preserved = false;
-                    }
-                }
-                last_pos = Some(pos);
-            }
-            if valid && (order_preserved || all_pure) {
-                let mut iter = entries.into_iter();
-                let tag_entry = iter.next().expect("checked non-empty");
-                let mut by_key: std::collections::BTreeMap<String, Expr> = iter.collect();
-                let mut padded = Vec::with_capacity(1 + union_keys.len());
-                padded.push(tag_entry);
-                for uk in union_keys {
-                    let val = by_key.remove(&uk).unwrap_or_else(jsast::undefined);
-                    padded.push((uk, val));
-                }
-                Expr::Object(padded)
-            } else {
-                Expr::Object(entries)
-            }
-        } else {
-            Expr::Object(entries)
-        };
+        let normalized = value::pad_uniform_int_tag_expr(
+            self.table,
+            self.interns,
+            peeled,
+            Expr::Object(entries),
+        );
 
         // Shared fieldless singleton hoisting when `plan::enum_repr` proved deep immutability
         // (`!needs_clone`) and we are lowering inside a linked module (`!self.items.is_empty()`).
@@ -3426,9 +3338,15 @@ impl<'a> JsCx<'a> {
 
     /// A `CellAlloc` that creates its cell's container ([`plan::Plan::fresh_allocs`]): the cell
     /// holds an aggregate that MIR assembles field by field, so its storage is a new empty array or
-    /// object (v1 `assembly.rs`).
+    /// object (v1 `assembly.rs`). Under optimization, plain structs and uniform `IntTag` enums
+    /// pre-populate canonical keys with `undefined` for monomorphic V8 Hidden Classes.
     fn fresh_container(&self, cell: CellId) -> Res<Vec<Stmt>> {
-        let Some(container) = value::fresh_container(self.table, self.cell_ty(cell)?) else {
+        let Some(container) = value::fresh_container_for(
+            self.table,
+            self.interns,
+            self.cell_ty(cell)?,
+            self.opts.is_optimized(),
+        ) else {
             return Ok(Vec::new());
         };
         Ok(vec![jsast::assign_stmt(self.cell_expr(cell)?, container)])
@@ -3785,11 +3703,22 @@ impl<'a> JsCx<'a> {
             };
             entries.push((key, expr));
         }
-        value::enum_value(self.table, self.interns, shape.ty, variant, entries).ok_or_else(|| {
-            decline(
-                OpClass::Call,
-                "sentinel result canonical materialization failed",
+        let expr = value::enum_value(self.table, self.interns, shape.ty, variant, entries)
+            .ok_or_else(|| {
+                decline(
+                    OpClass::Call,
+                    "sentinel result canonical materialization failed",
+                )
+            })?;
+        Ok(if self.opts.is_optimized() {
+            value::pad_uniform_int_tag_expr(
+                self.table,
+                self.interns,
+                self.table.peeled(shape.ty),
+                expr,
             )
+        } else {
+            expr
         })
     }
 
@@ -5411,6 +5340,313 @@ mod sentinel_tests {
                 && init_js.contains("_0: undefined")
                 && init_js.contains("_1: undefined"),
             "hoisted singleton must carry uniform padded hidden class: {init_js}"
+        );
+    }
+
+    #[test]
+    fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dispatch() {
+        let mut interns = Interns::new();
+        let s_f0 = interns.intern_str("_0");
+        let s_f1 = interns.intern_str("_1");
+        let v_some = interns.intern_str("Pair");
+        let v_none = interns.intern_str("None");
+        let t_u32 = TypeId(1);
+        let t_enum2 = TypeId(2);
+        let t_arr2 = TypeId(3);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_u32,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_enum2,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 60,
+                },
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: v_some,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_f1),
+                                ty: t_u32,
+                                offset: 8,
+                            },
+                        ],
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: v_none,
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_enum2,
+                unsized_tail: None,
+                enum_repr: Some(EnumRepr::IntTag { fieldless: false }),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr2,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_enum2,
+                length: 2,
+            },
+            layout: LayoutFacts {
+                size: Some(24),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_arr2,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        // 1. Nested `ConstTree::Aggregate([Variant(0, [1, 2]), Variant(1, [])])` pads variant 1.
+        let mut b_const = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 61,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_arr2,
+                abi: AbiSignature::default(),
+            },
+        );
+        let c_arr = b_const.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Aggregate(vec![
+                ConstTree::Variant {
+                    variant: 0,
+                    fields: vec![
+                        ConstTree::Scalar { bits: 1, bytes: 4 },
+                        ConstTree::Scalar { bits: 2, bytes: 4 },
+                    ],
+                },
+                ConstTree::Variant {
+                    variant: 1,
+                    fields: Vec::new(),
+                },
+            ])),
+            t_arr2,
+            OriginId(0),
+        );
+        b_const.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c_arr)));
+        let f_const = b_const.finish();
+        let js_const = render_func("const_arr", &f_const, &interns, None, None);
+        assert!(
+            js_const.contains("{ TAG: 0, _0: 1, _1: 2 }")
+                && js_const.contains("{ TAG: 1, _0: undefined, _1: undefined }"),
+            "nested ConstTree::Aggregate enum variant must be uniformly padded:\n{js_const}"
+        );
+
+        // 2. 2-variant deeply immutable (`!needs_clone`) fieldless variant hoists to `$es_h...`.
+        let mut b_hoist = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 62,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_enum2,
+                abi: AbiSignature::default(),
+            },
+        );
+        let agg_none = b_hoist.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_enum2,
+                variant: 1,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_enum2,
+            OriginId(0),
+        );
+        b_hoist.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(agg_none)));
+        let f_hoist = b_hoist.finish();
+        let mut items = crate::lower::js::host::ItemIndex::new();
+        items.insert(
+            f_hoist.item,
+            crate::lower::js::host::ItemEntry {
+                name: "hoist2".to_owned(),
+                params: 0,
+                abi_known: true,
+                result: Some(t_enum2),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let opt_opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let plan_h = fuse::plan(&f_hoist, None, &interns.types, &interns, &opt_opts);
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: "hoist2".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let mut cx = JsCx::with_plans(
+            &f_hoist,
+            &plan_h,
+            &interns.types,
+            &interns,
+            &opt_opts,
+            &summary,
+            crate::lower::js::ProgramPlans {
+                items: &items,
+                ..crate::lower::js::ProgramPlans::default()
+            },
+        );
+        let expr = cx
+            .op_expr(&f_hoist.blocks[FuncBuilder::ENTRY].plain_ops[0], agg_none)
+            .expect("lower hoist2");
+        assert!(
+            jsast::expr_to_string(&expr).starts_with("$es_h"),
+            "2-variant immutable IntTag fieldless variant must hoist: {}",
+            jsast::expr_to_string(&expr)
+        );
+
+        // 3. `Region::Dispatch` trims default throw under optimization and preserves full message unoptimized.
+        let mk_dispatch = || structurizer::Region::Dispatch {
+            sel: structurizer::TmpId(0),
+            label: None,
+            cases: vec![(0, structurizer::Region::Break(None))],
+            trailing_break: true,
+        };
+        let (opt_stmts, _) = super::emit(&mut cx, mk_dispatch()).expect("emit opt");
+        let opt_js = jsast::program_to_string(&opt_stmts);
+        assert!(
+            opt_js.contains("throw __rt.js_abort(\"bad block\");"),
+            "optimized dispatch must emit trimmed js_abort: {opt_js}"
+        );
+
+        let unopt_opts = Opts::default();
+        let mut cx_unopt = JsCx::with_plans(
+            &f_hoist,
+            &plan_h,
+            &interns.types,
+            &interns,
+            &unopt_opts,
+            &summary,
+            crate::lower::js::ProgramPlans::default(),
+        );
+        let (unopt_stmts, _) = super::emit(&mut cx_unopt, mk_dispatch()).expect("emit unopt");
+        let unopt_js = jsast::program_to_string(&unopt_stmts);
+        assert!(
+            unopt_js.contains("throw new Error(\"rustc_codegen_js: bad block \" + $s0);"),
+            "unoptimized dispatch must preserve Error message: {unopt_js}"
         );
     }
 }

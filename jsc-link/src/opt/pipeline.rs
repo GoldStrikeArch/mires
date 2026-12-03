@@ -32,6 +32,7 @@
 use std::sync::OnceLock;
 
 use crate::analysis::arena::ProgramBoundsFacts;
+use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
 use crate::jir::repr::Func;
 use crate::jir::TypeTable;
@@ -118,6 +119,7 @@ pub enum OPass {
     Devirt,
     Dce,
     Constprop,
+    Range,
 }
 
 impl OPass {
@@ -129,6 +131,7 @@ impl OPass {
             Self::Devirt => passes.devirt,
             Self::Dce => passes.dce,
             Self::Constprop => passes.constprop,
+            Self::Range => passes.range,
         }
     }
 }
@@ -139,6 +142,7 @@ struct PipelineCx<'a> {
     interns: &'a crate::jir::interns::Interns,
     opts: &'a Opts,
     facts: Option<&'a ProgramBoundsFacts>,
+    effects: Option<&'a EffectsSummaries>,
     inject_fault: bool,
     verify_steps: bool,
     max_pea_rounds: usize,
@@ -175,11 +179,26 @@ pub fn optimize_with_facts(
     facts: Option<&ProgramBoundsFacts>,
     stats: &mut OptStats,
 ) -> Result<(), Decline> {
+    optimize_with_facts_and_effects(func, table, interns, opts, facts, None, stats)
+}
+
+/// Runs the lane's optimizer over one function with optional whole-program
+/// [`ProgramBoundsFacts`] and interprocedural [`EffectsSummaries`].
+pub fn optimize_with_facts_and_effects(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    stats: &mut OptStats,
+) -> Result<(), Decline> {
     let cx = PipelineCx {
         table,
         interns,
         opts,
         facts,
+        effects,
         inject_fault: true,
         verify_steps: true,
         max_pea_rounds: 3,
@@ -201,6 +220,7 @@ pub fn optimize_for_probe(
         interns,
         opts,
         facts: None,
+        effects: None,
         inject_fault: false,
         verify_steps: true,
         max_pea_rounds: 3,
@@ -227,6 +247,7 @@ pub fn optimize_for_inline_probe(
         interns,
         opts,
         facts: None,
+        effects: None,
         inject_fault: false,
         verify_steps: false,
         max_pea_rounds: 1,
@@ -363,7 +384,14 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
 
     if runs_dce && passes.range {
         let range = crate::profile::time("opt.range", || {
-            range::run_with_interns_and_facts(func, table, interns, cx.facts, &mut witnesses)
+            range::run_with_interns_facts_and_effects(
+                func,
+                table,
+                interns,
+                cx.facts,
+                cx.effects,
+                &mut witnesses,
+            )
         });
         if range.changed() {
             pea_clean = false;
@@ -447,7 +475,7 @@ fn checked(
     }
     if cx.inject_fault {
         if let Some(target) = witness::env_witness_fault() {
-            corrupt(witnesses, target);
+            corrupt_witnesses(witnesses, target);
         }
     }
     let check_res =
@@ -460,7 +488,7 @@ fn checked(
 }
 
 /// Falsifies all witnesses, or only the named witness class, for a transactional fallback test.
-fn corrupt(witnesses: &mut [Witness], target: &str) {
+pub(crate) fn corrupt_witnesses(witnesses: &mut [Witness], target: &str) {
     let tokens: Vec<&str> = target
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|tok| !tok.is_empty())
@@ -481,6 +509,11 @@ fn corrupt(witnesses: &mut [Witness], target: &str) {
                 if !tokens.contains(&"slice-iterator") || corrupt_all =>
             {
                 *result = !*result;
+            }
+            Witness::ConstArithFold { result, .. }
+                if !tokens.contains(&"slice-iterator") || corrupt_all =>
+            {
+                result.bits ^= 1;
             }
             Witness::BranchFold { taken, .. }
                 if !tokens.contains(&"slice-iterator") || corrupt_all =>

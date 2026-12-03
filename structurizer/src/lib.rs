@@ -102,8 +102,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
-            merge_node_max: 10,
-            switch_max_case: 60,
+            merge_node_max: 32,
+            switch_max_case: 256,
             small_limit: 20,
             force_dispatch: false,
         }
@@ -360,5 +360,84 @@ fn fill_scrut<C>(conds: &mut [Option<C>], s: Scrut<BlockId>) -> Result<Scrut<C>,
     match s {
         Scrut::Payload(b) => take_cond(conds, b).map(Scrut::Payload),
         Scrut::Tmp(t) => Ok(Scrut::Tmp(t)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_options_avoid_dispatch_for_moderate_merge_chains() {
+        let opts = Options::default();
+        assert_eq!(opts.merge_node_max, 32);
+        assert_eq!(opts.switch_max_case, 256);
+
+        let n = 20u32;
+        let cases: Vec<(u128, BlockId)> = (1..n).map(|i| (u128::from(i), BlockId(i + 1))).collect();
+        let mut blocks = vec![Block {
+            stmts: "b0;",
+            term: Term::Switch {
+                on: "c0",
+                cases,
+                default: BlockId(1),
+            },
+        }];
+        for i in 1..n {
+            blocks.push(Block {
+                stmts: "s;",
+                term: Term::Goto(BlockId(i + 1)),
+            });
+        }
+        blocks.push(Block {
+            stmts: "end;",
+            term: Term::Return,
+        });
+        let out = structure(
+            Cfg {
+                entry: BlockId(0),
+                blocks,
+            },
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out.stats.dispatch_fallbacks, 0);
+        assert!(!out.stats.whole_body_dispatch);
+    }
+
+    #[test]
+    fn default_options_keep_dense_200_case_switch_unsplit() {
+        let cases: Vec<(u128, BlockId)> = (0..200u32)
+            .map(|v| (u128::from(v), BlockId(v % 5 + 1)))
+            .collect();
+        let mut blocks = vec![Block {
+            stmts: "b0;",
+            term: Term::Switch {
+                on: "c0",
+                cases,
+                default: BlockId(6),
+            },
+        }];
+        for _ in 1..=6 {
+            blocks.push(Block {
+                stmts: "arm;",
+                term: Term::Return,
+            });
+        }
+        let out = structure(
+            Cfg {
+                entry: BlockId(0),
+                blocks,
+            },
+            &Options::default(),
+        )
+        .unwrap();
+        let Region::Seq(items) = &out.region else {
+            panic!("expected Seq, got {:?}", out.region);
+        };
+        assert!(
+            items.iter().any(|r| matches!(r, Region::Switch { .. })),
+            "200-case dense switch should stay a single Region::Switch under default options"
+        );
     }
 }

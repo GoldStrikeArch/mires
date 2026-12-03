@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    Call, Callee, CastKind, Constant, Local, Operand, OperandKind, Place, Projection, TypeId,
+    Call, Callee, CastKind, ConstTree, Constant, Local, LocalId, Operand, OperandKind, Place,
+    Projection, TypeId,
 };
 use rcgjs_object::jir::types::{
     EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, RepresentationCandidate,
@@ -26,9 +27,177 @@ pub(crate) struct SmiScanState {
     bad_fields: BTreeSet<(TypeId, u32)>,
     high_bit_structs: BTreeSet<TypeId>,
     visited_bad: BTreeSet<TypeId>,
+    /// Pointer+length identity of the currently scanned function's `locals` slice.
+    cur_locals: Option<(usize, usize)>,
+    /// Pointer identity of the currently scanned item's `TypeTable`.
+    cur_local_table: Option<usize>,
+    /// Function-local `u32` locals known to currently hold a high-bit constant (`>= 0x8000_0000`).
+    high_bit_locals: BTreeSet<LocalId>,
 }
 
 impl SmiScanState {
+    fn sync_table(&mut self, local: &TypeTable) {
+        let ptr = std::ptr::from_ref(local) as usize;
+        if self.cur_local_table != Some(ptr) {
+            self.cur_local_table = Some(ptr);
+            self.cur_locals = None;
+            self.high_bit_locals.clear();
+        }
+    }
+
+    fn sync_function(&mut self, locals: &[Local], local: &TypeTable) {
+        let locals_key = (locals.as_ptr() as usize, locals.len());
+        let table_ptr = std::ptr::from_ref(local) as usize;
+        if self.cur_locals != Some(locals_key) || self.cur_local_table != Some(table_ptr) {
+            self.cur_locals = Some(locals_key);
+            self.cur_local_table = Some(table_ptr);
+            self.high_bit_locals.clear();
+        }
+    }
+
+    fn record_const_memory_operand(
+        &mut self,
+        op: &Operand,
+        local: &TypeTable,
+        global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    ) {
+        if let OperandKind::Constant(Constant::Memory(tree)) = &op.kind {
+            self.walk_const_tree_high_bit(tree, op.ty, local, global_types, 0);
+        }
+    }
+
+    fn walk_const_tree_high_bit(
+        &mut self,
+        tree: &ConstTree,
+        ty: TypeId,
+        local: &TypeTable,
+        global_types: &BTreeMap<TypeId, TypeDescriptor>,
+        depth: u32,
+    ) {
+        if depth > 32 {
+            return;
+        }
+        let peeled = peel_global(ty, global_types);
+        let Some(desc) = lookup_desc(peeled, local, global_types) else {
+            return;
+        };
+        match tree {
+            ConstTree::Aggregate(fields) => match &desc.kind {
+                TypeKind::Adt {
+                    form: NominalForm::Struct,
+                    variants,
+                    ..
+                } => {
+                    if let Some(variant) = variants.first() {
+                        for (field_tree, field_desc) in fields.iter().zip(&variant.fields) {
+                            if matches!(
+                                field_tree,
+                                ConstTree::Scalar { bits, .. } if is_high_bit_u32_bits(*bits)
+                            ) && is_u32_ty(field_desc.ty, local, global_types)
+                            {
+                                self.high_bit_structs.insert(peeled);
+                            }
+                            self.walk_const_tree_high_bit(
+                                field_tree,
+                                field_desc.ty,
+                                local,
+                                global_types,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+                TypeKind::Array { element, .. } => {
+                    for elem in fields {
+                        self.walk_const_tree_high_bit(
+                            elem,
+                            *element,
+                            local,
+                            global_types,
+                            depth + 1,
+                        );
+                    }
+                }
+                TypeKind::Tuple(elems) => {
+                    for (elem, &elem_ty) in fields.iter().zip(elems) {
+                        self.walk_const_tree_high_bit(
+                            elem,
+                            elem_ty,
+                            local,
+                            global_types,
+                            depth + 1,
+                        );
+                    }
+                }
+                TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                    for (elem, &upvar_ty) in fields.iter().zip(upvars) {
+                        self.walk_const_tree_high_bit(
+                            elem,
+                            upvar_ty,
+                            local,
+                            global_types,
+                            depth + 1,
+                        );
+                    }
+                }
+                _ => {}
+            },
+            ConstTree::Variant { variant, fields } => {
+                if let TypeKind::Adt { variants, .. } = &desc.kind {
+                    if let Some(v) = variants.get(*variant as usize) {
+                        for (field_tree, field_desc) in fields.iter().zip(&v.fields) {
+                            self.walk_const_tree_high_bit(
+                                field_tree,
+                                field_desc.ty,
+                                local,
+                                global_types,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            ConstTree::Reference(inner) => {
+                if let TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } =
+                    desc.kind
+                {
+                    self.walk_const_tree_high_bit(inner, pointee, local, global_types, depth + 1);
+                }
+            }
+            ConstTree::Slice(elems) => {
+                let elem_ty = match desc.kind {
+                    TypeKind::Slice(e) | TypeKind::Array { element: e, .. } => Some(e),
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                        match lookup_desc(peel_global(pointee, global_types), local, global_types)
+                            .map(|d| &d.kind)
+                        {
+                            Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => {
+                                Some(*e)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(elem_ty) = elem_ty {
+                    for elem in elems {
+                        self.walk_const_tree_high_bit(
+                            elem,
+                            elem_ty,
+                            local,
+                            global_types,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            ConstTree::Dyn { data, concrete, .. } => {
+                self.walk_const_tree_high_bit(data, *concrete, local, global_types, depth + 1);
+            }
+            _ => {}
+        }
+    }
+
     /// Marks every struct reachable from a `Static` item's type as ineligible for Smi storage.
     pub(crate) fn record_static(
         &mut self,
@@ -55,6 +224,8 @@ impl SmiScanState {
         interns: &Interns,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
     ) {
+        self.sync_table(local);
+        self.record_const_memory_operand(op, local, global_types);
         let bad_cast = match kind {
             CastKind::Transmute => {
                 peel_global(op.ty, global_types) != peel_global(result, global_types)
@@ -82,7 +253,8 @@ impl SmiScanState {
         }
     }
 
-    /// Records structs whose field is assigned a high-bit `u32` constant (`>= 0x8000_0000`).
+    /// Records structs whose field is assigned a high-bit `u32` constant (`>= 0x8000_0000`) and
+    /// propagates known high-bit `u32` locals across `Copy`/`Move` within the current function.
     pub(crate) fn record_use_assign(
         &mut self,
         place: &Place,
@@ -91,14 +263,25 @@ impl SmiScanState {
         local: &TypeTable,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
     ) {
-        if is_high_bit_u32_const(op, local, global_types) {
+        self.sync_function(locals, local);
+        self.record_const_memory_operand(op, local, global_types);
+        let is_high = is_high_bit_u32_operand(op, &self.high_bit_locals, local, global_types);
+        if place.projection.is_empty() {
+            if is_high && is_u32_ty(place.ty, local, global_types) {
+                self.high_bit_locals.insert(place.local);
+            } else {
+                self.high_bit_locals.remove(&place.local);
+            }
+            return;
+        }
+        if is_high {
             walk_place_struct_fields(place, locals, local, global_types, |struct_ty, _| {
                 self.high_bit_structs.insert(struct_ty);
             });
         }
     }
 
-    /// Records an aggregate construction containing a high-bit `u32` constant operand.
+    /// Records an aggregate construction containing a high-bit `u32` constant (or local holding one).
     pub(crate) fn record_aggregate_operand(
         &mut self,
         result: TypeId,
@@ -106,7 +289,9 @@ impl SmiScanState {
         local: &TypeTable,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
     ) {
-        if is_high_bit_u32_const(op, local, global_types) {
+        self.sync_table(local);
+        self.record_const_memory_operand(op, local, global_types);
+        if is_high_bit_u32_operand(op, &self.high_bit_locals, local, global_types) {
             self.high_bit_structs
                 .insert(peel_global(result, global_types));
         }
@@ -120,6 +305,7 @@ impl SmiScanState {
         local: &TypeTable,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
     ) {
+        self.sync_function(locals, local);
         walk_place_struct_fields(place, locals, local, global_types, |struct_ty, field| {
             self.bad_fields.insert((struct_ty, field));
         });
@@ -133,6 +319,13 @@ impl SmiScanState {
         interns: &Interns,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
     ) {
+        self.sync_table(local);
+        if call.destination.projection.is_empty() {
+            self.high_bit_locals.remove(&call.destination.local);
+        }
+        for arg in &call.arguments {
+            self.record_const_memory_operand(arg, local, global_types);
+        }
         let is_smi_raw_call = matches!(
             &call.callee,
             Callee::Intrinsic { name, .. }
@@ -273,12 +466,8 @@ fn is_harmless_ptr_to_ptr(
     if a == b {
         return true;
     }
-    let is_erased_elem = |ty: TypeId| -> bool {
-        match lookup_desc(ty, local_table, global) {
-            Some(d) if d.layout.zst => true,
-            Some(d) => matches!(d.kind, TypeKind::Integer { bits: 8, .. }),
-            None => false,
-        }
+    let is_zst_elem = |ty: TypeId| -> bool {
+        matches!(lookup_desc(ty, local_table, global), Some(d) if d.layout.zst)
     };
     let elem_of = |ty: TypeId| -> Option<TypeId> {
         match lookup_desc(ty, local_table, global).map(|d| &d.kind)? {
@@ -288,9 +477,12 @@ fn is_harmless_ptr_to_ptr(
             _ => None,
         }
     };
-    let is_erased =
-        |ty: TypeId| -> bool { is_erased_elem(ty) || elem_of(ty).is_some_and(is_erased_elem) };
-    if is_erased(a) || is_erased(b) {
+    // Only ZST/type-erased `*const ()` / `*const c_void` pointers are harmless here; byte-pointer
+    // casts (`*const S <-> *const u8`) can observe or unpack the raw `u32` representation through
+    // byte views or chained pointer casts, so disqualify structs involved in byte-pointer casts.
+    let is_zst_erased =
+        |ty: TypeId| -> bool { is_zst_elem(ty) || elem_of(ty).is_some_and(is_zst_elem) };
+    if is_zst_erased(a) || is_zst_erased(b) {
         return true;
     }
     let ea = elem_of(a);
@@ -298,18 +490,12 @@ fn is_harmless_ptr_to_ptr(
     ea == Some(b) || eb == Some(a) || (ea.is_some() && ea == eb)
 }
 
-fn is_high_bit_u32_const(
-    op: &Operand,
+fn is_u32_ty(
+    ty: TypeId,
     local_table: &TypeTable,
     global: &BTreeMap<TypeId, TypeDescriptor>,
 ) -> bool {
-    let OperandKind::Constant(Constant::Scalar { bits, .. }) = &op.kind else {
-        return false;
-    };
-    if *bits < 0x8000_0000 || *bits > u128::from(u32::MAX) {
-        return false;
-    }
-    let peeled = peel_global(op.ty, global);
+    let peeled = peel_global(ty, global);
     matches!(
         lookup_desc(peeled, local_table, global).map(|d| &d.kind),
         Some(TypeKind::Integer {
@@ -317,6 +503,30 @@ fn is_high_bit_u32_const(
             bits: 32
         })
     )
+}
+
+fn is_high_bit_u32_bits(bits: u128) -> bool {
+    bits >= 0x8000_0000 && bits <= u128::from(u32::MAX)
+}
+
+fn is_high_bit_u32_operand(
+    op: &Operand,
+    high_bit_locals: &BTreeSet<LocalId>,
+    local_table: &TypeTable,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+) -> bool {
+    if !is_u32_ty(op.ty, local_table, global) {
+        return false;
+    }
+    match &op.kind {
+        OperandKind::Constant(
+            Constant::Scalar { bits, .. } | Constant::Memory(ConstTree::Scalar { bits, .. }),
+        ) => is_high_bit_u32_bits(*bits),
+        OperandKind::Copy(place) | OperandKind::Move(place) if place.projection.is_empty() => {
+            high_bit_locals.contains(&place.local)
+        }
+        _ => false,
+    }
 }
 
 /// Walks every non-downcast `Projection::Field` along `place`, invoking `on_field(peeled_struct, field_idx)`.
@@ -377,5 +587,250 @@ fn walk_place_struct_fields(
                 cur_ty = *ty;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgjs_object::jir::interns::StrId;
+    use rcgjs_object::jir::semantic::{DefinitionId, LocalRole};
+    use rcgjs_object::jir::types::{
+        FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeMeta, VariantDescriptor,
+    };
+
+    const U32: TypeId = TypeId(1);
+    const NODE: TypeId = TypeId(2);
+
+    fn make_types() -> (TypeTable, BTreeMap<TypeId, TypeDescriptor>) {
+        let u32_desc = TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        let node_desc = TypeDescriptor {
+            id: NODE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 42,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: StrId(0),
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(1)),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(2)),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: NODE,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        let mut local = TypeTable::new();
+        local.insert(u32_desc.clone());
+        local.insert(node_desc.clone());
+        let mut global = BTreeMap::new();
+        global.insert(U32, u32_desc);
+        global.insert(NODE, node_desc);
+        (local, global)
+    }
+
+    fn local_place(id: u32, ty: TypeId) -> Place {
+        Place {
+            local: LocalId(id),
+            projection: Vec::new(),
+            ty,
+        }
+    }
+
+    #[test]
+    fn propagates_high_bit_u32_through_local_copies_into_aggregate_and_field_store() {
+        let (local, global) = make_types();
+        let locals = vec![
+            Local {
+                id: LocalId(0),
+                role: LocalRole::Return,
+                ty: NODE,
+            },
+            Local {
+                id: LocalId(1),
+                role: LocalRole::Temporary,
+                ty: U32,
+            },
+            Local {
+                id: LocalId(2),
+                role: LocalRole::Temporary,
+                ty: U32,
+            },
+        ];
+        let mut state = SmiScanState::default();
+        // `_1 = const u32::MAX; _2 = copy _1; Node { a: move _2, b: 0 }`
+        state.record_use_assign(
+            &local_place(1, U32),
+            &Operand {
+                ty: U32,
+                kind: OperandKind::Constant(Constant::Scalar {
+                    bits: u128::from(u32::MAX),
+                    bytes: 4,
+                }),
+            },
+            &locals,
+            &local,
+            &global,
+        );
+        state.record_use_assign(
+            &local_place(2, U32),
+            &Operand {
+                ty: U32,
+                kind: OperandKind::Copy(local_place(1, U32)),
+            },
+            &locals,
+            &local,
+            &global,
+        );
+        state.record_aggregate_operand(
+            NODE,
+            &Operand {
+                ty: U32,
+                kind: OperandKind::Move(local_place(2, U32)),
+            },
+            &local,
+            &global,
+        );
+        let selected = state.select(&global, &BTreeSet::new());
+        assert_eq!(selected, BTreeSet::from([(NODE, 0), (NODE, 1)]));
+
+        // Overwriting `_1 = 0u32` clears its high-bit status; subsequent field assign does not mark.
+        let mut overwritten = SmiScanState::default();
+        overwritten.record_use_assign(
+            &local_place(1, U32),
+            &Operand {
+                ty: U32,
+                kind: OperandKind::Constant(Constant::Scalar {
+                    bits: u128::from(u32::MAX),
+                    bytes: 4,
+                }),
+            },
+            &locals,
+            &local,
+            &global,
+        );
+        overwritten.record_use_assign(
+            &local_place(1, U32),
+            &Operand {
+                ty: U32,
+                kind: OperandKind::Constant(Constant::Scalar { bits: 0, bytes: 4 }),
+            },
+            &locals,
+            &local,
+            &global,
+        );
+        overwritten.record_use_assign(
+            &Place {
+                local: LocalId(0),
+                projection: vec![Projection::Field { field: 0, ty: U32 }],
+                ty: U32,
+            },
+            &Operand {
+                ty: U32,
+                kind: OperandKind::Copy(local_place(1, U32)),
+            },
+            &locals,
+            &local,
+            &global,
+        );
+        assert!(overwritten.select(&global, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn recognizes_const_memory_scalar_and_aggregate_sentinels() {
+        let (local, global) = make_types();
+        let locals = vec![Local {
+            id: LocalId(0),
+            role: LocalRole::Return,
+            ty: NODE,
+        }];
+        let mut state = SmiScanState::default();
+        state.record_use_assign(
+            &local_place(0, NODE),
+            &Operand {
+                ty: NODE,
+                kind: OperandKind::Constant(Constant::Memory(ConstTree::Aggregate(vec![
+                    ConstTree::Scalar {
+                        bits: u128::from(u32::MAX),
+                        bytes: 4,
+                    },
+                    ConstTree::Scalar { bits: 0, bytes: 4 },
+                ]))),
+            },
+            &locals,
+            &local,
+            &global,
+        );
+        let selected = state.select(&global, &BTreeSet::new());
+        assert_eq!(selected, BTreeSet::from([(NODE, 0), (NODE, 1)]));
     }
 }

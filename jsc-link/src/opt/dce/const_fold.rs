@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::jir::repr::{Carrier, Func, OpKind, Proj, RTerm, Root, ValueId};
+use rcgjs_object::index_vec::IndexVec;
+
+use crate::jir::repr::{Carrier, Func, OpKind, Proj, RTerm, Root, ValueDef, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId};
 use crate::jir::types::{EnumRepr, TypeKind};
 use crate::jir::TypeTable;
@@ -235,21 +237,233 @@ pub(super) fn fold_constant_discriminants(func: &mut Func, table: &TypeTable) ->
     changed
 }
 
-/// An integer comparison of two constants becomes the constant it evaluates to.
-///
-/// This is the JIR spelling of v1's `optimizer::fold_binary_literals`, and it is what makes rule 1
-/// reach the checks `core` writes as `assert!(0 < size_of::<T>() && size_of::<T>() <= isize::MAX)`:
-/// after monomorphization both sides are literals, v1 folded `0 < 4` to `true` before it took the
-/// item's references, and a lane that did not would reference a `panic` the program no longer has.
-/// Only comparisons fold — an arithmetic result would have to reproduce the wrapping and masking
-/// the JavaScript side spells around it, and nothing needs that.
+/// Result of evaluating a constant `OpKind::Binary` op.
+enum FoldedBinary {
+    Comparison {
+        value: bool,
+        witness_op: BinaryOp,
+        l: ScalarBits,
+        r: ScalarBits,
+    },
+    Arith {
+        result: ScalarBits,
+        l: ScalarBits,
+        r: ScalarBits,
+    },
+}
+
+/// Evaluates pure wrapping integer binary arithmetic on masked scalar constants, guarding division
+/// by zero and signed `MIN / -1` (`MIN % -1`).
+fn eval_int_arith(
+    op: BinaryOp,
+    signed: bool,
+    bits: u32,
+    l: (u128, u8),
+    r: (u128, u8),
+) -> Option<ScalarBits> {
+    if !matches!(bits, 8 | 16 | 32 | 64 | 128) {
+        return None;
+    }
+    let bytes = (bits / 8) as u8;
+    let ml = mask_bits(l.0, bits);
+    let mr = mask_bits(r.0, bits);
+    let out_bits = match op {
+        BinaryOp::Add | BinaryOp::AddUnchecked => mask_bits(ml.wrapping_add(mr), bits),
+        BinaryOp::Sub | BinaryOp::SubUnchecked => mask_bits(ml.wrapping_sub(mr), bits),
+        BinaryOp::Mul | BinaryOp::MulUnchecked => mask_bits(ml.wrapping_mul(mr), bits),
+        BinaryOp::BitAnd => mask_bits(ml & mr, bits),
+        BinaryOp::BitOr => mask_bits(ml | mr, bits),
+        BinaryOp::BitXor => mask_bits(ml ^ mr, bits),
+        BinaryOp::Shl | BinaryOp::ShlUnchecked => {
+            if r.1 == 0 {
+                return None;
+            }
+            let shift = (mask(r.0, r.1) as u32) & (bits - 1);
+            mask_bits(ml.wrapping_shl(shift), bits)
+        }
+        BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+            if r.1 == 0 {
+                return None;
+            }
+            let shift = (mask(r.0, r.1) as u32) & (bits - 1);
+            if signed {
+                mask_bits((signed_value(ml, bits) >> shift) as u128, bits)
+            } else {
+                mask_bits(ml >> shift, bits)
+            }
+        }
+        BinaryOp::Div => {
+            if signed {
+                let sl = signed_value(ml, bits);
+                let sr = signed_value(mr, bits);
+                let min = if bits == 128 {
+                    i128::MIN
+                } else {
+                    -(1i128 << (bits - 1))
+                };
+                if sr == 0 || (sl == min && sr == -1) {
+                    return None;
+                }
+                mask_bits((sl / sr) as u128, bits)
+            } else {
+                if mr == 0 {
+                    return None;
+                }
+                mask_bits(ml / mr, bits)
+            }
+        }
+        BinaryOp::Rem => {
+            if signed {
+                let sl = signed_value(ml, bits);
+                let sr = signed_value(mr, bits);
+                let min = if bits == 128 {
+                    i128::MIN
+                } else {
+                    -(1i128 << (bits - 1))
+                };
+                if sr == 0 || (sl == min && sr == -1) {
+                    return None;
+                }
+                mask_bits((sl % sr) as u128, bits)
+            } else {
+                if mr == 0 {
+                    return None;
+                }
+                mask_bits(ml % mr, bits)
+            }
+        }
+        _ => return None,
+    };
+    Some(ScalarBits {
+        bits: out_bits,
+        bytes,
+    })
+}
+
+struct BinaryEvalCx<'a> {
+    values: &'a IndexVec<ValueId, ValueDef>,
+    table: &'a TypeTable,
+    constants: &'a BTreeMap<ValueId, (u128, u8)>,
+}
+
+impl BinaryEvalCx<'_> {
+    fn eval(
+        &self,
+        result: ValueId,
+        binary: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        ty: TypeId,
+    ) -> Option<FoldedBinary> {
+        let res_def = self.values[result];
+        if res_def.carrier != Carrier::Baseline {
+            return None;
+        }
+        let l_val = self.constants.get(&l).copied()?;
+        let r_val = self.constants.get(&r).copied()?;
+
+        if let Some((signed, bits)) = self.table.int_info(ty) {
+            let ord = if signed {
+                signed_value(mask_bits(l_val.0, bits), bits)
+                    .cmp(&signed_value(mask_bits(r_val.0, bits), bits))
+            } else {
+                mask_bits(l_val.0, bits).cmp(&mask_bits(r_val.0, bits))
+            };
+            let cmp = match binary {
+                BinaryOp::Eq => Some((ord.is_eq(), BinaryOp::Eq)),
+                BinaryOp::Ne => Some((ord.is_ne(), BinaryOp::Ne)),
+                BinaryOp::Lt => Some((ord.is_lt(), BinaryOp::Lt)),
+                BinaryOp::Le => Some((ord.is_le(), BinaryOp::Le)),
+                BinaryOp::Gt => Some((ord.is_gt(), BinaryOp::Gt)),
+                BinaryOp::Ge => Some((ord.is_ge(), BinaryOp::Ge)),
+                _ => None,
+            };
+            if let Some((value, witness_op)) = cmp {
+                return Some(FoldedBinary::Comparison {
+                    value,
+                    witness_op,
+                    l: ScalarBits {
+                        bits: l_val.0,
+                        bytes: l_val.1,
+                    },
+                    r: ScalarBits {
+                        bits: r_val.0,
+                        bytes: r_val.1,
+                    },
+                });
+            }
+            if self.table.peeled(res_def.ty) != self.table.peeled(ty) {
+                return None;
+            }
+            let r_ty = self.values[r].ty;
+            let rhs_ok = match binary {
+                BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+                    self.table.int_info(r_ty).is_some()
+                }
+                _ => self.table.int_info(r_ty) == Some((signed, bits)),
+            };
+            if !rhs_ok {
+                return None;
+            }
+            let folded = eval_int_arith(binary, signed, bits, l_val, r_val)?;
+            return Some(FoldedBinary::Arith {
+                result: folded,
+                l: ScalarBits {
+                    bits: l_val.0,
+                    bytes: l_val.1,
+                },
+                r: ScalarBits {
+                    bits: r_val.0,
+                    bytes: r_val.1,
+                },
+            });
+        }
+
+        if matches!(
+            self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Bool)
+        ) {
+            let lb = mask(l_val.0, l_val.1) != 0;
+            let rb = mask(r_val.0, r_val.1) != 0;
+            let ord = lb.cmp(&rb);
+            let (value, witness_op) = match binary {
+                BinaryOp::Eq => (ord.is_eq(), BinaryOp::Eq),
+                BinaryOp::Ne => (ord.is_ne(), BinaryOp::Ne),
+                BinaryOp::Lt => (ord.is_lt(), BinaryOp::Lt),
+                BinaryOp::Le => (ord.is_le(), BinaryOp::Le),
+                BinaryOp::Gt => (ord.is_gt(), BinaryOp::Gt),
+                BinaryOp::Ge => (ord.is_ge(), BinaryOp::Ge),
+                // For `TypeKind::Bool`, `l ^ r` is `l != r`.
+                BinaryOp::BitXor => (ord.is_ne(), BinaryOp::Ne),
+                _ => return None,
+            };
+            return Some(FoldedBinary::Comparison {
+                value,
+                witness_op,
+                l: ScalarBits {
+                    bits: u128::from(lb),
+                    bytes: 1,
+                },
+                r: ScalarBits {
+                    bits: u128::from(rb),
+                    bytes: 1,
+                },
+            });
+        }
+        None
+    }
+}
+
+/// Folds constant integer/bool comparisons and pure wrapping integer binary arithmetic ops to
+/// scalar constants, propagating derived constants to a short fixpoint so multi-step expressions
+/// (such as `(1 << 4) - 1` or `size_of::<T>() * 4 < 32`) fold completely with independent witnesses.
 pub(super) fn fold_constant_comparisons(
     func: &mut Func,
     table: &TypeTable,
     witnesses: &mut Vec<Witness>,
 ) -> bool {
     let mut constants: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
-    for _ in 0..4 {
+    for _ in 0..8 {
         let before = constants.len();
         for block in &func.blocks {
             for op in block.all_ops() {
@@ -294,6 +508,28 @@ pub(super) fn fold_constant_comparisons(
                             constants.insert(result, (out_bits, out_bytes));
                         }
                     }
+                    OpKind::Binary {
+                        op: binary,
+                        l,
+                        r,
+                        ty,
+                    } => {
+                        let cx = BinaryEvalCx {
+                            values: &func.values,
+                            table,
+                            constants: &constants,
+                        };
+                        if let Some(folded) = cx.eval(result, *binary, *l, *r, *ty) {
+                            match folded {
+                                FoldedBinary::Comparison { value, .. } => {
+                                    constants.insert(result, (u128::from(value), 1));
+                                }
+                                FoldedBinary::Arith { result: sb, .. } => {
+                                    constants.insert(result, (sb.bits, sb.bytes));
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -303,8 +539,16 @@ pub(super) fn fold_constant_comparisons(
         }
     }
     let mut changed = false;
+    let cx = BinaryEvalCx {
+        values: &func.values,
+        table,
+        constants: &constants,
+    };
     for block in &mut func.blocks {
         for op in &mut block.plain_ops {
+            let Some(result) = op.result else {
+                continue;
+            };
             let OpKind::Binary {
                 op: binary,
                 l,
@@ -314,54 +558,42 @@ pub(super) fn fold_constant_comparisons(
             else {
                 continue;
             };
-            let (Some(l), Some(r)) = (constants.get(l).copied(), constants.get(r).copied()) else {
+            let Some(folded) = cx.eval(result, *binary, *l, *r, *ty) else {
                 continue;
             };
-            let (is_bool, ordering, l_witness, r_witness) =
-                if let Some((signed, bits)) = table.int_info(*ty) {
-                    let ord = match signed {
-                        true => signed_value(l.0, bits).cmp(&signed_value(r.0, bits)),
-                        false => mask(l.0, (bits / 8) as u8).cmp(&mask(r.0, (bits / 8) as u8)),
-                    };
-                    (false, ord, l, r)
-                } else if matches!(
-                    table.get(table.peeled(*ty)).map(|d| &d.kind),
-                    Some(TypeKind::Bool)
-                ) {
-                    let lb = mask(l.0, l.1) != 0;
-                    let rb = mask(r.0, r.1) != 0;
-                    (true, lb.cmp(&rb), (u128::from(lb), 1), (u128::from(rb), 1))
-                } else {
-                    continue;
-                };
-            let (value, witness_op) = match binary {
-                BinaryOp::Eq => (ordering.is_eq(), BinaryOp::Eq),
-                BinaryOp::Ne => (ordering.is_ne(), BinaryOp::Ne),
-                BinaryOp::Lt => (ordering.is_lt(), BinaryOp::Lt),
-                BinaryOp::Le => (ordering.is_le(), BinaryOp::Le),
-                BinaryOp::Gt => (ordering.is_gt(), BinaryOp::Gt),
-                BinaryOp::Ge => (ordering.is_ge(), BinaryOp::Ge),
-                // For `TypeKind::Bool`, `l ^ r` is `l != r`.
-                BinaryOp::BitXor if is_bool => (ordering.is_ne(), BinaryOp::Ne),
-                _ => continue,
-            };
-            witnesses.push(Witness::ConstFold {
-                op: witness_op,
-                ty: *ty,
-                l: ScalarBits {
-                    bits: l_witness.0,
-                    bytes: l_witness.1,
-                },
-                r: ScalarBits {
-                    bits: r_witness.0,
-                    bytes: r_witness.1,
-                },
-                result: value,
-            });
-            op.kind = OpKind::Const(ConstTree::Scalar {
-                bits: u128::from(value),
-                bytes: 1,
-            });
+            match folded {
+                FoldedBinary::Comparison {
+                    value,
+                    witness_op,
+                    l,
+                    r,
+                } => {
+                    witnesses.push(Witness::ConstFold {
+                        op: witness_op,
+                        ty: *ty,
+                        l,
+                        r,
+                        result: value,
+                    });
+                    op.kind = OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(value),
+                        bytes: 1,
+                    });
+                }
+                FoldedBinary::Arith { result: sb, l, r } => {
+                    witnesses.push(Witness::ConstArithFold {
+                        op: *binary,
+                        ty: *ty,
+                        l,
+                        r,
+                        result: sb,
+                    });
+                    op.kind = OpKind::Const(ConstTree::Scalar {
+                        bits: sb.bits,
+                        bytes: sb.bytes,
+                    });
+                }
+            }
             changed = true;
         }
     }
@@ -702,4 +934,274 @@ fn static_discriminant(table: &TypeTable, ty: TypeId) -> Option<i128> {
 /// Whether a type is uninhabited (`!`, a 0-variant enum, or an aggregate containing one).
 fn uninhabited(table: &TypeTable, ty: TypeId) -> bool {
     crate::lower::js::value::is_uninhabited(table, ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::repr::FuncBuilder;
+    use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use crate::jir::types::{IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+    use crate::jir::OriginId;
+
+    const O: OriginId = OriginId(0);
+    const U32: TypeId = TypeId(1);
+    const I8: TypeId = TypeId(2);
+    const BOOL: TypeId = TypeId(3);
+
+    fn test_table() -> TypeTable {
+        let mut table = TypeTable::new();
+        let mk_int = |id: TypeId, signed: bool, bits: u32| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, bits },
+            layout: LayoutFacts {
+                size: Some(u64::from(bits / 8)),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed,
+                    bits,
+                    repr: IntRepr::Number,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        table.insert(mk_int(U32, false, 32));
+        table.insert(mk_int(I8, true, 8));
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts {
+                size: Some(1),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: BOOL,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        table
+    }
+
+    fn builder(result: TypeId) -> FuncBuilder {
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result,
+            },
+        )
+    }
+
+    #[test]
+    fn folds_multi_step_integer_arithmetic_chain_with_valid_witnesses() {
+        let table = test_table();
+        let mut b = builder(BOOL);
+        let e = FuncBuilder::ENTRY;
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let four = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            O,
+        );
+        let shl = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Shl,
+                l: one,
+                r: four,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let sub = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: shl,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let fifteen = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+            U32,
+            O,
+        );
+        let eq = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: sub,
+                r: fifteen,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(eq)));
+        let mut func = b.finish();
+
+        let mut witnesses = Vec::new();
+        assert!(fold_constant_comparisons(&mut func, &table, &mut witnesses));
+        func.verify(&table).expect("folded func verifies");
+        crate::opt::witness::check_all(&witnesses, &func, &table)
+            .expect("all ConstArithFold and ConstFold witnesses check");
+
+        assert!(matches!(
+            func.blocks[e].plain_ops[2].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 })
+        ));
+        assert!(matches!(
+            func.blocks[e].plain_ops[3].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 })
+        ));
+        assert!(matches!(
+            func.blocks[e].plain_ops[5].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 })
+        ));
+    }
+
+    #[test]
+    fn skips_trapping_div_and_rem_while_folding_safe_signed_arith() {
+        let table = test_table();
+        let mut b = builder(I8);
+        let e = FuncBuilder::ENTRY;
+        let min_i8 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0x80,
+                bytes: 1,
+            }),
+            I8,
+            O,
+        );
+        let neg_one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0xff,
+                bytes: 1,
+            }),
+            I8,
+            O,
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            I8,
+            O,
+        );
+        let one_u32 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let _div_ovf = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Div,
+                l: min_i8,
+                r: neg_one,
+                ty: I8,
+            },
+            I8,
+            O,
+        );
+        let _rem_zero = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Rem,
+                l: min_i8,
+                r: zero,
+                ty: I8,
+            },
+            I8,
+            O,
+        );
+        let shr = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Shr,
+                l: min_i8,
+                r: one_u32,
+                ty: I8,
+            },
+            I8,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(shr)));
+        let mut func = b.finish();
+
+        let mut witnesses = Vec::new();
+        assert!(fold_constant_comparisons(&mut func, &table, &mut witnesses));
+        func.verify(&table).expect("folded func verifies");
+        crate::opt::witness::check_all(&witnesses, &func, &table).expect("witness checks");
+
+        assert!(matches!(
+            func.blocks[e].plain_ops[4].kind,
+            OpKind::Binary {
+                op: BinaryOp::Div,
+                ..
+            }
+        ));
+        assert!(matches!(
+            func.blocks[e].plain_ops[5].kind,
+            OpKind::Binary {
+                op: BinaryOp::Rem,
+                ..
+            }
+        ));
+        assert!(matches!(
+            func.blocks[e].plain_ops[6].kind,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0xc0,
+                bytes: 1
+            })
+        ));
+    }
 }

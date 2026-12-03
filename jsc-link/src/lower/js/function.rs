@@ -958,8 +958,9 @@ fn collect_lowering_facts(
 
 /// Host-delegated lowering for `core::slice::sort::{stable,unstable}::sort`
 /// (`StandardOperation::SliceSort`). Replaces the fallback insertion-sort body with a direct call
-/// to `__rt.slice_sort(v.buf, v.off, v.len, is_less, cmp_fn, is_indirect)` (or a bare `return;`
-/// for ZST element types), keeping `cmp_fn` as the sole item reference.
+/// to a monomorphic runtime helper (`__rt.slice_sort_val`, `__rt.slice_sort_ind`, or
+/// `__rt.slice_sort_str` for `&str`/`NativeString` under `Ord::lt`), or a bare `return;` for ZST
+/// element types.
 fn try_lower_slice_sort(
     input: &LowerInput<'_>,
     func: &Func,
@@ -1037,17 +1038,17 @@ fn try_lower_slice_sort(
             name.to_owned()
         }
     };
+    let is_std_lt = func
+        .sig
+        .arguments
+        .get(1)
+        .is_some_and(|&cmp_ty| is_standard_partial_ord_lt(input, cmp_ty));
     let is_indirect = input.table.is_indirect(*elem_ty);
-    let body = if let Some(ctor) = int_typed_array_ctor(elem_desc).filter(|_| {
-        func.sig
-            .arguments
-            .get(1)
-            .is_some_and(|&cmp_ty| is_standard_partial_ord_lt(input, cmp_ty))
-    }) {
+    let body = if let Some(ctor) = int_typed_array_ctor(elem_desc).filter(|_| is_std_lt) {
         // Unboxed integer TypedArray fast path: `TypedArray.prototype.sort()` uses numerical
         // ascending order in C++/Torque, which is 100% spec-identical to Rust `Ord::cmp` for all
         // 8/16/32-bit signed and unsigned integer TypedArrays (no NaN / -0). Plain JS arrays or
-        // mismatched buffer views fall back cleanly to `__rt.slice_sort`.
+        // mismatched buffer views fall back cleanly to `__rt.slice_sort_val`.
         let v_off = jsast::member(jsast::id("_v"), rcgjs_object::ptr::OFF);
         let fast_cond = jsast::binary(
             jsast::BinOp::And,
@@ -1071,14 +1072,13 @@ fn try_lower_slice_sort(
             Vec::new(),
         );
         let fallback = jsast::rt_call(
-            "slice_sort",
+            "slice_sort_val",
             vec![
                 jsast::id("_b"),
                 v_off,
                 jsast::id("_l"),
                 jsast::id("_is_less"),
                 jsast::id(cmp_name),
-                jsast::boolean(is_indirect),
             ],
         );
         vec![
@@ -1094,18 +1094,34 @@ fn try_lower_slice_sort(
             ),
             jsast::expr_stmt(fallback),
         ]
+    } else if let Some(is_native_str) = str_slice_sort_kind(input, elem_desc).filter(|_| is_std_lt)
+    {
+        let call = jsast::rt_call(
+            "slice_sort_str",
+            vec![
+                jsast::member(jsast::id("_v"), rcgjs_object::ptr::BUF),
+                jsast::member(jsast::id("_v"), rcgjs_object::ptr::OFF),
+                jsast::member(jsast::id("_v"), rcgjs_object::ptr::LEN),
+                jsast::boolean(is_native_str),
+            ],
+        );
+        vec![jsast::expr_stmt(call)]
     } else if !is_indirect && input.opts.is_optimized() {
         build_monomorphized_direct_slice_sort(&cmp_name)
     } else {
+        let helper = if is_indirect {
+            "slice_sort_ind"
+        } else {
+            "slice_sort_val"
+        };
         let call = jsast::rt_call(
-            "slice_sort",
+            helper,
             vec![
                 jsast::member(jsast::id("_v"), rcgjs_object::ptr::BUF),
                 jsast::member(jsast::id("_v"), rcgjs_object::ptr::OFF),
                 jsast::member(jsast::id("_v"), rcgjs_object::ptr::LEN),
                 jsast::id("_is_less"),
                 jsast::id(cmp_name),
-                jsast::boolean(is_indirect),
             ],
         );
         vec![jsast::expr_stmt(call)]
@@ -1489,6 +1505,45 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
     stmts.extend(merge_sort);
     stmts.extend(writeback);
     stmts
+}
+
+/// Returns `Some(false)` for bare `&str` or `Some(true)` for NativeString (`alloc::string::String`
+/// when `native_string_enabled`) under `js-str=bytes` (`!fat_str`), where every JS string code
+/// unit is an unsigned UTF-8 byte so direct `<` comparison is 100% spec-identical to Rust
+/// `Ord::lt`. Rejects `StrRepr::Utf16`, `fat_str`, and transparent newtypes over `&str`, `str`, or
+/// `String` (which may define custom `Ord`).
+fn str_slice_sort_kind(
+    input: &LowerInput<'_>,
+    desc: &rcgjs_object::jir::types::TypeDescriptor,
+) -> Option<bool> {
+    use rcgjs_object::jir::types::{RepresentationCandidate, TypeKind};
+    if input.fat_str
+        || !crate::lower::bstr::enabled_for(input.opts)
+        || desc.js.transparent.is_some()
+        || desc.layout.zst
+        || !desc.layout.sized
+    {
+        return None;
+    }
+    if let TypeKind::Reference {
+        pointee,
+        mutable: false,
+    } = desc.kind
+    {
+        if input
+            .table
+            .get(pointee)
+            .is_some_and(|p| p.js.transparent.is_none() && matches!(p.kind, TypeKind::Str))
+        {
+            return Some(false);
+        }
+    }
+    if input.heap.is_some_and(|h| h.native_string_enabled)
+        && desc.meta.candidate == RepresentationCandidate::String
+    {
+        return Some(true);
+    }
+    None
 }
 
 /// Returns the matching JavaScript integer TypedArray constructor for bare primitive 8/16/32-bit
@@ -2259,8 +2314,8 @@ mod tests {
                 js.contains(&format!("constructor === {ctor}"))
                     && js.contains("ArrayBuffer.isView(_b)")
                     && js.contains(".subarray(_v.$o, _v.$o + _l).sort()")
-                    && js.contains("__rt.slice_sort("),
-                "expected {ctor} fast path with fallback, got:\n{js}"
+                    && js.contains("__rt.slice_sort_val("),
+                "expected {ctor} fast path with slice_sort_val fallback, got:\n{js}"
             );
         }
 
@@ -2287,8 +2342,8 @@ mod tests {
             "core$cmp$PartialOrd$lt$h0123456789abcdef",
         );
         assert!(
-            !js_f64.contains("subarray"),
-            "f64 must stay on __rt.slice_sort:\n{js_f64}"
+            !js_f64.contains("subarray") && js_f64.contains("__rt.slice_sort_val("),
+            "f64 must stay on __rt.slice_sort_val:\n{js_f64}"
         );
 
         // Negative 2: u64 must NOT emit BigUint64Array fast path.
@@ -2301,8 +2356,8 @@ mod tests {
             "core$cmp$PartialOrd$lt$h0123456789abcdef",
         );
         assert!(
-            !js_u64.contains("subarray"),
-            "u64 must stay on __rt.slice_sort:\n{js_u64}"
+            !js_u64.contains("subarray") && js_u64.contains("__rt.slice_sort_val("),
+            "u64 must stay on __rt.slice_sort_val:\n{js_u64}"
         );
 
         // Negative 3: transparent newtype over i32 (may have custom Ord) must NOT take fast path.
@@ -2355,8 +2410,8 @@ mod tests {
             "core$cmp$PartialOrd$lt$h0123456789abcdef",
         );
         assert!(
-            !js_rev.contains("subarray"),
-            "transparent newtype must stay on __rt.slice_sort:\n{js_rev}"
+            !js_rev.contains("subarray") && js_rev.contains("__rt.slice_sort_val("),
+            "transparent newtype must stay on __rt.slice_sort_val:\n{js_rev}"
         );
 
         // Negative 4: custom Closure comparator on i32 must NOT take fast path.
@@ -2377,8 +2432,8 @@ mod tests {
             "my_crate$closure$h0123456789abcdef",
         );
         assert!(
-            !js_closure.contains("subarray"),
-            "custom closure comparator must stay on __rt.slice_sort:\n{js_closure}"
+            !js_closure.contains("subarray") && js_closure.contains("__rt.slice_sort_val("),
+            "custom closure comparator must stay on __rt.slice_sort_val:\n{js_closure}"
         );
 
         // Negative 5: non-core FnDef or PartialOrd::gt must NOT take fast path.
@@ -2391,8 +2446,8 @@ mod tests {
             "core$cmp$PartialOrd$lt$h0123456789abcdef",
         );
         assert!(
-            !js_non_core.contains("subarray"),
-            "non-core FnDef must stay on __rt.slice_sort:\n{js_non_core}"
+            !js_non_core.contains("subarray") && js_non_core.contains("__rt.slice_sort_val("),
+            "non-core FnDef must stay on __rt.slice_sort_val:\n{js_non_core}"
         );
         let js_gt = run_case(
             int_desc(true, 32),
@@ -2403,8 +2458,541 @@ mod tests {
             "core$cmp$impls$_impl_5$gt$h0123456789abcdef",
         );
         assert!(
-            !js_gt.contains("subarray"),
-            "PartialOrd::gt must stay on __rt.slice_sort:\n{js_gt}"
+            !js_gt.contains("subarray") && js_gt.contains("__rt.slice_sort_val("),
+            "PartialOrd::gt must stay on __rt.slice_sort_val:\n{js_gt}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "constructs JIR fixtures testing slice_sort_ind and slice_sort_str positive/negative cases"
+    )]
+    fn slice_sort_dispatches_specialized_val_ind_and_str_helpers() {
+        use rcgjs_object::jir::types::RepresentationCandidate;
+        use rcgjs_object::opts::StrRepr;
+
+        const UNIT: TypeId = TypeId(1);
+        const ELEM: TypeId = TypeId(2);
+        const SLICE: TypeId = TypeId(3);
+        const MUT_SLICE: TypeId = TypeId(4);
+        const CMP_FN: TypeId = TypeId(5);
+        const MUT_CMP_FN: TypeId = TypeId(6);
+        const STR_TY: TypeId = TypeId(7);
+        const WRAP_STR_TY: TypeId = TypeId(8);
+        const INNER_STRING: TypeId = TypeId(9);
+
+        let base_js = |id, is_indirect| JsFacts {
+            int: None,
+            is_indirect,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+
+        struct CaseCfg {
+            str_repr: StrRepr,
+            fat_str: bool,
+            native_string: bool,
+            custom_closure: bool,
+        }
+
+        let run_case = |elem_desc: TypeDescriptor, cfg: CaseCfg| -> String {
+            let mut interns = Interns::new();
+            let cmp_link = if cfg.custom_closure {
+                "my_crate$closure$h0123456789abcdef"
+            } else {
+                "core$cmp$PartialOrd$lt$h0123456789abcdef"
+            };
+            let cmp_str = interns.intern_str(cmp_link);
+            let sort_cmp_str = interns.intern_str("rcgjs_sort_cmp$h0123456789abcdef");
+
+            interns.intern_type(TypeDescriptor {
+                id: UNIT,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts {
+                    sized: true,
+                    zst: true,
+                    one_zst: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(UNIT, false),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: STR_TY,
+                name: None,
+                kind: TypeKind::Str,
+                layout: LayoutFacts {
+                    sized: false,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(STR_TY, false),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: WRAP_STR_TY,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 91,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: rcgjs_object::jir::interns::StrId(0),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: STR_TY,
+                            offset: 0,
+                        }],
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    sized: false,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: JsFacts {
+                    transparent: Some(TransparentField {
+                        field: 0,
+                        ty: STR_TY,
+                    }),
+                    peeled: STR_TY,
+                    ..base_js(WRAP_STR_TY, false)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: INNER_STRING,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 92,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Struct,
+                    variants: Vec::new(),
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    sized: true,
+                    size: Some(24),
+                    align: Some(8),
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta {
+                    candidate: RepresentationCandidate::String,
+                    ..TypeMeta::default()
+                },
+                js: base_js(INNER_STRING, true),
+            });
+            interns.intern_type(elem_desc);
+            interns.intern_type(TypeDescriptor {
+                id: SLICE,
+                name: None,
+                kind: TypeKind::Slice(ELEM),
+                layout: LayoutFacts {
+                    sized: false,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(SLICE, false),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: MUT_SLICE,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: SLICE,
+                    mutable: true,
+                },
+                layout: LayoutFacts {
+                    sized: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(MUT_SLICE, false),
+            });
+
+            let cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 50,
+                },
+                instantiation: 0,
+            };
+            let cmp_kind = if cfg.custom_closure {
+                TypeKind::Closure {
+                    def: cmp_item.definition,
+                    upvars: Vec::new(),
+                    fn_pointer_shim: None,
+                }
+            } else {
+                TypeKind::FnDef {
+                    def: cmp_item.definition,
+                    sig: SigId(0),
+                    instance: Some(DirectItemRef {
+                        item: cmp_item,
+                        link_name: cmp_str,
+                    }),
+                }
+            };
+            interns.intern_type(TypeDescriptor {
+                id: CMP_FN,
+                name: None,
+                kind: cmp_kind,
+                layout: LayoutFacts {
+                    sized: true,
+                    zst: true,
+                    one_zst: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(CMP_FN, false),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: MUT_CMP_FN,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: CMP_FN,
+                    mutable: true,
+                },
+                layout: LayoutFacts {
+                    sized: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(MUT_CMP_FN, false),
+            });
+
+            let sort_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            };
+            let sort_cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![MUT_SLICE, MUT_CMP_FN],
+                result: UNIT,
+            };
+            let mut b = FuncBuilder::new(sort_item, sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _v = b.param(MUT_SLICE, OriginId(0));
+            let _f = b.param(MUT_CMP_FN, OriginId(0));
+            b.effect(
+                entry,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: sort_cmp_item,
+                        link_name: sort_cmp_str,
+                    },
+                    function: None,
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                    host: None,
+                },
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+
+            let mut items: ItemIndex = BTreeMap::new();
+            items.insert(
+                cmp_item,
+                ItemEntry {
+                    name: cmp_link.to_owned(),
+                    params: 2,
+                    abi_known: true,
+                    result: None,
+                    arguments: Vec::new(),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: !cfg.custom_closure,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            let name = JsName::new("test_sort".to_owned());
+            let summary = ItemSummary {
+                key: rcgjs_object::jir::summary::SemanticKey {
+                    link_name: name.as_str().to_owned(),
+                    item: Some(sort_item),
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: rcgjs_object::jir::summary::Availability::Available,
+                deps: Vec::new(),
+                abi: Some(sig.abi),
+                physical: None,
+                kind: rcgjs_object::object::ItemKind::Fn,
+                linkage: rcgjs_object::item::Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: rcgjs_object::object::BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: rcgjs_object::jir::summary::ItemClass::default(),
+            };
+            let body = Body {
+                item: sort_item,
+                signature: sig,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
+                semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+            };
+            let opts = Opts {
+                str_repr: cfg.str_repr,
+                ..Opts::default()
+            };
+            let mut heap_plan = crate::analysis::heap::DEFAULT_HEAP_PLAN.clone();
+            heap_plan.native_string_enabled = cfg.native_string;
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: &body,
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                spills: &[],
+                abi: None,
+                final_lowering: true,
+                call_retargets: &call_retargets,
+                bigints: None,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+                heap: Some(&heap_plan),
+                nested_clone: NestedClone::default(),
+                fat_str: cfg.fat_str,
+            };
+            let lowered = try_lower_slice_sort(&input, &func, None)
+                .expect("lowering succeeds")
+                .expect("slice_sort produces lowered item");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let ref_str_desc = |pointee| TypeDescriptor {
+            id: ELEM,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                sized: true,
+                size: Some(16),
+                align: Some(8),
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_js(ELEM, false),
+        };
+        let string_desc = |candidate| TypeDescriptor {
+            id: ELEM,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 93,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: Vec::new(),
+                niche: None,
+            },
+            layout: LayoutFacts {
+                sized: true,
+                size: Some(24),
+                align: Some(8),
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                candidate,
+                ..TypeMeta::default()
+            },
+            js: base_js(ELEM, true),
+        };
+
+        // 1. Plain indirect struct -> __rt.slice_sort_ind
+        let js_ind = run_case(
+            string_desc(RepresentationCandidate::None),
+            CaseCfg {
+                str_repr: StrRepr::Bytes,
+                fat_str: false,
+                native_string: true,
+                custom_closure: false,
+            },
+        );
+        assert!(
+            js_ind.contains("__rt.slice_sort_ind(") && !js_ind.contains("slice_sort_str"),
+            "indirect struct must dispatch to slice_sort_ind:\n{js_ind}"
+        );
+
+        // 2. `&str` under Bytes + !fat_str + Ord::lt -> __rt.slice_sort_str(..., false)
+        let js_str = run_case(
+            ref_str_desc(STR_TY),
+            CaseCfg {
+                str_repr: StrRepr::Bytes,
+                fat_str: false,
+                native_string: false,
+                custom_closure: false,
+            },
+        );
+        assert!(
+            js_str.contains("__rt.slice_sort_str(_v.$b, _v.$o, _v.$l, false)"),
+            "&str Ord::lt must dispatch to slice_sort_str(..., false):\n{js_str}"
+        );
+
+        // 3. NativeString (`String`) under Bytes + !fat_str + native_string_enabled -> slice_sort_str(..., true)
+        let js_nstr = run_case(
+            string_desc(RepresentationCandidate::String),
+            CaseCfg {
+                str_repr: StrRepr::Bytes,
+                fat_str: false,
+                native_string: true,
+                custom_closure: false,
+            },
+        );
+        assert!(
+            js_nstr.contains("__rt.slice_sort_str(_v.$b, _v.$o, _v.$l, true)"),
+            "NativeString Ord::lt must dispatch to slice_sort_str(..., true):\n{js_nstr}"
+        );
+
+        // 4. Negative: `&str` with fat_str=true must NOT use slice_sort_str.
+        let js_fat = run_case(
+            ref_str_desc(STR_TY),
+            CaseCfg {
+                str_repr: StrRepr::Bytes,
+                fat_str: true,
+                native_string: false,
+                custom_closure: false,
+            },
+        );
+        assert!(
+            js_fat.contains("__rt.slice_sort_val(") && !js_fat.contains("slice_sort_str"),
+            "fat_str &str must fall back to slice_sort_val:\n{js_fat}"
+        );
+
+        // 5. Negative: `&str` with StrRepr::Utf16 must NOT use slice_sort_str (UTF-16 != UTF-8 order).
+        let js_utf16 = run_case(
+            ref_str_desc(STR_TY),
+            CaseCfg {
+                str_repr: StrRepr::Utf16,
+                fat_str: false,
+                native_string: false,
+                custom_closure: false,
+            },
+        );
+        assert!(
+            js_utf16.contains("__rt.slice_sort_val(") && !js_utf16.contains("slice_sort_str"),
+            "Utf16 &str must fall back to slice_sort_val:\n{js_utf16}"
+        );
+
+        // 6. Negative: `String` with native_string_enabled=false must use slice_sort_ind.
+        let js_non_native = run_case(
+            string_desc(RepresentationCandidate::String),
+            CaseCfg {
+                str_repr: StrRepr::Bytes,
+                fat_str: false,
+                native_string: false,
+                custom_closure: false,
+            },
+        );
+        assert!(
+            js_non_native.contains("__rt.slice_sort_ind(")
+                && !js_non_native.contains("slice_sort_str"),
+            "non-native String must fall back to slice_sort_ind:\n{js_non_native}"
+        );
+
+        // 7. Negative: `&MyStr` (transparent DST wrapper around `str`) must NOT use slice_sort_str.
+        let js_wrap_str = run_case(
+            ref_str_desc(WRAP_STR_TY),
+            CaseCfg {
+                str_repr: StrRepr::Bytes,
+                fat_str: false,
+                native_string: true,
+                custom_closure: false,
+            },
+        );
+        assert!(
+            js_wrap_str.contains("__rt.slice_sort_val(") && !js_wrap_str.contains("slice_sort_str"),
+            "&MyStr transparent wrapper must NOT use slice_sort_str:\n{js_wrap_str}"
+        );
+
+        // 8. Negative: transparent newtype over `String` must NOT use slice_sort_str.
+        let mut wrap_string = string_desc(RepresentationCandidate::String);
+        wrap_string.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: INNER_STRING,
+        });
+        wrap_string.js.peeled = INNER_STRING;
+        let js_wrap_string = run_case(
+            wrap_string,
+            CaseCfg {
+                str_repr: StrRepr::Bytes,
+                fat_str: false,
+                native_string: true,
+                custom_closure: false,
+            },
+        );
+        assert!(
+            js_wrap_string.contains("__rt.slice_sort_ind(")
+                && !js_wrap_string.contains("slice_sort_str"),
+            "transparent newtype over String must NOT use slice_sort_str:\n{js_wrap_string}"
+        );
+
+        // 9. Negative: custom closure comparator on `&str` must NOT use slice_sort_str.
+        let js_custom = run_case(
+            ref_str_desc(STR_TY),
+            CaseCfg {
+                str_repr: StrRepr::Bytes,
+                fat_str: false,
+                native_string: true,
+                custom_closure: true,
+            },
+        );
+        assert!(
+            js_custom.contains("__rt.slice_sort_val(") && !js_custom.contains("slice_sort_str"),
+            "custom closure on &str must fall back to slice_sort_val:\n{js_custom}"
         );
     }
 
@@ -2683,18 +3271,18 @@ mod tests {
             "expected monomorphized direct slice sort, got:\n{opt_direct}"
         );
 
-        // Negative 1: OptimizerMode::Off stays on __rt.slice_sort.
+        // Negative 1: OptimizerMode::Off stays on __rt.slice_sort_val.
         let unopt = run_case(false, OptimizerMode::Off);
         assert!(
-            unopt.contains("__rt.slice_sort("),
-            "unoptimized sort must stay on __rt.slice_sort:\n{unopt}"
+            unopt.contains("__rt.slice_sort_val("),
+            "unoptimized direct sort must stay on __rt.slice_sort_val:\n{unopt}"
         );
 
-        // Negative 2: indirect element stays on __rt.slice_sort.
+        // Negative 2: indirect element stays on __rt.slice_sort_ind.
         let indirect = run_case(true, OptimizerMode::On);
         assert!(
-            indirect.contains("__rt.slice_sort("),
-            "indirect element sort must stay on __rt.slice_sort:\n{indirect}"
+            indirect.contains("__rt.slice_sort_ind("),
+            "indirect element sort must stay on __rt.slice_sort_ind:\n{indirect}"
         );
     }
 }

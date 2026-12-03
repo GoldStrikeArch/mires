@@ -416,15 +416,25 @@ fn resolve_minimal_subset(
 
     let mut pruned_stmts: BTreeMap<String, String> = BTreeMap::new();
     if prune_dead_branches {
-        for _ in 0..4 {
+        let mut all_false_flags: BTreeSet<String> = BTreeSet::new();
+        for _ in 0..6 {
             let flags = ShimElisionFlags::from_needed(&needed);
-            pruned_stmts.clear();
+            let round_false_flags = collect_dead_false_flags(needed.iter().map(|name| {
+                pruned_stmts
+                    .get(name)
+                    .unwrap_or(&index.members[name])
+                    .as_str()
+            }));
+            all_false_flags.extend(round_false_flags);
+            let mut next_pruned: BTreeMap<String, String> = BTreeMap::new();
             for name in &needed {
-                let raw = prepare_member_stmt(index, name, &flags, true);
-                pruned_stmts.insert(name.clone(), raw);
+                let raw = prepare_member_stmt(index, name, &flags, &all_false_flags, true);
+                next_pruned.insert(name.clone(), raw);
             }
+            let changed = next_pruned != pruned_stmts;
+            pruned_stmts = next_pruned;
             let reachable = reachable_after_pruning(index, direct, &pruned_stmts);
-            if reachable.len() >= needed.len() {
+            if reachable.len() >= needed.len() && !changed {
                 break;
             }
             needed = reachable;
@@ -667,6 +677,7 @@ fn prepare_member_stmt(
     index: &ShimIndex,
     name: &str,
     flags: &ShimElisionFlags,
+    false_flags: &BTreeSet<String>,
     prune_branches: bool,
 ) -> String {
     match name {
@@ -697,8 +708,13 @@ fn prepare_member_stmt(
             if flags.elide_boxes && name == "_put" {
                 stmt = strip_put_boxes_block(&stmt);
             }
-            if prune_branches && !flags.null_flags.is_empty() {
-                stmt = prune_elided_null_branches(&stmt, &flags.null_flags);
+            if prune_branches && (!flags.null_flags.is_empty() || !false_flags.is_empty()) {
+                stmt = prune_elided_branches(&stmt, &flags.null_flags, false_flags);
+            } else if !false_flags.is_empty() {
+                stmt = prune_elided_branches(&stmt, &BTreeSet::new(), false_flags);
+            }
+            if !false_flags.is_empty() {
+                stmt = rewrite_false_flag_decls_to_const(&stmt, false_flags);
             }
             stmt
         }
@@ -738,13 +754,180 @@ fn scan_non_trivia_tokens(source: &str) -> Vec<jslex::Token> {
     tokens
 }
 
-/// Prunes statically dead `if (<elided_flag> !== null)` branches and `<elided_flag> !== null ? a : b`
-/// ternary expressions for runtime feature tables that are provably `null` in this build.
-fn prune_elided_null_branches(stmt: &str, elided: &BTreeSet<&str>) -> String {
+/// Collects top-level `let _has_* = false;` (or already-folded `const _has_* = false;`) capability
+/// flags that are never reassigned, updated, or shadowed anywhere in `sources`.
+fn collect_dead_false_flags<'a>(sources: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let srcs: Vec<&'a str> = sources
+        .into_iter()
+        .filter(|src| src.contains("_has_"))
+        .collect();
+    if srcs.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let tokenized: Vec<(&'a str, Vec<MangleTok>)> = srcs
+        .into_iter()
+        .map(|src| (src, collect_mangle_tokens(src)))
+        .collect();
+
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for (src, tokens) in &tokenized {
+        for (idx, tok) in tokens.iter().enumerate() {
+            if tok.brace_depth != 0
+                || tok.enclosing_delim.is_some()
+                || tok.token.kind != TokenKind::Ident
+                || !matches!(tok.token.text(src), "let" | "const")
+            {
+                continue;
+            }
+            if is_false_flag_decl_at(src, tokens, idx) {
+                candidates.insert(tokens[idx + 1].token.text(src).to_owned());
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    let mut live: HashSet<String> = HashSet::new();
+    for (src, tokens) in &tokenized {
+        for (idx, tok) in tokens.iter().enumerate() {
+            if tok.token.kind != TokenKind::Ident {
+                continue;
+            }
+            let word = tok.token.text(src);
+            if !candidates.contains(word) {
+                continue;
+            }
+            let prev = idx.checked_sub(1).map(|i| tokens[i].token.text(src));
+            if matches!(prev, Some("." | "?.")) {
+                continue;
+            }
+            if idx > 0
+                && tokens[idx - 1].brace_depth == 0
+                && tokens[idx - 1].enclosing_delim.is_none()
+                && matches!(prev, Some("let" | "const"))
+                && is_false_flag_decl_at(src, tokens, idx - 1)
+            {
+                continue;
+            }
+            let is_shadow = matches!(prev, Some("let" | "const" | "var" | "function"));
+            let prev_is_update = matches!(prev, Some("++" | "--"));
+            let next_is_assign = tokens.get(idx + 1).is_some_and(|n| {
+                n.token.kind == TokenKind::Punct && is_assign_or_update_punct(n.token.text(src))
+            });
+            if is_shadow || prev_is_update || next_is_assign {
+                live.insert(word.to_owned());
+            }
+        }
+    }
+    for flag in live {
+        candidates.remove(&flag);
+    }
+    candidates
+}
+
+fn is_false_flag_decl_at(source: &str, tokens: &[MangleTok], kw_idx: usize) -> bool {
+    kw_idx + 4 < tokens.len()
+        && tokens[kw_idx + 1].token.kind == TokenKind::Ident
+        && tokens[kw_idx + 1].token.text(source).starts_with("_has_")
+        && tokens[kw_idx + 2].token.kind == TokenKind::Punct
+        && tokens[kw_idx + 2].token.text(source) == "="
+        && tokens[kw_idx + 3].token.kind == TokenKind::Ident
+        && tokens[kw_idx + 3].token.text(source) == "false"
+        && tokens[kw_idx + 4].token.kind == TokenKind::Punct
+        && tokens[kw_idx + 4].token.text(source) == ";"
+}
+
+/// Rewrites top-level `let <flag> = false;` declarations for dead capability flags to
+/// `const <flag> = false;`.
+fn rewrite_false_flag_decls_to_const(source: &str, false_flags: &BTreeSet<String>) -> String {
+    if false_flags.is_empty() || !source.contains("_has_") {
+        return source.to_owned();
+    }
+    let tokens = collect_mangle_tokens(source);
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.brace_depth == 0
+            && tok.enclosing_delim.is_none()
+            && tok.token.kind == TokenKind::Ident
+            && tok.token.text(source) == "let"
+            && is_false_flag_decl_at(source, &tokens, idx)
+            && false_flags.contains(tokens[idx + 1].token.text(source))
+        {
+            edits.push((tok.token.start, tok.token.end));
+        }
+    }
+    if edits.is_empty() {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len() + edits.len() * 2);
+    let mut pos = 0usize;
+    for (start, end) in edits {
+        out.push_str(&source[pos..start]);
+        out.push_str("const");
+        pos = end;
+    }
+    out.push_str(&source[pos..]);
+    out
+}
+
+/// Rewrites every top-level (`brace_depth == 0`, outside parenthesized `for (...)` headers)
+/// `let` declaration in a lexical shim body to `var` so zero top-level lexical TDZ checks remain.
+fn rewrite_top_level_let_to_var(source: &str) -> String {
+    if !source.contains("let") {
+        return source.to_owned();
+    }
+    let tokens = collect_mangle_tokens(source);
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.brace_depth != 0
+            || tok.enclosing_delim.is_some()
+            || tok.token.kind != TokenKind::Ident
+            || tok.token.text(source) != "let"
+        {
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|i| tokens[i].token.text(source));
+        if matches!(
+            prev,
+            Some("." | "?." | "=" | "(" | "," | ":" | "?" | "return" | "throw")
+        ) {
+            continue;
+        }
+        let next_is_binding = tokens.get(idx + 1).is_some_and(|n| {
+            n.token.kind == TokenKind::Ident
+                || (n.token.kind == TokenKind::Punct && matches!(n.token.text(source), "[" | "{"))
+        });
+        if next_is_binding {
+            edits.push((tok.token.start, tok.token.end));
+        }
+    }
+    if edits.is_empty() {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut pos = 0usize;
+    for (start, end) in edits {
+        out.push_str(&source[pos..start]);
+        out.push_str("var");
+        pos = end;
+    }
+    out.push_str(&source[pos..]);
+    out
+}
+
+/// Prunes statically dead branches and expressions for runtime feature tables that are provably
+/// `null` (`elided`) and capability flags that are provably `false` (`false_flags`).
+fn prune_elided_branches(
+    stmt: &str,
+    elided: &BTreeSet<&str>,
+    false_flags: &BTreeSet<String>,
+) -> String {
     let mut cur = stmt.to_owned();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let tokens = scan_non_trivia_tokens(&cur);
-        let edits = collect_null_branch_edits(&cur, &tokens, elided);
+        let edits = collect_pruned_branch_edits(&cur, &tokens, elided, false_flags);
         if edits.is_empty() {
             break;
         }
@@ -761,12 +944,14 @@ fn prune_elided_null_branches(stmt: &str, elided: &BTreeSet<&str>) -> String {
     cur
 }
 
-fn collect_null_branch_edits(
+fn collect_pruned_branch_edits(
     source: &str,
     tokens: &[jslex::Token],
     elided: &BTreeSet<&str>,
+    false_flags: &BTreeSet<String>,
 ) -> Vec<(usize, usize, String)> {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut last_edit_end = 0usize;
     let mut i = 0usize;
     while i < tokens.len() {
         if tokens[i].kind == TokenKind::Ident
@@ -774,11 +959,23 @@ fn collect_null_branch_edits(
             && i + 1 < tokens.len()
             && tokens[i + 1].text(source) == "("
         {
+            // If an earlier dead `else if` on this pass just consumed the `else` immediately
+            // preceding this `if`, defer pruning this `if` to the next fixpoint pass so it sees
+            // the surviving leading `else` cleanly instead of leaving a dangling `else`.
+            let preceded_by_consumed_else = i > 0
+                && tokens[i - 1].start < last_edit_end
+                && tokens[i - 1].kind == TokenKind::Ident
+                && tokens[i - 1].text(source) == "else";
+            if preceded_by_consumed_else {
+                i += 1;
+                continue;
+            }
             if let Some(close_paren) = find_matching_delim(source, tokens, i + 1, "(", ")") {
                 let cond_slice = &tokens[i + 2..close_paren];
-                if cond_is_provably_false(source, cond_slice, elided) {
+                if cond_is_provably_false(source, cond_slice, elided, false_flags) {
                     if let Some(body_end) = find_if_then_end(source, tokens, close_paren + 1) {
                         let prev_is_else = i > 0
+                            && tokens[i - 1].start >= last_edit_end
                             && tokens[i - 1].kind == TokenKind::Ident
                             && tokens[i - 1].text(source) == "else";
                         let next_is_else = body_end + 1 < tokens.len()
@@ -787,26 +984,32 @@ fn collect_null_branch_edits(
 
                         if next_is_else {
                             let rep = if prev_is_else { " " } else { "" };
-                            edits.push((tokens[i].start, tokens[body_end + 1].end, rep.to_owned()));
+                            let end = tokens[body_end + 1].end;
+                            edits.push((tokens[i].start, end, rep.to_owned()));
+                            last_edit_end = end;
                             i = body_end + 2;
                         } else if prev_is_else {
-                            edits.push((tokens[i - 1].start, tokens[body_end].end, String::new()));
+                            let end = tokens[body_end].end;
+                            edits.push((tokens[i - 1].start, end, String::new()));
+                            last_edit_end = end;
                             i = body_end + 1;
                         } else {
                             let needs_semi =
                                 i > 0 && matches!(tokens[i - 1].text(source), ")" | "do" | ":");
                             let rep = if needs_semi { ";" } else { "" };
-                            edits.push((tokens[i].start, tokens[body_end].end, rep.to_owned()));
+                            let end = tokens[body_end].end;
+                            edits.push((tokens[i].start, end, rep.to_owned()));
+                            last_edit_end = end;
                             i = body_end + 1;
                         }
                         continue;
                     }
-                } else if is_elided_is_null_check(source, cond_slice, elided)
+                } else if cond_is_provably_true(source, cond_slice, elided, false_flags)
                     && i > 0
                     && matches!(tokens[i - 1].text(source), "{" | ";" | "}")
                 {
-                    // Always-true early return `if (globalThis.__rt.<FLAG> === null) return <expr>;`
-                    // directly inside a `{ ... }` block makes trailing non-hoisted statements dead.
+                    // Always-true early return `if (<provably_true>) return <expr>;` directly
+                    // inside a `{ ... }` block makes trailing non-hoisted statements dead.
                     if close_paren + 1 < tokens.len()
                         && tokens[close_paren + 1].kind == TokenKind::Ident
                         && tokens[close_paren + 1].text(source) == "return"
@@ -826,11 +1029,9 @@ fn collect_null_branch_edits(
                                         let ret_stmt = source
                                             [tokens[close_paren + 1].start..tokens[stmt_end].end]
                                             .to_owned();
-                                        edits.push((
-                                            tokens[i].start,
-                                            tokens[enclosing_close].start,
-                                            ret_stmt,
-                                        ));
+                                        let end = tokens[enclosing_close].start;
+                                        edits.push((tokens[i].start, end, ret_stmt));
+                                        last_edit_end = end;
                                         i = enclosing_close;
                                         continue;
                                     }
@@ -842,6 +1043,67 @@ fn collect_null_branch_edits(
             }
         }
 
+        // Fold `!(<provably_false>)` -> `true` (drops references in dead `&&` tails such as
+        // `!(_has_boxed && globalThis.__rt._boxed.has(db))`).
+        if tokens[i].kind == TokenKind::Punct
+            && tokens[i].text(source) == "!"
+            && i + 1 < tokens.len()
+            && tokens[i + 1].kind == TokenKind::Punct
+            && tokens[i + 1].text(source) == "("
+        {
+            if let Some(close_paren) = find_matching_delim(source, tokens, i + 1, "(", ")") {
+                let followed_by_postfix = tokens.get(close_paren + 1).is_some_and(|n| {
+                    matches!(n.kind, TokenKind::TemplateNoSub | TokenKind::TemplateHead)
+                        || (n.kind == TokenKind::Punct
+                            && matches!(n.text(source), "." | "?." | "[" | "("))
+                });
+                if !followed_by_postfix
+                    && cond_is_provably_false(
+                        source,
+                        &tokens[i + 2..close_paren],
+                        elided,
+                        false_flags,
+                    )
+                {
+                    let needs_space =
+                        i > 0 && matches!(tokens[i - 1].kind, TokenKind::Ident | TokenKind::Number);
+                    let rep = if needs_space { " true" } else { "true" };
+                    let end = tokens[close_paren].end;
+                    edits.push((tokens[i].start, end, rep.to_owned()));
+                    last_edit_end = end;
+                    i = close_paren + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Fold `return <provably_boolean_false>;` -> `return false;`.
+        if tokens[i].kind == TokenKind::Ident
+            && tokens[i].text(source) == "return"
+            && (i == 0 || !matches!(tokens[i - 1].text(source), "." | "?."))
+            && i + 1 < tokens.len()
+            && !jslex::contains_line_terminator(&source[tokens[i].end..tokens[i + 1].start])
+        {
+            if let Some(semi) = find_if_then_end(source, tokens, i + 1) {
+                if semi > i + 1
+                    && tokens[semi].kind == TokenKind::Punct
+                    && tokens[semi].text(source) == ";"
+                    && cond_is_provably_boolean_false(
+                        source,
+                        &tokens[i + 1..semi],
+                        elided,
+                        false_flags,
+                    )
+                {
+                    let end = tokens[semi].start;
+                    edits.push((tokens[i + 1].start, end, "false".to_owned()));
+                    last_edit_end = end;
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+
         if i > 0
             && matches!(
                 tokens[i - 1].text(source),
@@ -849,13 +1111,51 @@ fn collect_null_branch_edits(
             )
         {
             if let Some(q_idx) = find_top_level_question(source, tokens, i) {
-                if cond_is_provably_false(source, &tokens[i..q_idx], elided) {
+                if cond_is_provably_false(source, &tokens[i..q_idx], elided, false_flags) {
                     if let Some(colon_idx) = find_matching_ternary_colon(source, tokens, q_idx + 1)
                     {
-                        edits.push((tokens[i].start, tokens[colon_idx].end, " ".to_owned()));
+                        let end = tokens[colon_idx].end;
+                        edits.push((tokens[i].start, end, " ".to_owned()));
+                        last_edit_end = end;
                         i = colon_idx + 1;
                         continue;
                     }
+                }
+            }
+        }
+
+        // Fold parenthesized `(<provably_boolean_false>)` -> `false` (e.g. `p.$pv !== undefined ||
+        // (_has_prefix_views && globalThis.__rt._prefix_of.has(p.$b))`).
+        if tokens[i].kind == TokenKind::Punct
+            && tokens[i].text(source) == "("
+            && i > 0
+            && matches!(
+                tokens[i - 1].text(source),
+                "||" | "&&" | "??" | "?" | ":" | "=" | "," | "(" | "return" | "=>"
+            )
+        {
+            if let Some(close_paren) = find_matching_delim(source, tokens, i, "(", ")") {
+                let followed_by_postfix = tokens.get(close_paren + 1).is_some_and(|n| {
+                    matches!(n.kind, TokenKind::TemplateNoSub | TokenKind::TemplateHead)
+                        || (n.kind == TokenKind::Punct
+                            && matches!(n.text(source), "." | "?." | "[" | "(" | "=>"))
+                });
+                if !followed_by_postfix
+                    && cond_is_provably_boolean_false(
+                        source,
+                        &tokens[i + 1..close_paren],
+                        elided,
+                        false_flags,
+                    )
+                {
+                    let needs_space =
+                        matches!(tokens[i - 1].kind, TokenKind::Ident | TokenKind::Number);
+                    let rep = if needs_space { " false" } else { "false" };
+                    let end = tokens[close_paren].end;
+                    edits.push((tokens[i].start, end, rep.to_owned()));
+                    last_edit_end = end;
+                    i = close_paren + 1;
+                    continue;
                 }
             }
         }
@@ -872,17 +1172,19 @@ fn find_enclosing_block_close(
 ) -> Option<usize> {
     let mut brace_depth = 0usize;
     for (idx, tok) in tokens.iter().enumerate().skip(start) {
-        if tok.kind != TokenKind::Punct {
-            continue;
-        }
-        match tok.text(source) {
-            "{" => brace_depth += 1,
-            "}" => {
-                if brace_depth == 0 {
-                    return Some(idx);
+        match tok.kind {
+            TokenKind::TemplateHead => brace_depth += 1,
+            TokenKind::TemplateTail => brace_depth = brace_depth.saturating_sub(1),
+            TokenKind::Punct => match tok.text(source) {
+                "{" => brace_depth += 1,
+                "}" => {
+                    if brace_depth == 0 {
+                        return Some(idx);
+                    }
+                    brace_depth -= 1;
                 }
-                brace_depth -= 1;
-            }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -911,8 +1213,7 @@ fn block_tail_has_label_or_hoisting(source: &str, tail: &[jslex::Token]) -> bool
     false
 }
 
-fn is_elided_is_null_check(source: &str, conj: &[jslex::Token], elided: &BTreeSet<&str>) -> bool {
-    let mut slice = conj;
+fn strip_enclosing_parens<'a>(source: &str, mut slice: &'a [jslex::Token]) -> &'a [jslex::Token] {
     while slice.len() >= 2
         && slice[0].text(source) == "("
         && slice[slice.len() - 1].text(source) == ")"
@@ -922,6 +1223,23 @@ fn is_elided_is_null_check(source: &str, conj: &[jslex::Token], elided: &BTreeSe
         } else {
             break;
         }
+    }
+    slice
+}
+
+fn cond_is_provably_true(
+    source: &str,
+    conj: &[jslex::Token],
+    elided: &BTreeSet<&str>,
+    false_flags: &BTreeSet<String>,
+) -> bool {
+    let slice = strip_enclosing_parens(source, conj);
+    if !slice.is_empty()
+        && slice[0].kind == TokenKind::Punct
+        && slice[0].text(source) == "!"
+        && is_false_flag_ident(source, &slice[1..], false_flags)
+    {
+        return true;
     }
     if slice.len() == 7
         && slice[0].text(source) == "globalThis"
@@ -996,8 +1314,10 @@ fn find_if_then_end(source: &str, tokens: &[jslex::Token], start: usize) -> Opti
                 return None;
             }
         }
-        if tok.kind == TokenKind::Punct {
-            match text {
+        match tok.kind {
+            TokenKind::TemplateHead => brace += 1,
+            TokenKind::TemplateTail => brace = brace.saturating_sub(1),
+            TokenKind::Punct => match text {
                 "(" => paren += 1,
                 ")" => paren = paren.saturating_sub(1),
                 "[" => bracket += 1,
@@ -1005,7 +1325,8 @@ fn find_if_then_end(source: &str, tokens: &[jslex::Token], start: usize) -> Opti
                 "{" => brace += 1,
                 "}" => brace = brace.saturating_sub(1),
                 _ => {}
-            }
+            },
+            _ => {}
         }
     }
     None
@@ -1016,8 +1337,17 @@ fn find_top_level_question(source: &str, tokens: &[jslex::Token], start: usize) 
     let mut bracket = 0usize;
     let mut brace = 0usize;
     for (idx, tok) in tokens.iter().enumerate().skip(start) {
-        if tok.kind != TokenKind::Punct {
-            continue;
+        match tok.kind {
+            TokenKind::TemplateHead => {
+                brace += 1;
+                continue;
+            }
+            TokenKind::TemplateTail => {
+                brace = brace.saturating_sub(1);
+                continue;
+            }
+            TokenKind::Punct => {}
+            _ => continue,
         }
         let text = tok.text(source);
         if paren == 0 && bracket == 0 && brace == 0 {
@@ -1051,8 +1381,17 @@ fn find_matching_ternary_colon(
     let mut brace = 0usize;
     let mut ternary_depth = 0usize;
     for (idx, tok) in tokens.iter().enumerate().skip(start) {
-        if tok.kind != TokenKind::Punct {
-            continue;
+        match tok.kind {
+            TokenKind::TemplateHead => {
+                brace += 1;
+                continue;
+            }
+            TokenKind::TemplateTail => {
+                brace = brace.saturating_sub(1);
+                continue;
+            }
+            TokenKind::Punct => {}
+            _ => continue,
         }
         let text = tok.text(source);
         if paren == 0 && bracket == 0 && brace == 0 {
@@ -1084,7 +1423,35 @@ fn find_matching_ternary_colon(
     None
 }
 
-fn cond_is_provably_false(source: &str, cond: &[jslex::Token], elided: &BTreeSet<&str>) -> bool {
+fn cond_is_provably_false(
+    source: &str,
+    cond: &[jslex::Token],
+    elided: &BTreeSet<&str>,
+    false_flags: &BTreeSet<String>,
+) -> bool {
+    cond_is_provably_false_inner(source, cond, elided, false_flags, false)
+}
+
+/// Like [`cond_is_provably_false`], but additionally guarantees the JS expression evaluates to
+/// the exact boolean value `false` (never a non-boolean falsy value like `0`/`null`/`undefined`),
+/// making it safe to fold in value positions (`return <expr>;`, `(<expr>)`).
+fn cond_is_provably_boolean_false(
+    source: &str,
+    cond: &[jslex::Token],
+    elided: &BTreeSet<&str>,
+    false_flags: &BTreeSet<String>,
+) -> bool {
+    cond_is_provably_false_inner(source, cond, elided, false_flags, true)
+}
+
+fn cond_is_provably_false_inner(
+    source: &str,
+    cond: &[jslex::Token],
+    elided: &BTreeSet<&str>,
+    false_flags: &BTreeSet<String>,
+    require_boolean_result: bool,
+) -> bool {
+    let cond = strip_enclosing_parens(source, cond);
     if cond.is_empty() {
         return false;
     }
@@ -1093,16 +1460,26 @@ fn cond_is_provably_false(source: &str, cond: &[jslex::Token], elided: &BTreeSet
     let mut brace = 0usize;
     let mut splits = Vec::new();
     for (idx, tok) in cond.iter().enumerate() {
-        if tok.kind != TokenKind::Punct {
-            continue;
+        match tok.kind {
+            TokenKind::TemplateHead => {
+                brace += 1;
+                continue;
+            }
+            TokenKind::TemplateTail => {
+                brace = brace.saturating_sub(1);
+                continue;
+            }
+            TokenKind::Punct => {}
+            _ => continue,
         }
         let text = tok.text(source);
         if paren == 0 && bracket == 0 && brace == 0 {
-            if text == "||" || text == "??" {
-                return false;
-            }
             if text == "&&" {
                 splits.push(idx);
+            } else if matches!(text, "||" | "??" | "?" | ":" | "," | ";")
+                || (is_assign_or_update_punct(text) && !matches!(text, "++" | "--"))
+            {
+                return false;
             }
         }
         match text {
@@ -1122,29 +1499,94 @@ fn cond_is_provably_false(source: &str, cond: &[jslex::Token], elided: &BTreeSet
     for end in end_indices {
         let conj = &cond[start..end];
         start = end + 1;
-        if is_elided_not_null_check(source, conj, elided) {
+        if is_false_flag_ident(source, conj, false_flags)
+            || is_elided_not_null_check(source, conj, elided)
+        {
             return true;
         }
         if !conjunct_is_side_effect_free(source, conj) {
+            return false;
+        }
+        if require_boolean_result && !conjunct_is_boolean_valued(source, conj) {
             return false;
         }
     }
     false
 }
 
-fn is_elided_not_null_check(source: &str, conj: &[jslex::Token], elided: &BTreeSet<&str>) -> bool {
-    // Strip optional enclosing parentheses.
-    let mut slice = conj;
-    while slice.len() >= 2
-        && slice[0].text(source) == "("
-        && slice[slice.len() - 1].text(source) == ")"
+/// Conservatively checks whether a side-effect-free conjunct is guaranteed to evaluate to a JS
+/// `boolean` (comparison, `!expr`, or boolean literal) so short-circuiting `lhs && false` cannot
+/// return a non-boolean falsy value (`0`, `""`, `null`, `undefined`).
+fn conjunct_is_boolean_valued(source: &str, conj: &[jslex::Token]) -> bool {
+    let slice = strip_enclosing_parens(source, conj);
+    if slice.is_empty() {
+        return false;
+    }
+    if slice.len() == 1
+        && slice[0].kind == TokenKind::Ident
+        && matches!(slice[0].text(source), "true" | "false")
     {
-        if find_matching_delim(source, slice, 0, "(", ")") == Some(slice.len() - 1) {
-            slice = &slice[1..slice.len() - 1];
-        } else {
-            break;
+        return true;
+    }
+    if slice[0].kind == TokenKind::Punct && slice[0].text(source) == "!" {
+        return true;
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    for tok in slice {
+        match tok.kind {
+            TokenKind::TemplateHead => brace += 1,
+            TokenKind::TemplateTail => brace = brace.saturating_sub(1),
+            TokenKind::Punct => {
+                let text = tok.text(source);
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && matches!(text, "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=")
+                {
+                    return true;
+                }
+                match text {
+                    "(" => paren += 1,
+                    ")" => paren = paren.saturating_sub(1),
+                    "[" => bracket += 1,
+                    "]" => bracket = bracket.saturating_sub(1),
+                    "{" => brace += 1,
+                    "}" => brace = brace.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            TokenKind::Ident
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && matches!(tok.text(source), "instanceof" | "in") =>
+            {
+                return true;
+            }
+            _ => {}
         }
     }
+    false
+}
+
+fn is_false_flag_ident(
+    source: &str,
+    conj: &[jslex::Token],
+    false_flags: &BTreeSet<String>,
+) -> bool {
+    if false_flags.is_empty() {
+        return false;
+    }
+    let slice = strip_enclosing_parens(source, conj);
+    slice.len() == 1
+        && slice[0].kind == TokenKind::Ident
+        && false_flags.contains(slice[0].text(source))
+}
+
+fn is_elided_not_null_check(source: &str, conj: &[jslex::Token], elided: &BTreeSet<&str>) -> bool {
+    let slice = strip_enclosing_parens(source, conj);
     if slice.len() == 7
         && slice[0].text(source) == "globalThis"
         && slice[1].text(source) == "."
@@ -1268,12 +1710,13 @@ fn render_shim(
                 PreparedMember::Direct("function $rt__blk_get() { return undefined; }".to_owned())
             }
             _ => {
+                let empty_false_flags = BTreeSet::new();
                 let stmt = if let Some(map) = pruned_stmts {
-                    map.get(name)
-                        .cloned()
-                        .unwrap_or_else(|| prepare_member_stmt(index, name, &flags, true))
+                    map.get(name).cloned().unwrap_or_else(|| {
+                        prepare_member_stmt(index, name, &flags, &empty_false_flags, true)
+                    })
                 } else {
-                    prepare_member_stmt(index, name, &flags, false)
+                    prepare_member_stmt(index, name, &flags, &empty_false_flags, false)
                 };
                 if let Some((decl_name, rhs)) = split_leading_assignment(&stmt) {
                     PreparedMember::Assignment {
@@ -1318,7 +1761,20 @@ fn render_shim(
     }
 
     let raw_body = statements.join("\n");
-    let (body, has_err_helper) = dedup_err_prefix(&raw_body);
+    let folded_body = if pruned_stmts.is_none() {
+        let false_flags = collect_dead_false_flags(std::iter::once(raw_body.as_str()));
+        if false_flags.is_empty() {
+            raw_body
+        } else {
+            let empty_nulls = BTreeSet::new();
+            let pruned = prune_elided_branches(&raw_body, &empty_nulls, &false_flags);
+            rewrite_false_flag_decls_to_const(&pruned, &false_flags)
+        }
+    } else {
+        raw_body
+    };
+    let var_body = rewrite_top_level_let_to_var(&folded_body);
+    let (body, has_err_helper) = dedup_err_prefix(&var_body);
 
     let mut output = Vec::new();
     if kind == RenderKind::EsmModule {
@@ -1864,6 +2320,17 @@ fn mangle_shim_js_with_options(
     extra_forbidden: Option<&HashSet<String>>,
     direct_boost: Option<&BTreeSet<String>>,
 ) -> MangledShim {
+    let mut mangled = mangle_shim_top_level(source, scope, extra_forbidden, direct_boost);
+    mangled.source = mangle_shim_function_locals(&mangled.source);
+    mangled
+}
+
+fn mangle_shim_top_level(
+    source: &str,
+    scope: MangleScope,
+    extra_forbidden: Option<&HashSet<String>>,
+    direct_boost: Option<&BTreeSet<String>>,
+) -> MangledShim {
     let tokens = collect_mangle_tokens(source);
     if tokens.is_empty() {
         return MangledShim {
@@ -2067,6 +2534,970 @@ fn mangle_shim_js_with_options(
     MangledShim {
         source: out,
         renames,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TopFnSpan {
+    name_idx: usize,
+    params_start: usize,
+    params_end: usize,
+    body_start: usize,
+    body_end: usize,
+}
+
+struct FnDelimInfo {
+    pair_close: HashMap<usize, usize>,
+    innermost_brace: Vec<Option<usize>>,
+}
+
+struct FnMangleCtx<'a> {
+    source: &'a str,
+    tokens: &'a [MangleTok],
+    delim: &'a FnDelimInfo,
+    span: TopFnSpan,
+}
+
+struct FnBindingState<'a> {
+    bindings: HashMap<&'a str, Vec<(usize, usize)>>,
+    unsafe_names: HashSet<&'a str>,
+}
+
+/// Scope-safe local variable & parameter mangler for top-level `function <name>(<params>) { <body> }`
+/// declarations in a minified runtime shim.
+///
+/// Only renames a parameter or local `const`/`let`/`var`/`catch` binding when:
+/// * the function contains no `eval`, `with`, `class`, or `arguments`;
+/// * the binding is never used as an object shorthand property (`{ x }`), destructuring target,
+///   statement label (`lbl:` / `break lbl`), or nested function name;
+/// * every variable-position occurrence of the identifier inside the function falls strictly within
+///   one of its local binding spans (ruling out outer/global references and param-default captures);
+/// * the chosen short name collides with no identifier referenced anywhere inside the function and
+///   is strictly shorter than the original name.
+fn mangle_shim_function_locals(source: &str) -> String {
+    let tokens = collect_mangle_tokens(source);
+    let spans = find_top_level_functions(source, &tokens);
+    if spans.is_empty() {
+        return source.to_owned();
+    }
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for span in spans {
+        collect_local_edits_for_fn(source, &tokens, span, &mut edits);
+    }
+    if edits.is_empty() {
+        return source.to_owned();
+    }
+
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        out.push_str(&source[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
+fn find_top_level_functions(source: &str, tokens: &[MangleTok]) -> Vec<TopFnSpan> {
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i + 4 < tokens.len() {
+        let tok = &tokens[i];
+        if tok.brace_depth == 0
+            && tok.enclosing_delim.is_none()
+            && tok.token.kind == TokenKind::Ident
+            && tok.token.text(source) == "function"
+            && (i == 0 || !matches!(tokens[i - 1].token.text(source), "." | "?."))
+            && tokens[i + 1].token.kind == TokenKind::Ident
+            && tokens[i + 2].token.kind == TokenKind::Punct
+            && tokens[i + 2].token.text(source) == "("
+        {
+            if let Some(params_end) = find_matching_mangle_delim(source, tokens, i + 2, "(", ")") {
+                let body_start = params_end + 1;
+                if body_start < tokens.len()
+                    && tokens[body_start].token.kind == TokenKind::Punct
+                    && tokens[body_start].token.text(source) == "{"
+                {
+                    if let Some(body_end) =
+                        find_matching_mangle_delim(source, tokens, body_start, "{", "}")
+                    {
+                        spans.push(TopFnSpan {
+                            name_idx: i + 1,
+                            params_start: i + 2,
+                            params_end,
+                            body_start,
+                            body_end,
+                        });
+                        i = body_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+fn find_matching_mangle_delim(
+    source: &str,
+    tokens: &[MangleTok],
+    open_idx: usize,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok.token.kind != TokenKind::Punct {
+            continue;
+        }
+        let text = tok.token.text(source);
+        if text == open {
+            depth += 1;
+        } else if text == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn build_fn_delim_info(
+    source: &str,
+    tokens: &[MangleTok],
+    start: usize,
+    end: usize,
+) -> FnDelimInfo {
+    let len = end - start + 1;
+    let mut pair_close: HashMap<usize, usize> = HashMap::new();
+    let mut innermost_brace: Vec<Option<usize>> = Vec::with_capacity(len);
+    let mut delim_stack: Vec<(u8, usize)> = Vec::new();
+    let mut brace_stack: Vec<usize> = Vec::new();
+
+    for (idx, tok) in tokens.iter().enumerate().take(end + 1).skip(start) {
+        let text = tok.token.text(source);
+        match (tok.token.kind, text) {
+            (TokenKind::TemplateHead, _) => {
+                innermost_brace.push(brace_stack.last().copied());
+                delim_stack.push((b'T', idx));
+            }
+            (TokenKind::TemplateTail, _) => {
+                if delim_stack.last().is_some_and(|&(k, _)| k == b'T') {
+                    if let Some((_, open)) = delim_stack.pop() {
+                        pair_close.insert(open, idx);
+                    }
+                }
+                innermost_brace.push(brace_stack.last().copied());
+            }
+            (TokenKind::Punct, "{") => {
+                innermost_brace.push(brace_stack.last().copied());
+                delim_stack.push((b'{', idx));
+                brace_stack.push(idx);
+            }
+            (TokenKind::Punct, "}") => {
+                if delim_stack.last().is_some_and(|&(k, _)| k == b'{') {
+                    if let Some((_, open)) = delim_stack.pop() {
+                        pair_close.insert(open, idx);
+                    }
+                    brace_stack.pop();
+                }
+                innermost_brace.push(brace_stack.last().copied());
+            }
+            (TokenKind::Punct, "(") => {
+                innermost_brace.push(brace_stack.last().copied());
+                delim_stack.push((b'(', idx));
+            }
+            (TokenKind::Punct, ")") => {
+                if delim_stack.last().is_some_and(|&(k, _)| k == b'(') {
+                    if let Some((_, open)) = delim_stack.pop() {
+                        pair_close.insert(open, idx);
+                    }
+                }
+                innermost_brace.push(brace_stack.last().copied());
+            }
+            (TokenKind::Punct, "[") => {
+                innermost_brace.push(brace_stack.last().copied());
+                delim_stack.push((b'[', idx));
+            }
+            (TokenKind::Punct, "]") => {
+                if delim_stack.last().is_some_and(|&(k, _)| k == b'[') {
+                    if let Some((_, open)) = delim_stack.pop() {
+                        pair_close.insert(open, idx);
+                    }
+                }
+                innermost_brace.push(brace_stack.last().copied());
+            }
+            _ => {
+                innermost_brace.push(brace_stack.last().copied());
+            }
+        }
+    }
+
+    FnDelimInfo {
+        pair_close,
+        innermost_brace,
+    }
+}
+
+fn is_brace_object_literal(source: &str, tokens: &[MangleTok], open_brace: usize) -> bool {
+    let Some(prev) = open_brace.checked_sub(1) else {
+        return false;
+    };
+    let prev_tok = &tokens[prev].token;
+    let prev_text = prev_tok.text(source);
+    match prev_tok.kind {
+        TokenKind::Punct => matches!(
+            prev_text,
+            "=" | "("
+                | "["
+                | ","
+                | ":"
+                | "?"
+                | "&&"
+                | "||"
+                | "??"
+                | "!"
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "&"
+                | "|"
+                | "^"
+                | "~"
+                | "=="
+                | "!="
+                | "==="
+                | "!=="
+                | "+="
+                | "-="
+                | "&&="
+                | "||="
+                | "??="
+                | "..."
+        ),
+        TokenKind::Ident => matches!(
+            prev_text,
+            "return" | "throw" | "yield" | "await" | "typeof" | "void" | "in" | "of" | "case"
+        ),
+        _ => false,
+    }
+}
+
+fn is_object_method_name(ctx: &FnMangleCtx<'_>, idx: usize) -> bool {
+    let source = ctx.source;
+    let tokens = ctx.tokens;
+    let body_end = ctx.span.body_end;
+    if tokens[idx].token.kind != TokenKind::Ident
+        || tokens[idx].enclosing_delim != Some(DelimKind::Brace)
+    {
+        return false;
+    }
+    let word = tokens[idx].token.text(source);
+    if matches!(
+        word,
+        "if" | "for" | "while" | "switch" | "catch" | "with" | "function"
+    ) {
+        return false;
+    }
+    let prev_text = idx.checked_sub(1).map(|p| tokens[p].token.text(source));
+    if !matches!(prev_text, Some("{" | "," | "async" | "*" | "get" | "set")) {
+        return false;
+    }
+    let Some(open_brace) = ctx.delim.innermost_brace[idx - ctx.span.params_start] else {
+        return false;
+    };
+    if !is_brace_object_literal(source, tokens, open_brace) {
+        return false;
+    }
+    if idx + 1 > body_end
+        || tokens[idx + 1].token.kind != TokenKind::Punct
+        || tokens[idx + 1].token.text(source) != "("
+    {
+        return false;
+    }
+    ctx.delim.pair_close.get(&(idx + 1)).is_some_and(|&cp| {
+        cp + 1 <= body_end
+            && tokens[cp + 1].token.kind == TokenKind::Punct
+            && tokens[cp + 1].token.text(source) == "{"
+    })
+}
+
+fn mark_idents_unsafe<'a>(
+    source: &'a str,
+    tokens: &[MangleTok],
+    from: usize,
+    to: usize,
+    unsafe_names: &mut HashSet<&'a str>,
+) {
+    for idx in from..to {
+        if tokens[idx].token.kind != TokenKind::Ident {
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|p| tokens[p].token.text(source));
+        if !matches!(prev, Some("." | "?.")) {
+            unsafe_names.insert(tokens[idx].token.text(source));
+        }
+    }
+}
+
+fn collect_param_bindings<'a>(
+    ctx: &FnMangleCtx<'a>,
+    params_start: usize,
+    params_end: usize,
+    scope_end: usize,
+    state: &mut FnBindingState<'a>,
+) {
+    let mut p = params_start + 1;
+    while p < params_end {
+        if ctx.tokens[p].token.kind == TokenKind::Punct
+            && ctx.tokens[p].token.text(ctx.source) == "..."
+        {
+            p += 1;
+        }
+        if p >= params_end {
+            break;
+        }
+        let tok = &ctx.tokens[p];
+        let text = tok.token.text(ctx.source);
+        if tok.token.kind == TokenKind::Ident {
+            let next_ok = p + 1 == params_end
+                || matches!(ctx.tokens[p + 1].token.text(ctx.source), "," | "=");
+            if next_ok && !is_reserved_js_name(text) {
+                state.bindings.entry(text).or_default().push((p, scope_end));
+            }
+        } else if tok.token.kind == TokenKind::Punct && matches!(text, "{" | "[") {
+            if let Some(&close) = ctx.delim.pair_close.get(&p) {
+                mark_idents_unsafe(
+                    ctx.source,
+                    ctx.tokens,
+                    p + 1,
+                    close,
+                    &mut state.unsafe_names,
+                );
+            }
+        }
+
+        // Advance to the next depth-0 comma or `params_end`.
+        let mut depth = 0usize;
+        while p < params_end {
+            let cur = &ctx.tokens[p];
+            let cur_text = cur.token.text(ctx.source);
+            if depth == 0 && cur.token.kind == TokenKind::Punct && cur_text == "," {
+                p += 1;
+                break;
+            }
+            match cur.token.kind {
+                TokenKind::TemplateHead => depth += 1,
+                TokenKind::TemplateTail => depth = depth.saturating_sub(1),
+                TokenKind::Punct => match cur_text {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                    _ => {}
+                },
+                _ => {}
+            }
+            p += 1;
+        }
+    }
+}
+
+fn collect_fn_binding_spans<'a>(ctx: &FnMangleCtx<'a>, state: &mut FnBindingState<'a>) {
+    let source = ctx.source;
+    let tokens = ctx.tokens;
+    let span = ctx.span;
+
+    collect_param_bindings(
+        ctx,
+        span.params_start,
+        span.params_end,
+        span.body_end,
+        state,
+    );
+
+    // Pre-scan nested function, object-method, and block-arrow headers so `active_fn_bodies`
+    // accurately tracks the enclosing function body for any `var` declaration.
+    let mut nested_fn_bodies: HashMap<usize, usize> = HashMap::new();
+    for idx in (span.body_start + 1)..span.body_end {
+        let tok = &tokens[idx];
+        let text = tok.token.text(source);
+        let prev_is_dot = matches!(tokens[idx - 1].token.text(source), "." | "?.");
+        if tok.token.kind == TokenKind::Ident && !prev_is_dot {
+            if text == "function" {
+                let mut cursor = idx + 1;
+                if cursor < span.body_end
+                    && tokens[cursor].token.kind == TokenKind::Punct
+                    && tokens[cursor].token.text(source) == "*"
+                {
+                    cursor += 1;
+                }
+                if cursor < span.body_end && tokens[cursor].token.kind == TokenKind::Ident {
+                    cursor += 1;
+                }
+                let p_open = (cursor < span.body_end
+                    && tokens[cursor].token.kind == TokenKind::Punct
+                    && tokens[cursor].token.text(source) == "(")
+                    .then_some(cursor);
+                if let Some(po) = p_open {
+                    if let Some(&pc) = ctx.delim.pair_close.get(&po) {
+                        let b_open = pc + 1;
+                        if b_open < span.body_end
+                            && tokens[b_open].token.kind == TokenKind::Punct
+                            && tokens[b_open].token.text(source) == "{"
+                        {
+                            if let Some(&b_close) = ctx.delim.pair_close.get(&b_open) {
+                                collect_param_bindings(ctx, po, pc, b_close, state);
+                                nested_fn_bodies.insert(b_open, b_close);
+                            }
+                        }
+                    }
+                }
+            } else if is_object_method_name(ctx, idx) {
+                let po = idx + 1;
+                if let Some(&pc) = ctx.delim.pair_close.get(&po) {
+                    let b_open = pc + 1;
+                    if let Some(&b_close) = ctx.delim.pair_close.get(&b_open) {
+                        collect_param_bindings(ctx, po, pc, b_close, state);
+                        nested_fn_bodies.insert(b_open, b_close);
+                    }
+                }
+            } else if idx + 2 < span.body_end
+                && tokens[idx + 1].token.kind == TokenKind::Punct
+                && tokens[idx + 1].token.text(source) == "=>"
+                && tokens[idx + 2].token.kind == TokenKind::Punct
+                && tokens[idx + 2].token.text(source) == "{"
+            {
+                if let Some(&b_close) = ctx.delim.pair_close.get(&(idx + 2)) {
+                    if !is_reserved_js_name(text) {
+                        state.bindings.entry(text).or_default().push((idx, b_close));
+                    }
+                    nested_fn_bodies.insert(idx + 2, b_close);
+                }
+            }
+        } else if tok.token.kind == TokenKind::Punct && text == "(" {
+            if let Some(&pc) = ctx.delim.pair_close.get(&idx) {
+                if pc + 1 < span.body_end
+                    && tokens[pc + 1].token.kind == TokenKind::Punct
+                    && tokens[pc + 1].token.text(source) == "=>"
+                {
+                    let b_open = pc + 2;
+                    if b_open < span.body_end
+                        && tokens[b_open].token.kind == TokenKind::Punct
+                        && tokens[b_open].token.text(source) == "{"
+                    {
+                        if let Some(&b_close) = ctx.delim.pair_close.get(&b_open) {
+                            collect_param_bindings(ctx, idx, pc, b_close, state);
+                            nested_fn_bodies.insert(b_open, b_close);
+                        }
+                    } else {
+                        // Expression-body arrow: blacklist any destructured parameter identifiers.
+                        for k in (idx + 1)..pc {
+                            if tokens[k].token.kind == TokenKind::Punct
+                                && matches!(tokens[k].token.text(source), "{" | "[")
+                            {
+                                if let Some(&close) = ctx.delim.pair_close.get(&k) {
+                                    mark_idents_unsafe(
+                                        source,
+                                        tokens,
+                                        k + 1,
+                                        close.min(pc),
+                                        &mut state.unsafe_names,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Main pass: collect `catch` and `const`/`let`/`var` bindings with exact lexical spans.
+    let mut active_fn_bodies: Vec<(usize, usize)> = vec![(span.body_start, span.body_end)];
+    for idx in (span.body_start + 1)..span.body_end {
+        let tok = &tokens[idx];
+        let text = tok.token.text(source);
+        if tok.token.kind == TokenKind::Punct {
+            if text == "{" {
+                if let Some(&close) = nested_fn_bodies.get(&idx) {
+                    active_fn_bodies.push((idx, close));
+                }
+            } else if text == "}" && active_fn_bodies.last().is_some_and(|&(_, e)| e == idx) {
+                active_fn_bodies.pop();
+            }
+            continue;
+        }
+        if tok.token.kind != TokenKind::Ident
+            || matches!(tokens[idx - 1].token.text(source), "." | "?.")
+        {
+            continue;
+        }
+        if text == "catch"
+            && idx + 3 < span.body_end
+            && tokens[idx + 1].token.kind == TokenKind::Punct
+            && tokens[idx + 1].token.text(source) == "("
+        {
+            if let Some(&pc) = ctx.delim.pair_close.get(&(idx + 1)) {
+                let b_open = pc + 1;
+                if b_open < span.body_end
+                    && tokens[b_open].token.kind == TokenKind::Punct
+                    && tokens[b_open].token.text(source) == "{"
+                {
+                    if let Some(&b_close) = ctx.delim.pair_close.get(&b_open) {
+                        if pc == idx + 3 && tokens[idx + 2].token.kind == TokenKind::Ident {
+                            let name = tokens[idx + 2].token.text(source);
+                            if !is_reserved_js_name(name) {
+                                state
+                                    .bindings
+                                    .entry(name)
+                                    .or_default()
+                                    .push((idx + 2, b_close));
+                            }
+                        } else {
+                            mark_idents_unsafe(
+                                source,
+                                tokens,
+                                idx + 2,
+                                pc,
+                                &mut state.unsafe_names,
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(text, "const" | "let" | "var") {
+            let is_var = text == "var";
+            let is_for_head = idx >= span.body_start + 2
+                && tokens[idx - 1].token.kind == TokenKind::Punct
+                && tokens[idx - 1].token.text(source) == "("
+                && (tokens[idx - 2].token.text(source) == "for"
+                    || (idx >= span.body_start + 3
+                        && tokens[idx - 2].token.text(source) == "await"
+                        && tokens[idx - 3].token.text(source) == "for"));
+            let scope = if is_var {
+                active_fn_bodies.last().copied()
+            } else if is_for_head {
+                ctx.delim
+                    .pair_close
+                    .get(&(idx - 1))
+                    .and_then(|&pc| find_stmt_end(ctx, pc + 1, 0))
+                    .map(|end| (idx, end))
+            } else {
+                ctx.delim.innermost_brace[idx - span.params_start]
+                    .and_then(|open| ctx.delim.pair_close.get(&open).map(|&close| (open, close)))
+            };
+            if let Some(scope_span) = scope {
+                collect_var_decl_bindings(ctx, idx, scope_span, state);
+            }
+        }
+    }
+}
+
+fn collect_var_decl_bindings<'a>(
+    ctx: &FnMangleCtx<'a>,
+    decl_idx: usize,
+    scope: (usize, usize),
+    state: &mut FnBindingState<'a>,
+) {
+    let source = ctx.source;
+    let tokens = ctx.tokens;
+    let limit = ctx.span.body_end;
+
+    let mut p = decl_idx + 1;
+    let mut depth = 0usize;
+    let mut expect_binding = true;
+    while p <= limit {
+        let tok = &tokens[p];
+        let text = tok.token.text(source);
+        if expect_binding {
+            if tok.token.kind == TokenKind::Ident {
+                if !is_reserved_js_name(text) {
+                    state.bindings.entry(text).or_default().push(scope);
+                }
+                expect_binding = false;
+                p += 1;
+                continue;
+            }
+            if tok.token.kind == TokenKind::Punct && matches!(text, "{" | "[") {
+                if let Some(&close) = ctx.delim.pair_close.get(&p) {
+                    mark_idents_unsafe(source, tokens, p + 1, close, &mut state.unsafe_names);
+                    p = close + 1;
+                    expect_binding = false;
+                    continue;
+                }
+            }
+            break;
+        }
+        if depth == 0 {
+            if tok.token.kind == TokenKind::Punct {
+                match text {
+                    "," => {
+                        expect_binding = true;
+                        p += 1;
+                        continue;
+                    }
+                    ";" | ")" | "}" => break,
+                    _ => {}
+                }
+            } else if tok.token.kind == TokenKind::Ident {
+                let prev_is_dot =
+                    p > decl_idx + 1 && matches!(tokens[p - 1].token.text(source), "." | "?.");
+                if !prev_is_dot
+                    && matches!(
+                        text,
+                        "in" | "of"
+                            | "const"
+                            | "let"
+                            | "var"
+                            | "function"
+                            | "return"
+                            | "if"
+                            | "for"
+                            | "while"
+                            | "switch"
+                            | "try"
+                            | "throw"
+                            | "break"
+                            | "continue"
+                            | "else"
+                            | "do"
+                    )
+                {
+                    break;
+                }
+            }
+            if p > decl_idx + 1 && is_asi_boundary(source, &tokens[p - 1].token, &tok.token) {
+                break;
+            }
+        }
+        match tok.token.kind {
+            TokenKind::TemplateHead => depth += 1,
+            TokenKind::TemplateTail => depth = depth.saturating_sub(1),
+            TokenKind::Punct => match text {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                _ => {}
+            },
+            _ => {}
+        }
+        p += 1;
+    }
+}
+
+fn find_stmt_end(ctx: &FnMangleCtx<'_>, start: usize, depth: usize) -> Option<usize> {
+    if depth > 32 || start > ctx.span.body_end {
+        return None;
+    }
+    let source = ctx.source;
+    let tokens = ctx.tokens;
+    let limit = ctx.span.body_end;
+    let first = &tokens[start];
+    let text = first.token.text(source);
+    if first.token.kind == TokenKind::Punct && text == "{" {
+        return ctx
+            .delim
+            .pair_close
+            .get(&start)
+            .copied()
+            .filter(|&e| e <= limit);
+    }
+    if first.token.kind == TokenKind::Ident {
+        match text {
+            "if" => {
+                if start + 1 <= limit && tokens[start + 1].token.text(source) == "(" {
+                    let cp = *ctx.delim.pair_close.get(&(start + 1))?;
+                    let then_end = find_stmt_end(ctx, cp + 1, depth + 1)?;
+                    if then_end + 1 <= limit
+                        && tokens[then_end + 1].token.kind == TokenKind::Ident
+                        && tokens[then_end + 1].token.text(source) == "else"
+                    {
+                        return find_stmt_end(ctx, then_end + 2, depth + 1);
+                    }
+                    return Some(then_end);
+                }
+                return None;
+            }
+            "for" | "while" | "with" => {
+                let mut p_idx = start + 1;
+                if text == "for"
+                    && p_idx <= limit
+                    && tokens[p_idx].token.kind == TokenKind::Ident
+                    && tokens[p_idx].token.text(source) == "await"
+                {
+                    p_idx += 1;
+                }
+                if p_idx <= limit && tokens[p_idx].token.text(source) == "(" {
+                    let cp = *ctx.delim.pair_close.get(&p_idx)?;
+                    return find_stmt_end(ctx, cp + 1, depth + 1);
+                }
+                return None;
+            }
+            "do" => {
+                let body_end = find_stmt_end(ctx, start + 1, depth + 1)?;
+                if body_end + 2 <= limit
+                    && tokens[body_end + 1].token.text(source) == "while"
+                    && tokens[body_end + 2].token.text(source) == "("
+                {
+                    let cp = *ctx.delim.pair_close.get(&(body_end + 2))?;
+                    if cp + 1 <= limit && tokens[cp + 1].token.text(source) == ";" {
+                        return Some(cp + 1);
+                    }
+                    return Some(cp);
+                }
+                return None;
+            }
+            "switch" => {
+                if start + 1 <= limit && tokens[start + 1].token.text(source) == "(" {
+                    let cp = *ctx.delim.pair_close.get(&(start + 1))?;
+                    if cp + 1 <= limit && tokens[cp + 1].token.text(source) == "{" {
+                        return ctx.delim.pair_close.get(&(cp + 1)).copied();
+                    }
+                }
+                return None;
+            }
+            "try" => {
+                if start + 1 <= limit && tokens[start + 1].token.text(source) == "{" {
+                    let mut end = *ctx.delim.pair_close.get(&(start + 1))?;
+                    while end + 1 <= limit && tokens[end + 1].token.kind == TokenKind::Ident {
+                        match tokens[end + 1].token.text(source) {
+                            "catch" => {
+                                let mut b = end + 2;
+                                if b <= limit && tokens[b].token.text(source) == "(" {
+                                    b = *ctx.delim.pair_close.get(&b)? + 1;
+                                }
+                                if b <= limit && tokens[b].token.text(source) == "{" {
+                                    end = *ctx.delim.pair_close.get(&b)?;
+                                } else {
+                                    return None;
+                                }
+                            }
+                            "finally" => {
+                                if end + 2 <= limit && tokens[end + 2].token.text(source) == "{" {
+                                    end = *ctx.delim.pair_close.get(&(end + 2))?;
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    return Some(end);
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+
+    let mut d = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().take(limit + 1).skip(start) {
+        let t = tok.token.text(source);
+        if d == 0 {
+            if tok.token.kind == TokenKind::Punct {
+                if t == ";" {
+                    return Some(idx);
+                }
+                if t == "}" {
+                    return (idx > start).then_some(idx - 1);
+                }
+            }
+            if idx > start && is_asi_boundary(source, &tokens[idx - 1].token, &tok.token) {
+                return None;
+            }
+        }
+        match tok.token.kind {
+            TokenKind::TemplateHead => d += 1,
+            TokenKind::TemplateTail => d = d.saturating_sub(1),
+            TokenKind::Punct => match t {
+                "(" | "[" | "{" => d += 1,
+                ")" | "]" | "}" => d = d.saturating_sub(1),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_asi_boundary(source: &str, prev: &jslex::Token, next: &jslex::Token) -> bool {
+    if !jslex::contains_line_terminator(&source[prev.end..next.start]) {
+        return false;
+    }
+    let prev_ends_expr = match prev.kind {
+        TokenKind::Number
+        | TokenKind::String
+        | TokenKind::Regex
+        | TokenKind::TemplateNoSub
+        | TokenKind::TemplateTail => true,
+        TokenKind::Punct => matches!(prev.text(source), ")" | "]" | "}" | "++" | "--"),
+        TokenKind::Ident => !matches!(
+            prev.text(source),
+            "new"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "await"
+                | "yield"
+                | "in"
+                | "instanceof"
+                | "of"
+                | "async"
+                | "return"
+                | "throw"
+                | "case"
+                | "else"
+                | "do"
+        ),
+        _ => false,
+    };
+    let next_starts_expr = matches!(
+        next.kind,
+        TokenKind::Ident
+            | TokenKind::Number
+            | TokenKind::String
+            | TokenKind::TemplateNoSub
+            | TokenKind::TemplateHead
+    );
+    prev_ends_expr && next_starts_expr
+}
+
+fn collect_local_edits_for_fn(
+    source: &str,
+    tokens: &[MangleTok],
+    span: TopFnSpan,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let delim = build_fn_delim_info(source, tokens, span.params_start, span.body_end);
+    let ctx = FnMangleCtx {
+        source,
+        tokens,
+        delim: &delim,
+        span,
+    };
+    let mut state = FnBindingState {
+        bindings: HashMap::new(),
+        unsafe_names: HashSet::new(),
+    };
+    let mut all_var_idents: HashSet<&str> = HashSet::new();
+    let mut var_occurrences: Vec<(usize, &str)> = Vec::new();
+
+    for idx in span.params_start..=span.body_end {
+        let tok = &tokens[idx];
+        let text = tok.token.text(source);
+        // Destructuring patterns (`{ a = 1 } = obj`, `[{ a = 1 }] = xs`, `for ({ a = 1 } of xs)`):
+        // mark inner idents unsafe so shorthand keys and defaults are never renamed.
+        if tok.token.kind == TokenKind::Punct && matches!(text, "{" | "[") {
+            if let Some(&close) = delim.pair_close.get(&idx) {
+                let followed_by_destr = close + 1 <= span.body_end
+                    && ((tokens[close + 1].token.kind == TokenKind::Punct
+                        && tokens[close + 1].token.text(source) == "=")
+                        || (tokens[close + 1].token.kind == TokenKind::Ident
+                            && matches!(tokens[close + 1].token.text(source), "of" | "in")));
+                if followed_by_destr {
+                    mark_idents_unsafe(source, tokens, idx + 1, close, &mut state.unsafe_names);
+                }
+            }
+            continue;
+        }
+        if tok.token.kind != TokenKind::Ident {
+            continue;
+        }
+        let prev_text = (idx > span.params_start).then(|| tokens[idx - 1].token.text(source));
+        let next_tok = (idx + 1 <= span.body_end).then_some(&tokens[idx + 1]);
+        let next_text = next_tok.map(|t| t.token.text(source));
+        let in_brace = tok.enclosing_delim == Some(DelimKind::Brace);
+
+        let prev_is_dot = matches!(prev_text, Some("." | "?."));
+        let is_obj_key = in_brace && matches!(prev_text, Some("{" | ",")) && next_text == Some(":");
+        let is_method = is_object_method_name(&ctx, idx);
+        let is_prop_mod = in_brace
+            && matches!(prev_text, Some("{" | ","))
+            && matches!(text, "get" | "set" | "async")
+            && next_tok.is_some_and(|n| {
+                matches!(
+                    n.token.kind,
+                    TokenKind::Ident | TokenKind::String | TokenKind::Number
+                ) || (n.token.kind == TokenKind::Punct && matches!(n.token.text(source), "[" | "*"))
+            });
+        if prev_is_dot || is_obj_key || is_method || is_prop_mod {
+            continue;
+        }
+
+        if matches!(text, "eval" | "with" | "class" | "arguments") {
+            return;
+        }
+        all_var_idents.insert(text);
+
+        let is_shorthand = in_brace
+            && matches!(prev_text, Some("{" | ","))
+            && matches!(next_text, Some("," | "}"));
+        let is_label = next_text == Some(":")
+            && matches!(prev_text, Some(";" | "}" | ")" | "else" | "do" | ":"));
+        if is_shorthand || is_label || matches!(prev_text, Some("break" | "continue" | "function"))
+        {
+            state.unsafe_names.insert(text);
+        }
+        var_occurrences.push((idx, text));
+    }
+
+    collect_fn_binding_spans(&ctx, &mut state);
+    if state.bindings.is_empty() {
+        return;
+    }
+
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for &(idx, word) in &var_occurrences {
+        if let Some(spans) = state.bindings.get(word) {
+            if spans.iter().any(|&(s, e)| idx >= s && idx <= e) {
+                *counts.entry(word).or_insert(0) += 1;
+            } else {
+                state.unsafe_names.insert(word);
+            }
+        }
+    }
+    for bad in state.unsafe_names {
+        counts.remove(bad);
+    }
+    counts.retain(|word, _| word.len() > 1);
+    if counts.is_empty() {
+        return;
+    }
+
+    all_var_idents.insert(tokens[span.name_idx].token.text(source));
+    let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        let score_a = a.1 * a.0.len().saturating_sub(1);
+        let score_b = b.1 * b.0.len().saturating_sub(1);
+        score_b.cmp(&score_a).then_with(|| a.0.cmp(b.0))
+    });
+
+    let mut name_gen = ShortNameGen::new(MangleScope::Module, &all_var_idents);
+    let mut local_renames: HashMap<&str, String> = HashMap::with_capacity(ranked.len());
+    for (orig, _count) in ranked {
+        let short = name_gen.next_name();
+        if short.len() < orig.len() {
+            local_renames.insert(orig, short);
+        }
+    }
+    if local_renames.is_empty() {
+        return;
+    }
+
+    for &(idx, word) in &var_occurrences {
+        if let Some(short) = local_renames.get(word) {
+            edits.push((
+                tokens[idx].token.start,
+                tokens[idx].token.end,
+                short.clone(),
+            ));
+        }
     }
 }
 
@@ -3579,5 +5010,396 @@ export { demo as demo, a as a, b as b, };
             .expect("spawn node");
         assert!(status.success(), "direct inline prelude failed in node");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn count_top_level_lets(source: &str) -> usize {
+        let tokens = collect_mangle_tokens(source);
+        tokens
+            .iter()
+            .filter(|tok| {
+                tok.brace_depth == 0
+                    && tok.enclosing_delim.is_none()
+                    && tok.token.kind == TokenKind::Ident
+                    && tok.token.text(source) == "let"
+            })
+            .count()
+    }
+
+    #[test]
+    fn top_level_let_elimination_and_dead_capability_flag_folding() {
+        let dir = temp_dir("zero-let-dead-flags");
+
+        // 1. Zero top-level `let` declarations across full ESM, minimal ESM, InlinePrelude, and
+        //    DirectInlinePrelude (both unminified and minified).
+        let full_esm = emit_full_shim(true);
+        let full_esm_min = emit_full_shim_from(runtime_shim::shim(), true, true).source;
+        assert_eq!(
+            count_top_level_lets(&full_esm),
+            0,
+            "unminified full ESM shim must have zero top-level `let` declarations"
+        );
+        assert_eq!(
+            count_top_level_lets(&full_esm_min),
+            0,
+            "minified full ESM shim must have zero top-level `let` declarations"
+        );
+        let inline_min = emit_minimal_shim_with_minify(
+            &set(&[
+                "alloc",
+                "dealloc",
+                "bstr_bytes",
+                "bstr_bytes_const",
+                "nstr_ascii_lower",
+            ]),
+            RuntimeFormat::InlinePrelude,
+            true,
+        )
+        .expect("emit minified inline prelude");
+        assert_eq!(
+            count_top_level_lets(&inline_min),
+            0,
+            "minified InlinePrelude must have zero top-level `let` declarations"
+        );
+        let direct_prelude = emit_inline_direct_prelude(
+            &set(&[
+                "alloc",
+                "dealloc",
+                "bstr_bytes",
+                "bstr_bytes_const",
+                "nstr_ascii_lower",
+            ]),
+            &HashSet::new(),
+        )
+        .expect("emit direct prelude");
+        assert_eq!(
+            count_top_level_lets(&direct_prelude.source),
+            0,
+            "DirectInlinePrelude must have zero top-level `let` declarations"
+        );
+
+        // 2. Dead `_has_boxed` without `box`: folded to `const` in unminified ESM and pruned along
+        //    with `_boxed` in minified ESM.
+        let copy_unmin =
+            emit_minimal_shim(&set(&["copy"]), RuntimeFormat::EsmModule).expect("copy unmin");
+        assert_eq!(count_top_level_lets(&copy_unmin), 0);
+        assert!(
+            copy_unmin.contains("const _has_boxed = false;"),
+            "dead `_has_boxed` should become `const _has_boxed = false;`:\n{copy_unmin}"
+        );
+        assert!(
+            !copy_unmin.contains("_has_boxed &&"),
+            "dead `_has_boxed && _boxed.has(...)` guard should be folded away:\n{copy_unmin}"
+        );
+
+        let copy_min = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &set(&["copy"]),
+            RuntimeFormat::EsmModule,
+            true,
+        )
+        .expect("copy min");
+        assert!(
+            !copy_min.names.iter().any(|n| n == "_boxed"),
+            "minified `copy` without `box` should prune `_boxed`: {:?}",
+            copy_min.names
+        );
+
+        // 3. Dead `_has_minted_addrs` without `_addr_mint`: `alloc`/`dealloc`/`realloc` prune
+        //    `_addr_release`, `_addrHeap`, and `_addrGone` completely.
+        let heap_only = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &set(&["alloc", "dealloc", "realloc"]),
+            RuntimeFormat::EsmModule,
+            true,
+        )
+        .expect("heap only min");
+        for dead in ["_addr_release", "_addrHeap", "_addrGone"] {
+            assert!(
+                !heap_only.names.iter().any(|n| n == dead),
+                "minified alloc/dealloc/realloc without `_addr_mint` should prune `{dead}`: {:?}",
+                heap_only.names
+            );
+        }
+
+        // 4. Live `_has_minted_addrs` WITH `addr` stays sound and executes in Node.
+        let heap_with_addr = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &set(&["alloc", "dealloc", "addr"]),
+            RuntimeFormat::EsmModule,
+            true,
+        )
+        .expect("heap with addr min");
+        assert!(
+            heap_with_addr.names.iter().any(|n| n == "_addr_release"),
+            "live `_addr_mint` must keep `_addr_release`"
+        );
+        let shim_path = dir.join("heap_addr.mjs");
+        fs::write(&shim_path, &heap_with_addr.source).expect("write heap_addr.mjs");
+        let check_path = dir.join("check.mjs");
+        fs::write(
+            &check_path,
+            format!(
+                "import * as __rt from {url:?};\n\
+                 const p = __rt.alloc(16, 4);\n\
+                 const a = __rt.addr(p);\n\
+                 if (a < 4096) throw new Error('expected minted addr >= 4096: ' + a);\n\
+                 __rt.dealloc(p, 16, 4);\n",
+                url = format!("file://{}", shim_path.display()),
+            ),
+        )
+        .expect("write check.mjs");
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node");
+        assert!(status.success(), "live `_addr_mint` shim failed in node");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mangle_shim_function_locals_edge_cases_and_soundness() {
+        let dir = temp_dir("local-mangle-edges");
+        let src = r#"
+const outerVal = 100;
+function $rt_demo(target, offset, count) {
+  let total = 0;
+  for (let idx = 0; idx < count; idx++) total += target[offset + idx];
+  try {
+    if (total < 0) throw new Error("neg");
+  } catch (err) {
+    total = err.message.length;
+  }
+  const obj = {
+    offset: offset,
+    target,
+    get(innerTarget, propName) {
+      return innerTarget[propName];
+    },
+    get prop() {
+      return total;
+    },
+  };
+  return `${obj.get(obj, "offset")}:${obj.target.length}:${obj.prop}:target`;
+}
+function $rt_shadow_outer(arg = outerVal) {
+  const outerVal = 5;
+  return arg + outerVal;
+}
+function $rt_block_outer() {
+  const before = outerVal;
+  {
+    const outerVal = 7;
+    if (outerVal !== 7) return -1;
+  }
+  return before;
+}
+function $rt_labeled(limit) {
+  let acc = 0;
+  outerLoop: for (let step = 0; step < limit; step++) {
+    if (step === 2) break outerLoop;
+    acc += step;
+  }
+  return acc;
+}
+function $rt_destruct(rec) {
+  const { alpha, beta: renamedBeta } = rec;
+  let gamma = 0;
+  ({ gamma = 3 } = rec);
+  return alpha + renamedBeta + gamma;
+}
+function $rt_uses_args(firstParam) {
+  return firstParam + arguments.length;
+}
+"#;
+        let mangled = mangle_shim_function_locals(src);
+        // Shorthand `target` is preserved, non-shorthand `offset`/`count`/`total`/`idx`/`err` are mangled.
+        assert!(mangled.contains("function $rt_demo(target,"), "{mangled}");
+        assert!(mangled.contains("target,"), "{mangled}");
+        assert!(mangled.contains("offset:"), "{mangled}");
+        assert!(mangled.contains("get("), "{mangled}");
+        assert!(mangled.contains("get prop()"), "{mangled}");
+        assert!(mangled.contains(":target`"), "{mangled}");
+        assert!(!mangled.contains("innerTarget"), "{mangled}");
+        assert!(!mangled.contains("propName"), "{mangled}");
+        // Outer captures, labels, destructuring, and `arguments` functions stay sound.
+        assert!(
+            mangled.contains("arg = outerVal") || mangled.contains("a = outerVal"),
+            "{mangled}"
+        );
+        assert!(mangled.contains("const outerVal = 5"), "{mangled}");
+        assert!(mangled.contains("const outerVal = 7"), "{mangled}");
+        assert!(mangled.contains("outerLoop:"), "{mangled}");
+        assert!(mangled.contains("break outerLoop"), "{mangled}");
+        assert!(
+            mangled.contains("{ alpha, beta: renamedBeta }"),
+            "{mangled}"
+        );
+        assert!(mangled.contains("({ gamma = 3 } = "), "{mangled}");
+        assert!(
+            mangled.contains("function $rt_uses_args(firstParam)"),
+            "{mangled}"
+        );
+
+        // Execute both original and mangled versions in Node and verify identical outputs.
+        let check_path = dir.join("check.mjs");
+        fs::write(
+            &check_path,
+            format!(
+                "function runOrig() {{\n{src}\nreturn [\n\
+                 $rt_demo([10, 20, 30], 1, 2),\n\
+                 $rt_shadow_outer(),\n\
+                 $rt_block_outer(),\n\
+                 $rt_labeled(5),\n\
+                 $rt_destruct({{ alpha: 1, beta: 2 }}),\n\
+                 $rt_uses_args(10, 99),\n\
+                 ]; }}\n\
+                 function runMangled() {{\n{mangled}\nreturn [\n\
+                 $rt_demo([10, 20, 30], 1, 2),\n\
+                 $rt_shadow_outer(),\n\
+                 $rt_block_outer(),\n\
+                 $rt_labeled(5),\n\
+                 $rt_destruct({{ alpha: 1, beta: 2 }}),\n\
+                 $rt_uses_args(10, 99),\n\
+                 ]; }}\n\
+                 const a = JSON.stringify(runOrig());\n\
+                 const b = JSON.stringify(runMangled());\n\
+                 if (a !== b) throw new Error('mismatch: ' + a + ' vs ' + b);\n",
+            ),
+        )
+        .expect("write check.mjs");
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node");
+        assert!(status.success(), "local mangler edge cases failed in node");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mangle_shim_function_locals_shrinks_full_shim_and_executes_in_node() {
+        let dir = temp_dir("local-mangle-full");
+        let full_esm = emit_full_shim_from(runtime_shim::shim(), true, false);
+        let top_only = minify_shim_js(
+            &mangle_shim_top_level(&full_esm.source, MangleScope::Module, None, None).source,
+        );
+        let full_min = emit_full_shim_from(runtime_shim::shim(), true, true);
+        assert!(
+            full_min.source.len() * 100 < top_only.len() * 86,
+            "expected local mangling to shrink minified top-mangled ESM shim by >14%: top_only={} with_locals={}",
+            top_only.len(),
+            full_min.source.len()
+        );
+        let min_path = dir.join("full_min.mjs");
+        fs::write(&min_path, &full_min.source).expect("write full_min.mjs");
+        let check_path = dir.join("check.mjs");
+        fs::write(
+            &check_path,
+            format!(
+                "import * as rt from {url:?};\n\
+                 const p = rt.alloc(16, 4);\n\
+                 const r = rt.retype(p, 4, 4, 'u32');\n\
+                 r.$b[0] = 42; r.$b[1] = 7;\n\
+                 rt.dealloc(r, 16, 4);\n\
+                 const s = rt.bstr_in('Hello 🌍');\n\
+                 if (rt.bstr_out(s) !== 'Hello 🌍') throw new Error('bstr');\n\
+                 const lo = rt.nstr_ascii_lower('HeLLo\\xC3\\x80');\n\
+                 if (lo.s !== 'hello\\xC3\\x80') throw new Error('nstr_ascii_lower');\n\
+                 const hi = rt.nstr_ascii_upper('heLLo\\xC3\\xA0');\n\
+                 if (hi.s !== 'HELLO\\xC3\\xA0') throw new Error('nstr_ascii_upper');\n\
+                 const vals = new Int32Array([5, 1, 4, 2, 3]);\n\
+                 rt.slice_sort_val(vals, 0, 5, null, (_il, a, b) => a.$b[a.$o] < b.$b[b.$o]);\n\
+                 if (vals.join(',') !== '1,2,3,4,5') throw new Error('slice_sort_val');\n\
+                 const inds = [{{ k: 3, i: 0 }}, {{ k: 1, i: 1 }}, {{ k: 3, i: 2 }}];\n\
+                 rt.slice_sort_ind(inds, 0, 3, null, (_il, a, b) => a.k < b.k);\n\
+                 if (inds[0].k !== 1 || inds[1].i !== 0 || inds[2].i !== 2) throw new Error('slice_sort_ind');\n\
+                 const ss = ['delta', 'alpha', 'charlie', 'bravo'];\n\
+                 rt.slice_sort_str(ss, 0, 4, false);\n\
+                 if (ss.join(',') !== 'alpha,bravo,charlie,delta') throw new Error('slice_sort_str');\n\
+                 const ns = [{{ s: 'b', cap: 1 }}, {{ s: 'a', cap: 2 }}, {{ s: 'b', cap: 3 }}];\n\
+                 rt.slice_sort_str(ns, 0, 3, true);\n\
+                 if (ns[0].s !== 'a' || ns[1].cap !== 1 || ns[2].cap !== 3) throw new Error('slice_sort_str nstr');\n",
+                url = format!("file://{}", min_path.display()),
+            ),
+        )
+        .expect("write check.mjs");
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node");
+        assert!(
+            status.success(),
+            "full minified+locally-mangled ESM shim failed runtime checks in node"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_elided_branches_chained_else_if_and_non_boolean_and() {
+        let mut flags = BTreeSet::new();
+        flags.insert("_has_a".to_owned());
+        flags.insert("_has_b".to_owned());
+        let elided = BTreeSet::new();
+
+        // Consecutive dead `else if` links must not leave a dangling `else`.
+        let chained = "function f(x) { if (x) { return 1; } else if (_has_a) { return 2; } else if (_has_b) { return 3; } return 4; }";
+        let pruned = prune_elided_branches(chained, &elided, &flags);
+        assert!(
+            !pruned.contains("else"),
+            "dangling else left behind: {pruned}"
+        );
+        assert!(
+            !pruned.contains("_has_a") && !pruned.contains("_has_b"),
+            "{pruned}"
+        );
+
+        // Value-position `x && _has_a` must NOT fold to `false` when `x` may be non-boolean falsy,
+        // while `_has_a && x` and `x !== null && _has_a` DO fold safely.
+        let val_pos = "function g(x) { const a = (x && _has_a) ?? 42; const b = (_has_a && x) || 7; const c = (x !== null && _has_a) || 9; if (x && _has_b) { return 99; } return x && _has_a; }";
+        let pruned_val = prune_elided_branches(val_pos, &elided, &flags);
+        assert!(
+            pruned_val.contains("(x && _has_a) ?? 42"),
+            "unsound fold in ??: {pruned_val}"
+        );
+        assert!(
+            pruned_val.contains("return x && _has_a;"),
+            "unsound fold in return: {pruned_val}"
+        );
+        assert!(
+            pruned_val.contains("const b = false || 7;"),
+            "missed boolean fold: {pruned_val}"
+        );
+        assert!(
+            pruned_val.contains("const c = false || 9;"),
+            "missed cmp&&flag fold: {pruned_val}"
+        );
+        assert!(
+            !pruned_val.contains("_has_b"),
+            "if-condition should still prune: {pruned_val}"
+        );
+
+        // `foo(x)\n{ ... }` call before standalone block & nested destructuring defaults.
+        let tricky = "\
+function $rt_tricky(helperFn, items) {\n\
+  let acc = 0;\n\
+  helperFn(1)\n\
+  { acc += 2; }\n\
+  const [{ alpha = 10 }] = items;\n\
+  for (const { beta = 20 } of items) { acc += beta; }\n\
+  return acc + alpha;\n\
+}\n";
+        let mangled = mangle_shim_function_locals(tricky);
+        assert!(
+            mangled.contains("alpha = 10"),
+            "mangled destructuring default: {mangled}"
+        );
+        assert!(
+            mangled.contains("beta = 20"),
+            "mangled for-of destructuring default: {mangled}"
+        );
+        // `helperFn` must be mangled consistently at both param and call site.
+        assert!(
+            !mangled.contains("helperFn"),
+            "call before block left helperFn unmangled: {mangled}"
+        );
     }
 }

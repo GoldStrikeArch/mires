@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::analysis::arena::ProgramBoundsFacts;
 use crate::analysis::byte_views::ByteViewPlan;
+use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::analysis::heap::HeapPlan;
 use crate::diag::Sink;
 use crate::item::{item_map, ItemKind, ItemMap, JsItem, JsName, LinkItem, Linkage};
@@ -206,6 +207,9 @@ struct StageB1 {
     funcs: BTreeMap<JsName, Result<Func, Decline>>,
     work_table: BTreeMap<JsName, LinkItem>,
     o_stats: OGroup,
+    effects: Option<EffectsSummaries>,
+    o_range_asserts: u64,
+    o_range_comparisons: u64,
     repr_ran: bool,
     repr: ReprOutcome,
     pre_repr_native_string: bool,
@@ -721,11 +725,19 @@ impl<'a> LaneDriver<'a> {
             &mut repr.bodies,
             &region_plan,
         );
+        let (effects, o_range_asserts, o_range_comparisons) =
+            o_cache.map_or((None, 0, 0), |cache| {
+                let (summaries, asserts, comps) = cache.into_effects_and_range();
+                (Some(summaries), asserts, comps)
+            });
 
         StageB1 {
             funcs,
             work_table,
             o_stats,
+            effects,
+            o_range_asserts,
+            o_range_comparisons,
             repr_ran,
             repr,
             pre_repr_native_string,
@@ -1703,6 +1715,7 @@ impl<'a> LaneDriver<'a> {
                     repr: &stage_b1.repr,
                     soa: &soa_plan,
                     fat_region: &stage_b1.fat_region,
+                    effects: stage_b1.effects.as_ref(),
                     defined: &self.defined,
                     live: &self.live,
                     fault: self.fault,
@@ -1826,6 +1839,14 @@ impl<'a> LaneDriver<'a> {
             );
             self.indexes.str_prov_string_obs |= post_prov.string_provenance_observed;
         }
+        let (effects, o_range_asserts, o_range_comparisons) =
+            retry_cache.map_or((None, 0, 0), |cache| {
+                let (summaries, asserts, comps) = cache.into_effects_and_range();
+                (Some(summaries), asserts, comps)
+            });
+        stage_b1.effects = effects;
+        stage_b1.o_range_asserts = o_range_asserts;
+        stage_b1.o_range_comparisons = o_range_comparisons;
         let (byte_views, mut heap, plain_box_only) = refresh_heap_analyses(
             &stage_b1.work_table,
             &funcs,
@@ -2140,8 +2161,8 @@ impl<'a> LaneDriver<'a> {
         added_items: bool,
     ) -> LaneRun {
         let mut passes = Passes::default();
-        let mut range_asserts: u64 = 0;
-        let mut range_comparisons: u64 = 0;
+        let mut range_asserts: u64 = stage_b1.o_range_asserts;
+        let mut range_comparisons: u64 = stage_b1.o_range_comparisons;
         let mut witnesses_recorded: u64 = u64::from(
             stage_b1.o_stats.witnesses_recorded + stage_b1.o_stats.inline.witnesses_recorded,
         );
@@ -3111,6 +3132,7 @@ fn repr_debug_solve() -> bool {
 struct OptFuncCx<'a> {
     opts: &'a Opts,
     bounds_facts: Option<&'a ProgramBoundsFacts>,
+    effects: Option<&'a EffectsSummaries>,
 }
 
 /// Shared immutable inputs for Phase C [`lower_all`].
@@ -3122,6 +3144,7 @@ struct LowerAllCx<'a> {
     repr: &'a ReprOutcome,
     soa: &'a SoaPlan,
     fat_region: &'a InstalledFatRegion,
+    effects: Option<&'a EffectsSummaries>,
     defined: &'a BTreeSet<JsName>,
     live: &'a BTreeSet<JsName>,
     fault: Option<&'a str>,
@@ -3138,12 +3161,13 @@ fn prepare_opt_func(
 ) -> Result<(OptStats, Option<String>), Decline> {
     let mut stats = OptStats::default();
     let saved = crate::opt::witness::enabled().then(|| func.clone());
-    let outcome = crate::opt::optimize_with_facts(
+    let outcome = crate::opt::pipeline::optimize_with_facts_and_effects(
         func,
         &interns.types,
         interns,
         opt_cx.opts,
         opt_cx.bounds_facts,
+        opt_cx.effects,
         &mut stats,
     );
     match outcome {
@@ -3390,6 +3414,7 @@ fn lower_all(
     let opt_cx = OptFuncCx {
         opts: lcx.ctx.opts,
         bounds_facts: bounds_facts.as_ref(),
+        effects: lcx.effects,
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
     let ascii = (lcx.ctx.opts.is_optimized()

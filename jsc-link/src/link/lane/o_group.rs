@@ -12,7 +12,7 @@ use crate::analysis::heap::HeapPlan;
 use crate::item::{write_program, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::origin::OriginTable;
-use crate::jir::repr::{Func, RTerm};
+use crate::jir::repr::{Func, OpKind, RAssertMessage, RTerm};
 use crate::jir::summary::ItemSummary;
 use crate::jir::Interns;
 use crate::opt::inline::{InlineConfig, Metadata};
@@ -44,6 +44,9 @@ pub(super) struct OGroupCache {
     round_state: InlineRoundState,
     byte_views: ByteViewPlan,
     heap: HeapPlan,
+    summaries: Summaries,
+    range_asserts: u64,
+    range_comparisons: u64,
 }
 
 impl OGroupCache {
@@ -51,6 +54,10 @@ impl OGroupCache {
         if let Some(dirty) = self.round_state.dirty_items.as_mut() {
             dirty.extend(names);
         }
+    }
+
+    pub(super) fn into_effects_and_range(self) -> (Summaries, u64, u64) {
+        (self.summaries, self.range_asserts, self.range_comparisons)
     }
 
     fn sync_analyses(&mut self, byte_views: ByteViewPlan, heap: &HeapPlan) {
@@ -511,23 +518,221 @@ fn diff_pruned_invokes(
     }
 }
 
-/// Runs post-inline invoke pruning, devirtualization, and projection cleanup for one O-group
-/// round, refreshing `graph` when edges change.
+fn func_has_bounds_check(func: &Func) -> bool {
+    func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Assert {
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck { .. },
+                    ..
+                }
+            )
+        })
+    })
+}
+
+/// Per-function result of parallel pre-`prune_invoke` bounds-check elision and DCE cleanup.
+struct PrePruneRangeOutcome {
+    rewritten: Option<(JsName, Func)>,
+    asserts_removed: u32,
+    comparisons_folded: u32,
+    witnesses_recorded: u32,
+    witnesses_failed: u32,
+}
+
+/// Runs `opt/range` (with optional interprocedural `effects`) + transactional witness verification
+/// + cleanup `dce` on functions containing `BoundsCheck` asserts right before `prune_invoke`, so
+/// proven-safe bounds checks do not force `DirectThrow(UnwindingAssert)` and keep `RTerm::Invoke`.
+fn run_pre_prune_range(
+    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    effects: Option<&Summaries>,
+    subset: Option<&BTreeSet<JsName>>,
+    group: &mut OGroup,
+    cache: &mut OGroupCache,
+) -> BTreeSet<JsName> {
+    let no_constant_params = !OPass::Constprop.enabled();
+    let check_witnesses = crate::opt::witness::enabled();
+    let fault = check_witnesses
+        .then(crate::opt::witness::env_witness_fault)
+        .flatten();
+    let outcomes = {
+        let work: Vec<(&JsName, &Func, &Interns)> = funcs
+            .iter()
+            .filter_map(|(name, res)| {
+                if subset.is_some_and(|only| !only.contains(name)) {
+                    return None;
+                }
+                let interns = interns_map.get(name).copied()?;
+                let func = res.as_ref().ok()?;
+                func_has_bounds_check(func).then_some((name, func, interns))
+            })
+            .collect();
+        if work.is_empty() {
+            return BTreeSet::new();
+        }
+        crate::par::map(&work, |&(name, func, interns)| {
+            let mut rewritten = func.clone();
+            let mut range_witnesses = Vec::new();
+            let range_stats = crate::opt::range::run_with_interns_facts_and_effects(
+                &mut rewritten,
+                &interns.types,
+                interns,
+                None,
+                effects,
+                &mut range_witnesses,
+            );
+            if !range_stats.changed() {
+                return PrePruneRangeOutcome {
+                    rewritten: None,
+                    asserts_removed: 0,
+                    comparisons_folded: 0,
+                    witnesses_recorded: 0,
+                    witnesses_failed: 0,
+                };
+            }
+            let mut witnesses_recorded = range_witnesses.len() as u32;
+            let verified = rewritten
+                .verify_carriers(&interns.types, crate::opt::observed_carriers(&rewritten))
+                .is_ok();
+            if !verified {
+                return PrePruneRangeOutcome {
+                    rewritten: None,
+                    asserts_removed: 0,
+                    comparisons_folded: 0,
+                    witnesses_recorded,
+                    witnesses_failed: 0,
+                };
+            }
+            // Check `BoundsRemoved` witnesses before cleanup DCE renumbers blocks or values.
+            if check_witnesses && !range_witnesses.is_empty() {
+                if let Some(target) = fault {
+                    crate::opt::pipeline::corrupt_witnesses(&mut range_witnesses, target);
+                }
+                if crate::opt::witness::check_all(&range_witnesses, &rewritten, &interns.types)
+                    .is_err()
+                {
+                    return PrePruneRangeOutcome {
+                        rewritten: None,
+                        asserts_removed: 0,
+                        comparisons_folded: 0,
+                        witnesses_recorded,
+                        witnesses_failed: 1,
+                    };
+                }
+            }
+            let dce_options = crate::opt::dce::Options {
+                no_constant_params,
+                no_deletions: false,
+                pure_call: None,
+            };
+            let mut cleanup_witnesses = Vec::new();
+            if crate::opt::dce::run_with(
+                &mut rewritten,
+                &interns.types,
+                &dce_options,
+                &mut cleanup_witnesses,
+            ) {
+                witnesses_recorded += cleanup_witnesses.len() as u32;
+                let cleanup_verified = rewritten
+                    .verify_carriers(&interns.types, crate::opt::observed_carriers(&rewritten))
+                    .is_ok();
+                if !cleanup_verified {
+                    return PrePruneRangeOutcome {
+                        rewritten: None,
+                        asserts_removed: 0,
+                        comparisons_folded: 0,
+                        witnesses_recorded,
+                        witnesses_failed: 0,
+                    };
+                }
+                if check_witnesses && !cleanup_witnesses.is_empty() {
+                    if let Some(target) = fault {
+                        crate::opt::pipeline::corrupt_witnesses(&mut cleanup_witnesses, target);
+                    }
+                    if crate::opt::witness::check_all(
+                        &cleanup_witnesses,
+                        &rewritten,
+                        &interns.types,
+                    )
+                    .is_err()
+                    {
+                        return PrePruneRangeOutcome {
+                            rewritten: None,
+                            asserts_removed: 0,
+                            comparisons_folded: 0,
+                            witnesses_recorded,
+                            witnesses_failed: 1,
+                        };
+                    }
+                }
+            }
+            PrePruneRangeOutcome {
+                rewritten: Some((name.clone(), rewritten)),
+                asserts_removed: range_stats.asserts_removed,
+                comparisons_folded: range_stats.comparisons_folded,
+                witnesses_recorded,
+                witnesses_failed: 0,
+            }
+        })
+    };
+    let mut modified = BTreeSet::new();
+    for outcome in outcomes {
+        group.witnesses_recorded += outcome.witnesses_recorded;
+        group.witnesses_failed += outcome.witnesses_failed;
+        if let Some((name, rewritten)) = outcome.rewritten {
+            cache.range_asserts += u64::from(outcome.asserts_removed);
+            cache.range_comparisons += u64::from(outcome.comparisons_folded);
+            modified.insert(name.clone());
+            group.dce_items.insert(name.clone());
+            funcs.insert(name, Ok(rewritten));
+        }
+    }
+    modified
+}
+
+/// Runs post-inline range elision, invoke pruning, devirtualization, and projection cleanup for one
+/// O-group round, refreshing `graph` when edges change.
 fn run_post_inline_passes(
-    table: &BTreeMap<JsName, LinkItem>,
+    table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
     ocx: &OGroupCx<'_>,
-    round_inline_applied: u32,
+    inlined_callers: &BTreeSet<JsName>,
     graph: &mut Callgraph,
     group: &mut OGroup,
+    cache: &mut OGroupCache,
 ) -> (bool, u32, BTreeSet<JsName>) {
     let mut dirty = BTreeSet::new();
-    let invokes_before = if ocx.run_dce && round_inline_applied > 0 {
+    let has_inlined = !inlined_callers.is_empty();
+    if ocx.run_dce
+        && has_inlined
+        && ocx.ctx.opts.is_optimized()
+        && OPass::Range.enabled()
+        && funcs
+            .values()
+            .any(|res| res.as_ref().is_ok_and(Func::has_invoke))
+    {
+        let interns_map = collect_interns_map(table);
+        let range_dirty = crate::profile::time("o.post_inline_range", || {
+            run_pre_prune_range(
+                funcs,
+                &interns_map,
+                None,
+                Some(inlined_callers),
+                group,
+                cache,
+            )
+        });
+        dirty.extend(range_dirty);
+    }
+    let invokes_before = if ocx.run_dce && has_inlined {
         invoke_counts(funcs)
     } else {
         BTreeMap::new()
     };
-    let pruned_post_inline = if ocx.run_dce && round_inline_applied > 0 {
+    let pruned_post_inline = if ocx.run_dce && has_inlined {
         let pruned = crate::profile::time("o.post_prune_invoke", || {
             crate::opt::prune_invoke::run_checked(table, funcs, ocx.live, &ocx.ctx.opts.roots)
         });
@@ -542,8 +747,8 @@ fn run_post_inline_passes(
     } else {
         false
     };
-    let interns_map = collect_interns_map(table);
     if pruned_post_inline {
+        let interns_map = collect_interns_map(table);
         *graph = callgraph::build(funcs, &interns_map);
         let options = effects::options_for_program(table, funcs);
         let summaries = crate::profile::time("o.effects_post_prune", || {
@@ -554,13 +759,14 @@ fn run_post_inline_passes(
     let mut round_devirt_applied = 0u32;
     if ocx.run_devirt {
         let post_devirt = crate::profile::time("o.post_devirt", || {
-            crate::opt::devirtualize::run(funcs, &interns_map, table, ocx.ctx.vtables)
+            crate::opt::devirtualize::run(funcs, table, ocx.ctx.vtables, ocx.live)
         });
         round_devirt_applied = post_devirt.applied;
         dirty.extend(post_devirt.items.iter().cloned());
         group.devirt.applied += post_devirt.applied;
         group.devirt.items.extend(post_devirt.items);
     }
+    let interns_map = collect_interns_map(table);
     if ocx.run_dce {
         let projection = crate::profile::time("o.post_projection", || {
             crate::opt::projection::run(funcs, &interns_map)
@@ -568,7 +774,7 @@ fn run_post_inline_passes(
         dirty.extend(projection.items.iter().cloned());
         group.dce_items.extend(projection.items);
     }
-    if round_inline_applied > 0 || round_devirt_applied > 0 {
+    if has_inlined || round_devirt_applied > 0 {
         *graph = callgraph::build(funcs, &interns_map);
     }
     (pruned_post_inline, round_devirt_applied, dirty)
@@ -721,16 +927,16 @@ pub(super) fn o_group_with_cache(
             diff_pruned_invokes(&invokes_before, funcs, &mut pre_dirty);
         }
     }
+    if allow_std_post_repr && ocx.run_devirt && ctx.opts.is_optimized() {
+        let pre_devirt = crate::profile::time("o.pre_devirt", || {
+            crate::opt::devirtualize::run(funcs, table, ctx.vtables, live)
+        });
+        pre_dirty.extend(pre_devirt.items.iter().cloned());
+        group.devirt.applied += pre_devirt.applied;
+        group.devirt.items.extend(pre_devirt.items);
+    }
     let mut graph = {
         let interns_map = collect_interns_map(table);
-        if allow_std_post_repr && ocx.run_devirt && ctx.opts.is_optimized() {
-            let pre_devirt = crate::profile::time("o.pre_devirt", || {
-                crate::opt::devirtualize::run(funcs, &interns_map, table, ctx.vtables)
-            });
-            pre_dirty.extend(pre_devirt.items.iter().cloned());
-            group.devirt.applied += pre_devirt.applied;
-            group.devirt.items.extend(pre_devirt.items);
-        }
         let graph =
             crate::profile::time("o.callgraph_pre", || callgraph::build(funcs, &interns_map));
         let options = effects::options_for_program(table, funcs);
@@ -754,6 +960,9 @@ pub(super) fn o_group_with_cache(
             }),
             byte_views: ctx.byte_views,
             heap: ctx.heap.clone(),
+            summaries: Summaries::default(),
+            range_asserts: 0,
+            range_comparisons: 0,
         },
     };
     let max_rounds = if speed_post_repr && ocx.run_inline {
@@ -780,9 +989,10 @@ pub(super) fn o_group_with_cache(
             table,
             funcs,
             &ocx,
-            round_inline_applied,
+            &round_dirty,
             &mut graph,
             &mut group,
+            &mut active_cache,
         );
         if let Some(snap) = snapshot.as_mut() {
             snap.post_dirty = post_dirty.clone();
@@ -813,6 +1023,24 @@ pub(super) fn o_group_with_cache(
             run_summary_pure_call_dce(table, funcs, &interns_map, &summaries, &mut group)
         });
         active_cache.mark_dirty(dce_dirty);
+        if ctx.opts.is_optimized()
+            && OPass::Range.enabled()
+            && funcs
+                .values()
+                .any(|res| res.as_ref().is_ok_and(Func::has_invoke))
+        {
+            let range_dirty = crate::profile::time("o.pre_prune_range", || {
+                run_pre_prune_range(
+                    funcs,
+                    &interns_map,
+                    Some(&summaries),
+                    None,
+                    &mut group,
+                    &mut active_cache,
+                )
+            });
+            active_cache.mark_dirty(range_dirty);
+        }
         if funcs
             .values()
             .any(|res| res.as_ref().is_ok_and(Func::has_invoke))
@@ -830,6 +1058,7 @@ pub(super) fn o_group_with_cache(
             }
         }
     }
+    active_cache.summaries = summaries;
     *cache = Some(active_cache);
     // The `RCGJS_REPR_DEBUG_FUNC` precedent, for the group's rewrites.
     if let Ok(filter) = std::env::var("RCGJS_O_DEBUG_FUNC") {

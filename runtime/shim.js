@@ -2045,7 +2045,7 @@ globalThis.__rt._rebinds = (dst, buf, s) => {
   if (dst.$s !== undefined) return false;
   const first = s.buf[s.off];
   return s.n !== 1 || first === null || typeof first !== "object" ||
-    !globalThis.__rt._boxed.has(buf);
+    !(_has_boxed && globalThis.__rt._boxed.has(buf));
 };
 
 // The one element store the copies share for an aggregate held by value (see
@@ -7391,9 +7391,7 @@ globalThis.__rt._bstr_units = (buf, off, len) => {
       return _bstr_u8_to_latin1(buf, off, len);
     }
     if (len <= 32) {
-      let out = "";
-      for (let i = 0; i < len; i++) out += String.fromCharCode(buf[off + i]);
-      return out;
+      return String.fromCharCode.apply(null, buf.subarray(off, off + len));
     }
     let out = "";
     for (let at = 0; at < len; at += 4096) {
@@ -7403,9 +7401,8 @@ globalThis.__rt._bstr_units = (buf, off, len) => {
     return out;
   }
   if (len <= 32) {
-    let out = "";
-    for (let i = 0; i < len; i++) out += String.fromCharCode(buf[off + i] & 0xff);
-    return out;
+    for (let i = 0; i < len; i++) _bstr_u_buf[i] = buf[off + i] & 0xff;
+    return String.fromCharCode.apply(null, _bstr_u_buf.subarray(0, len));
   }
   let out = "";
   for (let at = 0; at < len; at += 4096) {
@@ -7416,6 +7413,7 @@ globalThis.__rt._bstr_units = (buf, off, len) => {
   }
   return out;
 };
+const _bstr_u_buf = new Uint8Array(32);
 const _bstr_u8_to_latin1 =
   typeof Buffer === "function" && typeof Buffer.from === "function"
     ? (buf, off, len) => Buffer.from(buf.buffer, buf.byteOffset + off, len).toString("latin1")
@@ -9845,14 +9843,23 @@ globalThis.__rt.tail_slice_raw = (p, key) => {
 };
 
 // _register(buf, bytes, zeroed, es, sk, ind1, cl): a new block, and the pointer to its start.
+// Always initializes every metadata property unconditionally in one fixed order so all block
+// records share a single monomorphic hidden class even after `_retype`/`realloc` mutations.
 globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl) => {
-  const meta = es !== undefined
-    ? { bytes, es, fresh: false, zeroed }
-    : { bytes, es: 1, fresh: true, zeroed };
-  if (sk !== undefined) meta.sk = sk;
-  if (ind1) meta.ind1 = true;
-  if (cl !== undefined) meta.cl = cl;
-  buf[_blk] = meta;
+  const hasEs = es !== undefined;
+  buf[_blk] = {
+    bytes: bytes,
+    es: hasEs ? es : 1,
+    fresh: !hasEs,
+    zeroed: zeroed,
+    sk: sk,
+    ind1: !!ind1,
+    cl: cl,
+    typed: undefined,
+    raw: undefined,
+    split: undefined,
+    hdr: undefined,
+  };
   return { $b: buf, $o: 0 };
 };
 
@@ -10051,7 +10058,7 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
   }
   block.bytes = new_size;
   active.length = new_size / block.es;
-  globalThis.__rt._addr_release(active, new_size);
+  if (_has_minted_addrs) globalThis.__rt._addr_release(active, new_size);
   if (wasScaled || p.$s !== undefined) {
     if (globalThis.__rt._bv === null && p.$o === 0) return { $b: active, $o: 0 };
     let raw = block.raw;
@@ -10826,24 +10833,109 @@ globalThis.__rt.i2f32_big = (x) => {
   return Math.fround(neg ? -scaled : scaled);
 };
 
-// slice_sort(buf, off, len, isLess, cmpFn, isIndirect): host-delegated
-// `slice::sort*` and `slice::sort_unstable*`. Uses a spec-stable zero-alloc
-// find-then-shift insertion sort for small (`len <= 16`) direct slices (leaving
-// `buf` an exact valid permutation on comparator throw with live interior
-// mutability and full re-entrancy), and an iterative bottom-up merge sort over
-// an index/reference array for larger or indirect slices.
-globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) => {
+// slice_sort_val(buf, off, len, isLess, cmpFn): monomorphic direct (non-indirect)
+// host-delegated `slice::sort*` / `slice::sort_unstable*` with zero `isIndirect`
+// branches and zero `_boxes` checks. Uses a spec-stable zero-alloc find-then-shift
+// insertion sort for `len <= 16` (leaving `buf` an exact valid permutation on
+// comparator throw with live interior mutability and full re-entrancy), and an
+// iterative bottom-up merge sort over an `Int32Array` index array for `len > 16`.
+globalThis.__rt.slice_sort_val = (buf, off, len, isLess, cmpFn) => {
   if (len < 2) return;
   if (len === 2) {
-    const r0 = isIndirect ? buf[off] : { $b: buf, $o: off };
-    const r1 = isIndirect ? buf[off + 1] : { $b: buf, $o: off + 1 };
+    const r0 = { $b: buf, $o: off };
+    const r1 = { $b: buf, $o: off + 1 };
     if (cmpFn(isLess, r1, r0)) {
       const v0 = buf[off];
-      const v1 = buf[off + 1];
+      buf[off] = buf[off + 1];
+      buf[off + 1] = v0;
+    }
+    return;
+  }
+  if (len <= 16) {
+    const end = off + len;
+    for (let i = off + 1; i < end; i++) {
+      const ri = { $b: buf, $o: i };
+      if (cmpFn(isLess, ri, { $b: buf, $o: i - 1 })) {
+        let j = i - 2;
+        while (j >= off) {
+          if (!cmpFn(isLess, ri, { $b: buf, $o: j })) break;
+          j--;
+        }
+        const tmp = buf[i];
+        for (let k = i; k > j + 1; k--) buf[k] = buf[k - 1];
+        buf[j + 1] = tmp;
+      }
+    }
+    return;
+  }
+  let a = new Array(len);
+  for (let i = 0; i < len; i++) a[i] = { $b: buf, $o: off + i };
+  let changed = false;
+  const RUN = 16;
+  for (let start = 0; start < len; start += RUN) {
+    const end = start + RUN < len ? start + RUN : len;
+    for (let i = start + 1; i < end; i++) {
+      const ri = a[i];
+      let j = i - 1;
+      if (cmpFn(isLess, ri, a[j])) {
+        changed = true;
+        a[j + 1] = a[j];
+        j--;
+        while (j >= start && cmpFn(isLess, ri, a[j])) {
+          a[j + 1] = a[j];
+          j--;
+        }
+        a[j + 1] = ri;
+      }
+    }
+  }
+  if (len > RUN) {
+    let b = new Array(len);
+    for (let w = RUN; w < len; w *= 2) {
+      for (let lo = 0; lo < len; lo += 2 * w) {
+        const mid = lo + w < len ? lo + w : len;
+        const hi = lo + 2 * w < len ? lo + 2 * w : len;
+        let i = lo;
+        let j = mid;
+        let k = lo;
+        if (mid < hi && cmpFn(isLess, a[mid], a[mid - 1])) {
+          changed = true;
+          while (i < mid && j < hi) {
+            b[k++] = cmpFn(isLess, a[j], a[i]) ? a[j++] : a[i++];
+          }
+        }
+        while (i < mid) b[k++] = a[i++];
+        while (j < hi) b[k++] = a[j++];
+      }
+      const t = a;
+      a = b;
+      b = t;
+    }
+  }
+  if (!changed) return;
+  const isTyped = ArrayBuffer.isView(buf) && !(buf instanceof DataView);
+  const tmp = isTyped ? new buf.constructor(len) : new Array(len);
+  for (let i = 0; i < len; i++) tmp[i] = buf[a[i].$o];
+  if (isTyped) {
+    buf.set(tmp, off);
+  } else {
+    for (let i = 0; i < len; i++) buf[off + i] = tmp[i];
+  }
+};
+
+// slice_sort_ind(buf, off, len, isLess, cmpFn): monomorphic indirect
+// host-delegated `slice::sort*` / `slice::sort_unstable*` passing element object
+// references directly to `cmpFn` with zero slot wrapper allocations.
+globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
+  if (len < 2) return;
+  if (len === 2) {
+    const v0 = buf[off];
+    const v1 = buf[off + 1];
+    if (cmpFn(isLess, v1, v0)) {
       buf[off] = v1;
       buf[off + 1] = v0;
       const boxes = globalThis.__rt._boxes;
-      if (boxes !== null && isIndirect) {
+      if (boxes !== null) {
         if (v1 !== null && typeof v1 === "object") {
           const p1 = boxes.get(v1);
           boxes.set(
@@ -10863,79 +10955,6 @@ globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) => {
           );
         }
       }
-    }
-    return;
-  }
-  if (!isIndirect) {
-    if (len <= 16) {
-      const end = off + len;
-      for (let i = off + 1; i < end; i++) {
-        const ri = { $b: buf, $o: i };
-        if (cmpFn(isLess, ri, { $b: buf, $o: i - 1 })) {
-          let j = i - 2;
-          while (j >= off) {
-            if (!cmpFn(isLess, ri, { $b: buf, $o: j })) break;
-            j--;
-          }
-          const tmp = buf[i];
-          for (let k = i; k > j + 1; k--) buf[k] = buf[k - 1];
-          buf[j + 1] = tmp;
-        }
-      }
-      return;
-    }
-    let a = new Array(len);
-    for (let i = 0; i < len; i++) a[i] = { $b: buf, $o: off + i };
-    let changed = false;
-    const RUN = 16;
-    for (let start = 0; start < len; start += RUN) {
-      const end = start + RUN < len ? start + RUN : len;
-      for (let i = start + 1; i < end; i++) {
-        const ri = a[i];
-        let j = i - 1;
-        if (cmpFn(isLess, ri, a[j])) {
-          changed = true;
-          a[j + 1] = a[j];
-          j--;
-          while (j >= start && cmpFn(isLess, ri, a[j])) {
-            a[j + 1] = a[j];
-            j--;
-          }
-          a[j + 1] = ri;
-        }
-      }
-    }
-    if (len > RUN) {
-      let b = new Array(len);
-      for (let w = RUN; w < len; w *= 2) {
-        for (let lo = 0; lo < len; lo += 2 * w) {
-          const mid = lo + w < len ? lo + w : len;
-          const hi = lo + 2 * w < len ? lo + 2 * w : len;
-          let i = lo;
-          let j = mid;
-          let k = lo;
-          if (mid < hi && cmpFn(isLess, a[mid], a[mid - 1])) {
-            changed = true;
-            while (i < mid && j < hi) {
-              b[k++] = cmpFn(isLess, a[j], a[i]) ? a[j++] : a[i++];
-            }
-          }
-          while (i < mid) b[k++] = a[i++];
-          while (j < hi) b[k++] = a[j++];
-        }
-        const t = a;
-        a = b;
-        b = t;
-      }
-    }
-    if (!changed) return;
-    const isTyped = ArrayBuffer.isView(buf) && !(buf instanceof DataView);
-    const tmp = isTyped ? new buf.constructor(len) : new Array(len);
-    for (let i = 0; i < len; i++) tmp[i] = buf[a[i].$o];
-    if (isTyped) {
-      buf.set(tmp, off);
-    } else {
-      for (let i = 0; i < len; i++) buf[off + i] = tmp[i];
     }
     return;
   }
@@ -10985,20 +11004,233 @@ globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) => {
   }
   if (!changed) return;
   const boxes = globalThis.__rt._boxes;
-  for (let i = 0; i < len; i++) {
-    const val = a[i];
-    buf[off + i] = val;
-    if (boxes !== null && val !== null && typeof val === "object") {
-      const prev = boxes.get(val);
-      boxes.set(
-        val,
-        prev !== undefined && prev.$b === buf && prev.$es !== undefined
-          ? { $b: buf, $o: off + i, $es: prev.$es }
-          : { $b: buf, $o: off + i },
-      );
+  if (boxes !== null) {
+    for (let i = 0; i < len; i++) {
+      const val = a[i];
+      buf[off + i] = val;
+      if (val !== null && typeof val === "object") {
+        const prev = boxes.get(val);
+        boxes.set(
+          val,
+          prev !== undefined && prev.$b === buf && prev.$es !== undefined
+            ? { $b: buf, $o: off + i, $es: prev.$es }
+            : { $b: buf, $o: off + i },
+        );
+      }
     }
+  } else {
+    for (let i = 0; i < len; i++) buf[off + i] = a[i];
   }
 };
+
+// slice_sort_str(buf, off, len, isNativeString): specialized spec-stable sort
+// for `&str` (`isNativeString == false`, byte-string code units) and NativeString
+// `{ s, cap }` (`isNativeString == true`) under `Ord::lt` (`js-str=bytes`,
+// `!fat_str`). Compares strings directly via `<` with zero indirect comparator
+// calls and zero slot wrapper allocations.
+globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
+  if (len < 2) return;
+  if (!isNativeString) {
+    if (len === 2) {
+      const v0 = buf[off];
+      const v1 = buf[off + 1];
+      if (v1 < v0) {
+        buf[off] = v1;
+        buf[off + 1] = v0;
+      }
+      return;
+    }
+    if (len <= 16) {
+      const end = off + len;
+      for (let i = off + 1; i < end; i++) {
+        const v = buf[i];
+        if (v < buf[i - 1]) {
+          let j = i - 1;
+          buf[j + 1] = buf[j];
+          j--;
+          while (j >= off && v < buf[j]) {
+            buf[j + 1] = buf[j];
+            j--;
+          }
+          buf[j + 1] = v;
+        }
+      }
+      return;
+    }
+    let a = new Array(len);
+    for (let i = 0; i < len; i++) a[i] = buf[off + i];
+    let changed = false;
+    const RUN = 16;
+    for (let start = 0; start < len; start += RUN) {
+      const end = start + RUN < len ? start + RUN : len;
+      for (let i = start + 1; i < end; i++) {
+        const vi = a[i];
+        let j = i - 1;
+        if (vi < a[j]) {
+          changed = true;
+          a[j + 1] = a[j];
+          j--;
+          while (j >= start && vi < a[j]) {
+            a[j + 1] = a[j];
+            j--;
+          }
+          a[j + 1] = vi;
+        }
+      }
+    }
+    let b = new Array(len);
+    for (let w = RUN; w < len; w *= 2) {
+      for (let lo = 0; lo < len; lo += 2 * w) {
+        const mid = lo + w < len ? lo + w : len;
+        const hi = lo + 2 * w < len ? lo + 2 * w : len;
+        let i = lo;
+        let j = mid;
+        let k = lo;
+        if (mid < hi && a[mid] < a[mid - 1]) {
+          changed = true;
+          let ai = a[i];
+          let aj = a[j];
+          for (;;) {
+            if (aj < ai) {
+              b[k++] = aj;
+              if (++j === hi) break;
+              aj = a[j];
+            } else {
+              b[k++] = ai;
+              if (++i === mid) break;
+              ai = a[i];
+            }
+          }
+        }
+        while (i < mid) b[k++] = a[i++];
+        while (j < hi) b[k++] = a[j++];
+      }
+      const t = a;
+      a = b;
+      b = t;
+    }
+    if (!changed) return;
+    for (let i = 0; i < len; i++) buf[off + i] = a[i];
+    return;
+  }
+  if (len === 2) {
+    const v0 = buf[off];
+    const v1 = buf[off + 1];
+    if (v1.s < v0.s) {
+      buf[off] = v1;
+      buf[off + 1] = v0;
+      if (globalThis.__rt._boxes !== null && globalThis.__rt._blk_get(buf) !== undefined) {
+        globalThis.__rt._boxes.set(v1, { $b: buf, $o: off });
+        globalThis.__rt._boxes.set(v0, { $b: buf, $o: off + 1 });
+      }
+    }
+    return;
+  }
+  if (len <= 16) {
+    const end = off + len;
+    let changed = false;
+    for (let i = off + 1; i < end; i++) {
+      const v = buf[i];
+      const sv = v.s;
+      if (sv < buf[i - 1].s) {
+        changed = true;
+        let j = i - 1;
+        buf[j + 1] = buf[j];
+        j--;
+        while (j >= off && sv < buf[j].s) {
+          buf[j + 1] = buf[j];
+          j--;
+        }
+        buf[j + 1] = v;
+      }
+    }
+    if (changed && globalThis.__rt._boxes !== null && globalThis.__rt._blk_get(buf) !== undefined) {
+      for (let i = 0; i < len; i++) {
+        const val = buf[off + i];
+        if (val !== null && typeof val === "object") {
+          globalThis.__rt._boxes.set(val, { $b: buf, $o: off + i });
+        }
+      }
+    }
+    return;
+  }
+  let a = new Array(len);
+  for (let i = 0; i < len; i++) a[i] = buf[off + i];
+  let changed = false;
+  const RUN = 16;
+  for (let start = 0; start < len; start += RUN) {
+    const end = start + RUN < len ? start + RUN : len;
+    for (let i = start + 1; i < end; i++) {
+      const vi = a[i];
+      const si = vi.s;
+      let j = i - 1;
+      if (si < a[j].s) {
+        changed = true;
+        a[j + 1] = a[j];
+        j--;
+        while (j >= start && si < a[j].s) {
+          a[j + 1] = a[j];
+          j--;
+        }
+        a[j + 1] = vi;
+      }
+    }
+  }
+  let b = new Array(len);
+  for (let w = RUN; w < len; w *= 2) {
+    for (let lo = 0; lo < len; lo += 2 * w) {
+      const mid = lo + w < len ? lo + w : len;
+      const hi = lo + 2 * w < len ? lo + 2 * w : len;
+      let i = lo;
+      let j = mid;
+      let k = lo;
+      if (mid < hi && a[mid].s < a[mid - 1].s) {
+        changed = true;
+        let ai = a[i];
+        let as = ai.s;
+        let aj = a[j];
+        let bs = aj.s;
+        for (;;) {
+          if (bs < as) {
+            b[k++] = aj;
+            if (++j === hi) break;
+            aj = a[j];
+            bs = aj.s;
+          } else {
+            b[k++] = ai;
+            if (++i === mid) break;
+            ai = a[i];
+            as = ai.s;
+          }
+        }
+      }
+      while (i < mid) b[k++] = a[i++];
+      while (j < hi) b[k++] = a[j++];
+    }
+    const t = a;
+    a = b;
+    b = t;
+  }
+  if (!changed) return;
+  if (globalThis.__rt._boxes !== null && globalThis.__rt._blk_get(buf) !== undefined) {
+    for (let i = 0; i < len; i++) {
+      const val = a[i];
+      buf[off + i] = val;
+      if (val !== null && typeof val === "object") {
+        globalThis.__rt._boxes.set(val, { $b: buf, $o: off + i });
+      }
+    }
+  } else {
+    for (let i = 0; i < len; i++) buf[off + i] = a[i];
+  }
+};
+
+// slice_sort(buf, off, len, isLess, cmpFn, isIndirect): backward-compatible
+// dispatcher over `slice_sort_val` / `slice_sort_ind`.
+globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) =>
+  isIndirect
+    ? globalThis.__rt.slice_sort_ind(buf, off, len, isLess, cmpFn)
+    : globalThis.__rt.slice_sort_val(buf, off, len, isLess, cmpFn);
 
 // Host-delegated Unicode case mapping for `alloc::str::{to_lowercase,to_uppercase}`.
 // `host_str_to_*` is called via `extern "C"` from `alloc/src/str.rs` (arguments and
@@ -11069,46 +11301,78 @@ globalThis.__rt.nstr_into_vec = (s) => {
 globalThis.__rt.nstr_ascii_lower = (s) => {
   const n = s.length;
   let i = 0;
+  let or = 0;
   for (; i < n; i++) {
     const c = s.charCodeAt(i);
+    or |= c;
     if (c >= 65 && c <= 90) break;
   }
   if (i === n) return { s: s, cap: n };
-  let out = s.slice(0, i);
-  let seg = i;
-  for (; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 65 && c <= 90) {
-      if (i > seg) out += s.slice(seg, i);
-      out += String.fromCharCode(c | 32);
-      seg = i + 1;
-    }
+  if (or < 128) {
+    for (let k = i + 1; k < n; k++) or |= s.charCodeAt(k);
+    if (or < 128) return { s: s.toLowerCase(), cap: n };
   }
-  if (seg < n) out += s.slice(seg);
+  if (_nstr_lo_buf === null) _nstr_lo_buf = new Uint16Array(1024);
+  const buf = _nstr_lo_buf;
+  if (n <= 1024) {
+    for (let k = 0; k < i; k++) buf[k] = s.charCodeAt(k);
+    for (let k = i; k < n; k++) {
+      const c = s.charCodeAt(k);
+      buf[k] = c >= 65 && c <= 90 ? c | 32 : c;
+    }
+    return { s: String.fromCharCode.apply(null, buf.subarray(0, n)), cap: n };
+  }
+  let out = i > 0 ? s.slice(0, i) : "";
+  for (let at = i; at < n; at += 1024) {
+    const end = at + 1024 < n ? at + 1024 : n;
+    const m = end - at;
+    for (let k = 0; k < m; k++) {
+      const c = s.charCodeAt(at + k);
+      buf[k] = c >= 65 && c <= 90 ? c | 32 : c;
+    }
+    out += String.fromCharCode.apply(null, buf.subarray(0, m));
+  }
   return { s: out, cap: n };
 };
+let _nstr_lo_buf = null;
 
 globalThis.__rt.nstr_ascii_upper = (s) => {
   const n = s.length;
   let i = 0;
+  let or = 0;
   for (; i < n; i++) {
     const c = s.charCodeAt(i);
+    or |= c;
     if (c >= 97 && c <= 122) break;
   }
   if (i === n) return { s: s, cap: n };
-  let out = s.slice(0, i);
-  let seg = i;
-  for (; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 97 && c <= 122) {
-      if (i > seg) out += s.slice(seg, i);
-      out += String.fromCharCode(c & ~32);
-      seg = i + 1;
-    }
+  if (or < 128) {
+    for (let k = i + 1; k < n; k++) or |= s.charCodeAt(k);
+    if (or < 128) return { s: s.toUpperCase(), cap: n };
   }
-  if (seg < n) out += s.slice(seg);
+  if (_nstr_hi_buf === null) _nstr_hi_buf = new Uint16Array(1024);
+  const buf = _nstr_hi_buf;
+  if (n <= 1024) {
+    for (let k = 0; k < i; k++) buf[k] = s.charCodeAt(k);
+    for (let k = i; k < n; k++) {
+      const c = s.charCodeAt(k);
+      buf[k] = c >= 97 && c <= 122 ? c & ~32 : c;
+    }
+    return { s: String.fromCharCode.apply(null, buf.subarray(0, n)), cap: n };
+  }
+  let out = i > 0 ? s.slice(0, i) : "";
+  for (let at = i; at < n; at += 1024) {
+    const end = at + 1024 < n ? at + 1024 : n;
+    const m = end - at;
+    for (let k = 0; k < m; k++) {
+      const c = s.charCodeAt(at + k);
+      buf[k] = c >= 97 && c <= 122 ? c & ~32 : c;
+    }
+    out += String.fromCharCode.apply(null, buf.subarray(0, m));
+  }
   return { s: out, cap: n };
 };
+let _nstr_hi_buf = null;
 
 globalThis.__rt.nstr_repeat = (s, n) => {
   const len = s.length;

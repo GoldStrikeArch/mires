@@ -632,6 +632,188 @@ pub fn key_name(interns: &Interns, key: FieldKey) -> Option<String> {
     }
 }
 
+/// Maximum number of distinct non-ZST payload keys for a uniform monomorphic
+/// `EnumRepr::IntTag { fieldless: false }` hidden class (`TAG` + up to 12 payload keys).
+pub const UNIFORM_INT_TAG_MAX_KEYS: usize = 12;
+
+/// Canonical non-ZST payload keys (in first-seen variant/field order, excluding `TAG`) for an
+/// internal `EnumRepr::IntTag { fieldless: false }` enum (`variants.len() >= 2`,
+/// `meta.tag_key.is_none()`, `1..=12` distinct plain named non-ZST keys, none `"__proto__"` or
+/// `"TAG"`).
+///
+/// Shared across literal construction (`emit.rs`, `constant.rs`), fresh container allocation
+/// (`fresh_container_for`), cloning (`clone_expr_with`), and in-place overwrites
+/// (`ptr.rs::try_inline_overwrite`) so every instance of the enum shares one monomorphic V8
+/// Hidden Class `{ TAG, k0, k1, ... }`.
+pub fn uniform_int_tag_keys(
+    table: &TypeTable,
+    interns: &Interns,
+    peeled_ty: TypeId,
+) -> Option<Vec<String>> {
+    let desc = table.get(peeled_ty)?;
+    if !matches!(
+        desc.js.enum_repr,
+        Some(EnumRepr::IntTag { fieldless: false })
+    ) || desc.meta.tag_key.is_some()
+    {
+        return None;
+    }
+    let TypeKind::Adt {
+        form: NominalForm::Enum,
+        variants,
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() < 2 {
+        return None;
+    }
+    let mut union_keys: Vec<String> = Vec::new();
+    for variant in variants {
+        for field in &variant.fields {
+            if matches!(field.key, FieldKey::Transparent) {
+                continue;
+            }
+            if table.is_zst(field.ty) {
+                if matches!(
+                    key_name(interns, field.key).as_deref(),
+                    Some("__proto__" | TAG)
+                ) {
+                    return None;
+                }
+                continue;
+            }
+            let key = key_name(interns, field.key)?;
+            if key == "__proto__" || key == TAG {
+                return None;
+            }
+            if !union_keys.contains(&key) {
+                union_keys.push(key);
+                if union_keys.len() > UNIFORM_INT_TAG_MAX_KEYS {
+                    return None;
+                }
+            }
+        }
+    }
+    if union_keys.is_empty() {
+        return None;
+    }
+    Some(union_keys)
+}
+
+fn is_zst_enum_field_key(
+    table: &TypeTable,
+    interns: &Interns,
+    peeled_ty: TypeId,
+    key: &str,
+) -> bool {
+    let Some(desc) = table.get(peeled_ty) else {
+        return false;
+    };
+    let TypeKind::Adt {
+        form: NominalForm::Enum,
+        variants,
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    variants.iter().any(|variant| {
+        variant.fields.iter().any(|field| {
+            table.is_zst(field.ty) && key_name(interns, field.key).as_deref() == Some(key)
+        })
+    })
+}
+
+fn is_const_literal_for_reorder(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Undefined
+            | Expr::Null
+            | Expr::Bool(_)
+            | Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::Str(_)
+            | Expr::BigInt(_)
+    )
+}
+
+/// Normalizes an internal `EnumRepr::IntTag { fieldless: false }` object literal
+/// `{ TAG: n, ... }` to the canonical monomorphic key order `[TAG, ...uniform_int_tag_keys]`
+/// (padding absent payload keys with `undefined` and dropping pure ZST-only field keys) without
+/// ever reordering side-effectful or aliased-read expressions.
+pub fn pad_uniform_int_tag_expr(
+    table: &TypeTable,
+    interns: &Interns,
+    peeled_ty: TypeId,
+    expr: Expr,
+) -> Expr {
+    let Expr::Object(entries) = expr else {
+        return expr;
+    };
+    let Some((tag_key, tag_val)) = entries.first() else {
+        return Expr::Object(entries);
+    };
+    if tag_key != TAG || !matches!(tag_val, Expr::Num(_)) {
+        return Expr::Object(entries);
+    }
+    let Some(union_keys) = uniform_int_tag_keys(table, interns, peeled_ty) else {
+        return Expr::Object(entries);
+    };
+    if entries.len() == 1 + union_keys.len()
+        && entries[1..]
+            .iter()
+            .zip(&union_keys)
+            .all(|((k, _), uk)| k == uk)
+    {
+        return Expr::Object(entries);
+    }
+
+    let mut valid = true;
+    let mut last_non_lit_pos: Option<usize> = None;
+    let mut order_preserved = true;
+    let mut all_pure = true;
+    let mut seen = HashSet::with_capacity(entries.len());
+    for (k, v) in &entries[1..] {
+        if !seen.insert(k.as_str()) {
+            valid = false;
+            break;
+        }
+        let Some(pos) = union_keys.iter().position(|uk| uk == k) else {
+            if jsast::is_droppable(v) && is_zst_enum_field_key(table, interns, peeled_ty, k) {
+                continue;
+            }
+            valid = false;
+            break;
+        };
+        if !jsast::is_droppable(v) {
+            all_pure = false;
+        }
+        if !is_const_literal_for_reorder(v) {
+            if let Some(prev) = last_non_lit_pos {
+                if pos <= prev {
+                    order_preserved = false;
+                }
+            }
+            last_non_lit_pos = Some(pos);
+        }
+    }
+    if !(valid && (order_preserved || all_pure)) {
+        return Expr::Object(entries);
+    }
+    let mut iter = entries.into_iter();
+    let tag_entry = iter.next().expect("checked non-empty");
+    let mut by_key: BTreeMap<String, Expr> = iter.collect();
+    let mut padded = Vec::with_capacity(1 + union_keys.len());
+    padded.push(tag_entry);
+    for uk in union_keys {
+        let val = by_key.remove(&uk).unwrap_or_else(jsast::undefined);
+        padded.push((uk, val));
+    }
+    Expr::Object(padded)
+}
+
 /// `base.name`, `base[i]`, or `base` itself for the field of a transparent wrapper
 /// (`value.rs:851-857`).
 pub fn field_expr(interns: &Interns, base: Expr, key: FieldKey) -> Expr {
@@ -990,6 +1172,49 @@ pub fn all_large_enum_clone_helper_names(
     out
 }
 
+fn uniform_shallow_clone_object(src: Expr, union_keys: &[String]) -> Expr {
+    let mut entries = Vec::with_capacity(1 + union_keys.len());
+    entries.push((TAG.to_string(), jsast::member(src.clone(), TAG)));
+    for key in union_keys {
+        entries.push((key.clone(), jsast::member(src.clone(), key.clone())));
+    }
+    jsast::object(entries)
+}
+
+fn uniform_variant_clone_object(
+    table: &TypeTable,
+    interns: &Interns,
+    src: Expr,
+    tag: Expr,
+    variant: &VariantDescriptor,
+    union_keys: &[String],
+    nested_clone: crate::lower::NestedClone,
+) -> Expr {
+    let mut by_key: BTreeMap<String, Expr> = BTreeMap::new();
+    for field in &variant.fields {
+        if table.is_zst(field.ty) || matches!(field.key, FieldKey::Transparent) {
+            continue;
+        }
+        let Some(key) = key_name(interns, field.key) else {
+            continue;
+        };
+        let read = jsast::member(src.clone(), key.clone());
+        let read = if table.needs_clone(field.ty) {
+            clone_expr_with(table, interns, field.ty, read, nested_clone)
+        } else {
+            read
+        };
+        by_key.insert(key, read);
+    }
+    let mut entries = Vec::with_capacity(1 + union_keys.len());
+    entries.push((TAG.to_string(), tag));
+    for uk in union_keys {
+        let val = by_key.remove(uk).unwrap_or_else(jsast::undefined);
+        entries.push((uk.clone(), val));
+    }
+    jsast::object(entries)
+}
+
 fn build_large_enum_clone_lowering(
     name: &JsName,
     table: &TypeTable,
@@ -1007,6 +1232,7 @@ fn build_large_enum_clone_lowering(
     else {
         return None;
     };
+    let uniform_keys = uniform_int_tag_keys(table, interns, peeled);
     let param = "$v";
     let mut cases = Vec::new();
     for (index, variant) in variants.iter().enumerate() {
@@ -1019,25 +1245,38 @@ fn build_large_enum_clone_lowering(
         }
         let tag = variant_tag(table, interns, peeled, index as u32)
             .unwrap_or_else(|| tag_literal(interns, variant));
-        let mut entries = vec![(TAG.to_string(), tag.clone())];
-        for field in &variant.fields {
-            let key = key_name(interns, field.key).unwrap_or_default();
-            let read = jsast::member(jsast::id(param), key.clone());
-            let read = if table.needs_clone(field.ty) {
-                clone_expr_with(table, interns, field.ty, read, nested_clone)
-            } else {
-                read
-            };
-            entries.push((key, read));
-        }
-        cases.push(jsast::case(
-            vec![tag],
-            vec![jsast::ret(jsast::object(entries))],
-        ));
+        let rebuilt = if let Some(ref union_keys) = uniform_keys {
+            uniform_variant_clone_object(
+                table,
+                interns,
+                jsast::id(param),
+                tag.clone(),
+                variant,
+                union_keys,
+                nested_clone,
+            )
+        } else {
+            let mut entries = vec![(TAG.to_string(), tag.clone())];
+            for field in &variant.fields {
+                let key = key_name(interns, field.key).unwrap_or_default();
+                let read = jsast::member(jsast::id(param), key.clone());
+                let read = if table.needs_clone(field.ty) {
+                    clone_expr_with(table, interns, field.ty, read, nested_clone)
+                } else {
+                    read
+                };
+                entries.push((key, read));
+            }
+            jsast::object(entries)
+        };
+        cases.push(jsast::case(vec![tag], vec![jsast::ret(rebuilt)]));
     }
-    cases.push(jsast::default_case(vec![jsast::ret(shallow_clone(
-        jsast::id(param),
-    ))]));
+    let default_copy = if let Some(ref union_keys) = uniform_keys {
+        uniform_shallow_clone_object(jsast::id(param), union_keys)
+    } else {
+        shallow_clone(jsast::id(param))
+    };
+    cases.push(jsast::default_case(vec![jsast::ret(default_copy)]));
     let body = vec![jsast::switch(jsast::member(jsast::id(param), TAG), cases)];
     let decl = jsast::function(name.as_str(), vec![param.to_owned()], body);
     let refs = crate::link::lane::refs_of(&decl, name);
@@ -1138,12 +1377,75 @@ fn clone_enum(
     value: Expr,
     nested_clone: crate::lower::NestedClone,
 ) -> Expr {
+    let uniform_keys = uniform_int_tag_keys(table, interns, ty);
     if !enum_payload_needs_deep_or_proto_clone(table, interns, variants) {
+        if let Some(union_keys) = uniform_keys {
+            return clone_once(value, "$ce", |v| {
+                uniform_shallow_clone_object(v, &union_keys)
+            });
+        }
         return shallow_clone(value);
     }
     if variants.len() > MAX_CLONED_VARIANTS {
         let helper = large_enum_clone_helper_name(ty, nested_clone);
         return jsast::call(jsast::id(helper), vec![value]);
+    }
+    if let Some(union_keys) = uniform_keys {
+        return clone_once(value, "$ce", |v| {
+            let mut deep_indices: Vec<usize> = Vec::new();
+            let mut shallow_indices: Vec<usize> = Vec::new();
+            for (index, variant) in variants.iter().enumerate() {
+                let is_deep = variant
+                    .fields
+                    .iter()
+                    .any(|field| !table.is_zst(field.ty) && table.needs_clone(field.ty));
+                if is_deep {
+                    deep_indices.push(index);
+                } else {
+                    shallow_indices.push(index);
+                }
+            }
+            if deep_indices.is_empty() {
+                return uniform_shallow_clone_object(v, &union_keys);
+            }
+            let variant_copy = |index: usize| {
+                let variant = &variants[index];
+                let tag = variant_tag(table, interns, ty, index as u32)
+                    .unwrap_or_else(|| tag_literal(interns, variant));
+                let rebuilt = uniform_variant_clone_object(
+                    table,
+                    interns,
+                    v.clone(),
+                    tag.clone(),
+                    variant,
+                    &union_keys,
+                    nested_clone,
+                );
+                (tag, rebuilt)
+            };
+            let (tested, mut copy) = match shallow_indices.as_slice() {
+                [] => {
+                    let (&last_idx, rest) = deep_indices
+                        .split_last()
+                        .expect("deep_indices checked non-empty");
+                    (rest, variant_copy(last_idx).1)
+                }
+                &[sole_shallow] => (deep_indices.as_slice(), variant_copy(sole_shallow).1),
+                _ => (
+                    deep_indices.as_slice(),
+                    uniform_shallow_clone_object(v.clone(), &union_keys),
+                ),
+            };
+            for &index in tested.iter().rev() {
+                let (tag, rebuilt) = variant_copy(index);
+                copy = jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::member(v.clone(), TAG), tag),
+                    rebuilt,
+                    copy,
+                );
+            }
+            copy
+        });
     }
     let variant_copy = |index: usize, variant: &VariantDescriptor| {
         let tag = variant_tag(table, interns, ty, index as u32)
@@ -1202,6 +1504,91 @@ pub fn fresh_container(table: &TypeTable, ty: TypeId) -> Option<Expr> {
             Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
         ) =>
         {
+            Some(jsast::object(Vec::new()))
+        }
+        _ => None,
+    }
+}
+
+/// Like [`fresh_container`], but under `optimized == true` pre-populates plain `1..=12`-field
+/// structs (`{ f0: undefined, f1: undefined, ... }`) and uniform internal
+/// `EnumRepr::IntTag { fieldless: false }` enums (`{ TAG: undefined, k0: undefined, ... }`) so
+/// field-by-field MIR assembly enters the canonical monomorphic V8 Hidden Class immediately.
+pub fn fresh_container_for(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    optimized: bool,
+) -> Option<Expr> {
+    if table.is_zst(ty) {
+        return None;
+    }
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    match &desc.kind {
+        TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. } => Some(jsast::array(Vec::new())),
+        TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        } => {
+            if optimized
+                && desc.meta.candidate == RepresentationCandidate::None
+                && desc.layout.sized
+                && desc.js.unsized_tail.is_none()
+            {
+                if let [variant] = variants.as_slice() {
+                    if !variant.fields.is_empty()
+                        && variant.fields.len() <= UNIFORM_INT_TAG_MAX_KEYS
+                    {
+                        let mut keys: Vec<String> = Vec::with_capacity(variant.fields.len());
+                        let mut valid = true;
+                        for field in &variant.fields {
+                            let Some(key) = key_name(interns, field.key) else {
+                                valid = false;
+                                break;
+                            };
+                            if key == "__proto__" || keys.contains(&key) {
+                                valid = false;
+                                break;
+                            }
+                            keys.push(key);
+                        }
+                        if valid {
+                            let entries =
+                                keys.into_iter().map(|k| (k, jsast::undefined())).collect();
+                            return Some(jsast::object(entries));
+                        }
+                    }
+                }
+            }
+            Some(jsast::object(Vec::new()))
+        }
+        TypeKind::Adt {
+            form: NominalForm::Union,
+            ..
+        } => Some(jsast::object(Vec::new())),
+        TypeKind::Adt {
+            form: NominalForm::Enum,
+            ..
+        } if matches!(
+            desc.js.enum_repr,
+            Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
+        ) =>
+        {
+            if optimized {
+                if let Some(union_keys) = uniform_int_tag_keys(table, interns, peeled) {
+                    let mut entries = Vec::with_capacity(1 + union_keys.len());
+                    entries.push((TAG.to_string(), jsast::undefined()));
+                    for key in union_keys {
+                        entries.push((key, jsast::undefined()));
+                    }
+                    return Some(jsast::object(entries));
+                }
+            }
             Some(jsast::object(Vec::new()))
         }
         _ => None,
@@ -1579,7 +1966,13 @@ fn zero_value_at(
                     )?,
                 ));
             }
-            enum_value(table, interns, ty, index, fields)
+            let expr = enum_value(table, interns, ty, index, fields)?;
+            Some(pad_uniform_int_tag_expr(
+                table,
+                interns,
+                table.peeled(ty),
+                expr,
+            ))
         }
         TypeKind::Tuple(elements) => Some(jsast::array(
             elements
@@ -1882,4 +2275,488 @@ pub fn variant_with_logical_discr(table: &TypeTable, ty: TypeId, discr: i128) ->
         .iter()
         .position(|variant| variant.logical_discr == discr)
         .map(|position| position as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgjs_object::jir::semantic::DefinitionId;
+    use rcgjs_object::jir::types::{
+        FieldDescriptor, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeMeta,
+    };
+
+    fn mk_u32(id: TypeId) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn mk_zst(id: TypeId) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                sized: true,
+                zst: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn mk_arr(id: TypeId, elem: TypeId, len: u64) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Array {
+                element: elem,
+                length: len,
+            },
+            layout: LayoutFacts {
+                size: Some(4 * len),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn mk_struct(
+        interns: &mut Interns,
+        id: TypeId,
+        hash: u64,
+        fields: &[(&str, TypeId)],
+        candidate: RepresentationCandidate,
+    ) -> TypeDescriptor {
+        let vname = interns.intern_str("S");
+        let fdescs: Vec<FieldDescriptor> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, (k, ty))| FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str(k)),
+                ty: *ty,
+                offset: (i * 4) as u64,
+            })
+            .collect();
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: vname,
+                    fields: fdescs,
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta {
+                candidate,
+                ..Default::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn mk_int_tag_enum(
+        interns: &mut Interns,
+        id: TypeId,
+        hash: u64,
+        variants_spec: &[(&str, &[(&str, TypeId)])],
+    ) -> TypeDescriptor {
+        let variants = variants_spec
+            .iter()
+            .enumerate()
+            .map(|(vi, (vname, fields))| VariantDescriptor {
+                name: interns.intern_str(vname),
+                fields: fields
+                    .iter()
+                    .enumerate()
+                    .map(|(fi, (k, ty))| FieldDescriptor {
+                        key: FieldKey::Name(interns.intern_str(k)),
+                        ty: *ty,
+                        offset: 4 + (fi * 4) as u64,
+                    })
+                    .collect(),
+                logical_discr: vi as i128,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            })
+            .collect();
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants,
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: Some(EnumRepr::IntTag { fieldless: false }),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn uniform_int_tag_keys_covers_2_to_12_keys_and_skips_zst() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let zst_ty = TypeId(2);
+        interns.intern_type(mk_u32(u32_ty));
+        interns.intern_type(mk_zst(zst_ty));
+
+        // 2-variant enum with a ZST field on variant 0 and scalar on variant 1.
+        let e2 = TypeId(10);
+        let d2 = mk_int_tag_enum(
+            &mut interns,
+            e2,
+            10,
+            &[("A", &[("_0", u32_ty), ("_z", zst_ty)]), ("B", &[])],
+        );
+        interns.intern_type(d2);
+        assert_eq!(
+            uniform_int_tag_keys(&interns.types, &interns, e2),
+            Some(vec!["_0".to_owned()])
+        );
+
+        // Padding drops pure ZST key `_z: undefined` and pads absent `_0: undefined`.
+        let padded_a = pad_uniform_int_tag_expr(
+            &interns.types,
+            &interns,
+            e2,
+            jsast::object_of(vec![
+                (TAG, jsast::num(0)),
+                ("_0", jsast::id("x")),
+                ("_z", jsast::undefined()),
+            ]),
+        );
+        assert_eq!(jsast::expr_to_string(&padded_a), "{ TAG: 0, _0: x }");
+        let padded_b = pad_uniform_int_tag_expr(
+            &interns.types,
+            &interns,
+            e2,
+            jsast::object_of(vec![(TAG, jsast::num(1))]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&padded_b),
+            "{ TAG: 1, _0: undefined }"
+        );
+
+        // 12-key enum is accepted; 13-key enum is rejected.
+        let keys12: Vec<String> = (0..12).map(|i| format!("k{i}")).collect();
+        let fields12: Vec<(&str, TypeId)> = keys12.iter().map(|k| (k.as_str(), u32_ty)).collect();
+        let e12 = TypeId(11);
+        let d12 = mk_int_tag_enum(&mut interns, e12, 11, &[("Big", &fields12), ("Empty", &[])]);
+        interns.intern_type(d12);
+        assert_eq!(
+            uniform_int_tag_keys(&interns.types, &interns, e12).map(|v| v.len()),
+            Some(12)
+        );
+
+        let keys13: Vec<String> = (0..13).map(|i| format!("k{i}")).collect();
+        let fields13: Vec<(&str, TypeId)> = keys13.iter().map(|k| (k.as_str(), u32_ty)).collect();
+        let e13 = TypeId(12);
+        let d13 = mk_int_tag_enum(
+            &mut interns,
+            e13,
+            12,
+            &[("TooBig", &fields13), ("Empty", &[])],
+        );
+        interns.intern_type(d13);
+        assert_eq!(uniform_int_tag_keys(&interns.types, &interns, e13), None);
+
+        // `__proto__` field is rejected.
+        let e_proto = TypeId(13);
+        let d_proto = mk_int_tag_enum(
+            &mut interns,
+            e_proto,
+            13,
+            &[("A", &[("__proto__", u32_ty)]), ("B", &[])],
+        );
+        interns.intern_type(d_proto);
+        assert_eq!(
+            uniform_int_tag_keys(&interns.types, &interns, e_proto),
+            None
+        );
+    }
+
+    #[test]
+    fn fresh_container_for_initializes_monomorphic_structs_and_int_tag_enums() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        interns.intern_type(mk_u32(u32_ty));
+
+        let s_plain = TypeId(20);
+        let ds_plain = mk_struct(
+            &mut interns,
+            s_plain,
+            20,
+            &[("x", u32_ty), ("y", u32_ty)],
+            RepresentationCandidate::None,
+        );
+        interns.intern_type(ds_plain);
+        assert_eq!(
+            jsast::expr_to_string(
+                &fresh_container_for(&interns.types, &interns, s_plain, true).unwrap()
+            ),
+            "{ x: undefined, y: undefined }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &fresh_container_for(&interns.types, &interns, s_plain, false).unwrap()
+            ),
+            "{}"
+        );
+
+        // Native candidate structs (e.g. String) keep empty `{}` container.
+        let s_str = TypeId(21);
+        let ds_str = mk_struct(
+            &mut interns,
+            s_str,
+            21,
+            &[("vec", u32_ty)],
+            RepresentationCandidate::String,
+        );
+        interns.intern_type(ds_str);
+        assert_eq!(
+            jsast::expr_to_string(
+                &fresh_container_for(&interns.types, &interns, s_str, true).unwrap()
+            ),
+            "{}"
+        );
+
+        // Uniform IntTag enum pre-populates TAG and payload keys when optimized.
+        let e_tok = TypeId(22);
+        let de_tok = mk_int_tag_enum(
+            &mut interns,
+            e_tok,
+            22,
+            &[
+                ("Num", &[("_0", u32_ty)]),
+                ("Pair", &[("_0", u32_ty), ("_1", u32_ty)]),
+                ("Eof", &[]),
+            ],
+        );
+        interns.intern_type(de_tok);
+        assert_eq!(
+            jsast::expr_to_string(
+                &fresh_container_for(&interns.types, &interns, e_tok, true).unwrap()
+            ),
+            "{ TAG: undefined, _0: undefined, _1: undefined }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &fresh_container_for(&interns.types, &interns, e_tok, false).unwrap()
+            ),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn clone_int_tag_enum_avoids_object_assign_and_preserves_uniform_shape() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let arr_ty = TypeId(2);
+        interns.intern_type(mk_u32(u32_ty));
+        interns.intern_type(mk_arr(arr_ty, u32_ty, 4));
+
+        // 1. Shallow-clonable 3-variant IntTag enum: direct `{ TAG: v.TAG, _0: v._0, _1: v._1 }`.
+        let e_shallow = TypeId(30);
+        let d_shallow = mk_int_tag_enum(
+            &mut interns,
+            e_shallow,
+            30,
+            &[
+                ("A", &[("_0", u32_ty)]),
+                ("B", &[("_0", u32_ty), ("_1", u32_ty)]),
+                ("C", &[]),
+            ],
+        );
+        interns.intern_type(d_shallow);
+        let cloned_shallow = clone_expr(&interns.types, &interns, e_shallow, jsast::id("v"));
+        assert_eq!(
+            jsast::expr_to_string(&cloned_shallow),
+            "{ TAG: v.TAG, _0: v._0, _1: v._1 }"
+        );
+
+        // 2. Deep-cloning 3-variant IntTag enum (1 deep variant + 2 shallow variants):
+        //    collapses shallow arms to `{ TAG: v.TAG, a: v.a, b: v.b }` and pads deep arm!
+        let e_deep = TypeId(31);
+        let d_deep = mk_int_tag_enum(
+            &mut interns,
+            e_deep,
+            31,
+            &[
+                ("Arr", &[("a", arr_ty)]),
+                ("Num", &[("b", u32_ty)]),
+                ("Unit", &[]),
+            ],
+        );
+        interns.intern_type(d_deep);
+        let cloned_deep = clone_expr(&interns.types, &interns, e_deep, jsast::id("v"));
+        let deep_js = jsast::expr_to_string(&cloned_deep);
+        assert!(
+            !deep_js.contains("Object.assign"),
+            "uniform IntTag deep clone must not use Object.assign: {deep_js}"
+        );
+        assert_eq!(
+            deep_js,
+            "v.TAG === 0 ? { TAG: 0, a: v.a.slice(), b: undefined } : { TAG: v.TAG, a: v.a, b: v.b }"
+        );
+
+        // 3. Large (>8-variant) IntTag enum helper pads explicit case arms and replaces default
+        //    `Object.assign({}, $v)` with `{ TAG: $v.TAG, a: $v.a, b: $v.b }`.
+        let e_large = TypeId(32);
+        let d_large = mk_int_tag_enum(
+            &mut interns,
+            e_large,
+            32,
+            &[
+                ("V0", &[("a", arr_ty)]),
+                ("V1", &[("b", u32_ty)]),
+                ("V2", &[]),
+                ("V3", &[]),
+                ("V4", &[]),
+                ("V5", &[]),
+                ("V6", &[]),
+                ("V7", &[]),
+                ("V8", &[]),
+            ],
+        );
+        interns.intern_type(d_large);
+        let helper = build_large_enum_clone_lowering(
+            &JsName::new("$__mires_clone_test".to_owned()),
+            &interns.types,
+            &interns,
+            e_large,
+            crate::lower::NestedClone::default(),
+        )
+        .expect("large enum helper");
+        let helper_js = jsast::stmt_to_string(&helper.decl);
+        assert!(
+            !helper_js.contains("Object.assign"),
+            "large IntTag clone helper must not emit Object.assign:\n{helper_js}"
+        );
+        assert!(
+            helper_js.contains("{ TAG: 0, a: $v.a.slice(), b: undefined }"),
+            "deep case arm must be padded to uniform hidden class:\n{helper_js}"
+        );
+        assert!(
+            helper_js.contains("{ TAG: $v.TAG, a: $v.a, b: $v.b }"),
+            "default arm must copy uniform keys directly:\n{helper_js}"
+        );
+    }
 }

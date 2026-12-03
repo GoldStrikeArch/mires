@@ -163,8 +163,8 @@ fn unsigned_checked_add_pair_is_split_before_lowering() {
 
     let mut b = builder();
     let entry = FuncBuilder::ENTRY;
-    let lhs = b.op(entry, constant(u128::from(u32::MAX)), U32, NO_ORIGIN);
-    let rhs = b.op(entry, constant(1), U32, NO_ORIGIN);
+    let lhs = b.param(U32, NO_ORIGIN);
+    let rhs = b.param(U32, NO_ORIGIN);
     let pair = b.op(
         entry,
         OpKind::Binary {
@@ -209,6 +209,8 @@ fn unsigned_checked_add_pair_is_split_before_lowering() {
     );
     b.terminate(entry, RTerm::Return(Some(output)));
     let mut func = b.finish();
+    func.sig.abi.parameters = 2;
+    func.sig.arguments = vec![U32, U32];
     func.sig.result = CHECKED;
     let mut witnesses = Vec::new();
 
@@ -290,18 +292,8 @@ fn settled_asserts_go_and_live_ones_stay() {
         I32,
         NO_ORIGIN,
     );
-    // Not a `Const` op, so the pass has no verdict on it.
-    let unknown = b.op(
-        entry,
-        OpKind::Binary {
-            op: BinaryOp::Add,
-            l: truth,
-            r: falsity,
-            ty: I32,
-        },
-        I32,
-        NO_ORIGIN,
-    );
+    // A function parameter is not constant, so the pass has no verdict on it.
+    let unknown = b.param(I32, NO_ORIGIN);
     let assert = |cond, expected| OpKind::Assert {
         cond,
         expected,

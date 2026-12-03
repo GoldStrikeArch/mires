@@ -32,6 +32,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::arena::{ArenaHandle, ProgramBoundsFacts};
+use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
     CellId, Dominators, Func, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
@@ -63,11 +64,11 @@ impl RangeStats {
 }
 
 /// Runs the pass over `func` in place, without interned names: every sysroot runtime shim with the
-/// right shape is trusted. Production uses [`run_with_interns_and_facts`]; this form serves the
-/// unit and corpus tests, whose functions carry no intern table.
+/// right shape is trusted. Production uses [`run_with_interns_facts_and_effects`]; this form
+/// serves the unit and corpus tests, whose functions carry no intern table.
 #[cfg(test)]
 pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> RangeStats {
-    run_impl(func, table, None, None, witnesses)
+    run_impl(func, table, None, None, None, witnesses)
 }
 
 /// Test helper running the pass with explicit [`ProgramBoundsFacts`].
@@ -78,11 +79,15 @@ pub fn run_with_facts(
     arena_facts: &ProgramBoundsFacts,
     witnesses: &mut Vec<Witness>,
 ) -> RangeStats {
-    run_impl(func, table, None, Some(arena_facts), witnesses)
+    run_impl(func, table, None, Some(arena_facts), None, witnesses)
 }
 
 /// Runs the pass over `func` in place with `interns` and optional whole-program
-/// [`ProgramBoundsFacts`].
+/// [`ProgramBoundsFacts`], without interprocedural effects summaries.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "default-effects wrapper used by unit tests")
+)]
 pub fn run_with_interns_and_facts(
     func: &mut Func,
     table: &TypeTable,
@@ -90,7 +95,20 @@ pub fn run_with_interns_and_facts(
     arena_facts: Option<&ProgramBoundsFacts>,
     witnesses: &mut Vec<Witness>,
 ) -> RangeStats {
-    run_impl(func, table, Some(interns), arena_facts, witnesses)
+    run_impl(func, table, Some(interns), arena_facts, None, witnesses)
+}
+
+/// Runs the pass over `func` in place with `interns`, optional whole-program
+/// [`ProgramBoundsFacts`], and optional interprocedural [`EffectsSummaries`].
+pub fn run_with_interns_facts_and_effects(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &Interns,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    witnesses: &mut Vec<Witness>,
+) -> RangeStats {
+    run_impl(func, table, Some(interns), arena_facts, effects, witnesses)
 }
 
 /// Immutable inputs shared across range analysis and proof passes.
@@ -100,6 +118,7 @@ struct RangeInputs<'a> {
     table: &'a TypeTable,
     interns: Option<&'a Interns>,
     arena_facts: Option<&'a ProgramBoundsFacts>,
+    effects: Option<&'a EffectsSummaries>,
 }
 
 fn run_impl(
@@ -107,6 +126,7 @@ fn run_impl(
     table: &TypeTable,
     interns: Option<&Interns>,
     arena_facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
     witnesses: &mut Vec<Witness>,
 ) -> RangeStats {
     let any = func.blocks.iter().any(|block| {
@@ -146,7 +166,7 @@ fn run_impl(
     if !any && !aligned_candidate {
         return RangeStats::default();
     }
-    let analysis = Analysis::of(func, table, interns, arena_facts);
+    let analysis = Analysis::of(func, table, interns, arena_facts, effects);
     let mut stats = RangeStats::default();
 
     // A fixed-size chunk prefix is the largest multiple of `chunk` no greater than the slice
@@ -188,6 +208,7 @@ fn run_impl(
         table,
         interns,
         arena_facts,
+        effects,
     };
     let mut deleted: BTreeSet<(u32, usize)> = BTreeSet::new();
     for &block in &analysis.doms.rpo {
@@ -422,6 +443,7 @@ impl Analysis {
         table: &TypeTable,
         interns: Option<&Interns>,
         arena_facts: Option<&ProgramBoundsFacts>,
+        effects: Option<&EffectsSummaries>,
     ) -> Self {
         let n = func.values.len();
         let doms = Dominators::of(func);
@@ -459,6 +481,7 @@ impl Analysis {
             table,
             interns,
             arena_facts,
+            effects,
         };
         let mut analysis = Self {
             doms,

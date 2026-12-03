@@ -70,6 +70,13 @@ pub enum WitnessError {
         computed: bool,
         claimed: bool,
     },
+    UnsupportedConstArithFoldType(TypeId),
+    UnsupportedConstArithFoldOp(BinaryOp),
+    InvalidConstArithFold(BinaryOp),
+    ConstArithFoldMismatch {
+        computed: ScalarBits,
+        claimed: ScalarBits,
+    },
     BranchFoldMismatch {
         selected: RBlockId,
         claimed: RBlockId,
@@ -199,6 +206,21 @@ impl fmt::Display for WitnessError {
             }
             Self::ConstFoldMismatch { computed, claimed } => {
                 write!(f, "the evaluator computed {computed}, not {claimed}")
+            }
+            Self::UnsupportedConstArithFoldType(ty) => {
+                write!(f, "unsupported ConstArithFold operand type t{}", ty.0)
+            }
+            Self::UnsupportedConstArithFoldOp(op) => {
+                write!(f, "unsupported ConstArithFold op {op:?}")
+            }
+            Self::InvalidConstArithFold(op) => {
+                write!(f, "invalid or trapping ConstArithFold op {op:?}")
+            }
+            Self::ConstArithFoldMismatch { computed, claimed } => {
+                write!(
+                    f,
+                    "the arithmetic evaluator computed {computed:?}, not {claimed:?}"
+                )
             }
             Self::BranchFoldMismatch { selected, claimed } => {
                 write!(
@@ -408,6 +430,15 @@ pub enum Witness {
         r: ScalarBits,
         result: bool,
     },
+    /// A pure wrapping integer binary arithmetic op of two constants was folded to a scalar
+    /// constant.
+    ConstArithFold {
+        op: BinaryOp,
+        ty: TypeId,
+        l: ScalarBits,
+        r: ScalarBits,
+        result: ScalarBits,
+    },
     /// A `Switch` on a known scrutinee took one edge: a constant fold, a statically fixed
     /// discriminant, or one threaded edge of a variant-per-path merge.
     BranchFold {
@@ -548,6 +579,13 @@ impl Witness {
                 r,
                 result,
             } => check_const_fold(*op, *ty, *l, *r, *result, table),
+            Self::ConstArithFold {
+                op,
+                ty,
+                l,
+                r,
+                result,
+            } => check_const_arith_fold(*op, *ty, *l, *r, *result, table),
             Self::BranchFold {
                 scrut,
                 bytes,
@@ -833,6 +871,105 @@ fn check_const_fold(
         Ok(())
     } else {
         Err(WitnessError::ConstFoldMismatch {
+            computed,
+            claimed: result,
+        })
+    }
+}
+
+/// `ConstArithFold`: independently evaluates a folded pure wrapping integer binary op.
+fn check_const_arith_fold(
+    op: BinaryOp,
+    ty: TypeId,
+    l: ScalarBits,
+    r: ScalarBits,
+    result: ScalarBits,
+    table: &TypeTable,
+) -> Result<(), WitnessError> {
+    let Some((signed, bits)) = table.int_info(ty) else {
+        return Err(WitnessError::UnsupportedConstArithFoldType(ty));
+    };
+    if !matches!(bits, 8 | 16 | 32 | 64 | 128) {
+        return Err(WitnessError::UnsupportedConstArithFoldType(ty));
+    }
+    let bytes = (bits / 8) as u8;
+    let ml = mask_bits(l.bits, bits);
+    let mr = mask_bits(r.bits, bits);
+    let out_bits = match op {
+        BinaryOp::Add | BinaryOp::AddUnchecked => mask_bits(ml.wrapping_add(mr), bits),
+        BinaryOp::Sub | BinaryOp::SubUnchecked => mask_bits(ml.wrapping_sub(mr), bits),
+        BinaryOp::Mul | BinaryOp::MulUnchecked => mask_bits(ml.wrapping_mul(mr), bits),
+        BinaryOp::BitAnd => mask_bits(ml & mr, bits),
+        BinaryOp::BitOr => mask_bits(ml | mr, bits),
+        BinaryOp::BitXor => mask_bits(ml ^ mr, bits),
+        BinaryOp::Shl | BinaryOp::ShlUnchecked => {
+            if r.bytes == 0 {
+                return Err(WitnessError::InvalidConstArithFold(op));
+            }
+            let shift = (mask(r.bits, r.bytes) as u32) & (bits - 1);
+            mask_bits(ml.wrapping_shl(shift), bits)
+        }
+        BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+            if r.bytes == 0 {
+                return Err(WitnessError::InvalidConstArithFold(op));
+            }
+            let shift = (mask(r.bits, r.bytes) as u32) & (bits - 1);
+            if signed {
+                mask_bits((sign_extend(ml, bits) >> shift) as u128, bits)
+            } else {
+                mask_bits(ml >> shift, bits)
+            }
+        }
+        BinaryOp::Div => {
+            if signed {
+                let sl = sign_extend(ml, bits);
+                let sr = sign_extend(mr, bits);
+                let min = if bits == 128 {
+                    i128::MIN
+                } else {
+                    -(1i128 << (bits - 1))
+                };
+                if sr == 0 || (sl == min && sr == -1) {
+                    return Err(WitnessError::InvalidConstArithFold(op));
+                }
+                mask_bits((sl / sr) as u128, bits)
+            } else {
+                if mr == 0 {
+                    return Err(WitnessError::InvalidConstArithFold(op));
+                }
+                mask_bits(ml / mr, bits)
+            }
+        }
+        BinaryOp::Rem => {
+            if signed {
+                let sl = sign_extend(ml, bits);
+                let sr = sign_extend(mr, bits);
+                let min = if bits == 128 {
+                    i128::MIN
+                } else {
+                    -(1i128 << (bits - 1))
+                };
+                if sr == 0 || (sl == min && sr == -1) {
+                    return Err(WitnessError::InvalidConstArithFold(op));
+                }
+                mask_bits((sl % sr) as u128, bits)
+            } else {
+                if mr == 0 {
+                    return Err(WitnessError::InvalidConstArithFold(op));
+                }
+                mask_bits(ml % mr, bits)
+            }
+        }
+        other => return Err(WitnessError::UnsupportedConstArithFoldOp(other)),
+    };
+    let computed = ScalarBits {
+        bits: out_bits,
+        bytes,
+    };
+    if computed == result {
+        Ok(())
+    } else {
+        Err(WitnessError::ConstArithFoldMismatch {
             computed,
             claimed: result,
         })
@@ -3312,5 +3449,137 @@ mod tests {
             .expect_err("throwing sysroot helper / zombie op must fail invoke witness check");
             assert!(matches!(err, WitnessError::InvokePruneMayThrow(_)));
         }
+    }
+
+    #[test]
+    fn const_arith_fold_reevaluates_wrapping_and_guards_div_overflow() {
+        let func = empty();
+        let mut tbl = table();
+        let mk_int = |id: u128, signed: bool, bits: u32| TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind: TypeKind::Integer { signed, bits },
+            layout: LayoutFacts {
+                size: Some(u64::from(bits / 8)),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed,
+                    bits,
+                    repr: if bits <= 32 {
+                        IntRepr::Number
+                    } else {
+                        IntRepr::BigInt
+                    },
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: TypeId(id),
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        let u8_ty = TypeId(10);
+        let i8_ty = TypeId(11);
+        let i128_ty = TypeId(12);
+        tbl.insert(mk_int(10, false, 8));
+        tbl.insert(mk_int(11, true, 8));
+        tbl.insert(mk_int(12, true, 128));
+
+        // u8 wrapping add: 250 + 10 = 4
+        assert!(Witness::ConstArithFold {
+            op: BinaryOp::Add,
+            ty: u8_ty,
+            l: ScalarBits {
+                bits: 250,
+                bytes: 1
+            },
+            r: ScalarBits { bits: 10, bytes: 1 },
+            result: ScalarBits { bits: 4, bytes: 1 },
+        }
+        .check(&func, &tbl)
+        .is_ok());
+        assert!(Witness::ConstArithFold {
+            op: BinaryOp::Add,
+            ty: u8_ty,
+            l: ScalarBits {
+                bits: 250,
+                bytes: 1
+            },
+            r: ScalarBits { bits: 10, bytes: 1 },
+            result: ScalarBits {
+                bits: 260,
+                bytes: 1
+            },
+        }
+        .check(&func, &tbl)
+        .is_err());
+
+        // i8 arithmetic right shift: -128i8 (0x80) >> 1 = -64i8 (0xc0)
+        assert!(Witness::ConstArithFold {
+            op: BinaryOp::Shr,
+            ty: i8_ty,
+            l: ScalarBits {
+                bits: 0x80,
+                bytes: 1
+            },
+            r: ScalarBits { bits: 1, bytes: 4 },
+            result: ScalarBits {
+                bits: 0xc0,
+                bytes: 1
+            },
+        }
+        .check(&func, &tbl)
+        .is_ok());
+
+        // Signed MIN / -1 and / 0 must be rejected (even for i128::MIN).
+        assert!(Witness::ConstArithFold {
+            op: BinaryOp::Div,
+            ty: i128_ty,
+            l: ScalarBits {
+                bits: i128::MIN as u128,
+                bytes: 16,
+            },
+            r: ScalarBits {
+                bits: (-1i128) as u128,
+                bytes: 16,
+            },
+            result: ScalarBits { bits: 0, bytes: 16 },
+        }
+        .check(&func, &tbl)
+        .is_err());
+        assert!(Witness::ConstArithFold {
+            op: BinaryOp::Rem,
+            ty: i8_ty,
+            l: ScalarBits {
+                bits: 0x80,
+                bytes: 1
+            },
+            r: ScalarBits {
+                bits: 0xff,
+                bytes: 1
+            },
+            result: ScalarBits { bits: 0, bytes: 1 },
+        }
+        .check(&func, &tbl)
+        .is_err());
+        assert!(Witness::ConstArithFold {
+            op: BinaryOp::Div,
+            ty: u8_ty,
+            l: ScalarBits { bits: 7, bytes: 1 },
+            r: ScalarBits { bits: 0, bytes: 1 },
+            result: ScalarBits { bits: 0, bytes: 1 },
+        }
+        .check(&func, &tbl)
+        .is_err());
     }
 }

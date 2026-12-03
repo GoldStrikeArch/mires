@@ -213,12 +213,14 @@ impl<'a> JsCx<'a> {
                     let key = self.field_key_name(field.key)?;
                     entries.push((key, self.const_expr_at(tree, field.ty, depth + 1)?));
                 }
-                value::enum_value(table, interns, ty, *variant, entries).ok_or_else(|| {
-                    decline(
-                        OpClass::Constant,
-                        "a variant constant at a type that is not an enum",
-                    )
-                })
+                let expr =
+                    value::enum_value(table, interns, ty, *variant, entries).ok_or_else(|| {
+                        decline(
+                            OpClass::Constant,
+                            "a variant constant at a type that is not an enum",
+                        )
+                    })?;
+                Ok(self.pad_const_enum(ty, expr))
             }
             ConstTree::Reference(inner) => {
                 let Some(pointee) = value::pointee_of(table, ty) else {
@@ -263,6 +265,17 @@ impl<'a> JsCx<'a> {
                 };
                 self.slice_address_expr(*address, *length, pointee)
             }
+        }
+    }
+
+    /// Pads an internal `EnumRepr::IntTag { fieldless: false }` constant enum literal to its
+    /// canonical monomorphic V8 Hidden Class under optimization, including enums nested inside
+    /// `ConstTree::Aggregate`, `ConstTree::Slice`, `ConstTree::Reference`, and `static` values.
+    fn pad_const_enum(&self, ty: TypeId, expr: Expr) -> Expr {
+        if self.opts.is_optimized() {
+            value::pad_uniform_int_tag_expr(self.table, self.interns, self.table.peeled(ty), expr)
+        } else {
+            expr
         }
     }
 
@@ -366,8 +379,9 @@ impl<'a> JsCx<'a> {
                             "scalar constant of a tagged enum with a payload",
                         ));
                     }
-                    return value::enum_value(table, self.interns, ty, index as u32, Vec::new())
-                        .ok_or_else(|| decline(OpClass::Constant, "scalar enum constant"));
+                    let expr = value::enum_value(table, self.interns, ty, index as u32, Vec::new())
+                        .ok_or_else(|| decline(OpClass::Constant, "scalar enum constant"))?;
+                    return Ok(self.pad_const_enum(ty, expr));
                 }
                 // A niche or a single-inhabited-variant (`Variants::Single`) enum: the bit pattern
                 // names a niche variant, the untagged variant, or the sole inhabited variant,
@@ -419,8 +433,9 @@ impl<'a> JsCx<'a> {
                         entries.push((key, self.scalar_expr_at(bits, field.ty, depth + 1)?));
                     }
                 }
-                value::enum_value(table, self.interns, ty, index, entries)
-                    .ok_or_else(|| decline(OpClass::Constant, "scalar enum constant"))
+                let expr = value::enum_value(table, self.interns, ty, index, entries)
+                    .ok_or_else(|| decline(OpClass::Constant, "scalar enum constant"))?;
+                Ok(self.pad_const_enum(ty, expr))
             }
             // A struct or tuple small enough for const eval to keep in a register: exactly one
             // field is non-zero-sized and holds the bits; the rest are `undefined`
@@ -435,7 +450,7 @@ impl<'a> JsCx<'a> {
                 };
                 let mut entries = Vec::with_capacity(variant.fields.len());
                 let mut carried = false;
-                for field in &variant.fields {
+                for (fi, field) in variant.fields.iter().enumerate() {
                     if matches!(field.key, FieldKey::Transparent) {
                         continue;
                     }
@@ -449,7 +464,11 @@ impl<'a> JsCx<'a> {
                         ));
                     } else {
                         carried = true;
-                        entries.push((key, self.scalar_expr_at(bits, field.ty, depth + 1)?));
+                        let mut expr = self.scalar_expr_at(bits, field.ty, depth + 1)?;
+                        if self.is_smi_u32_field(ty, fi as u32) {
+                            expr = JsCx::smi_i32_store(expr);
+                        }
+                        entries.push((key, expr));
                     }
                 }
                 Ok(jsast::object(entries))

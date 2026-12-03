@@ -3,10 +3,10 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroU128;
 
+use crate::analysis::effects::Purity as EffectsPurity;
 use crate::analysis::heap::is_global_vec_ty;
-use crate::jir::interns::Interns;
 use crate::jir::repr::{Func, Op, OpKind, RBlockId, ValueId};
-use crate::jir::semantic::{BinaryOp, ConstTree, DefinitionId, DropGlue};
+use crate::jir::semantic::{BinaryOp, CallSemantic, Callee, ConstTree, DefinitionId, DropGlue};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
@@ -29,7 +29,6 @@ impl Analysis {
     ) -> Option<BoundsFact> {
         let func = ctx.func;
         let table = ctx.table;
-        let interns = ctx.interns;
         let Some(OpKind::Binary {
             op: BinaryOp::Lt,
             l: idx,
@@ -172,7 +171,7 @@ impl Analysis {
             let Some((offset_index, offset_fact)) = offsets else {
                 continue;
             };
-            if self.effect_between(func, table, interns, fact.site, block, index) {
+            if self.effect_between(ctx, fact.site, block, index) {
                 continue;
             }
             let (fact_block, fact_cond) = match fact.site {
@@ -563,19 +562,23 @@ impl Analysis {
     /// Whether an op that may observe or write memory sits on a path from the fact's
     /// establishment to the assert that does not re-establish the fact on the way.
     ///
-    /// Keeps opaque calls (`CallSemantic::Ordinary`, `Foreign`, `Indirect`, `Virtual`, `Host`,
-    /// `Runtime`) blocking, while allowing operations that provably cannot observe or invalidate
-    /// SSA scalar/slice-length facts (`Drop(None)`, `CellAlloc`, non-Vec `CellStore`/`StoreThrough`/
-    /// `SetField`/`SetDiscriminant`, `Materialize`, `Convert`, and length-preserving standard ops).
+    /// Keeps opaque calls (`Foreign`, `Indirect`, `Virtual`, `Host`, `Runtime`, and
+    /// `CallSemantic::Ordinary` calls without a `Const`/`Read` effects summary) blocking, while
+    /// allowing operations that provably cannot observe or invalidate SSA scalar/slice-length
+    /// facts (`Drop(None)`, `CellAlloc`, non-Vec `CellStore`/`StoreThrough`/`SetField`/
+    /// `SetDiscriminant`, `Materialize`, `Convert`, length-preserving standard ops, and direct
+    /// ordinary calls/drops proven `Purity::Const | Purity::Read` by `analysis::effects`).
     fn effect_between(
         &self,
-        func: &Func,
-        table: &TypeTable,
-        interns: Option<&Interns>,
+        ctx: RangeInputs<'_>,
         site: Site,
         block: RBlockId,
         index: usize,
     ) -> bool {
+        let func = ctx.func;
+        let table = ctx.table;
+        let interns = ctx.interns;
+        let effects = ctx.effects;
         let (start, from) = match site {
             Site::Edge { target, .. } => (target, 0usize),
             Site::Assert {
@@ -606,6 +609,12 @@ impl Analysis {
             }),
             _ => false,
         };
+        let is_read_only_callee = |link_name| {
+            interns
+                .zip(effects)
+                .and_then(|(i, e)| e.callee(i, link_name))
+                .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
+        };
         let is_len_safe_op = |kind: &OpKind| match kind {
             OpKind::Assert { .. }
             | OpKind::Drop {
@@ -616,12 +625,30 @@ impl Analysis {
             | OpKind::SetDiscriminant { .. }
             | OpKind::Materialize(_)
             | OpKind::Convert { .. } => true,
+            OpKind::Drop {
+                glue: DropGlue::Direct { link_name, .. },
+                ..
+            } => is_read_only_callee(*link_name),
             OpKind::CellStore { cell, .. } => !is_global_vec_ty(table, func.cells[*cell].ty),
             OpKind::SetField { base, .. } => !is_global_vec_ty(table, func.values[*base].ty),
             OpKind::StoreThrough { ptr, .. } => table
                 .pointee(func.values[*ptr].ty)
                 .is_none_or(|pt| !is_global_vec_ty(table, pt)),
-            OpKind::Call { semantic, .. } => is_vec_len_preserving_call(*semantic),
+            OpKind::Call {
+                callee,
+                semantic,
+                host,
+                ..
+            } => {
+                is_vec_len_preserving_call(*semantic)
+                    || (host.is_none()
+                        && matches!(semantic, CallSemantic::Ordinary)
+                        && match callee {
+                            Callee::Nop => true,
+                            Callee::Direct { link_name, .. } => is_read_only_callee(*link_name),
+                            _ => false,
+                        })
+            }
             _ => is_pure_intrinsic(kind),
         };
         let effectful =
@@ -696,5 +723,380 @@ impl Analysis {
             }
         }
         seen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::analysis::{callgraph, effects};
+    use crate::item::JsName;
+    use crate::jir::decline::Decline;
+    use crate::jir::interns::Interns;
+    use crate::jir::origin::{CallerLocation, OriginId};
+    use crate::jir::repr::{Func, FuncBuilder, OpKind, RAssertMessage, RTerm};
+    use crate::jir::semantic::{
+        AbiSignature, BinaryOp, CallSemantic, Callee, DefinitionId, ItemId, Signature, TypeId,
+        UnaryOp,
+    };
+    use crate::jir::types::{
+        IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
+    };
+    use crate::opt::range::run_with_interns_facts_and_effects;
+    use crate::opt::witness;
+
+    const O: OriginId = OriginId(0);
+    const BOOL: TypeId = TypeId(1);
+    const USIZE: TypeId = TypeId(2);
+    const U8: TypeId = TypeId(3);
+    const SLICE_U8: TypeId = TypeId(4);
+    const REF_SLICE_U8: TypeId = TypeId(5);
+    const MUT_REF_USIZE: TypeId = TypeId(6);
+
+    fn item(n: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: n,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn base_js(peeled: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn make_interns() -> Interns {
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts {
+                size: Some(1),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_js(BOOL),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: USIZE,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                ..base_js(USIZE)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            layout: LayoutFacts {
+                size: Some(1),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    bits: 8,
+                    repr: IntRepr::Number,
+                }),
+                byte_element: true,
+                ..base_js(U8)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_U8,
+            name: None,
+            kind: TypeKind::Slice(U8),
+            layout: LayoutFacts::default(),
+            meta: TypeMeta::default(),
+            js: base_js(SLICE_U8),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_SLICE_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_js(REF_SLICE_U8),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: MUT_REF_USIZE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: USIZE,
+                mutable: true,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_js(MUT_REF_USIZE),
+        });
+        interns
+    }
+
+    fn read_only_helper() -> Func {
+        let mut b = FuncBuilder::new(
+            item(2),
+            Signature {
+                arguments: vec![USIZE],
+                result: USIZE,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let x = b.param(USIZE, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
+        b.finish()
+    }
+
+    fn effectful_helper() -> Func {
+        let mut b = FuncBuilder::new(
+            item(3),
+            Signature {
+                arguments: vec![MUT_REF_USIZE, USIZE],
+                result: USIZE,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let ptr = b.param(MUT_REF_USIZE, O);
+        let val = b.param(USIZE, O);
+        b.effect(FuncBuilder::ENTRY, OpKind::StoreThrough { ptr, v: val }, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(val)));
+        b.finish()
+    }
+
+    fn caller_with_intervening_call(
+        callee_item: ItemId,
+        callee_link: crate::jir::interns::StrId,
+        pass_mut_ptr: bool,
+    ) -> Func {
+        let mut b = FuncBuilder::new(
+            item(1),
+            Signature {
+                arguments: vec![REF_SLICE_U8, USIZE, MUT_REF_USIZE],
+                result: USIZE,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let in_bounds = b.block();
+        let exit = b.block();
+        let slice = b.param(REF_SLICE_U8, O);
+        let idx = b.param(USIZE, O);
+        let mut_ptr = b.param(MUT_REF_USIZE, O);
+
+        let len1 = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE_U8,
+            },
+            USIZE,
+            O,
+        );
+        let cmp1 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: len1,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cmp1,
+                scrut_ty: BOOL,
+                cases: vec![(0, exit, Vec::new())],
+                default: (in_bounds, Vec::new()),
+            },
+        );
+        let call_args = if pass_mut_ptr {
+            vec![mut_ptr, idx]
+        } else {
+            vec![idx]
+        };
+        let res = b.op(
+            in_bounds,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: callee_item,
+                    link_name: callee_link,
+                },
+                function: None,
+                args: call_args,
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            USIZE,
+            O,
+        );
+        let len2 = b.op(
+            in_bounds,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE_U8,
+            },
+            USIZE,
+            O,
+        );
+        let cmp2 = b.op(
+            in_bounds,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: len2,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        b.effect(
+            in_bounds,
+            OpKind::Assert {
+                cond: cmp2,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len2,
+                    index: idx,
+                },
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        b.terminate(in_bounds, RTerm::Return(Some(res)));
+        b.terminate(exit, RTerm::Return(Some(idx)));
+        b.finish()
+    }
+
+    #[test]
+    fn effects_summary_allows_bounds_elision_across_read_only_call_only() {
+        let mut interns = make_interns();
+        let read_str = interns.intern_str("read_helper");
+        let eff_str = interns.intern_str("effect_helper");
+
+        let caller_read = caller_with_intervening_call(item(2), read_str, false);
+        let caller_eff = caller_with_intervening_call(item(3), eff_str, true);
+
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(
+            JsName::new("read_helper".to_owned()),
+            Ok(read_only_helper()),
+        );
+        funcs.insert(
+            JsName::new("effect_helper".to_owned()),
+            Ok(effectful_helper()),
+        );
+        funcs.insert(
+            JsName::new("caller_read".to_owned()),
+            Ok(caller_read.clone()),
+        );
+        funcs.insert(JsName::new("caller_eff".to_owned()), Ok(caller_eff.clone()));
+
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|k| (k.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let summaries = effects::compute(&funcs, &interns_map, &graph);
+
+        // Without effects summaries, the read-only direct call still blocks bounds elision.
+        let mut without_effects = caller_read.clone();
+        let stats_none = run_with_interns_facts_and_effects(
+            &mut without_effects,
+            &interns.types,
+            &interns,
+            None,
+            None,
+            &mut Vec::new(),
+        );
+        assert_eq!(stats_none.asserts_removed, 0);
+
+        // With effects summaries, the read-only direct call permits bounds elision and witnesses check.
+        let mut with_effects = caller_read;
+        let mut witnesses = Vec::new();
+        let stats_read = run_with_interns_facts_and_effects(
+            &mut with_effects,
+            &interns.types,
+            &interns,
+            None,
+            Some(&summaries),
+            &mut witnesses,
+        );
+        assert_eq!(stats_read.asserts_removed, 1);
+        with_effects.verify(&interns.types).expect("func verifies");
+        witness::check_all(&witnesses, &with_effects, &interns.types)
+            .expect("bounds witness checks");
+
+        // An effectful direct call still blocks bounds elision even with effects summaries.
+        let mut eff_func = caller_eff;
+        let stats_eff = run_with_interns_facts_and_effects(
+            &mut eff_func,
+            &interns.types,
+            &interns,
+            None,
+            Some(&summaries),
+            &mut Vec::new(),
+        );
+        assert_eq!(stats_eff.asserts_removed, 0);
     }
 }
