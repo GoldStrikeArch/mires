@@ -39,7 +39,7 @@ use rcgjs_object::jir::types::{
 };
 
 use crate::analysis::byte_views::{
-    collect_reachable_items, collect_std_crate_ids, reachable_blocks,
+    collect_reachable_items, collect_std_crate_ids, collect_unsize_vtables_with, reachable_blocks,
 };
 use crate::analysis::reach;
 use crate::item::{JsName, LinkItem};
@@ -1832,12 +1832,12 @@ fn propagate_from_string(
                         ..
                     } => val_fs[l.0 as usize],
                     OpKind::Aggregate { fields, .. } => fields.iter().any(|f| val_fs[f.0 as usize]),
-                    OpKind::Intrinsic { name, args, .. } => matches!(
-                        interns.str(*name),
-                        Some("offset" | "arith_offset" | "slice_get_unchecked" | "transmute")
-                    ) && args
-                        .first()
-                        .is_some_and(|a| val_fs[a.0 as usize]),
+                    OpKind::Intrinsic { name, args, .. } => {
+                        matches!(
+                            interns.str(*name),
+                            Some("offset" | "arith_offset" | "slice_get_unchecked" | "transmute")
+                        ) && args.first().is_some_and(|a| val_fs[a.0 as usize])
+                    }
                     OpKind::Call {
                         callee,
                         args,
@@ -1962,9 +1962,11 @@ fn count_type_str_leaves(
                 StrLeafCount::Many
             }
         }
-        Some(TypeKind::Closure { upvars, .. }) => upvars.iter().fold(StrLeafCount::Zero, |acc, &u| {
-            acc.add(count_type_str_leaves(table, u, seen))
-        }),
+        Some(TypeKind::Closure { upvars, .. }) => {
+            upvars.iter().fold(StrLeafCount::Zero, |acc, &u| {
+                acc.add(count_type_str_leaves(table, u, seen))
+            })
+        }
         Some(TypeKind::Dynamic { .. }) => StrLeafCount::Many,
         Some(TypeKind::Slice(elem)) => {
             if count_type_str_leaves(table, *elem, seen) == StrLeafCount::Zero {
@@ -2038,15 +2040,15 @@ fn func_param_str_leaves(af: &ActiveFunc<'_>) -> StrLeafCount {
         .iter()
         .fold(StrLeafCount::Zero, |acc, &param| {
             let mut seen = BTreeSet::new();
-            acc.add(count_type_str_leaves(table, af.func.values[param].ty, &mut seen))
+            acc.add(count_type_str_leaves(
+                table,
+                af.func.values[param].ty,
+                &mut seen,
+            ))
         })
 }
 
-fn collect_const_fn_refs<'a>(
-    tree: &ConstTree,
-    interns: &'a Interns,
-    out: &mut BTreeSet<&'a str>,
-) {
+fn collect_const_fn_refs<'a>(tree: &ConstTree, interns: &'a Interns, out: &mut BTreeSet<&'a str>) {
     match tree {
         ConstTree::Global {
             target: GlobalReference::Function { link_name, .. },
@@ -2149,8 +2151,10 @@ fn check_multi_leaf_string_provenance(
     trigger_funcs: &BTreeSet<JsName>,
     func_from_string: &BTreeMap<JsName, Vec<bool>>,
 ) -> bool {
-    let by_name: BTreeMap<&str, &ActiveFunc<'_>> =
-        active_funcs.iter().map(|af| (af.name.as_str(), af)).collect();
+    let by_name: BTreeMap<&str, &ActiveFunc<'_>> = active_funcs
+        .iter()
+        .map(|af| (af.name.as_str(), af))
+        .collect();
     let address_taken = collect_address_taken_funcs(table, active_funcs);
     let mut callers_of: BTreeMap<&str, Vec<&ActiveFunc<'_>>> = BTreeMap::new();
     for af in active_funcs {
@@ -2311,9 +2315,12 @@ fn func_sig_may_carry_str(af: &ActiveFunc<'_>) -> bool {
 }
 
 fn region_disabled_by_env() -> bool {
-    std::env::var("JSC_FAT_STR_REGION")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    std::env::var("JSC_FAT_STR_REGION").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        )
+    })
 }
 
 fn collect_const_vtable_and_static_refs<'a>(
@@ -2378,54 +2385,18 @@ fn collect_unsize_vtables<'a>(
     out: &mut BTreeSet<&'a str>,
     depth: u32,
 ) {
-    if depth >= 8 || src_ty == dst_ty {
-        return;
-    }
-    let check_pointee = |concrete: TypeId, target: TypeId, out: &mut BTreeSet<&'a str>| {
-        let dst_peeled = ty_table.peeled(target);
-        if let Some(TypeKind::Dynamic { principal, .. }) = ty_table.get(dst_peeled).map(|d| &d.kind)
-        {
-            let conc_peeled = ty_table.peeled(concrete);
-            for key in [(concrete, *principal), (conc_peeled, *principal)] {
-                if let Some(vname) = vtables_index.get(&key) {
-                    if let Some(&k) = all_vtable_names.get(vname.as_str()) {
-                        out.insert(k);
-                    }
-                }
-            }
-        }
-    };
-    if let (Some(src_pt), Some(dst_pt)) = (
-        value::pointee_of(ty_table, src_ty),
-        value::pointee_of(ty_table, dst_ty),
-    ) {
-        check_pointee(src_pt, dst_pt, out);
-        if let (Some(st), Some(dt)) = (ty_table.unsized_tail(src_pt), ty_table.unsized_tail(dst_pt))
-        {
-            check_pointee(st.ty, dt.ty, out);
-        }
-        return;
-    }
-    // `CoerceUnsized` wrapper structs (e.g. `Rc<T> -> Rc<dyn Trait>`, `Pin<Box<T>> -> ...`).
-    let s_peeled = ty_table.peeled(src_ty);
-    let d_peeled = ty_table.peeled(dst_ty);
-    let s_vars = ty_table.variants(s_peeled);
-    let d_vars = ty_table.variants(d_peeled);
-    if s_vars.len() == 1 && d_vars.len() == 1 && s_vars[0].fields.len() == d_vars[0].fields.len() {
-        for (sf, df) in s_vars[0].fields.iter().zip(d_vars[0].fields.iter()) {
-            if sf.ty != df.ty {
-                collect_unsize_vtables(
-                    ty_table,
-                    vtables_index,
-                    all_vtable_names,
-                    sf.ty,
-                    df.ty,
-                    out,
-                    depth + 1,
-                );
-            }
-        }
-    }
+    collect_unsize_vtables_with(
+        ty_table,
+        src_ty,
+        dst_ty,
+        &mut |concrete, principal| {
+            vtables_index
+                .get(&(concrete, principal))
+                .and_then(|vname| all_vtable_names.get(vname.as_str()).copied())
+        },
+        out,
+        depth,
+    );
 }
 
 fn native_body_mentions_any(stmts: &[crate::jsast::Stmt], targets: &BTreeSet<JsName>) -> bool {
@@ -2650,8 +2621,7 @@ fn any_const_or_static_str_in_demands(
             }
         }
 
-        let (val_taint, addr_taint) =
-            propagate_demand_taint(af, facts, std_crate_ids, summaries);
+        let (val_taint, addr_taint) = propagate_demand_taint(af, facts, std_crate_ids, summaries);
         for &b_idx in &facts.reached_indices {
             for (o_idx, op) in func.blocks[b_idx].all_ops().enumerate() {
                 if let Some(hit) = check_demand_op(
@@ -2800,8 +2770,10 @@ pub fn compute_fat_region_with_mode(
         }
     }
 
-    let by_name: BTreeMap<&str, &ActiveFunc<'_>> =
-        active_funcs.iter().map(|af| (af.name.as_str(), af)).collect();
+    let by_name: BTreeMap<&str, &ActiveFunc<'_>> = active_funcs
+        .iter()
+        .map(|af| (af.name.as_str(), af))
+        .collect();
     let address_taken = collect_address_taken_funcs(table, &active_funcs);
 
     // Build all live vtable & static metadata.
@@ -2850,8 +2822,14 @@ pub fn compute_fat_region_with_mode(
                     } => {
                         if let Some(callee) = af.interns.str(*link_name) {
                             if by_name.contains_key(callee) {
-                                callers_of.entry(callee).or_default().insert(af.name.as_str());
-                                callees_of.entry(af.name.as_str()).or_default().insert(callee);
+                                callers_of
+                                    .entry(callee)
+                                    .or_default()
+                                    .insert(af.name.as_str());
+                                callees_of
+                                    .entry(af.name.as_str())
+                                    .or_default()
+                                    .insert(callee);
                             } else if let Some((rk, _)) = native_bodies.get_key_value(callee) {
                                 rr_set.insert(rk.as_str());
                             }
@@ -2981,7 +2959,8 @@ pub fn compute_fat_region_with_mode(
                         && s.param_ret_str_bytes == 0
                         && !s.returns_str_raw
                         && af.func.params.iter().enumerate().all(|(j, &p)| {
-                            j == idx || is_pure_non_ptr_scalar(&af.interns.types, af.func.values[p].ty)
+                            j == idx
+                                || is_pure_non_ptr_scalar(&af.interns.types, af.func.values[p].ty)
                         })
                 });
                 if !single_buffer_internal_only {
@@ -3014,7 +2993,9 @@ pub fn compute_fat_region_with_mode(
         }
         if address_taken.contains(cur) || is_root_or_exported(cur) {
             if debug {
-                eprintln!("[str-prov.region] fail-closed: non-entry `{cur}` is addr-taken/exported");
+                eprintln!(
+                    "[str-prov.region] fail-closed: non-entry `{cur}` is addr-taken/exported"
+                );
             }
             return FatStrRegion::default();
         }
@@ -3035,20 +3016,23 @@ pub fn compute_fat_region_with_mode(
     }
 
     // Helper: inspect a vtable item's methods/super-vtables and whether it carries `&str`.
-    let vtable_info = |vname: &str| -> (bool, Vec<&str>, Vec<&str>) {
+    // Also records `has_unmanaged_str_method` if any `&str`-carrying method is absent from
+    // `by_name` (e.g. declined or pre-committed native body) so region analysis fails closed.
+    let vtable_info = |vname: &str| -> (bool, bool, Vec<&str>, Vec<&str>) {
         let Some((_, item)) = table.get_key_value(vname) else {
-            return (false, Vec::new(), Vec::new());
+            return (false, false, Vec::new(), Vec::new());
         };
         let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
-            return (false, Vec::new(), Vec::new());
+            return (false, false, Vec::new(), Vec::new());
         };
         let BodyKind::Vtable {
             concrete, entries, ..
         } = &body.kind
         else {
-            return (false, Vec::new(), Vec::new());
+            return (false, false, Vec::new(), Vec::new());
         };
         let mut carries_str = ty_may_carry_str(&interns.types, *concrete);
+        let mut has_unmanaged_str_method = false;
         let mut methods = Vec::new();
         let mut supers = Vec::new();
         for entry in entries {
@@ -3060,6 +3044,24 @@ pub fn compute_fat_region_with_mode(
                                 carries_str = true;
                             }
                             methods.push(maf.name.as_str());
+                        } else if let Some(mitem) = table.get(mname) {
+                            let sig_carries = mitem
+                                .jir
+                                .body
+                                .as_ref()
+                                .zip(mitem.jir.interns())
+                                .is_some_and(|(mb, mi)| {
+                                    ty_may_carry_str(&mi.types, mb.signature.result)
+                                        || mb
+                                            .signature
+                                            .arguments
+                                            .iter()
+                                            .any(|&a| ty_may_carry_str(&mi.types, a))
+                                });
+                            if sig_carries {
+                                carries_str = true;
+                                has_unmanaged_str_method = true;
+                            }
                         }
                     }
                 }
@@ -3073,7 +3075,7 @@ pub fn compute_fat_region_with_mode(
                 _ => {}
             }
         }
-        (carries_str, methods, supers)
+        (carries_str, has_unmanaged_str_method, methods, supers)
     };
 
     // Step 2: Downward + vtable + fn-ptr closure (`r_all`), with a second pass that keeps large
@@ -3143,7 +3145,9 @@ pub fn compute_fat_region_with_mode(
                     if is_bridged_std_op(callee) || skip_exits.contains(callee) {
                         continue;
                     }
-                    if by_name.get(callee).is_some_and(|af| func_sig_may_carry_str(af))
+                    if by_name
+                        .get(callee)
+                        .is_some_and(|af| func_sig_may_carry_str(af))
                         && r_all.insert(callee)
                     {
                         down_q.push_back(callee);
@@ -3165,7 +3169,7 @@ pub fn compute_fat_region_with_mode(
             if let Some(vts) = func_vtables.get(cur) {
                 let mut vt_q: VecDeque<&str> = vts.iter().copied().collect();
                 while let Some(vt) = vt_q.pop_front() {
-                    let (carries_str, methods, supers) = vtable_info(vt);
+                    let (carries_str, _, methods, supers) = vtable_info(vt);
                     if !carries_str {
                         continue;
                     }
@@ -3257,7 +3261,7 @@ pub fn compute_fat_region_with_mode(
             let mut vt_q: VecDeque<&str> = vts.iter().copied().collect();
             while let Some(vt) = vt_q.pop_front() {
                 if bstr_vtables.insert(vt) {
-                    let (_, _, supers) = vtable_info(vt);
+                    let (_, _, _, supers) = vtable_info(vt);
                     for sv in supers {
                         vt_q.push_back(sv);
                     }
@@ -3275,7 +3279,7 @@ pub fn compute_fat_region_with_mode(
     // Also collect every method referenced by a `!R` vtable.
     let mut bstr_vtable_methods: BTreeSet<&str> = BTreeSet::new();
     for &vt in &bstr_vtables {
-        let (_, methods, _) = vtable_info(vt);
+        let (_, _, methods, _) = vtable_info(vt);
         bstr_vtable_methods.extend(methods);
     }
 
@@ -3316,7 +3320,7 @@ pub fn compute_fat_region_with_mode(
             let mut init_sts = BTreeSet::new();
             collect_const_vtable_and_static_refs(init, interns, &mut init_vts, &mut init_sts);
             for vt in init_vts {
-                let (carries, _, _) = vtable_info(vt);
+                let (carries, _, _, _) = vtable_info(vt);
                 if carries && !fat_vtables_all.contains(vt) {
                     if debug {
                         eprintln!(
@@ -3348,7 +3352,9 @@ pub fn compute_fat_region_with_mode(
             for &fp in fps {
                 if is_bridged_std_op(fp) {
                     if debug {
-                        eprintln!("[str-prov.region] fail-closed: bridged op `{fp}` addr-taken in R");
+                        eprintln!(
+                            "[str-prov.region] fail-closed: bridged op `{fp}` addr-taken in R"
+                        );
                     }
                     return FatStrRegion::default();
                 }
@@ -3356,7 +3362,15 @@ pub fn compute_fat_region_with_mode(
         }
     }
     for &vt in &fat_vtables_all {
-        let (_, methods, _) = vtable_info(vt);
+        let (_, has_unmanaged_str_method, methods, _) = vtable_info(vt);
+        if has_unmanaged_str_method {
+            if debug {
+                eprintln!(
+                    "[str-prov.region] fail-closed: unmanaged `&str` method in R vtable `{vt}`"
+                );
+            }
+            return FatStrRegion::default();
+        }
         for m in methods {
             if is_bridged_std_op(m) {
                 if debug {
@@ -3415,7 +3429,9 @@ pub fn compute_fat_region_with_mode(
             if called_from_bstr {
                 let Some(param_opt) = entry_direct_str_param(f) else {
                     if debug {
-                        eprintln!("[str-prov.region] fail-closed: invalid entry `{f}` called from !R");
+                        eprintln!(
+                            "[str-prov.region] fail-closed: invalid entry `{f}` called from !R"
+                        );
                     }
                     return FatStrRegion::default();
                 };
@@ -3507,7 +3523,10 @@ pub fn compute_fat_region_with_mode(
                     .get(sc)
                     .and_then(|r| r.as_ref().ok())
                     .map_or(0, |f| f.blocks.len());
-                eprintln!("[str-prov.region]   shared_clone: {} ({blks} blocks)", sc.as_str());
+                eprintln!(
+                    "[str-prov.region]   shared_clone: {} ({blks} blocks)",
+                    sc.as_str()
+                );
             }
             for (ex, pidx) in &exit_str_params {
                 let blks = funcs
@@ -5370,7 +5389,13 @@ mod tests {
             table.insert(name.clone(), item);
             funcs.insert(name, Ok(func));
         }
-        analyze_plan_with_mode(&table, &funcs, &BTreeMap::new(), &[], StrProvenanceMode::Auto)
+        analyze_plan_with_mode(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &[],
+            StrProvenanceMode::Auto,
+        )
     }
 
     fn run_region(items: Vec<(JsName, LinkItem, Func)>) -> FatStrRegion {
@@ -5487,7 +5512,10 @@ mod tests {
             &[],
             func,
         )]);
-        assert!(plan.fat_str, "winnow-style relative subslice offset must enable fat_str");
+        assert!(
+            plan.fat_str,
+            "winnow-style relative subslice offset must enable fat_str"
+        );
         assert!(
             !plan.string_provenance_observed,
             "pure &str relative offset without String must keep string_provenance_observed = false"
@@ -5915,7 +5943,11 @@ mod tests {
                 };
                 blocks.push(RBlock {
                     id: RBlockId(bi as u32),
-                    params: if bi == 0 { vec![ValueId(0)] } else { Vec::new() },
+                    params: if bi == 0 {
+                        vec![ValueId(0)]
+                    } else {
+                        Vec::new()
+                    },
                     plain_ops,
                     term,
                 });
@@ -5994,10 +6026,14 @@ mod tests {
         let small = build_graph(2);
         assert!(small.enabled, "region partitioning must succeed");
         assert!(small.fat_only.contains(&JsName::new("parse_entry".into())));
-        assert!(small.fat_only.contains(&JsName::new("winnow_trigger".into())));
+        assert!(small
+            .fat_only
+            .contains(&JsName::new("winnow_trigger".into())));
         assert!(!small.fat_only.contains(&JsName::new("main".into())));
         assert_eq!(
-            small.entry_str_params.get(&JsName::new("parse_entry".into())),
+            small
+                .entry_str_params
+                .get(&JsName::new("parse_entry".into())),
             Some(&0)
         );
         assert!(small
@@ -6007,13 +6043,18 @@ mod tests {
 
         // Large shared downward helper (>= 24 blocks) -> routed through `$f2b` exit adapter.
         let large = build_graph(26);
-        assert!(large.enabled, "region partitioning with exit adapter must succeed");
+        assert!(
+            large.enabled,
+            "region partitioning with exit adapter must succeed"
+        );
         assert!(
             large.shared_clones.is_empty(),
             "large shared single-&str callee must use exit adapter rather than cloning"
         );
         assert_eq!(
-            large.exit_str_params.get(&JsName::new("shared_helper".into())),
+            large
+                .exit_str_params
+                .get(&JsName::new("shared_helper".into())),
             Some(&0)
         );
     }
@@ -6130,5 +6171,340 @@ mod tests {
             exported_trigger,
         )]);
         assert!(!region.enabled, "exported trigger must fail closed");
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "self-contained fixture constructing functions, types, and vtable for inlined-unsize region test"
+    )]
+    fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method() {
+        let mut fb = FixtureBuilder::new();
+        let trait_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 700,
+        };
+        let dyn_write_ty = TypeId(70);
+        let ref_mut_buf_ty = TypeId(71);
+        let ref_mut_dyn_ty = TypeId(72);
+        fb.interns.types.insert(make_desc(
+            70,
+            TypeKind::Dynamic {
+                principal: Some(trait_def),
+                auto: Vec::new(),
+            },
+            None,
+            None,
+            None,
+            true,
+        ));
+        fb.interns.types.insert(make_desc(
+            71,
+            TypeKind::Reference {
+                pointee: fb.user_struct_ty,
+                mutable: true,
+            },
+            Some(4),
+            None,
+            Some(PointerForm::Thin),
+            false,
+        ));
+        fb.interns.types.insert(make_desc(
+            72,
+            TypeKind::Reference {
+                pointee: dyn_write_ty,
+                mutable: true,
+            },
+            Some(8),
+            None,
+            Some(PointerForm::FatDyn),
+            false,
+        ));
+
+        let entry_sym = fb.interns.intern_str("fat_entry");
+        let write_str_sym = fb.interns.intern_str("buf_write_str");
+        let push_str_sym = fb.interns.intern_str("buf_push_str");
+        let lit_sym = fb.interns.intern_str("hello");
+        let vtable_name = JsName::new("vtable$user$Buf$Write$h1".to_owned());
+
+        // Exported `main(buf: &mut Buf) -> usize` (stays in !R) calls `fat_entry(buf)`.
+        let main_fn = make_func(
+            99,
+            1,
+            vec![ref_mut_buf_ty],
+            fb.usize_ty,
+            vec![fb.usize_ty],
+            vec![op(
+                Some(1),
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 2,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: entry_sym,
+                    },
+                    function: None,
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+            )],
+            RTerm::Return(Some(ValueId(1))),
+        );
+
+        // `fat_entry(buf: &mut Buf) -> usize`:
+        // 1) triggers `fat_str` via an internal `&str` literal's ptr address sub, AND
+        // 2) contains an inlined `CastKind::PointerCoercion` (&mut Buf -> &mut dyn Write),
+        //    with EMPTY pre-inline `item.refs` (simulating Phase O inlining `Write::write_fmt`).
+        let fat_entry_fn = make_func(
+            99,
+            2,
+            vec![ref_mut_buf_ty],
+            fb.usize_ty,
+            vec![
+                fb.ref_str_ty,
+                fb.ptr_u8_ty,
+                fb.usize_ty,
+                fb.usize_ty,
+                ref_mut_dyn_ty,
+            ],
+            vec![
+                op(Some(1), OpKind::Const(ConstTree::Str(lit_sym))),
+                op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(1),
+                        from: fb.ref_str_ty,
+                        to: fb.ptr_u8_ty,
+                    },
+                ),
+                op(
+                    Some(3),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(2),
+                        from: fb.ptr_u8_ty,
+                        to: fb.usize_ty,
+                    },
+                ),
+                op(
+                    Some(4),
+                    OpKind::Binary {
+                        op: BinaryOp::Sub,
+                        l: ValueId(3),
+                        r: ValueId(3),
+                        ty: fb.usize_ty,
+                    },
+                ),
+                op(
+                    Some(5),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(0),
+                        from: ref_mut_buf_ty,
+                        to: ref_mut_dyn_ty,
+                    },
+                ),
+            ],
+            RTerm::Return(Some(ValueId(4))),
+        );
+
+        // Vtable method `buf_write_str(&mut Buf, &str)` calls `buf_push_str(&mut Buf, &str)`.
+        let write_str_fn = make_func(
+            99,
+            3,
+            vec![ref_mut_buf_ty, fb.ref_str_ty],
+            fb.unit_ty,
+            vec![fb.unit_ty],
+            vec![op(
+                Some(2),
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 4,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: push_str_sym,
+                    },
+                    function: None,
+                    args: vec![ValueId(0), ValueId(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+            )],
+            RTerm::Return(None),
+        );
+        let push_str_fn = make_func(
+            99,
+            4,
+            vec![ref_mut_buf_ty, fb.ref_str_ty],
+            fb.unit_ty,
+            vec![],
+            vec![],
+            RTerm::Return(None),
+        );
+
+        // Vtable item referencing `buf_write_str`.
+        let mut vt_refs = BTreeSet::new();
+        vt_refs.insert(JsName::new("buf_write_str".to_owned()));
+        let mut vt_jir = LinkJir::default();
+        vt_jir.use_interns(fb.interns.clone());
+        vt_jir.body = Some(Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 99,
+                    local_hash: 5,
+                },
+                instantiation: 1,
+            },
+            kind: BodyKind::Vtable {
+                concrete: fb.user_struct_ty,
+                trait_ref: Some(trait_def),
+                entries: vec![VtableEntry::Method(
+                    rcgjs_object::jir::semantic::DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 3,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: write_str_sym,
+                    },
+                )],
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: rcgjs_object::jir::semantic::Signature {
+                arguments: Vec::new(),
+                result: fb.unit_ty,
+                abi: push_str_fn.sig.abi,
+            },
+        });
+        let vt_item = LinkItem {
+            name: vtable_name.clone(),
+            kind: ItemKind::Vtable,
+            js: String::new(),
+            refs: vt_refs,
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: vtable_name.as_str().to_owned(),
+            crate_name: "user".to_owned(),
+            order: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir: vt_jir,
+        };
+
+        let mut vtables = crate::lower::js::unsize::VtableIndex::new();
+        vtables.insert(
+            (fb.user_struct_ty, Some(trait_def)),
+            vtable_name.as_str().to_owned(),
+        );
+
+        let (main_k, main_item, main_f) = fb.make_item(
+            "main",
+            "user",
+            99,
+            1,
+            Linkage::exported("main".into()),
+            &["fat_entry"],
+            main_fn,
+        );
+        // Deliberately pass `&[]` for `fat_entry`'s pre-inline `item.refs` so the vtable is
+        // ONLY discoverable through `OpKind::Cast { PointerCoercion }`.
+        let (entry_k, entry_item, entry_f) = fb.make_item(
+            "fat_entry",
+            "user",
+            99,
+            2,
+            Linkage::internal(),
+            &[],
+            fat_entry_fn,
+        );
+        let (write_k, write_item, write_f) = fb.make_item(
+            "buf_write_str",
+            "user",
+            99,
+            3,
+            Linkage::internal(),
+            &["buf_push_str"],
+            write_str_fn,
+        );
+        let (push_k, push_item, push_f) = fb.make_item(
+            "buf_push_str",
+            "user",
+            99,
+            4,
+            Linkage::internal(),
+            &[],
+            push_str_fn,
+        );
+
+        let mut table = BTreeMap::new();
+        table.insert(main_k.clone(), main_item);
+        table.insert(entry_k.clone(), entry_item);
+        table.insert(write_k.clone(), write_item);
+        table.insert(push_k.clone(), push_item);
+        table.insert(vtable_name.clone(), vt_item);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(main_k, Ok(main_f));
+        funcs.insert(entry_k, Ok(entry_f));
+        funcs.insert(write_k.clone(), Ok(write_f));
+        funcs.insert(push_k.clone(), Ok(push_f));
+
+        let region = compute_fat_region_with_mode(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &vtables,
+            &[],
+            false,
+            true,
+            StrProvenanceMode::Auto,
+        );
+        assert!(region.enabled, "region should activate around fat_entry");
+        assert!(
+            region.fat_only_vtables.contains(&vtable_name),
+            "inlined unsize vtable must enter fat_only_vtables"
+        );
+        assert!(
+            region.fat_only.contains(&write_k),
+            "vtable write_str method must enter fat_only"
+        );
+        assert!(
+            region.fat_only.contains(&push_k),
+            "transitive callee buf_push_str must enter fat_only instead of staying in !R"
+        );
+
+        // If the `&str`-carrying vtable method is missing from `funcs` (e.g. declined),
+        // region partitioning must fail closed instead of leaving a fat->bstr vtable mismatch.
+        funcs.remove(&write_k);
+        let declined_region = compute_fat_region_with_mode(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &vtables,
+            &[],
+            false,
+            true,
+            StrProvenanceMode::Auto,
+        );
+        assert!(
+            !declined_region.enabled,
+            "vtable with unmanaged &str method must fail closed"
+        );
     }
 }

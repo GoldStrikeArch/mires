@@ -100,9 +100,11 @@ impl PureKey {
 
     fn is_non_nan_key(&self) -> bool {
         match self {
-            Self::Const(_) | Self::UShr0(_) | Self::UShrConst(..) | Self::BitOr0(_) | Self::BitAnd(..) => {
-                true
-            }
+            Self::Const(_)
+            | Self::UShr0(_)
+            | Self::UShrConst(..)
+            | Self::BitOr0(_)
+            | Self::BitAnd(..) => true,
             Self::Member(_, prop) => {
                 prop == "len" || prop == "length" || prop == rcgjs_object::ptr::LEN
             }
@@ -1336,9 +1338,7 @@ fn elide_dead_sfp_len_reads(stmts: &mut Vec<Stmt>) {
     fn is_pure_scalar_len_expr(e: &Expr) -> bool {
         match e {
             Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) => true,
-            Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => {
-                is_pure_scalar_len_expr(inner)
-            }
+            Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => is_pure_scalar_len_expr(inner),
             Expr::Binary(
                 BinOp::Add
                 | BinOp::Sub
@@ -1759,7 +1759,10 @@ fn elide_dead_sfp_len_reads(stmts: &mut Vec<Stmt>) {
     }
     .process_stmts(stmts, &mut active);
 
-    let dead: HashSet<String> = folded.into_iter().filter(|id| !failed.contains(id)).collect();
+    let dead: HashSet<String> = folded
+        .into_iter()
+        .filter(|id| !failed.contains(id))
+        .collect();
     if dead.is_empty() {
         return;
     }
@@ -2487,7 +2490,8 @@ fn scalarize_const_indexed_local_arrays(stmts: &mut Vec<Stmt>) {
         if !(1..=16).contains(&n) {
             continue;
         }
-        if !super::super::ast_util::stmts_read_ident(&stmts[..idx], arr) && !cands.contains_key(arr) {
+        if !super::super::ast_util::stmts_read_ident(&stmts[..idx], arr) && !cands.contains_key(arr)
+        {
             cands.insert(arr.to_owned(), (kind, n, idx));
         }
     }
@@ -3504,12 +3508,13 @@ impl VersionEnv {
         if self.known_le.iter().any(|(x, y)| x == a && y == b) {
             return true;
         }
-        if self
-            .known_le
-            .iter()
-            .any(|(x, mid)| x == a && (self.known_le.iter().any(|(m2, y)| m2 == mid && y == b)
-                || exact_u64(mid).zip(exact_u64(b)).is_some_and(|(cm, cb)| cm <= cb)))
-        {
+        if self.known_le.iter().any(|(x, mid)| {
+            x == a
+                && (self.known_le.iter().any(|(m2, y)| m2 == mid && y == b)
+                    || exact_u64(mid)
+                        .zip(exact_u64(b))
+                        .is_some_and(|(cm, cb)| cm <= cb))
+        }) {
             return true;
         }
         // `x + y <= b` when `d = s - x` (with `x <= s`) and `y <= d` and `s <= b`.
@@ -3536,8 +3541,13 @@ impl VersionEnv {
         match g {
             Expr::Binary(BinOp::Le, l, r) => self.proves_le(l, r),
             Expr::Binary(BinOp::Lt, l, r) => {
-                self.known_lt.iter().any(|(x, y)| x == l.as_ref() && y == r.as_ref())
-                    || self.known_lt.iter().any(|(x, mid)| x == l.as_ref() && self.proves_le(mid, r))
+                self.known_lt
+                    .iter()
+                    .any(|(x, y)| x == l.as_ref() && y == r.as_ref())
+                    || self
+                        .known_lt
+                        .iter()
+                        .any(|(x, mid)| x == l.as_ref() && self.proves_le(mid, r))
             }
             _ => false,
         }
@@ -3727,8 +3737,7 @@ fn all_writes_are_nonneg_u32_stmts(stmts: &[Stmt], var: &str) -> bool {
                         return;
                     }
                 }
-                Expr::CompoundAssign(_, lhs, _)
-                    if matches!(lhs.as_ref(), Expr::Ident(id) if id == self.0) =>
+                Expr::CompoundAssign(_, lhs, _) if matches!(lhs.as_ref(), Expr::Ident(id) if id == self.0) =>
                 {
                     *self.2 = false;
                     return;
@@ -3773,12 +3782,18 @@ fn build_inner_loop_env(
         let mut g_env = pre_loop_env.clone();
         g_env.record_cond_true(g);
         for (a, b) in &g_env.known_le {
-            if !written.iter().any(|w| expr_reads_ident(a, w) || expr_reads_ident(b, w)) {
+            if !written
+                .iter()
+                .any(|w| expr_reads_ident(a, w) || expr_reads_ident(b, w))
+            {
                 inner_env.record_le(a.clone(), b.clone());
             }
         }
         for (a, b) in &g_env.known_lt {
-            if !written.iter().any(|w| expr_reads_ident(a, w) || expr_reads_ident(b, w)) {
+            if !written
+                .iter()
+                .any(|w| expr_reads_ident(a, w) || expr_reads_ident(b, w))
+            {
                 inner_env.record_lt(a.clone(), b.clone());
             }
         }
@@ -3794,55 +3809,51 @@ fn build_inner_loop_env(
         // inside the body when `extra_guard` or `pre_loop_env` proves `0 <= iv`.
         if let Some(Expr::Binary(BinOp::Lt, l, r)) = lp.cond {
             let iv_opt = match l.as_ref() {
-                    Expr::Ident(iv) => Some((iv.clone(), 0u32)),
-                    Expr::Binary(BinOp::UShr | BinOp::BitOr, inner, z)
-                        if exact_u32(z) == Some(0) =>
-                    {
-                        match inner.as_ref() {
-                            Expr::Binary(BinOp::Add, al, ar) => match (al.as_ref(), ar.as_ref()) {
-                                (Expr::Ident(iv), c) | (c, Expr::Ident(iv)) => {
-                                    exact_u32(c).map(|k| (iv.clone(), k))
-                                }
-                                _ => None,
-                            },
+                Expr::Ident(iv) => Some((iv.clone(), 0u32)),
+                Expr::Binary(BinOp::UShr | BinOp::BitOr, inner, z) if exact_u32(z) == Some(0) => {
+                    match inner.as_ref() {
+                        Expr::Binary(BinOp::Add, al, ar) => match (al.as_ref(), ar.as_ref()) {
+                            (Expr::Ident(iv), c) | (c, Expr::Ident(iv)) => {
+                                exact_u32(c).map(|k| (iv.clone(), k))
+                            }
                             _ => None,
-                        }
+                        },
+                        _ => None,
                     }
-                    _ => None,
-                };
-                if let Some((iv, c_off)) = iv_opt {
-                    if !written.iter().any(|w| expr_reads_ident(r, w)) {
-                        let iv_e = Expr::Ident(iv.clone());
-                        let iv_nonneg = pre_loop_env.proves_le(&Expr::Num(0.0), &iv_e)
-                            || extra_guard.is_some_and(|g| {
-                                let mut ge = VersionEnv::default();
-                                ge.record_cond_true(g);
-                                ge.proves_le(&Expr::Num(0.0), &iv_e)
-                            });
-                        if iv_nonneg {
-                            inner_env.nonneg_u32.insert(iv.clone());
-                            inner_env.record_le(iv_e.clone(), (**r).clone());
-                            if c_off > 0 && c_off <= 0x7fff_ffff {
-                                let max_bound = Expr::Num(f64::from(0x7fff_ffffu32 - c_off));
-                                if inner_env.proves_le(r, &max_bound)
-                                    && super::unroll::max_step_writes_per_iter(lp.body, &iv, 1)
-                                        == Some(1)
-                                {
-                                    let iv_plus_c = Expr::Binary(
-                                        BinOp::Add,
-                                        Box::new(iv_e),
-                                        Box::new(Expr::Num(f64::from(c_off))),
-                                    );
-                                    inner_env.record_lt(iv_plus_c.clone(), (**r).clone());
-                                    inner_env.record_le(
-                                        iv_plus_c,
-                                        Expr::Num(f64::from(0x7fff_ffffu32)),
-                                    );
-                                }
+                }
+                _ => None,
+            };
+            if let Some((iv, c_off)) = iv_opt {
+                if !written.iter().any(|w| expr_reads_ident(r, w)) {
+                    let iv_e = Expr::Ident(iv.clone());
+                    let iv_nonneg = pre_loop_env.proves_le(&Expr::Num(0.0), &iv_e)
+                        || extra_guard.is_some_and(|g| {
+                            let mut ge = VersionEnv::default();
+                            ge.record_cond_true(g);
+                            ge.proves_le(&Expr::Num(0.0), &iv_e)
+                        });
+                    if iv_nonneg {
+                        inner_env.nonneg_u32.insert(iv.clone());
+                        inner_env.record_le(iv_e.clone(), (**r).clone());
+                        if c_off > 0 && c_off <= 0x7fff_ffff {
+                            let max_bound = Expr::Num(f64::from(0x7fff_ffffu32 - c_off));
+                            if inner_env.proves_le(r, &max_bound)
+                                && super::unroll::max_step_writes_per_iter(lp.body, &iv, 1)
+                                    == Some(1)
+                            {
+                                let iv_plus_c = Expr::Binary(
+                                    BinOp::Add,
+                                    Box::new(iv_e),
+                                    Box::new(Expr::Num(f64::from(c_off))),
+                                );
+                                inner_env.record_lt(iv_plus_c.clone(), (**r).clone());
+                                inner_env
+                                    .record_le(iv_plus_c, Expr::Num(f64::from(0x7fff_ffffu32)));
                             }
                         }
                     }
                 }
+            }
         }
     }
     inner_env
@@ -3934,11 +3945,7 @@ fn version_loops_in_block(stmts: &mut [Stmt], env: &mut VersionEnv, allow_arrayb
                             let mut inner_env =
                                 build_inner_loop_env(&pre_loop_env, env, other, None, &w);
                             if let Some(lp) = other.as_loop_mut() {
-                                version_loops_in_block(
-                                    lp.body,
-                                    &mut inner_env,
-                                    allow_arraybuffer,
-                                );
+                                version_loops_in_block(lp.body, &mut inner_env, allow_arraybuffer);
                             }
                         }
                     }
@@ -3950,8 +3957,7 @@ fn version_loops_in_block(stmts: &mut [Stmt], env: &mut VersionEnv, allow_arrayb
                     version_loops_in_block(lp.body, &mut inner_env, allow_arraybuffer);
                 }
             }
-            if let Some(versioned) =
-                try_version_loop_at(stmts, i, &pre_loop_env, allow_arraybuffer)
+            if let Some(versioned) = try_version_loop_at(stmts, i, &pre_loop_env, allow_arraybuffer)
             {
                 stmts[i] = versioned;
             }
@@ -4044,12 +4050,7 @@ fn version_loops_in_block(stmts: &mut [Stmt], env: &mut VersionEnv, allow_arrayb
                                             .chain(em.keys())
                                             .any(|k| expr_reads_ident(tv, k));
                                         if !reads_written && env.proves_le(&Expr::Num(0.0), tv) {
-                                            return Some((
-                                                v.clone(),
-                                                None,
-                                                vec![tv.clone()],
-                                                true,
-                                            ));
+                                            return Some((v.clone(), None, vec![tv.clone()], true));
                                         }
                                     }
                                     if let Some((lo_e, hi_e)) = min_pair {
@@ -4983,9 +4984,9 @@ fn simplify_guards(all_guards: Vec<Expr>) -> Vec<Expr> {
             // Drop `bound <= inv + len` when both `0 <= inv` and `bound <= len` are already present.
             if let Expr::Binary(BinOp::Add, rl, rr) = r.as_ref() {
                 let has_nonneg_rl = max_le.iter().any(|(e, _)| e == rl.as_ref());
-                let has_l_le_rr = all_guards.iter().any(|og| {
-                    matches!(og, Expr::Binary(BinOp::Le, ol, or) if ol == l && or == rr)
-                });
+                let has_l_le_rr = all_guards
+                    .iter()
+                    .any(|og| matches!(og, Expr::Binary(BinOp::Le, ol, or) if ol == l && or == rr));
                 if has_nonneg_rl && has_l_le_rr {
                     continue;
                 }
@@ -5028,7 +5029,10 @@ fn loop_forever_definitely_assigns_before_break(stmts: &[Stmt], dst: &str) -> bo
                         return false;
                     }
                 }
-                Stmt::LoopForever(..) | Stmt::While(..) | Stmt::Switch(..) | Stmt::TryCatch { .. } => {
+                Stmt::LoopForever(..)
+                | Stmt::While(..)
+                | Stmt::Switch(..)
+                | Stmt::TryCatch { .. } => {
                     return false;
                 }
                 _ => {}
@@ -5126,7 +5130,9 @@ pub(super) fn detect_loop_upper_bounds(
                                 match (l.as_ref(), r.as_ref()) {
                                     (Expr::Ident(x), cap)
                                         if !expr_has_side_effect(cap)
-                                            && !assigned.iter().any(|w| expr_reads_ident(cap, w)) =>
+                                            && !assigned
+                                                .iter()
+                                                .any(|w| expr_reads_ident(cap, w)) =>
                                     {
                                         Some((x.clone(), cap.clone()))
                                     }
@@ -5238,16 +5244,21 @@ pub(super) fn detect_loop_upper_bounds(
                                                 if let Some(b_opt) = bound {
                                                     self.writes
                                                         .entry(dst.clone())
-                                                        .and_modify(|cur| match (cur.as_ref(), &b_opt) {
-                                                            (Some(a), Some(b)) if a == b => {}
-                                                            (Some(Expr::Ident(id)), Some(b))
-                                                                if id == self.var =>
-                                                            {
-                                                                *cur = Some(b.clone());
+                                                        .and_modify(|cur| {
+                                                            match (cur.as_ref(), &b_opt) {
+                                                                (Some(a), Some(b)) if a == b => {}
+                                                                (
+                                                                    Some(Expr::Ident(id)),
+                                                                    Some(b),
+                                                                ) if id == self.var => {
+                                                                    *cur = Some(b.clone());
+                                                                }
+                                                                (
+                                                                    Some(_),
+                                                                    Some(Expr::Ident(id)),
+                                                                ) if id == self.var => {}
+                                                                _ => *cur = None,
                                                             }
-                                                            (Some(_), Some(Expr::Ident(id)))
-                                                                if id == self.var => {}
-                                                            _ => *cur = None,
                                                         })
                                                         .or_insert(b_opt);
                                                 }
@@ -5489,8 +5500,7 @@ pub(super) fn is_assigned_before_read_in_stmts(
 ) -> bool {
     for s in stmts {
         match s {
-            Stmt::ExprStmt(Expr::Assign(lhs, rhs))
-                if matches!(lhs.as_ref(), Expr::Ident(d) if d == id) =>
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(d) if d == id) =>
             {
                 if !assigned && expr_reads_ident(rhs, id) {
                     return false;
@@ -5786,7 +5796,11 @@ fn rebase_hoisted_slice_offsets_in_fast_loop(
             Box::new(off_eq_0.clone()),
             Box::new(Expr::Binary(
                 BinOp::And,
-                Box::new(Expr::Binary(BinOp::And, Box::new(nonneg_off), Box::new(is_view))),
+                Box::new(Expr::Binary(
+                    BinOp::And,
+                    Box::new(nonneg_off),
+                    Box::new(is_view),
+                )),
                 Box::new(has_subarray),
             )),
         );
@@ -6293,7 +6307,11 @@ impl CheckStripper<'_> {
             let lhs = if exact_u32(&mask_expr).is_some() {
                 mask_expr.clone()
             } else {
-                Expr::Binary(BinOp::UShr, Box::new(mask_expr.clone()), Box::new(Expr::Num(0.0)))
+                Expr::Binary(
+                    BinOp::UShr,
+                    Box::new(mask_expr.clone()),
+                    Box::new(Expr::Num(0.0)),
+                )
             };
             let guard = Expr::Binary(BinOp::Lt, Box::new(lhs), Box::new(len.clone()));
             // Avoid poisoning a counted loop's monolithic fast-path guard with an unproven small
@@ -6378,11 +6396,8 @@ impl CheckStripper<'_> {
                     Box::new(base_e.clone()),
                     Box::new(Expr::Num(f64::from(init_c))),
                 );
-                let cap_sum = Expr::Binary(
-                    BinOp::Add,
-                    Box::new(base_e.clone()),
-                    Box::new(cap.clone()),
-                );
+                let cap_sum =
+                    Expr::Binary(BinOp::Add, Box::new(base_e.clone()), Box::new(cap.clone()));
                 return Some(vec![
                     Expr::Binary(BinOp::Le, Box::new(Expr::Num(0.0)), Box::new(base_e)),
                     Expr::Binary(BinOp::Le, Box::new(Expr::Num(0.0)), Box::new(cap)),
@@ -6585,7 +6600,11 @@ impl CheckStripper<'_> {
                             Box::new(Expr::Num(0.0)),
                             Box::new(sub_e.clone()),
                         ));
-                        gs.push(Expr::Binary(BinOp::Le, Box::new(sub_e.clone()), Box::new(iv_e)));
+                        gs.push(Expr::Binary(
+                            BinOp::Le,
+                            Box::new(sub_e.clone()),
+                            Box::new(iv_e),
+                        ));
                         gs.push(Expr::Binary(
                             BinOp::Le,
                             Box::new(c.bound.clone()),
@@ -6662,8 +6681,8 @@ impl CheckStripper<'_> {
                         _ => None,
                     };
                     let prev_in_branch = self.in_branch;
-                    let a_exits =
-                        super::util::stmts_definitely_exit_loop(a, None) || stmts_definitely_diverge(a);
+                    let a_exits = super::util::stmts_definitely_exit_loop(a, None)
+                        || stmts_definitely_diverge(a);
                     let b_exits = b.as_deref().is_some_and(|eb| {
                         super::util::stmts_definitely_exit_loop(eb, None)
                             || stmts_definitely_diverge(eb)
@@ -6723,9 +6742,10 @@ impl CheckStripper<'_> {
                                     // Inline 1 hop of `a_defs` so `local_defs` stays self-contained.
                                     if let Expr::Binary(BinOp::UShr, l, r) = ad {
                                         let l_inlined = match l.as_ref() {
-                                            Expr::Ident(lid) => {
-                                                a_defs.get(lid).cloned().unwrap_or_else(|| (**l).clone())
-                                            }
+                                            Expr::Ident(lid) => a_defs
+                                                .get(lid)
+                                                .cloned()
+                                                .unwrap_or_else(|| (**l).clone()),
                                             other => other.clone(),
                                         };
                                         preserved_zero_or_shift.push((

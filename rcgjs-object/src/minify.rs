@@ -1681,8 +1681,8 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
             crate::opts::StrRepr::Bytes,
         )
         .len() as isize;
-        let delta = shorten_locals_len_delta(&decl, EcmaTarget::Es2018)
-            .expect("no ES2018 logical assign");
+        let delta =
+            shorten_locals_len_delta(&decl, EcmaTarget::Es2018).expect("no ES2018 logical assign");
         let mut cloned = decl;
         shorten_locals_for_measurement(&mut cloned);
         let exact = jsast::program_to_string_with_str_repr(

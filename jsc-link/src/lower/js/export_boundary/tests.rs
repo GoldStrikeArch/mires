@@ -6267,8 +6267,14 @@ fn v7_track_7a_export_boundary_loop_marshaling_and_iife_free_box_option_in_node(
         ("rt_vec_str", mk_sig(vec![vec_str_ty], vec_str_ty)),
         ("rt_set_i32", mk_sig(vec![set_i32_ty], set_i32_ty)),
         ("rt_set_str", mk_sig(vec![set_str_ty], set_str_ty)),
-        ("rt_map_str_i32", mk_sig(vec![map_str_i32_ty], map_str_i32_ty)),
-        ("rt_map_i32_str", mk_sig(vec![map_i32_str_ty], map_i32_str_ty)),
+        (
+            "rt_map_str_i32",
+            mk_sig(vec![map_str_i32_ty], map_str_i32_ty),
+        ),
+        (
+            "rt_map_i32_str",
+            mk_sig(vec![map_i32_str_ty], map_i32_str_ty),
+        ),
         ("rt_node", mk_sig(vec![node_ty], node_ty)),
     ];
     for (_, sig) in &cases {

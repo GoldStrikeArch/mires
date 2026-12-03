@@ -1152,9 +1152,7 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
     };
     let set_ra = |off_expr: jsast::Expr| assign(jsast::member(id("_sra"), OFF), off_expr);
     let set_rb = |off_expr: jsast::Expr| assign(jsast::member(id("_srb"), OFF), off_expr);
-    let cmp_call = |a: &str, b: &str| {
-        jsast::call(id(cmp_name), vec![id("_is_less"), id(a), id(b)])
-    };
+    let cmp_call = |a: &str, b: &str| jsast::call(id(cmp_name), vec![id("_is_less"), id(a), id(b)]);
 
     // len === 2 fast path
     let len2_if = jsast::if_(

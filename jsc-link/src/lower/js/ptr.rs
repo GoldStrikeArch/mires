@@ -2934,13 +2934,8 @@ impl<'a> JsCx<'a> {
         // enclosing container when `_extract_field_back` matches a live field-offset pointer.
         let rev_fields = self.nonzero_offset_fields(to, None);
         if !rev_fields.is_empty() {
-            let fallback = self.unscale_byte_ptr_to(
-                from_pointee,
-                to_pointee,
-                to,
-                to_size,
-                jsast::id("$p"),
-            );
+            let fallback =
+                self.unscale_byte_ptr_to(from_pointee, to_pointee, to, to_size, jsast::id("$p"));
             let fallback_fn =
                 self.hoist_ptr_const("$uf", jsast::arrow(vec!["$p".to_owned()], fallback));
             let pairs = self.field_offset_pairs_expr(&rev_fields);
@@ -3042,7 +3037,10 @@ impl<'a> JsCx<'a> {
                 .table
                 .int_info(peeled)
                 .is_some_and(|(_, bits)| bits <= 32)
-                || matches!(value::kind(self.table, peeled), Some(TypeKind::Float { .. }))
+                || matches!(
+                    value::kind(self.table, peeled),
+                    Some(TypeKind::Float { .. })
+                )
             {
                 return true;
             }
@@ -3058,9 +3056,7 @@ impl<'a> JsCx<'a> {
                 return false;
             };
             match &op.kind {
-                OpKind::Const(ConstTree::Scalar { bits, bytes })
-                    if *bytes <= 4 && *bits < 4096 =>
-                {
+                OpKind::Const(ConstTree::Scalar { bits, bytes }) if *bytes <= 4 && *bits < 4096 => {
                     return true;
                 }
                 OpKind::Copy(inner) | OpKind::Move(inner) => val = *inner,
@@ -3129,11 +3125,7 @@ impl<'a> JsCx<'a> {
     /// matching `(from_peeled, to_peeled)` and EVERY such cast flows exclusively into `dealloc` /
     /// `TypedDealloc` / `TypedDeallocRaw` / `__rust_dealloc` (where `__rt.dealloc` unwraps the
     /// backing heap block directly and never observes element scale or field-map metadata).
-    fn all_scale_casts_flow_only_to_dealloc(
-        &self,
-        from_peeled: TypeId,
-        to_peeled: TypeId,
-    ) -> bool {
+    fn all_scale_casts_flow_only_to_dealloc(&self, from_peeled: TypeId, to_peeled: TypeId) -> bool {
         let table = self.table;
         let func = self.func;
         let mut seeds = Vec::new();
@@ -3158,7 +3150,9 @@ impl<'a> JsCx<'a> {
                 if table.peeled(fp) != from_peeled || table.peeled(tp) != to_peeled {
                     continue;
                 }
-                let from_form = table.get(table.peeled(*from)).and_then(|d| d.js.pointer_form);
+                let from_form = table
+                    .get(table.peeled(*from))
+                    .and_then(|d| d.js.pointer_form);
                 let to_form = table.get(table.peeled(*to)).and_then(|d| d.js.pointer_form);
                 if !matches!(from_form, Some(PointerForm::Slot | PointerForm::FatSlice))
                     || !matches!(to_form, Some(PointerForm::Slot | PointerForm::FatSlice))
@@ -3203,13 +3197,12 @@ impl<'a> JsCx<'a> {
                                 .and_then(|d| d.js.pointer_form);
                             let to_form =
                                 table.get(table.peeled(*to)).and_then(|d| d.js.pointer_form);
-                            if !matches!(
-                                from_form,
-                                Some(PointerForm::Slot | PointerForm::FatSlice)
-                            ) || !matches!(
-                                to_form,
-                                Some(PointerForm::Slot | PointerForm::FatSlice)
-                            ) {
+                            if !matches!(from_form, Some(PointerForm::Slot | PointerForm::FatSlice))
+                                || !matches!(
+                                    to_form,
+                                    Some(PointerForm::Slot | PointerForm::FatSlice)
+                                )
+                            {
                                 return false;
                             }
                             let Some(r) = op.result else { return false };
@@ -3261,7 +3254,9 @@ impl<'a> JsCx<'a> {
             };
             match &def.kind {
                 OpKind::Copy(src) | OpKind::Move(src) => v = *src,
-                OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Scalar { bits: 0, .. }) => {
+                OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Scalar {
+                    bits: 0, ..
+                }) => {
                     return true;
                 }
                 _ => return false,
@@ -8336,7 +8331,9 @@ mod tests {
         use crate::opts::{OptimizerMode, Opts, Profile};
         use rcgjs_object::index_vec::IndexVec;
         use rcgjs_object::jir::origin::OriginId;
-        use rcgjs_object::jir::repr::{Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId};
+        use rcgjs_object::jir::repr::{
+            Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId,
+        };
         use rcgjs_object::jir::semantic::{AbiSignature, ConstTree, ItemId, Signature};
         use rcgjs_object::jir::types::FieldKey;
 
@@ -8522,8 +8519,16 @@ mod tests {
             raw_field_projected_defs,
             ..HeapPlan::default()
         };
-        let mut cx = JsCx::new(&func, &plan, &interns.types, &interns, &opts, &summary, None)
-            .with_heap(Some(&heap));
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        )
+        .with_heap(Some(&heap));
         cx.env.byte_views = ByteViewPlan {
             raw_byte_derefs: false,
             elide_scale_scalar: true,

@@ -2923,7 +2923,10 @@ fn post_opt_v7_addr_nonaligned_guard_and_tail_ref_reuse() {
                             "addr",
                             vec![
                                 jsast::member(
-                                    jsast::rt_call("tail_ref", vec![jsast::member(jsast::id("a"), "ptr")]),
+                                    jsast::rt_call(
+                                        "tail_ref",
+                                        vec![jsast::member(jsast::id("a"), "ptr")],
+                                    ),
                                     rcgjs_object::ptr::PTR,
                                 ),
                                 jsast::num(1.0),
@@ -2962,7 +2965,9 @@ fn post_opt_v7_addr_nonaligned_guard_and_tail_ref_reuse() {
     run_speed_post_opts(&mut weak_drop);
     let wd = jsast::stmt_to_string(&weak_drop);
     assert!(
-        wd.contains("__rt.ptr_align_mask(") && wd.matches("__rt.tail_ref(").count() == 1 && !wd.contains("$b:"),
+        wd.contains("__rt.ptr_align_mask(")
+            && wd.matches("__rt.tail_ref(").count() == 1
+            && !wd.contains("$b:"),
         "expected Weak::drop guarded ptr_align_mask, single tail_ref, and scalarized slot:\n{wd}"
     );
 
@@ -3062,7 +3067,10 @@ fn post_opt_v7_shallow_clone_elision_fresh_and_move_out_overwrite() {
     let clone_result = |var: &str, guarded: bool| {
         let obj = jsast::object_of(vec![
             ("score", jsast::member(jsast::id(var), "score")),
-            ("terms", clone_vec_iife(jsast::member(jsast::id(var), "terms"))),
+            (
+                "terms",
+                clone_vec_iife(jsast::member(jsast::id(var), "terms")),
+            ),
         ]);
         if guarded {
             jsast::cond(
@@ -3095,10 +3103,7 @@ fn post_opt_v7_shallow_clone_elision_fresh_and_move_out_overwrite() {
         ),
         jsast::assign_stmt(
             jsast::id("q"),
-            jsast::object_of(vec![
-                ("score", jsast::num(1.0)),
-                ("terms", jsast::id("t")),
-            ]),
+            jsast::object_of(vec![("score", jsast::num(1.0)), ("terms", jsast::id("t"))]),
         ),
         Stmt::Labeled(
             "h".to_owned(),
@@ -3177,10 +3182,16 @@ fn post_opt_v7_copy_swap_soa_hoist_map_get_cse_and_ta_cmp_eq() {
                 ("fx".to_owned(), None),
                 ("fy".to_owned(), None),
             ]),
-            jsast::assign_stmt(jsast::id("a"), jsast::index(jsast::id("buf"), jsast::id("i"))),
+            jsast::assign_stmt(
+                jsast::id("a"),
+                jsast::index(jsast::id("buf"), jsast::id("i")),
+            ),
             jsast::assign_stmt(jsast::id("fx"), jsast::member(jsast::id("a"), "x")),
             jsast::assign_stmt(jsast::id("fy"), jsast::member(jsast::id("a"), "y")),
-            jsast::assign_stmt(jsast::id("b"), jsast::index(jsast::id("buf"), jsast::id("j"))),
+            jsast::assign_stmt(
+                jsast::id("b"),
+                jsast::index(jsast::id("buf"), jsast::id("j")),
+            ),
             jsast::assign_stmt(
                 jsast::index(jsast::id("buf"), jsast::id("i")),
                 jsast::object_of(vec![
@@ -3379,9 +3390,8 @@ fn post_opt_v7_outline_large_switch_arms_respects_min_cases_and_unwind() {
     use std::collections::BTreeMap;
 
     let build_dispatcher = |num_cases: usize| -> Stmt {
-        let mut decls: Vec<(String, Option<Expr>)> = (0..90)
-            .map(|i| (format!("v{i}"), None))
-            .collect();
+        let mut decls: Vec<(String, Option<Expr>)> =
+            (0..90).map(|i| (format!("v{i}"), None)).collect();
         decls.push(("ret".to_owned(), None));
         decls.push(("k".to_owned(), None));
 

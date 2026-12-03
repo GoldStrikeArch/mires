@@ -21,10 +21,10 @@ use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, GlobalReference, Terminator,
-    UnaryOp,
+    BinaryOp, BodyKind, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, DropGlue,
+    GlobalReference, Terminator, UnaryOp,
 };
-use rcgjs_object::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::reach::{self, ReachPolicy};
 use crate::item::{JsName, LinkItem};
@@ -282,10 +282,126 @@ fn collect_const_refs<'a>(c: &ConstTree, interns: &'a Interns, out: &mut BTreeSe
     }
 }
 
+/// Builds `(concrete, principal) -> &JsName` for every `BodyKind::Vtable` item in `table`.
+pub(crate) fn build_vtable_ref_map(
+    table: &BTreeMap<JsName, LinkItem>,
+) -> BTreeMap<(TypeId, Option<DefinitionId>), &JsName> {
+    let mut map = BTreeMap::new();
+    for (name, item) in table {
+        if let Some(BodyKind::Vtable {
+            concrete,
+            trait_ref,
+            ..
+        }) = item.jir.body.as_ref().map(|b| &b.kind)
+        {
+            map.insert((*concrete, *trait_ref), name);
+        }
+    }
+    map
+}
+
+/// Resolves vtable items referenced by a `CastKind::PointerCoercion` from `src_ty` to `dst_ty`,
+/// mirroring `lower::js::rvalue::coerce_unsized` + `lockstep_tails` (direct `&T -> &dyn`,
+/// multi-level DST struct/tuple tails, and `CoerceUnsized` wrappers such as `Box`/`Rc`/`Pin`).
+pub(crate) fn collect_unsize_vtables_with<'a, F>(
+    ty_table: &TypeTable,
+    src_ty: TypeId,
+    dst_ty: TypeId,
+    lookup: &mut F,
+    out: &mut BTreeSet<&'a str>,
+    depth: u32,
+) where
+    F: FnMut(TypeId, Option<DefinitionId>) -> Option<&'a str>,
+{
+    if depth >= 8 || src_ty == dst_ty {
+        return;
+    }
+    let check_pointee =
+        |concrete: TypeId, target: TypeId, lookup: &mut F, out: &mut BTreeSet<&'a str>| {
+            let dst_peeled = ty_table.peeled(target);
+            if let Some(TypeKind::Dynamic { principal, .. }) =
+                ty_table.get(dst_peeled).map(|d| &d.kind)
+            {
+                let conc_peeled = ty_table.peeled(concrete);
+                for conc in [concrete, conc_peeled] {
+                    if let Some(vname) = lookup(conc, *principal) {
+                        out.insert(vname);
+                    }
+                }
+            }
+        };
+    if let (Some(src_pt), Some(dst_pt)) = (
+        value::pointee_of(ty_table, src_ty),
+        value::pointee_of(ty_table, dst_ty),
+    ) {
+        let (mut source, mut target) = (src_pt, dst_pt);
+        for _ in 0..16 {
+            check_pointee(source, target, lookup, out);
+            let step_pair = |a_id: TypeId, b_id: TypeId| -> Option<(TypeId, TypeId)> {
+                let (a, b) = (ty_table.get(a_id)?, ty_table.get(b_id)?);
+                match (&a.kind, &b.kind) {
+                    (
+                        TypeKind::Adt {
+                            def: def_a,
+                            variants: va,
+                            form: NominalForm::Struct,
+                            ..
+                        },
+                        TypeKind::Adt {
+                            def: def_b,
+                            variants: vb,
+                            form: NominalForm::Struct,
+                            ..
+                        },
+                    ) if def_a == def_b => {
+                        let fa = va.first()?.fields.last()?;
+                        let fb = vb.first()?.fields.last()?;
+                        Some((fa.ty, fb.ty))
+                    }
+                    (TypeKind::Tuple(ta), TypeKind::Tuple(tb)) if ta.len() == tb.len() => {
+                        Some((*ta.last()?, *tb.last()?))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((ns, nt)) = step_pair(source, target) {
+                source = ns;
+                target = nt;
+                continue;
+            }
+            let (ps, pt) = (ty_table.peeled(source), ty_table.peeled(target));
+            if let Some((ns, nt)) = step_pair(ps, pt) {
+                source = ns;
+                target = nt;
+                continue;
+            }
+            break;
+        }
+        if let (Some(st), Some(dt)) = (ty_table.unsized_tail(src_pt), ty_table.unsized_tail(dst_pt))
+        {
+            check_pointee(st.ty, dt.ty, lookup, out);
+        }
+        return;
+    }
+    // `CoerceUnsized` wrapper structs (e.g. `Rc<T> -> Rc<dyn Trait>`, `Pin<P>`).
+    let s_peeled = ty_table.peeled(src_ty);
+    let d_peeled = ty_table.peeled(dst_ty);
+    let s_vars = ty_table.variants(s_peeled);
+    let d_vars = ty_table.variants(d_peeled);
+    if s_vars.len() == 1 && d_vars.len() == 1 && s_vars[0].fields.len() == d_vars[0].fields.len() {
+        for (sf, df) in s_vars[0].fields.iter().zip(d_vars[0].fields.iter()) {
+            if sf.ty != df.ty {
+                collect_unsize_vtables_with(ty_table, sf.ty, df.ty, lookup, out, depth + 1);
+            }
+        }
+    }
+}
+
 struct ByteViewReachPolicy<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
     native_bodies: &'a BTreeMap<JsName, NativeBody>,
+    vtables: BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
 }
 
 impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
@@ -389,7 +505,7 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
                         OpKind::Const(c) => {
                             collect_const_refs(c, interns, &mut reachable_refs);
                         }
-                        OpKind::Cast { from, .. } => {
+                        OpKind::Cast { kind, from, to, .. } => {
                             match value::kind(&interns.types, interns.types.peeled(*from)) {
                                 Some(TypeKind::FnDef {
                                     instance: Some(d), ..
@@ -402,6 +518,18 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
                                     has_closure_coercion = true;
                                 }
                                 _ => {}
+                            }
+                            if *kind == CastKind::PointerCoercion {
+                                collect_unsize_vtables_with(
+                                    &interns.types,
+                                    *from,
+                                    *to,
+                                    &mut |concrete, principal| {
+                                        self.vtables.get(&(concrete, principal)).map(|n| n.as_str())
+                                    },
+                                    &mut reachable_refs,
+                                    0,
+                                );
                             }
                         }
                         OpKind::Host { .. } => {
@@ -487,6 +615,7 @@ pub(crate) fn collect_reachable_items(
         table,
         funcs,
         native_bodies,
+        vtables: build_vtable_ref_map(table),
     };
     reach::walk_reachable(seeds, &mut policy)
 }
@@ -4600,6 +4729,7 @@ mod tests {
             table: &table,
             funcs: &funcs,
             native_bodies: &native_bodies,
+            vtables: build_vtable_ref_map(&table),
         };
 
         let mut enqueued_native = Vec::new();

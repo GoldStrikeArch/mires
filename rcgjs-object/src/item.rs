@@ -669,6 +669,12 @@ impl LinkJir {
         self.linked_interns = Some(interns);
     }
 
+    /// Replaces the link-time interns table, returning any previously installed `Arc<Interns>` so
+    /// pointer-deduplicating link passes can keep old allocations alive until their pass finishes.
+    pub fn swap_shared_interns(&mut self, interns: Arc<Interns>) -> Option<Arc<Interns>> {
+        self.linked_interns.replace(interns)
+    }
+
     /// Inflates, decodes and verifies the body and origins for `str_repr`. Returns whether a body
     /// was decoded: `Ok(false)` for an item that has none. Idempotent.
     pub fn decode_for(&mut self, str_repr: StrRepr) -> Result<bool, String> {

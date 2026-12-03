@@ -4013,10 +4013,10 @@ mod unit {
 
             // The `[u8; 4]` `Deref(arr_ref)` must be decomposed into direct byte `BorrowView`s
             // off `slice`, with ZERO `Deref` producing `ARR4_U8` remaining.
-            let has_arr_deref = func.blocks[entry]
-                .plain_ops
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::Deref(_)) && op.result.is_some_and(|r| func.values[r].ty == ARR4_U8));
+            let has_arr_deref = func.blocks[entry].plain_ops.iter().any(|op| {
+                matches!(op.kind, OpKind::Deref(_))
+                    && op.result.is_some_and(|r| func.values[r].ty == ARR4_U8)
+            });
             assert!(
                 !has_arr_deref,
                 "expected [u8; 4] Deref decomposition (dynamic={dynamic_offset})"
@@ -4171,9 +4171,9 @@ mod unit {
         let byte_stores = func.blocks[entry]
             .plain_ops
             .iter()
-            .filter(|op| {
-                matches!(op.kind, OpKind::StoreThrough { v, .. } if func.values[v].ty == U8)
-            })
+            .filter(
+                |op| matches!(op.kind, OpKind::StoreThrough { v, .. } if func.values[v].ty == U8),
+            )
             .count();
         let arr_stores = func.blocks[entry]
             .plain_ops
@@ -4339,10 +4339,7 @@ mod unit {
             );
             let arr = b.op(
                 entry,
-                OpKind::Repeat {
-                    v: zero,
-                    count: 40,
-                },
+                OpKind::Repeat { v: zero, count: 40 },
                 ARR40,
                 NO_ORIGIN,
             );
@@ -4416,10 +4413,7 @@ mod unit {
             } else {
                 b.op(
                     entry,
-                    OpKind::Const(ConstTree::Scalar {
-                        bits: 10,
-                        bytes: 4,
-                    }),
+                    OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
                     U32,
                     NO_ORIGIN,
                 )
@@ -4580,7 +4574,13 @@ mod unit {
         f_ok.verify(&tbl).expect("upgraded raw ptr verify");
         assert!(
             f_ok.blocks[FuncBuilder::ENTRY].plain_ops.iter().all(|op| {
-                !matches!(op.kind, OpKind::Cast { kind: CastKind::PtrToPtr, .. })
+                !matches!(
+                    op.kind,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        ..
+                    }
+                )
             }),
             "Cast(&mut Pair -> *mut Pair) feeding only StoreThrough must upgrade to &mut Pair"
         );
@@ -4592,7 +4592,13 @@ mod unit {
             f_refuse.blocks[FuncBuilder::ENTRY]
                 .plain_ops
                 .iter()
-                .any(|op| matches!(op.kind, OpKind::Cast { kind: CastKind::PtrToPtr, .. })),
+                .any(|op| matches!(
+                    op.kind,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        ..
+                    }
+                )),
             "must refuse upgrading *mut Pair when PointerExposeProvenance observes raw address"
         );
     }
@@ -4806,7 +4812,9 @@ mod unit {
             .iter()
             .filter(|op| {
                 matches!(op.kind, OpKind::Copy(_))
-                    && op.result.is_some_and(|r| tbl.needs_clone(func.values[r].ty))
+                    && op
+                        .result
+                        .is_some_and(|r| tbl.needs_clone(func.values[r].ty))
             })
             .count();
         assert_eq!(

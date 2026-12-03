@@ -1626,7 +1626,10 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
         params: vec!["s".to_owned(), "an".to_owned(), "vt_shadow".to_owned()],
         body: vec![
             // 1. `str_bytes("hi")` -> `bstr_bytes("hi")`
-            Stmt::Let("k".to_owned(), Some(rt("str_bytes", vec![jsast::string("hi")]))),
+            Stmt::Let(
+                "k".to_owned(),
+                Some(rt("str_bytes", vec![jsast::string("hi")])),
+            ),
             // 2. `parse_f64(bytes_str(b, o, l))` -> `parse_f64(bstr_of(b, o, l))`
             Stmt::Let(
                 "f".to_owned(),
@@ -1723,7 +1726,10 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
     let printed = jsast::stmt_to_string(&decl);
     assert!(printed.contains("__rt.bstr_bytes(\"hi\")"), "{printed}");
     assert!(!printed.contains("__rt.str_bytes("), "{printed}");
-    assert!(printed.contains("__rt.parse_f64(__rt.bstr_of("), "{printed}");
+    assert!(
+        printed.contains("__rt.parse_f64(__rt.bstr_of("),
+        "{printed}"
+    );
     assert!(
         printed.contains("{ $b: k, $o: an, $l: 4 }") && !printed.contains("__rt.sfp("),
         "positive-len conditional sfp must fold unconditionally: {printed}"
@@ -1732,7 +1738,10 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
         !printed.contains("new Array(4).fill(0)") && !printed.contains("enc_utf8("),
         "constant-char encode_utf8 + starts_with must eliminate scratch array: {printed}"
     );
-    assert!(printed.contains("s.$l >= 1 && s.$b[s.$o] === 34"), "{printed}");
+    assert!(
+        printed.contains("s.$l >= 1 && s.$b[s.$o] === 34"),
+        "{printed}"
+    );
     assert!(printed.contains("vt_orig$fstr"), "{printed}");
 }
 

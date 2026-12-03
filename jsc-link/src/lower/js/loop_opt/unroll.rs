@@ -2332,8 +2332,9 @@ fn elide_dead_vec_self_slice_clones(stmts: &mut Vec<Stmt>, local_names: &HashSet
                     if matches!(prop.as_str(), "buf" | "len")
                         && matches!(obj.as_ref(), Expr::Ident(_)) => {}
                 Expr::Call(_, args)
-                    if rt_call(expr)
-                        .is_some_and(|(m, _)| m.starts_with("nv_grow_") || m.starts_with("nv_reserve_")) =>
+                    if rt_call(expr).is_some_and(|(m, _)| {
+                        m.starts_with("nv_grow_") || m.starts_with("nv_reserve_")
+                    }) =>
                 {
                     for a in args.iter().skip(1) {
                         self.visit_expr(a);
@@ -3657,8 +3658,12 @@ fn fold_straight_line_const_counters(block: &mut [Stmt]) {
 fn eval_const_binop(op: BinOp, a: f64, b: f64) -> Option<Expr> {
     let ai = a as i64;
     let bi = b as i64;
-    let exact_ints =
-        a.is_finite() && b.is_finite() && a.fract() == 0.0 && b.fract() == 0.0 && a.abs() <= 4_294_967_296.0 && b.abs() <= 4_294_967_296.0;
+    let exact_ints = a.is_finite()
+        && b.is_finite()
+        && a.fract() == 0.0
+        && b.fract() == 0.0
+        && a.abs() <= 4_294_967_296.0
+        && b.abs() <= 4_294_967_296.0;
     match op {
         BinOp::Add if exact_ints => Some(Expr::Num(a + b)),
         BinOp::Sub if exact_ints => Some(Expr::Num(a - b)),
@@ -3671,9 +3676,7 @@ fn eval_const_binop(op: BinOp, a: f64, b: f64) -> Option<Expr> {
         BinOp::BitXor if exact_ints => Some(Expr::Num(f64::from((ai as i32) ^ (bi as i32)))),
         BinOp::Shl if exact_ints => Some(Expr::Num(f64::from((ai as i32) << ((bi as u32) & 31)))),
         BinOp::Shr if exact_ints => Some(Expr::Num(f64::from((ai as i32) >> ((bi as u32) & 31)))),
-        BinOp::UShr if exact_ints => {
-            Some(Expr::Num(f64::from((ai as u32) >> ((bi as u32) & 31))))
-        }
+        BinOp::UShr if exact_ints => Some(Expr::Num(f64::from((ai as u32) >> ((bi as u32) & 31)))),
         BinOp::Lt => Some(Expr::Bool(a < b)),
         BinOp::Le => Some(Expr::Bool(a <= b)),
         BinOp::Gt => Some(Expr::Bool(a > b)),
@@ -4559,8 +4562,7 @@ fn fold_unrolled_const_iter(
             Stmt::ExprStmt(Expr::Assign(lhs, rhs))
                 if matches!(lhs.as_ref(), Expr::Ident(_))
                     && (matches!(rhs.as_ref(), Expr::Num(_))
-                        || extract_const_table_values(rhs).is_some()) =>
-            {}
+                        || extract_const_table_values(rhs).is_some()) => {}
             other => eff += count_non_guard_stmts(std::slice::from_ref(other)),
         }
     }
@@ -4670,8 +4672,7 @@ fn try_unroll_loop_at(
             &mut written_in_loop,
             WriteScanMode::ALL,
         );
-        prior_tables =
-            collect_prior_const_tables(stmts, loop_idx, &written_in_loop, outer_tables);
+        prior_tables = collect_prior_const_tables(stmts, loop_idx, &written_in_loop, outer_tables);
         if !stmts_index_const_table_by_iv(&parsed.iter_body, &parsed.iv, &prior_tables) {
             return None;
         }
@@ -4680,8 +4681,12 @@ fn try_unroll_loop_at(
         if small_direct {
             use_const_table_fold = true;
         } else if body_cost <= 56 {
-            let (_, folded_tbl, folded_branch, eff) =
-                fold_unrolled_const_iter(&parsed.iter_body, &parsed.iv, parsed.c_start, &prior_tables);
+            let (_, folded_tbl, folded_branch, eff) = fold_unrolled_const_iter(
+                &parsed.iter_body,
+                &parsed.iv,
+                parsed.c_start,
+                &prior_tables,
+            );
             if !folded_tbl || !folded_branch || eff == 0 || eff > 10 {
                 return None;
             }
@@ -6197,10 +6202,8 @@ impl NonnegSmiEnv {
                                 }
                                 self.record_le(a.clone(), b.clone());
                             }
-                        } else if let (
-                            Expr::Binary(BinOp::UShr, ul, ur),
-                            Expr::Ident(b),
-                        ) = (l.as_ref(), r.as_ref())
+                        } else if let (Expr::Binary(BinOp::UShr, ul, ur), Expr::Ident(b)) =
+                            (l.as_ref(), r.as_ref())
                         {
                             // `(m >>> 0) < len` where `m` is an `i32` (`| 0`) and `len` is a `.len`
                             // (`<= 2^31 - 1`): `m` cannot be negative (otherwise `m >>> 0 >= 2^31`).
@@ -6305,7 +6308,11 @@ impl NonnegSmiEnv {
         };
         let is_i32 = matches!(
             rhs,
-            Expr::Binary(BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr, _, _)
+            Expr::Binary(
+                BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+                _,
+                _
+            )
         ) || matches!(rhs, Expr::Ident(src) if self.i32_vars.contains(src));
         let is_len = matches!(
             rhs,
@@ -6405,8 +6412,7 @@ fn all_writes_to_var_are_nonneg_u32(stmts: &[Stmt], var: &str) -> bool {
                         return;
                     }
                 }
-                Expr::CompoundAssign(_, lhs, _)
-                    if matches!(lhs.as_ref(), Expr::Ident(id) if id == self.0) =>
+                Expr::CompoundAssign(_, lhs, _) if matches!(lhs.as_ref(), Expr::Ident(id) if id == self.0) =>
                 {
                     *self.2 = false;
                     return;
@@ -6539,8 +6545,7 @@ fn narrow_nonneg_smi_in_block(stmts: &mut [Stmt], env: &mut NonnegSmiEnv, in_loo
                                         .get(bid)
                                         .is_some_and(|&u| u <= 0x7fff_ffff - c.cond_offset))
                         }
-                        other => exact_u32(other)
-                            .is_some_and(|b| b <= 0x7fff_ffff - c.cond_offset),
+                        other => exact_u32(other).is_some_and(|b| b <= 0x7fff_ffff - c.cond_offset),
                     };
                     if single_step && iv_start_ok && bound_ok {
                         loop_env.nonneg_smi.insert(c.iv.clone());
@@ -6648,66 +6653,56 @@ fn narrow_nonneg_smi_in_block(stmts: &mut [Stmt], env: &mut NonnegSmiEnv, in_loo
 
                 // Check `min`-join `if (lo < hi) { v = lo } else { v = hi }` before recursing.
                 type MinJoinFact = (String, Option<u32>, Option<String>, Option<String>);
-                let min_facts: Vec<MinJoinFact> =
-                    if let Some(eb) = b.as_deref() {
-                        let pair = match &*c {
-                            Expr::Binary(BinOp::Lt | BinOp::Le, l, r) => {
-                                Some((l.as_ref(), r.as_ref()))
-                            }
-                            Expr::Binary(BinOp::Gt | BinOp::Ge, l, r) => {
-                                Some((r.as_ref(), l.as_ref()))
-                            }
-                            _ => None,
-                        };
-                        if let Some((lo_e, hi_e)) = pair {
-                            if let (Some(tm), Some(em)) = (
-                                collect_branch_final_assigns(a),
-                                collect_branch_final_assigns(eb),
-                            ) {
-                                let lo_u = env.expr_upper(lo_e);
-                                let hi_u = env.expr_upper(hi_e);
-                                let lo_ok = env.is_expr_nonneg_u32(lo_e);
-                                let hi_ok = env.is_expr_nonneg_u32(hi_e);
-                                let min_u = match (lo_u, hi_u) {
-                                    (Some(x), Some(y)) => Some(x.min(y)),
-                                    (Some(x), None) if hi_ok => Some(x),
-                                    (None, Some(y)) if lo_ok => Some(y),
-                                    _ => None,
-                                };
-                                let lo_id = match lo_e {
-                                    Expr::Ident(id) if env.nonneg_smi.contains(id) => {
-                                        Some(id.clone())
+                let min_facts: Vec<MinJoinFact> = if let Some(eb) = b.as_deref() {
+                    let pair = match &*c {
+                        Expr::Binary(BinOp::Lt | BinOp::Le, l, r) => Some((l.as_ref(), r.as_ref())),
+                        Expr::Binary(BinOp::Gt | BinOp::Ge, l, r) => Some((r.as_ref(), l.as_ref())),
+                        _ => None,
+                    };
+                    if let Some((lo_e, hi_e)) = pair {
+                        if let (Some(tm), Some(em)) = (
+                            collect_branch_final_assigns(a),
+                            collect_branch_final_assigns(eb),
+                        ) {
+                            let lo_u = env.expr_upper(lo_e);
+                            let hi_u = env.expr_upper(hi_e);
+                            let lo_ok = env.is_expr_nonneg_u32(lo_e);
+                            let hi_ok = env.is_expr_nonneg_u32(hi_e);
+                            let min_u = match (lo_u, hi_u) {
+                                (Some(x), Some(y)) => Some(x.min(y)),
+                                (Some(x), None) if hi_ok => Some(x),
+                                (None, Some(y)) if lo_ok => Some(y),
+                                _ => None,
+                            };
+                            let lo_id = match lo_e {
+                                Expr::Ident(id) if env.nonneg_smi.contains(id) => Some(id.clone()),
+                                _ => None,
+                            };
+                            let hi_id = match hi_e {
+                                Expr::Ident(id) if env.nonneg_smi.contains(id) => Some(id.clone()),
+                                _ => None,
+                            };
+                            tm.iter()
+                                .filter_map(|(v, tv)| {
+                                    if em.get(v) == Some(hi_e)
+                                        && tv == lo_e
+                                        && (min_u.is_some() || (lo_id.is_some() && hi_id.is_some()))
+                                    {
+                                        Some((v.clone(), min_u, lo_id.clone(), hi_id.clone()))
+                                    } else {
+                                        None
                                     }
-                                    _ => None,
-                                };
-                                let hi_id = match hi_e {
-                                    Expr::Ident(id) if env.nonneg_smi.contains(id) => {
-                                        Some(id.clone())
-                                    }
-                                    _ => None,
-                                };
-                                tm.iter()
-                                    .filter_map(|(v, tv)| {
-                                        if em.get(v) == Some(hi_e)
-                                            && tv == lo_e
-                                            && (min_u.is_some()
-                                                || (lo_id.is_some() && hi_id.is_some()))
-                                        {
-                                            Some((v.clone(), min_u, lo_id.clone(), hi_id.clone()))
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            }
+                                })
+                                .collect()
                         } else {
                             Vec::new()
                         }
                     } else {
                         Vec::new()
-                    };
+                    }
+                } else {
+                    Vec::new()
+                };
 
                 let a_exits = stmts_definitely_exit_loop(a, None) || stmts_definitely_diverge(a);
                 let mut a_env = env.clone();
@@ -7428,7 +7423,11 @@ fn build_ascii_rev_batch_while(
     width: usize,
     fresh: &mut impl FnMut(&str) -> String,
 ) -> Stmt {
-    let cond = jsast::binary(BinOp::Ge, jsast::id(&info.end_var), jsast::num(width as f64));
+    let cond = jsast::binary(
+        BinOp::Ge,
+        jsast::id(&info.end_var),
+        jsast::num(width as f64),
+    );
     let mut body = Vec::with_capacity(width + 2);
     let mut vars = Vec::with_capacity(width);
     for k in 1..=width {
@@ -7547,7 +7546,9 @@ fn parse_ascii_fwd_push_loop(
         }
         Stmt::LoopForever(None, body) => match body.as_slice() {
             [Stmt::If(Expr::Binary(BinOp::StrictEq, l, r), exit_b, Some(else_b))]
-                if exit_b.last().is_some_and(|s| matches!(s, Stmt::Break(None))) =>
+                if exit_b
+                    .last()
+                    .is_some_and(|s| matches!(s, Stmt::Break(None))) =>
             {
                 let (Expr::Ident(iv), Expr::Ident(end)) = (l.as_ref(), r.as_ref()) else {
                     return None;
@@ -7564,7 +7565,9 @@ fn parse_ascii_fwd_push_loop(
                 (iv.clone(), end.clone(), else_b.as_slice(), exit)
             }
             [Stmt::If(Expr::Binary(BinOp::Lt, l, r), then_b, Some(exit_b))]
-                if exit_b.last().is_some_and(|s| matches!(s, Stmt::Break(None))) =>
+                if exit_b
+                    .last()
+                    .is_some_and(|s| matches!(s, Stmt::Break(None))) =>
             {
                 let (Expr::Ident(iv), Expr::Ident(end)) = (l.as_ref(), r.as_ref()) else {
                     return None;
@@ -7639,7 +7642,11 @@ fn build_ascii_fwd_batch_while(
 ) -> Stmt {
     let cond = jsast::binary(
         BinOp::Le,
-        jsast::binary(BinOp::Add, jsast::id(&info.iv_var), jsast::num(width as f64)),
+        jsast::binary(
+            BinOp::Add,
+            jsast::id(&info.iv_var),
+            jsast::num(width as f64),
+        ),
         jsast::id(&info.end_var),
     );
     let mut body = Vec::with_capacity(width + 2);
@@ -7783,7 +7790,9 @@ fn batch_ascii_string_push_in_block(
             );
             if info.add_const.is_none() {
                 let end_pos = match &info.off_var {
-                    Some(off) => jsast::binary(BinOp::Add, jsast::id(off), jsast::id(&info.end_var)),
+                    Some(off) => {
+                        jsast::binary(BinOp::Add, jsast::id(off), jsast::id(&info.end_var))
+                    }
                     None => jsast::id(&info.end_var),
                 };
                 let in_len = jsast::binary(
@@ -7814,7 +7823,10 @@ fn batch_ascii_string_push_in_block(
                             jsast::num(1.0),
                         )),
                     ),
-                    Stmt::Const(ch_v.clone(), jsast::index(jsast::id(&info.arr_var), idx_expr)),
+                    Stmt::Const(
+                        ch_v.clone(),
+                        jsast::index(jsast::id(&info.arr_var), idx_expr),
+                    ),
                     Stmt::ExprStmt(Expr::CompoundAssign(
                         CompoundOp::Add,
                         Box::new(jsast::member(jsast::id(&info.out_var), "s")),
@@ -7854,7 +7866,8 @@ fn batch_ascii_string_push_in_block(
                         jsast::binary(BinOp::And, end_is_smi, le_b)
                     } else {
                         let b_nonneg = jsast::binary(BinOp::Le, jsast::num(0.0), b.clone());
-                        let b_smi = jsast::binary(BinOp::StrictEq, jsast::i32_wrap(b.clone()), b.clone());
+                        let b_smi =
+                            jsast::binary(BinOp::StrictEq, jsast::i32_wrap(b.clone()), b.clone());
                         jsast::binary(
                             BinOp::And,
                             jsast::binary(BinOp::And, end_is_smi, le_b),

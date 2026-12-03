@@ -24,8 +24,8 @@ use super::ast_util::collect_fn_locals;
 use super::loop_opt;
 
 pub(crate) use coalesce::{coalesce_disjoint_locals_decl, recursive_function_names};
-pub(crate) use outline::outline_large_switch_arms;
 pub(super) use fold::{is_already_i32_expr, is_proven_nonneg_i31};
+pub(crate) use outline::outline_large_switch_arms;
 
 /// Entry point called from unit tests (runs all speed post-opts including code-duplicating
 /// loop unrolling and loop-versioned BCE).

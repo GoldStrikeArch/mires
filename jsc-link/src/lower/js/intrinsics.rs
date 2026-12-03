@@ -2133,7 +2133,10 @@ impl Intrinsic<'_, '_> {
             && !heap.non_rc_raw_alloc_reachable
             && !self.cx.byte_views.raw_byte_derefs)
         {
-            return Ok(Outcome::Value(jsast::rt_call("compare_bytes", vec![a, b, n])));
+            return Ok(Outcome::Value(jsast::rt_call(
+                "compare_bytes",
+                vec![a, b, n],
+            )));
         }
         let a = if matches!(a, Expr::Ident(_)) {
             a
@@ -2162,8 +2165,14 @@ impl Intrinsic<'_, '_> {
         let (bind_i, idx) = self.cx.temp(jsast::num(0));
         let (bind_d, d) = self.cx.temp(jsast::binary(
             BinOp::Sub,
-            jsast::index(ab.clone(), jsast::binary(BinOp::Add, ao.clone(), idx.clone())),
-            jsast::index(bb.clone(), jsast::binary(BinOp::Add, bo.clone(), idx.clone())),
+            jsast::index(
+                ab.clone(),
+                jsast::binary(BinOp::Add, ao.clone(), idx.clone()),
+            ),
+            jsast::index(
+                bb.clone(),
+                jsast::binary(BinOp::Add, bo.clone(), idx.clone()),
+            ),
         ));
         let loop_body = vec![
             bind_d,

@@ -1767,8 +1767,7 @@ impl JsCx<'_> {
                     return self.const_utf8_byte_from_slice_store(v, fields[0], fields[1]);
                 }
                 OpKind::Intrinsic { name, args, .. }
-                    if args.len() == 2
-                        && self.interns.str(*name) == Some("aggregate_raw_ptr") =>
+                    if args.len() == 2 && self.interns.str(*name) == Some("aggregate_raw_ptr") =>
                 {
                     return self.const_utf8_byte_from_slice_store(v, args[0], args[1]);
                 }
@@ -2490,8 +2489,7 @@ impl JsCx<'_> {
                         OpKind::Copy(src)
                         | OpKind::Move(src)
                         | OpKind::Cast {
-                            kind:
-                                CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
+                            kind: CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
                             v: src,
                             ..
                         } => tracked.contains(src),
@@ -3722,7 +3720,9 @@ mod tests {
     )]
     fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         use rcgjs_object::jir::repr::{OpKind, Proj, Root};
-        use rcgjs_object::jir::semantic::{CallSemantic, Callee, CastKind, ConstTree, StandardOperation};
+        use rcgjs_object::jir::semantic::{
+            CallSemantic, Callee, CastKind, ConstTree, StandardOperation,
+        };
 
         let mut interns = Interns::new();
         let u8_ty = TypeId(1);
@@ -3738,15 +3738,34 @@ mod tests {
         let usize_ty = TypeId(11);
         let mut_ref_str_ty = TypeId(12);
 
-        interns.types.insert(mk_desc(1, TypeKind::Integer { signed: false, bits: 8 }, 1, false));
-        interns.types.insert(mk_desc(2, TypeKind::Array { element: u8_ty, length: 4 }, 4, true));
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            4,
+            true,
+        ));
         let mut slice_desc = mk_desc(3, TypeKind::Slice(u8_ty), 0, false);
         slice_desc.layout.sized = false;
         slice_desc.layout.size = None;
         interns.types.insert(slice_desc);
         let mut ref_slice_desc = mk_desc(
             4,
-            TypeKind::Reference { pointee: slice_u8_ty, mutable: true },
+            TypeKind::Reference {
+                pointee: slice_u8_ty,
+                mutable: true,
+            },
             8,
             false,
         );
@@ -3754,13 +3773,19 @@ mod tests {
         interns.types.insert(ref_slice_desc);
         interns.types.insert(mk_desc(
             5,
-            TypeKind::RawPointer { pointee: arr4_u8_ty, mutable: true },
+            TypeKind::RawPointer {
+                pointee: arr4_u8_ty,
+                mutable: true,
+            },
             4,
             false,
         ));
         let mut raw_slice_desc = mk_desc(
             6,
-            TypeKind::RawPointer { pointee: slice_u8_ty, mutable: true },
+            TypeKind::RawPointer {
+                pointee: slice_u8_ty,
+                mutable: true,
+            },
             8,
             false,
         );
@@ -3773,7 +3798,10 @@ mod tests {
         interns.types.insert(str_desc);
         let mut ref_str_desc = mk_desc(
             9,
-            TypeKind::Reference { pointee: str_ty, mutable: false },
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
             8,
             false,
         );
@@ -3781,14 +3809,25 @@ mod tests {
         interns.types.insert(ref_str_desc);
         let mut mut_ref_str_desc = mk_desc(
             12,
-            TypeKind::Reference { pointee: str_ty, mutable: true },
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: true,
+            },
             8,
             false,
         );
         mut_ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
         interns.types.insert(mut_ref_str_desc);
         interns.types.insert(mk_desc(10, TypeKind::Bool, 1, false));
-        interns.types.insert(mk_desc(11, TypeKind::Integer { signed: false, bits: 32 }, 4, false));
+        interns.types.insert(mk_desc(
+            11,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            false,
+        ));
 
         let encode_sym = interns.intern_str("core$char$methods$encode_utf8_raw$h0123456789abcdef");
         let ends_sym = interns.intern_str("core$slice$ends_with$h0123456789abcdef");
@@ -3842,7 +3881,10 @@ mod tests {
                 id: RBlockId(0),
                 params: vec![],
                 plain_ops: vec![
-                    mk_op(Some(v1), OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 })),
+                    mk_op(
+                        Some(v1),
+                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    ),
                     mk_op(Some(v2), OpKind::Repeat { v: v1, count: 4 }),
                     mk_op(
                         Some(v3),
@@ -3862,7 +3904,10 @@ mod tests {
                         },
                     ),
                     mk_op(Some(v5), OpKind::Copy(v4)),
-                    mk_op(Some(v6), OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 })),
+                    mk_op(
+                        Some(v6),
+                        OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+                    ),
                     mk_op(
                         Some(v7),
                         OpKind::Call {
@@ -3992,11 +4037,23 @@ mod tests {
         };
 
         let mut items = host::ItemIndex::new();
-        items.insert(encode_item, mk_entry("core$char$methods$encode_utf8_raw$h0123456789abcdef", 2, true));
-        items.insert(ends_item, mk_entry("core$slice$ends_with$h0123456789abcdef", 2, true));
+        items.insert(
+            encode_item,
+            mk_entry(
+                "core$char$methods$encode_utf8_raw$h0123456789abcdef",
+                2,
+                true,
+            ),
+        );
+        items.insert(
+            ends_item,
+            mk_entry("core$slice$ends_with$h0123456789abcdef", 2, true),
+        );
         let js = lower_bstr_func(&func, &items);
         assert!(
-            !js.contains("encode_utf8_raw") && !js.contains("__rt.bstr_of(") && js.contains("charCodeAt("),
+            !js.contains("encode_utf8_raw")
+                && !js.contains("__rt.bstr_of(")
+                && js.contains("charCodeAt("),
             "expected encode_utf8_raw through RawView to fold to charCodeAt:\n{js}"
         );
 
@@ -4011,10 +4068,26 @@ mod tests {
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
-                ValueDef { ty: ref_str_ty, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: usize_ty, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: usize_ty, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: ref_str_ty, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef {
+                    ty: ref_str_ty,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: usize_ty,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: usize_ty,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: ref_str_ty,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
             ]),
             blocks: IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
@@ -4044,6 +4117,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "multi-block JIR fixture for cross-block inlined encode_utf8 slice view folding"
+    )]
     fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
         let mut interns = Interns::new();
         let (u8_ty, arr4_ty, slice_u8_ty, mut_slice_ty) =
@@ -4051,65 +4128,206 @@ mod tests {
         let (mut_arr4_ty, raw_mut_slice_ty, raw_mut_u8_ty) = (TypeId(5), TypeId(6), TypeId(7));
         let (str_ty, ref_str_ty, mut_str_ty, bool_ty, usize_ty) =
             (TypeId(8), TypeId(9), TypeId(10), TypeId(11), TypeId(12));
-        interns.types.insert(mk_desc(1, TypeKind::Integer { signed: false, bits: 8 }, 1, false));
-        interns.types.insert(mk_desc(2, TypeKind::Array { element: u8_ty, length: 4 }, 4, true));
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            4,
+            true,
+        ));
         let mut sd = mk_desc(3, TypeKind::Slice(u8_ty), 0, false);
         sd.layout.sized = false;
         sd.layout.size = None;
         interns.types.insert(sd);
-        let mut msd = mk_desc(4, TypeKind::Reference { pointee: slice_u8_ty, mutable: true }, 8, false);
+        let mut msd = mk_desc(
+            4,
+            TypeKind::Reference {
+                pointee: slice_u8_ty,
+                mutable: true,
+            },
+            8,
+            false,
+        );
         msd.js.pointer_form = Some(PointerForm::FatSlice);
         interns.types.insert(msd);
-        let mut mad = mk_desc(5, TypeKind::Reference { pointee: arr4_ty, mutable: true }, 4, false);
+        let mut mad = mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: arr4_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        );
         mad.js.pointer_form = Some(PointerForm::Thin);
         interns.types.insert(mad);
-        let mut rmsd = mk_desc(6, TypeKind::RawPointer { pointee: slice_u8_ty, mutable: true }, 8, false);
+        let mut rmsd = mk_desc(
+            6,
+            TypeKind::RawPointer {
+                pointee: slice_u8_ty,
+                mutable: true,
+            },
+            8,
+            false,
+        );
         rmsd.js.pointer_form = Some(PointerForm::FatSlice);
         interns.types.insert(rmsd);
-        let mut rmud = mk_desc(7, TypeKind::RawPointer { pointee: u8_ty, mutable: true }, 4, false);
+        let mut rmud = mk_desc(
+            7,
+            TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        );
         rmud.js.pointer_form = Some(PointerForm::Slot);
         interns.types.insert(rmud);
         let mut strd = mk_desc(8, TypeKind::Str, 0, false);
         strd.layout.sized = false;
         strd.layout.size = None;
         interns.types.insert(strd);
-        let mut rsd = mk_desc(9, TypeKind::Reference { pointee: str_ty, mutable: false }, 8, false);
+        let mut rsd = mk_desc(
+            9,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        );
         rsd.js.pointer_form = Some(PointerForm::FatSlice);
         interns.types.insert(rsd);
-        let mut mutsd = mk_desc(10, TypeKind::Reference { pointee: str_ty, mutable: true }, 8, false);
+        let mut mutsd = mk_desc(
+            10,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: true,
+            },
+            8,
+            false,
+        );
         mutsd.js.pointer_form = Some(PointerForm::FatSlice);
         interns.types.insert(mutsd);
         interns.types.insert(mk_desc(11, TypeKind::Bool, 1, false));
-        interns.types.insert(mk_desc(12, TypeKind::Integer { signed: false, bits: 32 }, 4, false));
+        interns.types.insert(mk_desc(
+            12,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            false,
+        ));
 
         let ends_item = mk_item(31);
         let ends_sym = interns.intern_str("core$str$ends_with_bstr$h0123456789abcdef");
         let assume_sym = interns.intern_str("assume");
-        let v = |ty| ValueDef { ty, carrier: Carrier::Baseline, origin: OriginId(0) };
+        let v = |ty| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
         let func = Func {
             item: mk_item(300),
-            sig: Signature { arguments: vec![ref_str_ty], result: bool_ty, abi: AbiSignature::default() },
+            sig: Signature {
+                arguments: vec![ref_str_ty],
+                result: bool_ty,
+                abi: AbiSignature::default(),
+            },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
-                v(ref_str_ty), v(u8_ty), v(arr4_ty), v(mut_arr4_ty), v(mut_slice_ty),
-                v(raw_mut_slice_ty), v(raw_mut_u8_ty), v(u8_ty), v(bool_ty),
-                v(raw_mut_slice_ty), v(raw_mut_u8_ty), v(usize_ty), v(raw_mut_slice_ty),
-                v(mut_str_ty), v(ref_str_ty), v(ref_str_ty), v(bool_ty),
+                v(ref_str_ty),
+                v(u8_ty),
+                v(arr4_ty),
+                v(mut_arr4_ty),
+                v(mut_slice_ty),
+                v(raw_mut_slice_ty),
+                v(raw_mut_u8_ty),
+                v(u8_ty),
+                v(bool_ty),
+                v(raw_mut_slice_ty),
+                v(raw_mut_u8_ty),
+                v(usize_ty),
+                v(raw_mut_slice_ty),
+                v(mut_str_ty),
+                v(ref_str_ty),
+                v(ref_str_ty),
+                v(bool_ty),
             ]),
             blocks: IndexVec::from(vec![
                 RBlock {
                     id: RBlockId(0),
                     params: vec![ValueId(0)],
                     plain_ops: vec![
-                        mk_op(Some(ValueId(1)), OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 })),
-                        mk_op(Some(ValueId(2)), OpKind::Repeat { v: ValueId(1), count: 4 }),
-                        mk_op(Some(ValueId(3)), OpKind::BorrowView { root: Root::Value(ValueId(2)), path: vec![], mutable: true }),
-                        mk_op(Some(ValueId(4)), OpKind::Cast { kind: CastKind::PointerCoercion, v: ValueId(3), from: mut_arr4_ty, to: mut_slice_ty }),
-                        mk_op(Some(ValueId(5)), OpKind::RawView { root: Root::Value(ValueId(4)), path: vec![Proj::Deref], mutable: true }),
-                        mk_op(Some(ValueId(6)), OpKind::Cast { kind: CastKind::PtrToPtr, v: ValueId(5), from: raw_mut_slice_ty, to: raw_mut_u8_ty }),
-                        mk_op(Some(ValueId(7)), OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 1 })),
-                        mk_op(None, OpKind::StoreThrough { ptr: ValueId(6), v: ValueId(7) }),
+                        mk_op(
+                            Some(ValueId(1)),
+                            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                        ),
+                        mk_op(
+                            Some(ValueId(2)),
+                            OpKind::Repeat {
+                                v: ValueId(1),
+                                count: 4,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(3)),
+                            OpKind::BorrowView {
+                                root: Root::Value(ValueId(2)),
+                                path: vec![],
+                                mutable: true,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(4)),
+                            OpKind::Cast {
+                                kind: CastKind::PointerCoercion,
+                                v: ValueId(3),
+                                from: mut_arr4_ty,
+                                to: mut_slice_ty,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(5)),
+                            OpKind::RawView {
+                                root: Root::Value(ValueId(4)),
+                                path: vec![Proj::Deref],
+                                mutable: true,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(6)),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(5),
+                                from: raw_mut_slice_ty,
+                                to: raw_mut_u8_ty,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(7)),
+                            OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 1 }),
+                        ),
+                        mk_op(
+                            None,
+                            OpKind::StoreThrough {
+                                ptr: ValueId(6),
+                                v: ValueId(7),
+                            },
+                        ),
                     ],
                     term: RTerm::Goto(RBlockId(1), vec![]),
                 },
@@ -4117,15 +4335,73 @@ mod tests {
                     id: RBlockId(1),
                     params: vec![],
                     plain_ops: vec![
-                        mk_op(Some(ValueId(8)), OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 })),
-                        mk_op(None, OpKind::Intrinsic { name: assume_sym, types: vec![], args: vec![ValueId(8)], fallback: None, track_caller: CallerLocation::None }),
-                        mk_op(None, OpKind::Drop { root: Root::Value(ValueId(8)), path: vec![], glue: DropGlue::None }),
-                        mk_op(Some(ValueId(9)), OpKind::RawView { root: Root::Value(ValueId(4)), path: vec![Proj::Deref], mutable: true }),
-                        mk_op(Some(ValueId(10)), OpKind::Cast { kind: CastKind::PtrToPtr, v: ValueId(9), from: raw_mut_slice_ty, to: raw_mut_u8_ty }),
-                        mk_op(Some(ValueId(11)), OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 })),
-                        mk_op(Some(ValueId(12)), OpKind::SliceView { ptr: ValueId(10), len: ValueId(11) }),
-                        mk_op(Some(ValueId(13)), OpKind::Cast { kind: CastKind::Transmute, v: ValueId(12), from: raw_mut_slice_ty, to: mut_str_ty }),
-                        mk_op(Some(ValueId(14)), OpKind::BorrowView { root: Root::Value(ValueId(13)), path: vec![Proj::Deref], mutable: false }),
+                        mk_op(
+                            Some(ValueId(8)),
+                            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                        ),
+                        mk_op(
+                            None,
+                            OpKind::Intrinsic {
+                                name: assume_sym,
+                                types: vec![],
+                                args: vec![ValueId(8)],
+                                fallback: None,
+                                track_caller: CallerLocation::None,
+                            },
+                        ),
+                        mk_op(
+                            None,
+                            OpKind::Drop {
+                                root: Root::Value(ValueId(8)),
+                                path: vec![],
+                                glue: DropGlue::None,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(9)),
+                            OpKind::RawView {
+                                root: Root::Value(ValueId(4)),
+                                path: vec![Proj::Deref],
+                                mutable: true,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(10)),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(9),
+                                from: raw_mut_slice_ty,
+                                to: raw_mut_u8_ty,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(11)),
+                            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        ),
+                        mk_op(
+                            Some(ValueId(12)),
+                            OpKind::SliceView {
+                                ptr: ValueId(10),
+                                len: ValueId(11),
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(13)),
+                            OpKind::Cast {
+                                kind: CastKind::Transmute,
+                                v: ValueId(12),
+                                from: raw_mut_slice_ty,
+                                to: mut_str_ty,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(14)),
+                            OpKind::BorrowView {
+                                root: Root::Value(ValueId(13)),
+                                path: vec![Proj::Deref],
+                                mutable: false,
+                            },
+                        ),
                     ],
                     term: RTerm::Goto(RBlockId(2), vec![ValueId(14)]),
                 },
@@ -4135,7 +4411,10 @@ mod tests {
                     plain_ops: vec![mk_op(
                         Some(ValueId(16)),
                         OpKind::Call {
-                            callee: Callee::Direct { item: ends_item, link_name: ends_sym },
+                            callee: Callee::Direct {
+                                item: ends_item,
+                                link_name: ends_sym,
+                            },
                             function: None,
                             args: vec![ValueId(0), ValueId(15)],
                             track_caller: CallerLocation::None,

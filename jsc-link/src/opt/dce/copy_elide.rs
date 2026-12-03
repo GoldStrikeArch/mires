@@ -1216,8 +1216,7 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
                         continue;
                     };
                     if peel_depth > 8
-                        || transparent_peel_path_steps(table, from_pt, peel_depth)
-                            .as_deref()
+                        || transparent_peel_path_steps(table, from_pt, peel_depth).as_deref()
                             != Some(path.as_slice())
                     {
                         continue;
@@ -1418,11 +1417,7 @@ fn solve_roundtrip_fixpoint(
 /// Reconstructs `[Proj::Deref, Proj::Field { field: 0, .. }, ...]` with exact `steps` field
 /// projections along `js.transparent` from `from_pt`, matching the originating `RawView` path
 /// depth so both the JIR interpreter and JS lowering preserve exact wrapper structure.
-fn transparent_peel_path_steps(
-    table: &TypeTable,
-    from_pt: TypeId,
-    steps: u8,
-) -> Option<Vec<Proj>> {
+fn transparent_peel_path_steps(table: &TypeTable, from_pt: TypeId, steps: u8) -> Option<Vec<Proj>> {
     let mut path = Vec::with_capacity(usize::from(steps) + 1);
     path.push(Proj::Deref);
     let mut cur = from_pt;
@@ -1709,7 +1704,9 @@ mod tests {
     use super::{elide_redundant_copies, elide_ref_raw_roundtrips, CfgCache};
     use crate::jir::interns::StrId;
     use crate::jir::origin::OriginId;
-    use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlock, RBlockId, RTerm, Root, ValueDef, ValueId};
+    use crate::jir::repr::{
+        Carrier, Func, Op, OpKind, Proj, RBlock, RBlockId, RTerm, Root, ValueDef, ValueId,
+    };
     use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature};
     use crate::jir::types::{
         FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
@@ -1723,7 +1720,11 @@ mod tests {
             TypeKind::Integer { signed, bits } => Some(IntFacts {
                 signed,
                 bits,
-                repr: if bits > 32 { IntRepr::BigInt } else { IntRepr::Number },
+                repr: if bits > 32 {
+                    IntRepr::BigInt
+                } else {
+                    IntRepr::Number
+                },
             }),
             _ => None,
         };
@@ -1758,6 +1759,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "multi-scenario JIR fixture for disjoint-field and Cell raw-pointer copy elision"
+    )]
     fn v7_track_7a_disjoint_field_fresh_owned_and_cell_raw_roundtrip() {
         let mut tbl = TypeTable::new();
         let t_u32 = TypeId(1);
@@ -1770,16 +1775,31 @@ mod tests {
         let t_mut_ref_inner = TypeId(8);
         let t_unit = TypeId(9);
 
-        tbl.insert(mk_desc(t_u32, TypeKind::Integer { signed: false, bits: 32 }, 4, false));
+        tbl.insert(mk_desc(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            false,
+        ));
         tbl.insert(mk_desc(
             t_inner,
             TypeKind::Adt {
-                def: DefinitionId { crate_id: 1, local_hash: 10 },
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
                 args: vec![],
                 form: NominalForm::Struct,
                 variants: vec![VariantDescriptor {
                     name: StrId(1),
-                    fields: vec![FieldDescriptor { key: FieldKey::Index(0), ty: t_u32, offset: 0 }],
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_u32,
+                        offset: 0,
+                    }],
                     logical_discr: 0,
                     physical_tag: None,
                     result_ok: false,
@@ -1793,14 +1813,25 @@ mod tests {
         tbl.insert(mk_desc(
             t_outer,
             TypeKind::Adt {
-                def: DefinitionId { crate_id: 1, local_hash: 11 },
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
                 args: vec![],
                 form: NominalForm::Struct,
                 variants: vec![VariantDescriptor {
                     name: StrId(2),
                     fields: vec![
-                        FieldDescriptor { key: FieldKey::Index(0), ty: t_inner, offset: 0 },
-                        FieldDescriptor { key: FieldKey::Index(1), ty: t_u32, offset: 4 },
+                        FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_inner,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Index(1),
+                            ty: t_u32,
+                            offset: 4,
+                        },
                     ],
                     logical_discr: 0,
                     physical_tag: None,
@@ -1815,12 +1846,19 @@ mod tests {
         let mut cell_desc = mk_desc(
             t_cell,
             TypeKind::Adt {
-                def: DefinitionId { crate_id: 1, local_hash: 12 },
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
                 args: vec![],
                 form: NominalForm::Struct,
                 variants: vec![VariantDescriptor {
                     name: StrId(3),
-                    fields: vec![FieldDescriptor { key: FieldKey::Transparent, ty: t_inner, offset: 0 }],
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_inner,
+                        offset: 0,
+                    }],
                     logical_discr: 0,
                     physical_tag: None,
                     result_ok: false,
@@ -1831,68 +1869,246 @@ mod tests {
             4,
             true,
         );
-        cell_desc.js.transparent = Some(TransparentField { field: 0, ty: t_inner });
+        cell_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: t_inner,
+        });
         cell_desc.js.peeled = t_inner;
         tbl.insert(cell_desc);
-        tbl.insert(mk_desc(t_ref_cell, TypeKind::Reference { pointee: t_cell, mutable: false }, 4, false));
-        tbl.insert(mk_desc(t_raw_inner, TypeKind::RawPointer { pointee: t_inner, mutable: false }, 4, false));
-        tbl.insert(mk_desc(t_raw_mut_inner, TypeKind::RawPointer { pointee: t_inner, mutable: true }, 4, false));
-        tbl.insert(mk_desc(t_mut_ref_inner, TypeKind::Reference { pointee: t_inner, mutable: true }, 4, false));
+        tbl.insert(mk_desc(
+            t_ref_cell,
+            TypeKind::Reference {
+                pointee: t_cell,
+                mutable: false,
+            },
+            4,
+            false,
+        ));
+        tbl.insert(mk_desc(
+            t_raw_inner,
+            TypeKind::RawPointer {
+                pointee: t_inner,
+                mutable: false,
+            },
+            4,
+            false,
+        ));
+        tbl.insert(mk_desc(
+            t_raw_mut_inner,
+            TypeKind::RawPointer {
+                pointee: t_inner,
+                mutable: true,
+            },
+            4,
+            false,
+        ));
+        tbl.insert(mk_desc(
+            t_mut_ref_inner,
+            TypeKind::Reference {
+                pointee: t_inner,
+                mutable: true,
+            },
+            4,
+            false,
+        ));
         tbl.insert(mk_desc(t_unit, TypeKind::Tuple(vec![]), 0, false));
 
         // 1. Positive: disjoint `OpKind::Field` of fresh-owned `Aggregate` turns `Copy(field)` -> `Move(field)`.
         let mut f_pos = Func {
-            item: ItemId { definition: DefinitionId { crate_id: 1, local_hash: 100 }, instantiation: 0 },
-            sig: Signature { arguments: vec![t_u32], result: t_inner, abi: AbiSignature::default() },
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_u32],
+                result: t_inner,
+                abi: AbiSignature::default(),
+            },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
-                ValueDef { ty: t_u32, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_outer, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef {
+                    ty: t_u32,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_outer,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
             ]),
             blocks: IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
-                    Op { result: Some(ValueId(1)), origin: OriginId(0), kind: OpKind::Aggregate { ty: t_inner, variant: 0, active_field: None, fields: vec![ValueId(0)] } },
-                    Op { result: Some(ValueId(2)), origin: OriginId(0), kind: OpKind::Aggregate { ty: t_outer, variant: 0, active_field: None, fields: vec![ValueId(1), ValueId(0)] } },
-                    Op { result: Some(ValueId(3)), origin: OriginId(0), kind: OpKind::Field { base: ValueId(2), variant: None, field: 0 } },
-                    Op { result: Some(ValueId(4)), origin: OriginId(0), kind: OpKind::Copy(ValueId(3)) },
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::Aggregate {
+                            ty: t_inner,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(0)],
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Aggregate {
+                            ty: t_outer,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(1), ValueId(0)],
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(2),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Copy(ValueId(3)),
+                    },
                 ],
                 term: RTerm::Return(Some(ValueId(4))),
             }]),
         };
         assert!(elide_redundant_copies(&mut f_pos, &tbl));
-        assert!(matches!(f_pos.blocks[RBlockId(0)].plain_ops[3].kind, OpKind::Move(ValueId(3))));
+        assert!(matches!(
+            f_pos.blocks[RBlockId(0)].plain_ops[3].kind,
+            OpKind::Move(ValueId(3))
+        ));
 
         // 2. Negative: projecting the same cloning field twice disqualifies `disjoint_field_ok`.
         let mut f_neg = Func {
-            item: ItemId { definition: DefinitionId { crate_id: 1, local_hash: 101 }, instantiation: 0 },
-            sig: Signature { arguments: vec![t_u32], result: t_outer, abi: AbiSignature::default() },
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 101,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_u32],
+                result: t_outer,
+                abi: AbiSignature::default(),
+            },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
-                ValueDef { ty: t_u32, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_outer, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef {
+                    ty: t_u32,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_outer,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
             ]),
             blocks: IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
-                    Op { result: Some(ValueId(1)), origin: OriginId(0), kind: OpKind::Aggregate { ty: t_inner, variant: 0, active_field: None, fields: vec![ValueId(0)] } },
-                    Op { result: Some(ValueId(2)), origin: OriginId(0), kind: OpKind::Aggregate { ty: t_outer, variant: 0, active_field: None, fields: vec![ValueId(1), ValueId(0)] } },
-                    Op { result: Some(ValueId(3)), origin: OriginId(0), kind: OpKind::Field { base: ValueId(2), variant: None, field: 0 } },
-                    Op { result: Some(ValueId(4)), origin: OriginId(0), kind: OpKind::Field { base: ValueId(2), variant: None, field: 0 } },
-                    Op { result: Some(ValueId(5)), origin: OriginId(0), kind: OpKind::Copy(ValueId(3)) },
-                    Op { result: Some(ValueId(6)), origin: OriginId(0), kind: OpKind::Copy(ValueId(4)) },
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::Aggregate {
+                            ty: t_inner,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(0)],
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Aggregate {
+                            ty: t_outer,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(1), ValueId(0)],
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(2),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(2),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(5)),
+                        origin: OriginId(0),
+                        kind: OpKind::Copy(ValueId(3)),
+                    },
+                    Op {
+                        result: Some(ValueId(6)),
+                        origin: OriginId(0),
+                        kind: OpKind::Copy(ValueId(4)),
+                    },
                 ],
                 term: RTerm::Return(Some(ValueId(2))),
             }]),
@@ -1901,16 +2117,46 @@ mod tests {
 
         // 3. `elide_ref_raw_roundtrips`: `&Cell<Struct>` (`RawView([Deref, Field(0)]) -> Cast(PtrToPtr) -> BorrowView([Deref]) -> StoreThrough`).
         let mut f_cell = Func {
-            item: ItemId { definition: DefinitionId { crate_id: 1, local_hash: 102 }, instantiation: 0 },
-            sig: Signature { arguments: vec![t_ref_cell, t_inner], result: t_unit, abi: AbiSignature::default() },
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 102,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_ref_cell, t_inner],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
             params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
-                ValueDef { ty: t_ref_cell, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_raw_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_raw_mut_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
-                ValueDef { ty: t_mut_ref_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef {
+                    ty: t_ref_cell,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_raw_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_raw_mut_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_mut_ref_inner,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
             ]),
             blocks: IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
@@ -1921,7 +2167,13 @@ mod tests {
                         origin: OriginId(0),
                         kind: OpKind::RawView {
                             root: Root::Value(ValueId(0)),
-                            path: vec![Proj::Deref, Proj::Field { field: 0, ty: t_inner }],
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: t_inner,
+                                },
+                            ],
                             mutable: false,
                         },
                     },

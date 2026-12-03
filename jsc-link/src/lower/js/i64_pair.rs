@@ -2556,8 +2556,7 @@ fn math_is_locally_shadowed(body: &[Stmt]) -> bool {
                     self.0 = true;
                     return;
                 }
-                Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _)
-                    if matches!(lhs.as_ref(), Expr::Ident(id) if id == "Math") =>
+                Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) if matches!(lhs.as_ref(), Expr::Ident(id) if id == "Math") =>
                 {
                     self.0 = true;
                     return;
@@ -2674,7 +2673,11 @@ fn emit_small_unsigned_div_body(
     if need_qh {
         rh_neg.push(jsast::assign_stmt(
             jsast::id(&qh_v),
-            jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&qh_v), jsast::num(1.0))),
+            jsast::i32_wrap(jsast::binary(
+                JsBinOp::Sub,
+                jsast::id(&qh_v),
+                jsast::num(1.0),
+            )),
         ));
     }
     rh_neg.push(jsast::assign_stmt(
@@ -2685,7 +2688,11 @@ fn emit_small_unsigned_div_body(
     if need_qh {
         rh_ge.push(jsast::assign_stmt(
             jsast::id(&qh_v),
-            jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&qh_v), jsast::num(1.0))),
+            jsast::i32_wrap(jsast::binary(
+                JsBinOp::Add,
+                jsast::id(&qh_v),
+                jsast::num(1.0),
+            )),
         ));
     }
     rh_ge.push(jsast::assign_stmt(
@@ -2732,11 +2739,19 @@ fn emit_small_unsigned_div_body(
     if !matches!(kind, DivKind::Urem) {
         rl_neg.push(jsast::assign_stmt(
             jsast::id(&ql_v),
-            jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&ql_v), jsast::num(1.0))),
+            jsast::i32_wrap(jsast::binary(
+                JsBinOp::Sub,
+                jsast::id(&ql_v),
+                jsast::num(1.0),
+            )),
         ));
         rl_ge.push(jsast::assign_stmt(
             jsast::id(&ql_v),
-            jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&ql_v), jsast::num(1.0))),
+            jsast::i32_wrap(jsast::binary(
+                JsBinOp::Add,
+                jsast::id(&ql_v),
+                jsast::num(1.0),
+            )),
         ));
     }
     if !matches!(kind, DivKind::Udiv) {
@@ -2828,7 +2843,11 @@ fn emit_small_u32_divrem_body(
         vec![
             jsast::assign_stmt(
                 jsast::id(&ql_v),
-                jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&ql_v), jsast::num(1.0))),
+                jsast::i32_wrap(jsast::binary(
+                    JsBinOp::Sub,
+                    jsast::id(&ql_v),
+                    jsast::num(1.0),
+                )),
             ),
             jsast::assign_stmt(
                 jsast::id(&rl_v),
@@ -2840,7 +2859,11 @@ fn emit_small_u32_divrem_body(
             vec![
                 jsast::assign_stmt(
                     jsast::id(&ql_v),
-                    jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&ql_v), jsast::num(1.0))),
+                    jsast::i32_wrap(jsast::binary(
+                        JsBinOp::Add,
+                        jsast::id(&ql_v),
+                        jsast::num(1.0),
+                    )),
                 ),
                 jsast::assign_stmt(
                     jsast::id(&rl_v),
@@ -3376,11 +3399,19 @@ fn specialize_div_in_block(
                         }
                         rh_neg.push(jsast::assign_stmt(
                             jsast::id(&rh_v),
-                            jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&rh_v), bl.clone())),
+                            jsast::i32_wrap(jsast::binary(
+                                JsBinOp::Add,
+                                jsast::id(&rh_v),
+                                bl.clone(),
+                            )),
                         ));
                         rh_ge.push(jsast::assign_stmt(
                             jsast::id(&rh_v),
-                            jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&rh_v), bl.clone())),
+                            jsast::i32_wrap(jsast::binary(
+                                JsBinOp::Sub,
+                                jsast::id(&rh_v),
+                                bl.clone(),
+                            )),
                         ));
                         small_stmts.push(Stmt::If(
                             jsast::binary(JsBinOp::Lt, jsast::id(&rh_v), jsast::num(0.0)),
@@ -3403,8 +3434,11 @@ fn specialize_div_in_block(
                                 jsast::u32_wrap(jsast::id(&sl_v)),
                             ),
                         ));
-                        let ql_init =
-                            jsast::i32_wrap(jsast::binary(JsBinOp::Mul, jsast::id(&mid_v), inv_expr));
+                        let ql_init = jsast::i32_wrap(jsast::binary(
+                            JsBinOp::Mul,
+                            jsast::id(&mid_v),
+                            inv_expr,
+                        ));
                         if matches!(kind, DivKind::Srem) {
                             small_stmts.push(Stmt::Const(ql_v.clone(), ql_init));
                         } else {
@@ -3443,11 +3477,19 @@ fn specialize_div_in_block(
                         if !matches!(kind, DivKind::Sdiv) {
                             r_neg.push(jsast::assign_stmt(
                                 jsast::id(&r_v),
-                                jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&r_v), bl.clone())),
+                                jsast::i32_wrap(jsast::binary(
+                                    JsBinOp::Add,
+                                    jsast::id(&r_v),
+                                    bl.clone(),
+                                )),
                             ));
                             r_ge.push(jsast::assign_stmt(
                                 jsast::id(&r_v),
-                                jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&r_v), bl.clone())),
+                                jsast::i32_wrap(jsast::binary(
+                                    JsBinOp::Sub,
+                                    jsast::id(&r_v),
+                                    bl.clone(),
+                                )),
                             ));
                         }
                         small_stmts.push(Stmt::If(
@@ -3467,7 +3509,11 @@ fn specialize_div_in_block(
                                     lo_v.clone(),
                                     jsast::i32_wrap(jsast::binary(
                                         JsBinOp::Sub,
-                                        jsast::binary(JsBinOp::BitXor, jsast::id(&ql_v), jsast::id(&m_v)),
+                                        jsast::binary(
+                                            JsBinOp::BitXor,
+                                            jsast::id(&ql_v),
+                                            jsast::id(&m_v),
+                                        ),
                                         jsast::id(&m_v),
                                     )),
                                 ));
@@ -3498,13 +3544,19 @@ fn specialize_div_in_block(
                                             lo_carry,
                                         )),
                                     ));
-                                    small_stmts
-                                        .push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&lo_v)));
-                                    small_stmts
-                                        .push(jsast::assign_stmt(jsast::id(qh_dst), jsast::id(&hi_v)));
+                                    small_stmts.push(jsast::assign_stmt(
+                                        jsast::id(&qlo),
+                                        jsast::id(&lo_v),
+                                    ));
+                                    small_stmts.push(jsast::assign_stmt(
+                                        jsast::id(qh_dst),
+                                        jsast::id(&hi_v),
+                                    ));
                                 } else {
-                                    small_stmts
-                                        .push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&lo_v)));
+                                    small_stmts.push(jsast::assign_stmt(
+                                        jsast::id(&qlo),
+                                        jsast::id(&lo_v),
+                                    ));
                                 }
                             }
                             DivKind::Srem => {
@@ -3513,7 +3565,11 @@ fn specialize_div_in_block(
                                     lo_v.clone(),
                                     jsast::i32_wrap(jsast::binary(
                                         JsBinOp::Sub,
-                                        jsast::binary(JsBinOp::BitXor, jsast::id(&r_v), jsast::id(&m_v)),
+                                        jsast::binary(
+                                            JsBinOp::BitXor,
+                                            jsast::id(&r_v),
+                                            jsast::id(&m_v),
+                                        ),
                                         jsast::id(&m_v),
                                     )),
                                 ));
@@ -3537,7 +3593,11 @@ fn specialize_div_in_block(
                                     rlo_v.clone(),
                                     jsast::i32_wrap(jsast::binary(
                                         JsBinOp::Sub,
-                                        jsast::binary(JsBinOp::BitXor, jsast::id(&r_v), jsast::id(&m_v)),
+                                        jsast::binary(
+                                            JsBinOp::BitXor,
+                                            jsast::id(&r_v),
+                                            jsast::id(&m_v),
+                                        ),
                                         jsast::id(&m_v),
                                     )),
                                 ));
@@ -3545,7 +3605,11 @@ fn specialize_div_in_block(
                                     qlo_v.clone(),
                                     jsast::i32_wrap(jsast::binary(
                                         JsBinOp::Sub,
-                                        jsast::binary(JsBinOp::BitXor, jsast::id(&ql_v), jsast::id(&m_v)),
+                                        jsast::binary(
+                                            JsBinOp::BitXor,
+                                            jsast::id(&ql_v),
+                                            jsast::id(&m_v),
+                                        ),
                                         jsast::id(&m_v),
                                     )),
                                 ));
@@ -3917,7 +3981,8 @@ pub(super) fn elide_dead_bigint_unpack_repack_with_table(
     interns: &rcgjs_object::jir::Interns,
     final_lowering: bool,
 ) {
-    let table_ctx = (final_lowering || table.descriptors().len() <= 256).then_some((table, interns));
+    let table_ctx =
+        (final_lowering || table.descriptors().len() <= 256).then_some((table, interns));
     elide_dead_bigint_unpack_repack_impl(body, facts, table_ctx);
 }
 

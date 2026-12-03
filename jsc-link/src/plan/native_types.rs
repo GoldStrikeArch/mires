@@ -191,10 +191,8 @@ pub(crate) fn plan_and_commit(
                     collection_drop_glues.insert(map_ty, glue_name);
                     active_maps.insert(map_ty);
                 } else {
-                    decline_reasons.insert(
-                        map_ty,
-                        decline_label(SemanticDecline::ElementDropRequired),
-                    );
+                    decline_reasons
+                        .insert(map_ty, decline_label(SemanticDecline::ElementDropRequired));
                 }
             }
             Err(decline) => {
@@ -389,10 +387,8 @@ fn collect_contained_std_hash(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<
         ty,
         rcgjs_object::jir::types::TypeWalk::WithAdtArgs,
         &mut |current| {
-            if let Some((
-                NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet,
-                id,
-            )) = map::collection_kind_of(table, current)
+            if let Some((NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet, id)) =
+                map::collection_kind_of(table, current)
             {
                 out.insert(id);
             }
@@ -737,9 +733,7 @@ fn rcgjs_map_marker<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
     match host {
         Some(HostPayload::Map { marker }) => interns.str(*marker),
         None => match callee {
-            Callee::Direct { link_name, .. } => {
-                interns.str(*link_name)?.strip_prefix("rcgjs.map.")
-            }
+            Callee::Direct { link_name, .. } => interns.str(*link_name)?.strip_prefix("rcgjs.map."),
             _ => None,
         },
         _ => None,
@@ -956,8 +950,7 @@ fn get_result_is_identity_free(func: &Func, uses: &FuncUses<'_>, opt_ref: ValueI
                     },
                 ) if *r == v => {
                     let next_kind = match path.as_slice() {
-                        [Proj::Field { .. }]
-                        | [Proj::Downcast { .. }, Proj::Field { .. }] => {
+                        [Proj::Field { .. }] | [Proj::Downcast { .. }, Proj::Field { .. }] => {
                             GetRefAuditKind::Double
                         }
                         [Proj::Field { .. }, Proj::Deref]
@@ -1046,7 +1039,8 @@ fn audit_func(
     // `overwrite_indirect` on identity-preserving cells without a `StdHashMap`/`StdHashSet` guard.
     for (ci, cell_def) in func.cells.iter().enumerate() {
         let (count, first_bb) = cell_store_counts[ci];
-        let unsafe_cell = count > 1 || (count == 1 && first_bb.is_some_and(|b| block_in_cycle(func, b)));
+        let unsafe_cell =
+            count > 1 || (count == 1 && first_bb.is_some_and(|b| block_in_cycle(func, b)));
         if unsafe_cell {
             collect_contained_std_hash(types, cell_def.ty, &mut audit.disqualified_maps);
         }
@@ -1132,7 +1126,8 @@ fn audit_func(
                         if let Some((kind, map_ty)) = map::deref_collection_kind(types, ty) {
                             let safe_host_raw_read = kind == NativeCollectionKind::HostHashMap
                                 && op.result.is_some_and(|res| {
-                                    let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                                    let uses =
+                                        lazy_uses.get_or_insert_with(|| FuncUses::build(func));
                                     raw_map_field_only_feeds_len_or_has(func, interns, uses, res)
                                 });
                             if !safe_host_raw_read {
@@ -1564,11 +1559,12 @@ fn validate_collection_items(
         && sample_interns.is_some_and(|interns| {
             map::collection_value_ty(&interns.types, kind, map_ty).is_some_and(|raw_v_ty| {
                 let peeled = interns.types.peeled(raw_v_ty);
-                interns
-                    .types
-                    .get(peeled)
-                    .is_some_and(|d| !d.js.is_indirect)
-                    && map::value_is_provably_non_undefined(&interns.types, raw_v_ty, cx.heap.fat_str)
+                interns.types.get(peeled).is_some_and(|d| !d.js.is_indirect)
+                    && map::value_is_provably_non_undefined(
+                        &interns.types,
+                        raw_v_ty,
+                        cx.heap.fat_str,
+                    )
             })
         });
     let opts = MapRewriteOpts { unboxed_values };

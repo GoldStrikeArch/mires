@@ -310,6 +310,7 @@ fn rewrite_check_target(
     out.push(format!("--sysroot={}", cfg.sysroot.display()));
     out.push(format!("-Cpanic={}", cfg.panic.as_str()));
     inject_cfgs(&mut out, &cfg.cfgs);
+    sanitize_getrandom_wasm_js_feature(&mut out);
     RewrittenInvocation {
         kind,
         args: out,
@@ -349,6 +350,7 @@ fn rewrite_build_target(
     out.push("-Cdebuginfo=0".to_owned());
 
     inject_cfgs(&mut out, &cfg.cfgs);
+    sanitize_getrandom_wasm_js_feature(&mut out);
 
     out.push(format!("-Cllvm-args=js-producer={}", cfg.producer));
     for emit_arg in &cfg.emit_args {
@@ -605,6 +607,41 @@ fn inject_cfgs(out: &mut Vec<String>, cfgs: &[String]) {
             }
         }
     }
+}
+
+/// Strip `--cfg feature="wasm_js"` when compiling the `getrandom` crate under
+/// `getrandom_backend="custom"`.
+///
+/// Upstream `getrandom` 0.4.x (`src/error.rs`) gates `Error::WEB_CRYPTO` only on
+/// `feature = "wasm_js"` on `wasm32-unknown-unknown`, while defining the constant in
+/// `src/backends/wasm_js.rs` (which is skipped when `getrandom_backend="custom"` is active).
+/// Crates such as `ahash` 0.8.15 unconditionally enable `getrandom/wasm_js` on `wasm32`, so
+/// clearing that feature on `getrandom` itself lets Mires's built-in custom CSPRNG backend
+/// compile cleanly without requiring downstream lockfile overrides.
+fn sanitize_getrandom_wasm_js_feature(args: &mut Vec<String>) {
+    if extract_crate_name(args) != Some("getrandom")
+        || !has_cfg(args, crate::build::DEFAULT_GETRANDOM_BACKEND_CFG)
+    {
+        return;
+    }
+    const FEATURE_WASM_JS: &str = "feature=\"wasm_js\"";
+    let inline = format!("--cfg={FEATURE_WASM_JS}");
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == inline {
+            index += 1;
+            continue;
+        }
+        if arg == "--cfg" && args.get(index + 1).map(String::as_str) == Some(FEATURE_WASM_JS) {
+            index += 2;
+            continue;
+        }
+        filtered.push(std::mem::take(&mut args[index]));
+        index += 1;
+    }
+    *args = filtered;
 }
 
 fn has_cfg(args: &[String], spec: &str) -> bool {
@@ -1180,5 +1217,56 @@ mod tests {
 
         // Malformed JSON is rejected cleanly.
         assert!(WrapperConfig::from_env_json("not-json").is_err());
+    }
+
+    #[test]
+    fn getrandom_wasm_js_feature_stripped_only_under_custom_backend() {
+        let mut custom_cfg = sample_config(WrapperMode::Build);
+        custom_cfg.cfgs = vec![crate::build::DEFAULT_GETRANDOM_BACKEND_CFG.to_owned()];
+
+        let gr_args = strs(&[
+            "--crate-name",
+            "getrandom",
+            "--crate-type",
+            "lib",
+            "--target",
+            "/mires/targets/mires32-unwind.json",
+            "--cfg",
+            "feature=\"wasm_js\"",
+            "--cfg=feature=\"std\"",
+            "src/lib.rs",
+        ]);
+        let res = rewrite_args(&gr_args, &custom_cfg);
+        assert!(
+            !has_cfg(&res.args, "feature=\"wasm_js\""),
+            "getrandom wasm_js feature must be stripped when getrandom_backend=\"custom\" is active: {:?}",
+            res.args
+        );
+        assert!(has_cfg(&res.args, "feature=\"std\""));
+        assert!(has_cfg(
+            &res.args,
+            crate::build::DEFAULT_GETRANDOM_BACKEND_CFG
+        ));
+
+        // Explicit user opt-in to getrandom_backend="wasm_js" keeps feature="wasm_js".
+        let mut wasm_js_cfg = sample_config(WrapperMode::Build);
+        wasm_js_cfg.cfgs = vec!["getrandom_backend=\"wasm_js\"".to_owned()];
+        let res_opt_in = rewrite_args(&gr_args, &wasm_js_cfg);
+        assert!(has_cfg(&res_opt_in.args, "feature=\"wasm_js\""));
+
+        // Non-getrandom crates keep their own feature="wasm_js" untouched.
+        let other_args = strs(&[
+            "--crate-name",
+            "ahash",
+            "--crate-type",
+            "lib",
+            "--target",
+            "/mires/targets/mires32-unwind.json",
+            "--cfg",
+            "feature=\"wasm_js\"",
+            "src/lib.rs",
+        ]);
+        let res_other = rewrite_args(&other_args, &custom_cfg);
+        assert!(has_cfg(&res_other.args, "feature=\"wasm_js\""));
     }
 }

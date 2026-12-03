@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rcgjs_object::jsast::{self, ArrowBody, Expr, Stmt, Visit};
 use rcgjs_object::item::JsName;
+use rcgjs_object::jsast::{self, ArrowBody, Expr, Stmt, Visit};
 
 use super::super::ast_util::{
     collect_fn_locals, tally_ident_mentions, visit_local_writes_stmts, LocalWrite,
@@ -329,7 +329,15 @@ fn rewrite_arm_exits(
                 ArmExitMode::DirectReturn => {}
             },
             Stmt::If(_, tb, eb) => {
-                rewrite_arm_exits(tb, mode, exit_label, ret_var, throw_var, loop_depth, switch_depth);
+                rewrite_arm_exits(
+                    tb,
+                    mode,
+                    exit_label,
+                    ret_var,
+                    throw_var,
+                    loop_depth,
+                    switch_depth,
+                );
                 if let Some(e) = eb {
                     rewrite_arm_exits(
                         e,
@@ -343,7 +351,15 @@ fn rewrite_arm_exits(
                 }
             }
             Stmt::Block(b) => {
-                rewrite_arm_exits(b, mode, exit_label, ret_var, throw_var, loop_depth, switch_depth);
+                rewrite_arm_exits(
+                    b,
+                    mode,
+                    exit_label,
+                    ret_var,
+                    throw_var,
+                    loop_depth,
+                    switch_depth,
+                );
             }
             Stmt::Labeled(_, inner) => {
                 let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
@@ -554,10 +570,8 @@ fn outline_switch_cases(
             0,
             0,
         );
-        let mut helper_lets: Vec<(String, Option<Expr>)> = exclusive_locals
-            .iter()
-            .map(|n| (n.clone(), None))
-            .collect();
+        let mut helper_lets: Vec<(String, Option<Expr>)> =
+            exclusive_locals.iter().map(|n| (n.clone(), None)).collect();
         if let Some(tv) = &helper_throw_var {
             if !exclusive_locals.contains(tv) && !live_in.contains(tv) {
                 helper_lets.push((tv.clone(), None));

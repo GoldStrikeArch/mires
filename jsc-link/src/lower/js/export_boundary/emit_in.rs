@@ -1161,11 +1161,7 @@ impl MarshalEmitter<'_, '_> {
         let mi_id = jsast::id(mi_name.clone());
         let mk_name = self.fresh("k");
         let mv_name = self.fresh("v");
-        let map_pair = convert_pair(
-            self,
-            jsast::id(mk_name.clone()),
-            jsast::id(mv_name.clone()),
-        );
+        let map_pair = convert_pair(self, jsast::id(mk_name.clone()), jsast::id(mv_name.clone()));
         let map_branch = vec![
             jsast::const_(mn_name, jsast::member(m_id.clone(), "size")),
             jsast::if_(
@@ -1217,16 +1213,15 @@ impl MarshalEmitter<'_, '_> {
             let ki_id = jsast::id(ki_name.clone());
             let k_name = self.fresh("k");
             let k_id = jsast::id(k_name.clone());
-            let obj_pair = convert_pair(
-                self,
-                k_id.clone(),
-                jsast::index(m_id.clone(), k_id),
-            );
+            let obj_pair = convert_pair(self, k_id.clone(), jsast::index(m_id.clone(), k_id));
             stmts.push(jsast::const_(
                 ks_name,
                 jsast::method_call(jsast::id("Object"), "keys", vec![m_id]),
             ));
-            stmts.push(jsast::const_(kn_name, jsast::member(ks_id.clone(), "length")));
+            stmts.push(jsast::const_(
+                kn_name,
+                jsast::member(ks_id.clone(), "length"),
+            ));
             stmts.push(jsast::if_(
                 jsast::binary(BinOp::StrictEq, kn_id.clone(), jsast::num(0)),
                 vec![empty_ret()],

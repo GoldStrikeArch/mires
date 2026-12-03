@@ -2136,6 +2136,11 @@ fn rewrite_shared_interns(
     plan: &EnumReprPlan,
 ) {
     let mut mutated_interns: BTreeMap<usize, Arc<Interns>> = BTreeMap::new();
+    let mut rewritten_arcs: BTreeSet<usize> = BTreeSet::new();
+    // Pin replaced `Arc<Interns>` allocations until both loops finish: if an original `Arc` were
+    // dropped mid-pass, the allocator (e.g. glibc tcache) could hand its exact address to a later
+    // `Arc::new(cloned)`, causing ABA collisions in `mutated_interns`.
+    let mut pinned_orig: Vec<Arc<Interns>> = Vec::new();
     let sentinel_str = plan.sentinel_none.as_ref().map(JsName::as_str);
     for name in reachable {
         let Some(item) = table.get_mut(name) else {
@@ -2157,10 +2162,13 @@ fn rewrite_shared_interns(
                 sentinel_str,
             );
             let arc = Arc::new(cloned);
+            rewritten_arcs.insert(Arc::as_ptr(&arc) as usize);
             mutated_interns.insert(key, arc.clone());
             arc
         };
-        item.jir.use_shared_interns(shared);
+        if let Some(prev) = item.jir.swap_shared_interns(shared) {
+            pinned_orig.push(prev);
+        }
     }
     // Keep non-reachable items sharing any rewritten `Interns` allocation on the same `Arc` so no
     // downstream table scan can ever observe a pre-specialization `TypeTable`.
@@ -2169,10 +2177,16 @@ fn rewrite_shared_interns(
             continue;
         };
         let key = orig_interns as *const Interns as usize;
+        if rewritten_arcs.contains(&key) {
+            continue;
+        }
         if let Some(shared) = mutated_interns.get(&key) {
-            item.jir.use_shared_interns(shared.clone());
+            if let Some(prev) = item.jir.swap_shared_interns(shared.clone()) {
+                pinned_orig.push(prev);
+            }
         }
     }
+    drop(pinned_orig);
 }
 
 fn build_global_type_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<TypeId, TypeDescriptor> {
@@ -6090,7 +6104,10 @@ mod tests {
         let dead_name = JsName::new("aaa_unreachable".to_owned());
         let live_name = JsName::new("zzz_reachable".to_owned());
         let mut table = BTreeMap::new();
-        table.insert(dead_name.clone(), mk_item(dead_name.as_str(), unspec_interns));
+        table.insert(
+            dead_name.clone(),
+            mk_item(dead_name.as_str(), unspec_interns),
+        );
         table.insert(live_name.clone(), mk_item(live_name.as_str(), spec_interns));
 
         let reachable = vec![live_name];

@@ -271,8 +271,14 @@ fn is_pure_simple(expr: &Expr) -> bool {
 fn expr_node_budget(expr: &Expr, budget: usize) -> Option<usize> {
     let rem = budget.checked_sub(1)?;
     match expr {
-        Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) | Expr::Str(_)
-        | Expr::Null | Expr::Undefined | Expr::BigInt(_) => Some(rem),
+        Expr::Ident(_)
+        | Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::Bool(_)
+        | Expr::Str(_)
+        | Expr::Null
+        | Expr::Undefined
+        | Expr::BigInt(_) => Some(rem),
         Expr::Member(a, _) | Expr::Unary(_, a) => expr_node_budget(a, rem),
         Expr::Index(a, b) | Expr::Binary(_, a, b) => {
             let rem = expr_node_budget(a, rem)?;
@@ -453,9 +459,7 @@ fn try_fold_nstr_and_str_expr(
                     vec![jsast::string(lit)],
                 ));
             }
-            (None, None, Some(lit))
-                if ctx.fast_direct_bytes && is_pure_atom_or_prop(&args[0]) =>
-            {
+            (None, None, Some(lit)) if ctx.fast_direct_bytes && is_pure_atom_or_prop(&args[0]) => {
                 return try_fold_const_prefix_suffix(&args[0], lit, is_starts, expr);
             }
             _ => {}
@@ -732,7 +736,11 @@ fn try_fold_sfp(expr: &Expr) -> Option<Expr> {
                 (ptr::OFF, o.clone()),
                 (ptr::LEN, len.clone()),
             ]);
-            Some(jsast::cond(is_object_non_null(b.clone()), fast, expr.clone()))
+            Some(jsast::cond(
+                is_object_non_null(b.clone()),
+                fast,
+                expr.clone(),
+            ))
         }
         Expr::Cond(cond, t, f) if is_pure_simple(cond) => {
             if let (Some((b1, o1)), Some((b2, o2))) =
@@ -773,7 +781,11 @@ fn try_fold_sfp(expr: &Expr) -> Option<Expr> {
                     let x_buf = jsast::member(jsast::id(x.clone()), ptr::BUF);
                     if b == &x_buf && is_pure_simple(o1) {
                         let x_off = jsast::member(jsast::id(x.clone()), ptr::OFF);
-                        Some((x.as_str(), x_buf, jsast::cond(cond.as_ref().clone(), o1.clone(), x_off)))
+                        Some((
+                            x.as_str(),
+                            x_buf,
+                            jsast::cond(cond.as_ref().clone(), o1.clone(), x_off),
+                        ))
                     } else {
                         None
                     }
@@ -781,11 +793,8 @@ fn try_fold_sfp(expr: &Expr) -> Option<Expr> {
                 _ => None,
             };
             if let Some((x, x_buf, off)) = matched {
-                let guard = jsast::binary(
-                    BinOp::And,
-                    jsast::id(x),
-                    is_object_non_null(x_buf.clone()),
-                );
+                let guard =
+                    jsast::binary(BinOp::And, jsast::id(x), is_object_non_null(x_buf.clone()));
                 let fast = jsast::object_of(vec![
                     (ptr::BUF, x_buf),
                     (ptr::OFF, off),
@@ -1156,11 +1165,7 @@ fn try_fold_consumer_stmt(
 
 /// Rewrites `nstr_push_str(dst, $fs_k)` -> `dst.s += "<lit>"` (or drops if `lit` is empty)
 /// and `nstr_push_str(dst, nstr_as_str(src))` -> `dst.s += src.s`.
-fn rewrite_push_str_stmts(
-    stmts: &mut Vec<Stmt>,
-    ctx: &FatStrOptCtx,
-    shadowed: &BTreeSet<String>,
-) {
+fn rewrite_push_str_stmts(stmts: &mut Vec<Stmt>, ctx: &FatStrOptCtx, shadowed: &BTreeSet<String>) {
     if ctx.nstr_push_str.is_empty() {
         return;
     }
@@ -1419,7 +1424,10 @@ fn fold_encode_utf8_const_char(
                             && is_pure_atom_or_prop(&args[0])
                         {
                             let h = args[0].clone();
-                            let fb = jsast::call(callee.as_ref().clone(), vec![h.clone(), fallback_slice()]);
+                            let fb = jsast::call(
+                                callee.as_ref().clone(),
+                                vec![h.clone(), fallback_slice()],
+                            );
                             let len_ok = jsast::binary(
                                 BinOp::Ge,
                                 jsast::member(h.clone(), ptr::LEN),

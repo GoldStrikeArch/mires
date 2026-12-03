@@ -1090,6 +1090,41 @@ fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
     );
 }
 
+#[test]
+fn script_manifest_versions_match_rust_constants() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("rcgjs-object sits directly under workspace root");
+
+    let artifact_manifest =
+        std::fs::read_to_string(repo_root.join("scripts/artifact-manifest.mjs"))
+            .expect("read scripts/artifact-manifest.mjs");
+    let expected_check = format!(
+        "manifest.schema !== {} || manifest.object_format !== {} || manifest.jir_schema !== {}",
+        crate::artifact::ARTIFACT_SCHEMA,
+        crate::object::FORMAT_VERSION,
+        super::JIR_SCHEMA,
+    );
+    assert!(
+        artifact_manifest.contains(&expected_check),
+        "scripts/artifact-manifest.mjs is out of sync with Rust schema constants; expected `{expected_check}`"
+    );
+
+    let minimal_shim_test =
+        std::fs::read_to_string(repo_root.join("scripts/minimal-shim.test.mjs"))
+            .expect("read scripts/minimal-shim.test.mjs");
+    let expected_fixture = format!(
+        "schema: {}, object_format: {}, jir_schema: {}",
+        crate::artifact::ARTIFACT_SCHEMA,
+        crate::object::FORMAT_VERSION,
+        super::JIR_SCHEMA,
+    );
+    assert!(
+        minimal_shim_test.contains(&expected_fixture),
+        "scripts/minimal-shim.test.mjs is out of sync with Rust schema constants; expected `{expected_fixture}`"
+    );
+}
+
 impl Interns {
     /// The id already interned for `value`, for tests that hold an immutable table.
     fn string_index_for_test(&self, value: &str) -> super::interns::StrId {

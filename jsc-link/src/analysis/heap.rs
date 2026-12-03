@@ -43,7 +43,10 @@ use rcgjs_object::jir::types::{
 };
 use rcgjs_object::object::ItemKind;
 
-use crate::analysis::byte_views::{collect_std_crate_ids, reachable_blocks, ByteViewPlan};
+use crate::analysis::byte_views::{
+    build_vtable_ref_map, collect_std_crate_ids, collect_unsize_vtables_with, reachable_blocks,
+    ByteViewPlan,
+};
 use crate::analysis::reach::{self, ReachPolicy};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
@@ -622,6 +625,7 @@ struct HeapReachState<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
     native_bodies: &'a BTreeMap<JsName, NativeBody>,
+    vtables: BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
     byte_views: ByteViewPlan,
     typed_heap_enabled: bool,
     skip_native_string: bool,
@@ -1282,6 +1286,39 @@ impl<'a> HeapReachState<'a> {
                 self.bfs.enqueue(key, next_non_rc);
             }
         }
+        // Follow any vtables introduced by post-inline `CastKind::PointerCoercion` unsizing
+        // coercions whose pre-inline `item.refs` on the caller did not yet include them.
+        let mut inlined_vtables: BTreeSet<&str> = BTreeSet::new();
+        for b_id in reachable_blocks(func, &interns.types) {
+            let Some(block) = func.blocks.get(b_id) else {
+                continue;
+            };
+            for op in block.all_ops() {
+                if let OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    from,
+                    to,
+                    ..
+                } = &op.kind
+                {
+                    collect_unsize_vtables_with(
+                        &interns.types,
+                        *from,
+                        *to,
+                        &mut |concrete, principal| {
+                            self.vtables.get(&(concrete, principal)).map(|n| n.as_str())
+                        },
+                        &mut inlined_vtables,
+                        0,
+                    );
+                }
+            }
+        }
+        for vname in inlined_vtables {
+            if let Some((key, _)) = self.table.get_key_value(vname) {
+                self.bfs.enqueue(key, next_non_rc);
+            }
+        }
         // Also follow non-call references (vtables, statics, fn pointers, drop glue) recorded
         // on the item, excluding intercepted fallback hook symbols.
         for r in &item.refs {
@@ -1489,6 +1526,7 @@ fn run_reachability(
         table,
         funcs,
         native_bodies,
+        vtables: build_vtable_ref_map(table),
         byte_views,
         typed_heap_enabled: mode.typed_heap_enabled,
         skip_native_string: mode.skip_native_string,
@@ -5467,11 +5505,7 @@ fn scan_func_for_boxes(
                                                 from_pt,
                                                 &mut acc.needs_weakmap_box,
                                             );
-                                            mark_weakmap_adt(
-                                                table,
-                                                tp,
-                                                &mut acc.needs_weakmap_box,
-                                            );
+                                            mark_weakmap_adt(table, tp, &mut acc.needs_weakmap_box);
                                         }
                                     }
                                 }
@@ -7335,7 +7369,10 @@ mod tests {
         );
         assert!(
             !acc.boxed.boxed_defs.contains(&transparent_def)
-                && !acc.raw_field_projected.boxed_defs.contains(&transparent_def),
+                && !acc
+                    .raw_field_projected
+                    .boxed_defs
+                    .contains(&transparent_def),
             "RawView projecting transparent wrapper field must not mark Transparent"
         );
 

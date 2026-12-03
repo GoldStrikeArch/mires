@@ -850,8 +850,7 @@ impl JsCx<'_> {
                     };
                     root_check.and_then(|(ty, expr)| {
                         let desc = self.table.get(self.table.peeled(ty))?;
-                        (desc.meta.boundary_kind
-                            == rcgjs_object::jir::types::BoundaryKind::Option
+                        (desc.meta.boundary_kind == rcgjs_object::jir::types::BoundaryKind::Option
                             && matches!(
                                 desc.js.enum_repr,
                                 Some(rcgjs_object::jir::types::EnumRepr::NullNiche { .. })

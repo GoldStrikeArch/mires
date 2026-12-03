@@ -1615,9 +1615,7 @@ fn unbox_slot_key(cx: &mut JsCx<'_>, value: Expr) -> Expr {
     if let Expr::Index(ref buf, ref off) = elem {
         if matches!(off.as_ref(), Expr::Num(n) if *n == 0.0) {
             match buf.as_ref() {
-                Expr::Array(items)
-                    if items.len() == 1 && !matches!(items[0], Expr::Spread(_)) =>
-                {
+                Expr::Array(items) if items.len() == 1 && !matches!(items[0], Expr::Spread(_)) => {
                     return items[0].clone();
                 }
                 Expr::Seq(items) if !items.is_empty() => {

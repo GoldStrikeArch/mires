@@ -1209,10 +1209,7 @@ fn collect_read_idents_expr(expr: &Expr, out: &mut HashSet<String>) {
 
 /// Checks that every occurrence of `var` in `stmts` is strictly a read of `var.$b`, `var.$o`, or
 /// `var.$l` (never written, never escaping bare, never accessed via any other property).
-fn slice_var_only_reads_fields(
-    stmts: &[Stmt],
-    var: &str,
-) -> Option<(usize, usize, usize)> {
+fn slice_var_only_reads_fields(stmts: &[Stmt], var: &str) -> Option<(usize, usize, usize)> {
     struct Checker<'a> {
         var: &'a str,
         b_reads: usize,
@@ -1389,12 +1386,7 @@ fn stmts_clobber_slice_parts(
     false
 }
 
-fn rewrite_slice_var_fields(
-    stmts: &mut [Stmt],
-    var: &str,
-    o_expr: &Expr,
-    l_expr: &Expr,
-) {
+fn rewrite_slice_var_fields(stmts: &mut [Stmt], var: &str, o_expr: &Expr, l_expr: &Expr) {
     struct Rewriter<'a> {
         var: &'a str,
         o_expr: &'a Expr,
@@ -1443,7 +1435,11 @@ fn rewrite_slice_var_fields(
             }
         }
     }
-    let mut rw = Rewriter { var, o_expr, l_expr };
+    let mut rw = Rewriter {
+        var,
+        o_expr,
+        l_expr,
+    };
     for s in stmts {
         rw.visit_stmt_mut(s);
     }
@@ -1707,17 +1703,21 @@ pub(super) fn elide_copy_struct_swap_clones(body: &mut Vec<Stmt>, local_names: &
                 continue;
             }
             // Verify `buf[idx1] = { k0: U.k0, ... }` and `buf[idx2] = { k0: f0, ... }`.
-            let (Stmt::ExprStmt(Expr::Assign(w1_lhs, w1_rhs)), Stmt::ExprStmt(Expr::Assign(w2_lhs, w2_rhs))) =
-                (&stmts[next_idx + 1], &stmts[next_idx + 2])
+            let (
+                Stmt::ExprStmt(Expr::Assign(w1_lhs, w1_rhs)),
+                Stmt::ExprStmt(Expr::Assign(w2_lhs, w2_rhs)),
+            ) = (&stmts[next_idx + 1], &stmts[next_idx + 2])
             else {
                 i += 1;
                 continue;
             };
-            let (Expr::Index(wb1, wi1), Expr::Object(obj1)) = (w1_lhs.as_ref(), w1_rhs.as_ref()) else {
+            let (Expr::Index(wb1, wi1), Expr::Object(obj1)) = (w1_lhs.as_ref(), w1_rhs.as_ref())
+            else {
                 i += 1;
                 continue;
             };
-            let (Expr::Index(wb2, wi2), Expr::Object(obj2)) = (w2_lhs.as_ref(), w2_rhs.as_ref()) else {
+            let (Expr::Index(wb2, wi2), Expr::Object(obj2)) = (w2_lhs.as_ref(), w2_rhs.as_ref())
+            else {
                 i += 1;
                 continue;
             };
@@ -1774,8 +1774,14 @@ pub(super) fn elide_copy_struct_swap_clones(body: &mut Vec<Stmt>, local_names: &
             let idx1_c = idx1.clone();
             let idx2_c = idx2.clone();
             let repl = vec![
-                jsast::assign_stmt(Expr::Ident(t_name.clone()), jsast::index(buf_c.clone(), idx1_c.clone())),
-                jsast::assign_stmt(Expr::Ident(u_name.clone()), jsast::index(buf_c.clone(), idx2_c.clone())),
+                jsast::assign_stmt(
+                    Expr::Ident(t_name.clone()),
+                    jsast::index(buf_c.clone(), idx1_c.clone()),
+                ),
+                jsast::assign_stmt(
+                    Expr::Ident(u_name.clone()),
+                    jsast::index(buf_c.clone(), idx2_c.clone()),
+                ),
                 jsast::assign_stmt(jsast::index(buf_c.clone(), idx1_c), Expr::Ident(u_name)),
                 jsast::assign_stmt(jsast::index(buf_c, idx2_c), Expr::Ident(t_name)),
             ];
@@ -1861,8 +1867,10 @@ fn expr_barriers_tail_ref(expr: &Expr, target_x: &str) -> bool {
             match expr {
                 Expr::Arrow(..) => {}
                 Expr::Call(callee, args) => {
-                    let pure_rt =
-                        matches!(rt_member(callee), Some("ptr_align_mask" | "addr" | "tail_ref"));
+                    let pure_rt = matches!(
+                        rt_member(callee),
+                        Some("ptr_align_mask" | "addr" | "tail_ref")
+                    );
                     if !pure_rt && !is_pure_math_or_sfp_callee(callee) {
                         self.hit = true;
                         return;
@@ -1904,7 +1912,10 @@ fn expr_barriers_tail_ref(expr: &Expr, target_x: &str) -> bool {
             }
         }
     }
-    let mut b = Barrier { x: target_x, hit: false };
+    let mut b = Barrier {
+        x: target_x,
+        hit: false,
+    };
     b.visit_expr(expr);
     b.hit
 }
@@ -2287,9 +2298,7 @@ pub(super) fn cse_tail_ref_props(
 // =============================================================================================
 
 fn is_soa_col_prop(prop: &str) -> bool {
-    prop.len() >= 2
-        && prop.starts_with('f')
-        && prop.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+    prop.len() >= 2 && prop.starts_with('f') && prop.as_bytes()[1..].iter().all(u8::is_ascii_digit)
 }
 
 fn stmts_have_any_loop(stmts: &[Stmt]) -> bool {
@@ -2748,7 +2757,9 @@ pub(super) fn sink_pure_index_load_past_guard(body: &mut Vec<Stmt>, local_names:
                 continue;
             };
             let total_reads = read_counts.get(&l_var).copied().unwrap_or(0);
-            if total_reads == 0 || count_ident_reads_stmts(&stmts[i + 1..=i + 1], &l_var) != total_reads {
+            if total_reads == 0
+                || count_ident_reads_stmts(&stmts[i + 1..=i + 1], &l_var) != total_reads
+            {
                 i += 1;
                 continue;
             }
@@ -2807,10 +2818,16 @@ pub(super) fn sink_pure_index_load_past_guard(body: &mut Vec<Stmt>, local_names:
                     let Stmt::If(_, then_b, None) = inner_stmts.pop().expect("if") else {
                         unreachable!()
                     };
-                    Stmt::Labeled(lbl, Box::new(Stmt::Block(vec![Stmt::If(rest_cond, then_b, None)])))
+                    Stmt::Labeled(
+                        lbl,
+                        Box::new(Stmt::Block(vec![Stmt::If(rest_cond, then_b, None)])),
+                    )
                 }
             };
-            stmts.splice(i..i + 2, std::iter::once(Stmt::If(prefix_cond, vec![load_stmt, inner_guard], None)));
+            stmts.splice(
+                i..i + 2,
+                std::iter::once(Stmt::If(prefix_cond, vec![load_stmt, inner_guard], None)),
+            );
             i += 1;
         }
     });
@@ -2861,7 +2878,11 @@ fn stmts_have_nested_closure(stmts: &[Stmt]) -> bool {
     false
 }
 
-fn visit_in_loop_blocks_mut(stmts: &mut Vec<Stmt>, in_loop: bool, f: &mut impl FnMut(&mut Vec<Stmt>)) {
+fn visit_in_loop_blocks_mut(
+    stmts: &mut Vec<Stmt>,
+    in_loop: bool,
+    f: &mut impl FnMut(&mut Vec<Stmt>),
+) {
     if in_loop {
         f(stmts);
     }
@@ -3263,9 +3284,7 @@ fn match_nv_push_at(stmts: &[Stmt], pos: usize) -> Option<(String, String, Expr)
 
 fn is_step_plus_one_expr(expr: &Expr, var: &str) -> bool {
     match expr {
-        Expr::Binary(BinOp::UShr | BinOp::BitOr, inner, k)
-            if matches!(k.as_ref(), Expr::Num(n) if *n == 0.0) =>
-        {
+        Expr::Binary(BinOp::UShr | BinOp::BitOr, inner, k) if matches!(k.as_ref(), Expr::Num(n) if *n == 0.0) => {
             is_step_plus_one_expr(inner, var)
         }
         Expr::Binary(BinOp::Add, l, r) => {
@@ -3574,7 +3593,9 @@ pub(super) fn hoist_counted_vec_push_loops(
             };
             let mut past_entry = false;
             for stmt in body.iter() {
-                if !past_entry && matches!(stmt, Stmt::Lets(_) | Stmt::Let(_, None) | Stmt::ExprStmt(_)) {
+                if !past_entry
+                    && matches!(stmt, Stmt::Lets(_) | Stmt::Let(_, None) | Stmt::ExprStmt(_))
+                {
                     if let Stmt::ExprStmt(e) = stmt {
                         let mut simple = true;
                         let mut chk = |arm: &Expr| {
@@ -3646,16 +3667,16 @@ pub(super) fn hoist_counted_vec_push_loops(
                 }
                 Stmt::LoopForever(_, lbody) => match lbody.as_slice() {
                     [Stmt::ExprStmt(Expr::Assign(pl, pr)), Stmt::If(cond, tb, Some(eb))] => {
-                        if let (
-                            Expr::Ident(p),
-                            Expr::Binary(BinOp::Lt, l, r),
-                            Expr::Ident(cp),
-                        ) = (pl.as_ref(), pr.as_ref(), cond)
+                        if let (Expr::Ident(p), Expr::Binary(BinOp::Lt, l, r), Expr::Ident(cp)) =
+                            (pl.as_ref(), pr.as_ref(), cond)
                         {
                             if p == cp
                                 && matches!(l.as_ref(), Expr::Ident(idx) if matches!(r.as_ref(), Expr::Ident(bound) if idx != bound))
                                 && tb.len() <= 25
-                                && matches!(eb.last(), Some(Stmt::Return(_) | Stmt::Break(None) | Stmt::Throw(_)))
+                                && matches!(
+                                    eb.last(),
+                                    Some(Stmt::Return(_) | Stmt::Break(None) | Stmt::Throw(_))
+                                )
                             {
                                 let (Expr::Ident(idx), Expr::Ident(bound)) =
                                     (l.as_ref(), r.as_ref())
@@ -3678,7 +3699,10 @@ pub(super) fn hoist_counted_vec_push_loops(
                         if let (Expr::Ident(idx), Expr::Ident(bound)) = (l.as_ref(), r.as_ref()) {
                             if idx != bound
                                 && tb.len() <= 25
-                                && matches!(eb.last(), Some(Stmt::Return(_) | Stmt::Break(None) | Stmt::Throw(_)))
+                                && matches!(
+                                    eb.last(),
+                                    Some(Stmt::Return(_) | Stmt::Break(None) | Stmt::Throw(_))
+                                )
                             {
                                 Some(LoopShape::ForIf {
                                     idx: idx.clone(),
@@ -3703,7 +3727,14 @@ pub(super) fn hoist_counted_vec_push_loops(
             };
             let (idx, bound, active_body): (&str, &str, &[Stmt]) = match (&shape, &stmts[i]) {
                 (LoopShape::While { idx, bound }, Stmt::While(_, lb)) => (idx, bound, lb),
-                (LoopShape::ForIf { idx, bound, cond_assign }, Stmt::LoopForever(_, lb)) => {
+                (
+                    LoopShape::ForIf {
+                        idx,
+                        bound,
+                        cond_assign,
+                    },
+                    Stmt::LoopForever(_, lb),
+                ) => {
                     let if_idx = usize::from(*cond_assign);
                     let Stmt::If(_, tb, _) = &lb[if_idx] else {
                         unreachable!()
@@ -3897,26 +3928,25 @@ pub(super) fn inline_typed_array_compare_bytes_eq(
             // 1. `bj = Math.imul(len, K) >>> 0;`
             let step1 = match &stmts[i] {
                 Stmt::ExprStmt(Expr::Assign(l, r)) => match (l.as_ref(), r.as_ref()) {
-                    (
-                        Expr::Ident(bj),
-                        Expr::Binary(BinOp::UShr, inner, z),
-                    ) if matches!(z.as_ref(), Expr::Num(n) if *n == 0.0) => match inner.as_ref() {
-                        Expr::Call(callee, args)
-                            if matches!(callee.as_ref(), Expr::Member(m, p) if p == "imul" && matches!(m.as_ref(), Expr::Ident(id) if id == "Math"))
-                                && args.len() == 2 =>
-                        {
-                            match (&args[0], &args[1]) {
-                                (Expr::Ident(len), Expr::Num(k)) if *k == 2.0 || *k == 4.0 => {
-                                    Some((bj.clone(), len.clone(), *k as u8))
+                    (Expr::Ident(bj), Expr::Binary(BinOp::UShr, inner, z)) if matches!(z.as_ref(), Expr::Num(n) if *n == 0.0) => {
+                        match inner.as_ref() {
+                            Expr::Call(callee, args)
+                                if matches!(callee.as_ref(), Expr::Member(m, p) if p == "imul" && matches!(m.as_ref(), Expr::Ident(id) if id == "Math"))
+                                    && args.len() == 2 =>
+                            {
+                                match (&args[0], &args[1]) {
+                                    (Expr::Ident(len), Expr::Num(k)) if *k == 2.0 || *k == 4.0 => {
+                                        Some((bj.clone(), len.clone(), *k as u8))
+                                    }
+                                    (Expr::Num(k), Expr::Ident(len)) if *k == 2.0 || *k == 4.0 => {
+                                        Some((bj.clone(), len.clone(), *k as u8))
+                                    }
+                                    _ => None,
                                 }
-                                (Expr::Num(k), Expr::Ident(len)) if *k == 2.0 || *k == 4.0 => {
-                                    Some((bj.clone(), len.clone(), *k as u8))
-                                }
-                                _ => None,
                             }
+                            _ => None,
                         }
-                        _ => None,
-                    },
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -4124,10 +4154,22 @@ pub(super) fn inline_typed_array_compare_bytes_eq(
                 ),
             );
             let inner_cond = jsast::seq(vec![
-                jsast::assign(jsast::id(&b1), jsast::member(jsast::id(&s1), rcgjs_object::ptr::BUF)),
-                jsast::assign(jsast::id(&b2), jsast::member(jsast::id(&s2), rcgjs_object::ptr::BUF)),
-                jsast::assign(jsast::id(&o1), jsast::member(jsast::id(&s1), rcgjs_object::ptr::OFF)),
-                jsast::assign(jsast::id(&o2), jsast::member(jsast::id(&s2), rcgjs_object::ptr::OFF)),
+                jsast::assign(
+                    jsast::id(&b1),
+                    jsast::member(jsast::id(&s1), rcgjs_object::ptr::BUF),
+                ),
+                jsast::assign(
+                    jsast::id(&b2),
+                    jsast::member(jsast::id(&s2), rcgjs_object::ptr::BUF),
+                ),
+                jsast::assign(
+                    jsast::id(&o1),
+                    jsast::member(jsast::id(&s1), rcgjs_object::ptr::OFF),
+                ),
+                jsast::assign(
+                    jsast::id(&o2),
+                    jsast::member(jsast::id(&s2), rcgjs_object::ptr::OFF),
+                ),
                 jsast::binary(BinOp::And, ta_check, off_check),
             ]);
             let guard = jsast::binary(
@@ -4171,7 +4213,10 @@ pub(super) fn inline_typed_array_compare_bytes_eq(
                 ),
             ];
             let fallback = stmts[i..i + 4].to_vec();
-            stmts.splice(i..i + 4, std::iter::once(Stmt::If(guard, fast_body, Some(fallback))));
+            stmts.splice(
+                i..i + 4,
+                std::iter::once(Stmt::If(guard, fast_body, Some(fallback))),
+            );
             i += 1;
         }
     });
@@ -4459,7 +4504,8 @@ pub(super) fn elide_dead_fresh_shallow_clones(
             if let Stmt::ExprStmt(Expr::Assign(_, rhs)) = &*stmt {
                 for (m, m_fields) in &fresh_objs {
                     if is_exact_shallow_clone_of(rhs, m, m_fields, &fresh_sub_keys)
-                        && count_ident_reads_expr(rhs, m) == read_counts.get(m).copied().unwrap_or(0)
+                        && count_ident_reads_expr(rhs, m)
+                            == read_counts.get(m).copied().unwrap_or(0)
                     {
                         candidate_m = Some(m.clone());
                         break;
@@ -4541,8 +4587,7 @@ pub(super) fn elide_dead_fresh_shallow_clones(
             let mut written = HashSet::new();
             collect_written_idents_stmt(stmt, &mut written);
             fresh_objs.retain(|m, _| {
-                !written.contains(m)
-                    && count_ident_reads_stmts(std::slice::from_ref(stmt), m) == 0
+                !written.contains(m) && count_ident_reads_stmts(std::slice::from_ref(stmt), m) == 0
             });
             fresh_sub_keys.retain(|s, _| !written.contains(s));
         }
@@ -4760,9 +4805,7 @@ fn expr_barriers_map_get(expr: &Expr, slot: &str, key: &str, res: &str) -> bool 
                 }
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                     match lhs.as_ref() {
-                        Expr::Ident(id)
-                            if id == self.slot || id == self.key || id == self.res =>
-                        {
+                        Expr::Ident(id) if id == self.slot || id == self.key || id == self.res => {
                             self.hit = true;
                             return;
                         }
@@ -4893,10 +4936,8 @@ pub(super) fn cse_dominating_map_get(body: &mut Vec<Stmt>) {
                                         && k2 == key_var
                                         && read_counts.get(&tmp2).copied().unwrap_or(0) == 2
                                     {
-                                        slice[j + 1] = jsast::assign_stmt(
-                                            jsast::id(res2),
-                                            jsast::id(res_var),
-                                        );
+                                        slice[j + 1] =
+                                            jsast::assign_stmt(jsast::id(res2), jsast::id(res_var));
                                         return;
                                     }
                                 }
@@ -4907,20 +4948,30 @@ pub(super) fn cse_dominating_map_get(body: &mut Vec<Stmt>) {
                     if let Stmt::If(cond, tb, Some(eb)) = &mut slice[j] {
                         if !expr_barriers_map_get(cond, slot, key_var, res_var) {
                             if stmts_definitely_diverge(tb) {
-                                rewrite_in_slice(eb, slot, key_var, res_var, outer_lbl, read_counts);
+                                rewrite_in_slice(
+                                    eb,
+                                    slot,
+                                    key_var,
+                                    res_var,
+                                    outer_lbl,
+                                    read_counts,
+                                );
                                 return;
                             } else if stmts_definitely_diverge(eb) {
-                                rewrite_in_slice(tb, slot, key_var, res_var, outer_lbl, read_counts);
+                                rewrite_in_slice(
+                                    tb,
+                                    slot,
+                                    key_var,
+                                    res_var,
+                                    outer_lbl,
+                                    read_counts,
+                                );
                                 return;
                             }
                         }
                     }
                     if stmt_fallthrough_barriers_map_get(
-                        &slice[j],
-                        slot,
-                        key_var,
-                        res_var,
-                        outer_lbl,
+                        &slice[j], slot, key_var, res_var, outer_lbl,
                     ) {
                         return;
                     }

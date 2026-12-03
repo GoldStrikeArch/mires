@@ -3029,7 +3029,12 @@ fn track_7e_countdown_bce_fresh_ta_load_hoist_and_loop_copy_within() {
     // 1. Countdown loop BCE + fresh non-escaping NativeVec invariant load hoist (`big-js/times`).
     let mut times_fn = Stmt::FunctionDecl {
         name: "mul_row".to_owned(),
-        params: vec!["a".to_owned(), "b".to_owned(), "i".to_owned(), "blen".to_owned()],
+        params: vec![
+            "a".to_owned(),
+            "b".to_owned(),
+            "i".to_owned(),
+            "blen".to_owned(),
+        ],
         body: vec![
             jsast::lets(vec![
                 ("prod".to_owned(), None),
@@ -3044,7 +3049,10 @@ fn track_7e_countdown_bce_fresh_ta_load_hoist_and_loop_copy_within() {
             ]),
             jsast::assign_stmt(
                 jsast::id("prod"),
-                jsast::rt_call("nv_zeroed_u8", vec![Expr::Num(64.0), Expr::Num(2147483647.0)]),
+                jsast::rt_call(
+                    "nv_zeroed_u8",
+                    vec![Expr::Num(64.0), Expr::Num(2147483647.0)],
+                ),
             ),
             jsast::assign_stmt(jsast::id("ab"), jsast::member(jsast::id("a"), "buf")),
             jsast::assign_stmt(jsast::id("al"), jsast::member(jsast::id("a"), "len")),

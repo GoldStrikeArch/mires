@@ -206,10 +206,7 @@ pub(crate) fn value_is_provably_non_undefined(
         return false;
     }
     match desc.kind {
-        TypeKind::Bool
-        | TypeKind::Char
-        | TypeKind::Integer { .. }
-        | TypeKind::Float { .. } => true,
+        TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float { .. } => true,
         TypeKind::Reference {
             pointee,
             mutable: false,
@@ -1115,7 +1112,12 @@ fn expected_param_count(kind: NativeCollectionKind, op: MapOp) -> u16 {
         | MapOp::Clear
         | MapOp::ShrinkToFit
         | MapOp::Drop => 1,
-        MapOp::ContainsKey | MapOp::Get | MapOp::GetMut | MapOp::Remove | MapOp::Reserve | MapOp::ShrinkTo => 2,
+        MapOp::ContainsKey
+        | MapOp::Get
+        | MapOp::GetMut
+        | MapOp::Remove
+        | MapOp::Reserve
+        | MapOp::ShrinkTo => 2,
         MapOp::Insert => match kind {
             NativeCollectionKind::StdHashSet => 2,
             NativeCollectionKind::BTreeMap
@@ -2355,27 +2357,28 @@ mod tests {
             unboxed_values: false,
         };
         let drop_glue_name = JsName::new("drop_val".to_owned());
-        let lower_op = |kind, op, args: Vec<TypeId>, result: TypeId, opts, glue: Option<&JsName>| {
-            let sig = Signature {
-                abi: AbiSignature {
-                    parameters: args.len() as u16,
-                    ..AbiSignature::default()
-                },
-                arguments: args,
-                result,
+        let lower_op =
+            |kind, op, args: Vec<TypeId>, result: TypeId, opts, glue: Option<&JsName>| {
+                let sig = Signature {
+                    abi: AbiSignature {
+                        parameters: args.len() as u16,
+                        ..AbiSignature::default()
+                    },
+                    arguments: args,
+                    result,
+                };
+                let cx = LowerCx {
+                    semantic: BodySemantic::Ordinary,
+                    sig: &sig,
+                    table: &interns.types,
+                    interns: &interns,
+                    element_glue: glue,
+                    native_string_enabled: false,
+                    native_vec_enabled: false,
+                    fat_str: false,
+                };
+                rewrite_collection(&cx, kind, op, opts).expect("rewrite_collection")
             };
-            let cx = LowerCx {
-                semantic: BodySemantic::Ordinary,
-                sig: &sig,
-                table: &interns.types,
-                interns: &interns,
-                element_glue: glue,
-                native_string_enabled: false,
-                native_vec_enabled: false,
-                fat_str: false,
-            };
-            rewrite_collection(&cx, kind, op, opts).expect("rewrite_collection")
-        };
 
         let hm_new = lower_op(
             NativeCollectionKind::StdHashMap,

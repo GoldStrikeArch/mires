@@ -71,7 +71,11 @@ fn def_block_of(du: &DefUse, v: ValueId) -> Option<RBlockId> {
 
 fn const_u64_of(func: &Func, table: &TypeTable, du: &DefUse, mut v: ValueId) -> Option<u64> {
     for _ in 0..8 {
-        if func.values.get(v).is_none_or(|d| d.carrier != Carrier::Baseline) {
+        if func
+            .values
+            .get(v)
+            .is_none_or(|d| d.carrier != Carrier::Baseline)
+        {
             return None;
         }
         match du.def_kind(func, v)? {
@@ -188,10 +192,7 @@ fn fold_immutable_aggregate_fields(func: &mut Func, table: &TypeTable) -> bool {
             for (target, args) in block.term.edges() {
                 let target_params = &func.blocks[target].params;
                 for (pos, &arg) in args.iter().enumerate() {
-                    if target_params
-                        .get(pos)
-                        .is_some_and(|p| du.use_count(*p) > 0)
-                    {
+                    if target_params.get(pos).is_some_and(|p| du.use_count(*p) > 0) {
                         mark_tainted(arg, &mut tainted, &mut worklist);
                     }
                 }
@@ -548,12 +549,8 @@ fn collect_slice_views(
                         {
                             continue;
                         }
-                        let origin =
-                            trace_ptr_origin(func, table, du, &views, elem_ty, *ptr, 8);
-                        Some(SliceViewInfo {
-                            len: *len,
-                            origin,
-                        })
+                        let origin = trace_ptr_origin(func, table, du, &views, elem_ty, *ptr, 8);
+                        Some(SliceViewInfo { len: *len, origin })
                     }
                     OpKind::Copy(x) | OpKind::Move(x) => views.get(x).copied(),
                     OpKind::BorrowView {
@@ -582,7 +579,9 @@ fn collect_slice_views(
                         }) = du.def_kind(func, *base)
                         {
                             if variant.unwrap_or(0) == *agg_v {
-                                fields.get(*field as usize).and_then(|fv| views.get(fv).copied())
+                                fields
+                                    .get(*field as usize)
+                                    .and_then(|fv| views.get(fv).copied())
                             } else {
                                 None
                             }
@@ -801,65 +800,64 @@ fn decompose_byte_ptr_stores(func: &mut Func, table: &TypeTable) -> bool {
             let Some(inner_desc) = table.get(cur_ty) else {
                 continue;
             };
-            let (elem_ty, elem_ref_ty, direct_elems, elem_count, elem_bytes) =
-                match inner_desc.kind {
-                    TypeKind::Integer { bits, .. } if matches!(bits, 16 | 32 | 64) => {
-                        (cur_ty, None, None, None, bits / 8)
+            let (elem_ty, elem_ref_ty, direct_elems, elem_count, elem_bytes) = match inner_desc.kind
+            {
+                TypeKind::Integer { bits, .. } if matches!(bits, 16 | 32 | 64) => {
+                    (cur_ty, None, None, None, bits / 8)
+                }
+                TypeKind::Array { element, length } if (1..=4).contains(&length) => {
+                    let Some(ed) = table.get(element) else {
+                        continue;
+                    };
+                    if ed.js.transparent.is_some() {
+                        continue;
                     }
-                    TypeKind::Array { element, length } if (1..=4).contains(&length) => {
-                        let Some(ed) = table.get(element) else {
-                            continue;
-                        };
-                        if ed.js.transparent.is_some() {
-                            continue;
-                        }
-                        let TypeKind::Integer { bits, .. } = ed.kind else {
-                            continue;
-                        };
-                        if !matches!(bits, 8 | 16 | 32 | 64) {
-                            continue;
-                        }
-                        let eb = bits / 8;
-                        if (length as u32) * eb > 16 {
-                            continue;
-                        }
-                        // Check if the array is a direct dominating `Aggregate` (zero ref type needed),
-                        // otherwise require `&elem_ty` for `BorrowView([ConstantIndex]) + Deref`.
-                        let direct = if unwrap_steps.is_empty() {
-                            let peeled_v = peel_trivial_alias(func, &du, *v);
-                            if let Some(OpKind::Aggregate { fields, .. }) =
-                                du.def_kind(func, peeled_v)
+                    let TypeKind::Integer { bits, .. } = ed.kind else {
+                        continue;
+                    };
+                    if !matches!(bits, 8 | 16 | 32 | 64) {
+                        continue;
+                    }
+                    let eb = bits / 8;
+                    if (length as u32) * eb > 16 {
+                        continue;
+                    }
+                    // Check if the array is a direct dominating `Aggregate` (zero ref type needed),
+                    // otherwise require `&elem_ty` for `BorrowView([ConstantIndex]) + Deref`.
+                    let direct = if unwrap_steps.is_empty() {
+                        let peeled_v = peel_trivial_alias(func, &du, *v);
+                        if let Some(OpKind::Aggregate { fields, .. }) = du.def_kind(func, peeled_v)
+                        {
+                            if fields.len() == length as usize
+                                && fields.iter().all(|&f| {
+                                    func.values[f].ty == element
+                                        && func.values[f].carrier == Carrier::Baseline
+                                        && def_block_of(&du, f)
+                                            .is_some_and(|db| cfg.doms.dominates(db, bb))
+                                })
                             {
-                                if fields.len() == length as usize
-                                    && fields.iter().all(|&f| {
-                                        func.values[f].ty == element
-                                            && func.values[f].carrier == Carrier::Baseline
-                                            && def_block_of(&du, f)
-                                                .is_some_and(|db| cfg.doms.dominates(db, bb))
-                                    })
-                                {
-                                    Some(fields.clone())
-                                } else {
-                                    None
-                                }
+                                Some(fields.clone())
                             } else {
                                 None
                             }
                         } else {
                             None
+                        }
+                    } else {
+                        None
+                    };
+                    let ref_ty = if direct.is_some() {
+                        None
+                    } else {
+                        let Some(rty) = find_imm_ref_ty(table, element) else {
+                            continue;
                         };
-                        let ref_ty = if direct.is_some() {
-                            None
-                        } else {
-                            let Some(rty) = find_imm_ref_ty(table, element) else {
-                                continue;
-                            };
-                            Some(rty)
-                        };
-                        (element, ref_ty, direct, Some(length as u32), eb)
-                    }
-                    _ => continue,
-                };
+                        Some(rty)
+                    };
+                    (element, ref_ty, direct, Some(length as u32), eb)
+                }
+                _ => continue,
+            };
 
             plans.push(StorePlan {
                 bb,
@@ -1220,27 +1218,28 @@ fn audit_prefix_views(
                             }
                             let mut direct_ref_borrows = Vec::new();
                             if is_raw && !term_used[res.0 as usize] {
-                                let all_deref_borrows = op_uses[res.0 as usize].iter().all(|&(u_bb, u_oi)| {
-                                    if u_oi >= func.blocks[u_bb].plain_ops.len() {
-                                        return false;
-                                    }
-                                    match &func.blocks[u_bb].plain_ops[u_oi].kind {
-                                        OpKind::Drop {
-                                            root: Root::Value(r),
-                                            glue: DropGlue::None,
-                                            ..
-                                        } if *r == res => true,
-                                        OpKind::BorrowView {
-                                            root: Root::Value(r),
-                                            path,
-                                            ..
-                                        } if *r == res && path.as_slice() == [Proj::Deref] => {
-                                            direct_ref_borrows.push((u_bb, u_oi));
-                                            true
+                                let all_deref_borrows =
+                                    op_uses[res.0 as usize].iter().all(|&(u_bb, u_oi)| {
+                                        if u_oi >= func.blocks[u_bb].plain_ops.len() {
+                                            return false;
                                         }
-                                        _ => false,
-                                    }
-                                });
+                                        match &func.blocks[u_bb].plain_ops[u_oi].kind {
+                                            OpKind::Drop {
+                                                root: Root::Value(r),
+                                                glue: DropGlue::None,
+                                                ..
+                                            } if *r == res => true,
+                                            OpKind::BorrowView {
+                                                root: Root::Value(r),
+                                                path,
+                                                ..
+                                            } if *r == res && path.as_slice() == [Proj::Deref] => {
+                                                direct_ref_borrows.push((u_bb, u_oi));
+                                                true
+                                            }
+                                            _ => false,
+                                        }
+                                    });
                                 if !all_deref_borrows {
                                     direct_ref_borrows.clear();
                                 }
@@ -1294,11 +1293,7 @@ enum InitShrinkPlan {
         elem_v: ValueId,
     },
     /// `v` is directly `Const(ConstTree::Aggregate(elems))` at `(bb, oi)`.
-    DirectConst {
-        v: ValueId,
-        bb: RBlockId,
-        oi: usize,
-    },
+    DirectConst { v: ValueId, bb: RBlockId, oi: usize },
     /// `v` is a wrapper `Aggregate` whose inner array field is `Repeat` or `Const(Aggregate)`
     /// (peeling `wrapper_fields`), rewritten to `Repeat`/`Const` of `[elem_ty; n]`.
     WrappedConst {
@@ -1333,14 +1328,20 @@ fn classify_array_init(
     }
     if wrapper_fields.is_empty() {
         return match &func.blocks[v_bb].plain_ops[v_oi].kind {
-            OpKind::Repeat { v: elem_v, count } if *count == m => Some(InitShrinkPlan::DirectRepeat {
-                v,
-                bb: v_bb,
-                oi: v_oi,
-                elem_v: *elem_v,
-            }),
+            OpKind::Repeat { v: elem_v, count } if *count == m => {
+                Some(InitShrinkPlan::DirectRepeat {
+                    v,
+                    bb: v_bb,
+                    oi: v_oi,
+                    elem_v: *elem_v,
+                })
+            }
             OpKind::Const(ConstTree::Aggregate(elems)) if elems.len() as u64 == m => {
-                Some(InitShrinkPlan::DirectConst { v, bb: v_bb, oi: v_oi })
+                Some(InitShrinkPlan::DirectConst {
+                    v,
+                    bb: v_bb,
+                    oi: v_oi,
+                })
             }
             _ => None,
         };
@@ -1376,14 +1377,12 @@ fn classify_array_init(
         cur_v = *fields.get(wf as usize)?;
     }
     match du.def_kind(func, cur_v)? {
-        OpKind::Repeat { v: elem_v, count } if *count == m => {
-            Some(InitShrinkPlan::WrappedRepeat {
-                v,
-                bb: v_bb,
-                oi: v_oi,
-                elem_v: *elem_v,
-            })
-        }
+        OpKind::Repeat { v: elem_v, count } if *count == m => Some(InitShrinkPlan::WrappedRepeat {
+            v,
+            bb: v_bb,
+            oi: v_oi,
+            elem_v: *elem_v,
+        }),
         OpKind::Const(ConstTree::Aggregate(elems)) if elems.len() as u64 == m => {
             // Re-materialize the shrunk array directly at `(v_bb, v_oi)`.
             Some(InitShrinkPlan::WrappedConst {
@@ -1445,8 +1444,7 @@ fn apply_init_shrink(
                     }
                 }
                 if let Some(elems) = extracted {
-                    func.blocks[bb].plain_ops[oi].kind =
-                        OpKind::Const(ConstTree::Aggregate(elems));
+                    func.blocks[bb].plain_ops[oi].kind = OpKind::Const(ConstTree::Aggregate(elems));
                 }
             } else {
                 // `Aggregate(wrapper, [const_arr])`: extract from inner const def.
@@ -1458,7 +1456,8 @@ fn apply_init_shrink(
                         .enumerate()
                         .find(|(_, op)| op.result == Some(cur_v))
                     {
-                        if let OpKind::Aggregate { fields, .. } = &func.blocks[bb].plain_ops[coi].kind
+                        if let OpKind::Aggregate { fields, .. } =
+                            &func.blocks[bb].plain_ops[coi].kind
                         {
                             cur_v = fields[wf as usize];
                         }
@@ -1475,8 +1474,7 @@ fn apply_init_shrink(
                     }
                 }
                 if let Some(elems) = extracted {
-                    func.blocks[bb].plain_ops[oi].kind =
-                        OpKind::Const(ConstTree::Aggregate(elems));
+                    func.blocks[bb].plain_ops[oi].kind = OpKind::Const(ConstTree::Aggregate(elems));
                 }
             }
         }
@@ -1566,9 +1564,15 @@ fn shrink_prefix_cast_arrays(func: &mut Func, table: &TypeTable) -> bool {
                     ..
                 } => {}
                 OpKind::CellStore { v, .. } => {
-                    let Some(plan) =
-                        classify_array_init(func, &du, &op_uses, &term_used, *v, m, &wrapper_fields)
-                    else {
+                    let Some(plan) = classify_array_init(
+                        func,
+                        &du,
+                        &op_uses,
+                        &term_used,
+                        *v,
+                        m,
+                        &wrapper_fields,
+                    ) else {
                         ok = false;
                         break;
                     };
@@ -1605,9 +1609,13 @@ fn shrink_prefix_cast_arrays(func: &mut Func, table: &TypeTable) -> bool {
         for leaf in leaves {
             if !leaf.direct_ref_borrows.is_empty() {
                 for (b_bb, b_oi) in leaf.direct_ref_borrows {
-                    let b_res = func.blocks[b_bb].plain_ops[b_oi].result.expect("borrow result");
+                    let b_res = func.blocks[b_bb].plain_ops[b_oi]
+                        .result
+                        .expect("borrow result");
                     let mutable = matches!(
-                        table.get(table.peeled(func.values[b_res].ty)).map(|d| &d.kind),
+                        table
+                            .get(table.peeled(func.values[b_res].ty))
+                            .map(|d| &d.kind),
                         Some(TypeKind::Reference { mutable: true, .. })
                     );
                     func.blocks[b_bb].plain_ops[b_oi].kind = OpKind::BorrowView {
@@ -1618,9 +1626,13 @@ fn shrink_prefix_cast_arrays(func: &mut Func, table: &TypeTable) -> bool {
                 }
                 func.blocks[leaf.bb].plain_ops[leaf.oi].kind = OpKind::Const(ConstTree::Address(0));
             } else {
-                let res = func.blocks[leaf.bb].plain_ops[leaf.oi].result.expect("cast result");
+                let res = func.blocks[leaf.bb].plain_ops[leaf.oi]
+                    .result
+                    .expect("cast result");
                 let mutable = matches!(
-                    table.get(table.peeled(func.values[res].ty)).map(|d| &d.kind),
+                    table
+                        .get(table.peeled(func.values[res].ty))
+                        .map(|d| &d.kind),
                     Some(
                         TypeKind::RawPointer { mutable: true, .. }
                             | TypeKind::Reference { mutable: true, .. }
@@ -1816,9 +1828,13 @@ fn shrink_prefix_cast_arrays(func: &mut Func, table: &TypeTable) -> bool {
         for leaf in leaves {
             if !leaf.direct_ref_borrows.is_empty() {
                 for (b_bb, b_oi) in leaf.direct_ref_borrows {
-                    let b_res = func.blocks[b_bb].plain_ops[b_oi].result.expect("borrow result");
+                    let b_res = func.blocks[b_bb].plain_ops[b_oi]
+                        .result
+                        .expect("borrow result");
                     let mutable = matches!(
-                        table.get(table.peeled(func.values[b_res].ty)).map(|d| &d.kind),
+                        table
+                            .get(table.peeled(func.values[b_res].ty))
+                            .map(|d| &d.kind),
                         Some(TypeKind::Reference { mutable: true, .. })
                     );
                     func.blocks[b_bb].plain_ops[b_oi].kind = OpKind::BorrowView {
@@ -1829,9 +1845,13 @@ fn shrink_prefix_cast_arrays(func: &mut Func, table: &TypeTable) -> bool {
                 }
                 func.blocks[leaf.bb].plain_ops[leaf.oi].kind = OpKind::Const(ConstTree::Address(0));
             } else {
-                let res = func.blocks[leaf.bb].plain_ops[leaf.oi].result.expect("cast result");
+                let res = func.blocks[leaf.bb].plain_ops[leaf.oi]
+                    .result
+                    .expect("cast result");
                 let mutable = matches!(
-                    table.get(table.peeled(func.values[res].ty)).map(|d| &d.kind),
+                    table
+                        .get(table.peeled(func.values[res].ty))
+                        .map(|d| &d.kind),
                     Some(
                         TypeKind::RawPointer { mutable: true, .. }
                             | TypeKind::Reference { mutable: true, .. }
@@ -1952,10 +1972,8 @@ fn upgrade_local_raw_ptrs(func: &mut Func, table: &TypeTable) -> bool {
                                     } if pointee == pty && (src_mut || !dst_mut)
                                 ) =>
                         {
-                            let src_mut = matches!(
-                                sd.kind,
-                                TypeKind::Reference { mutable: true, .. }
-                            );
+                            let src_mut =
+                                matches!(sd.kind, TypeKind::Reference { mutable: true, .. });
                             if src_mut == dst_mut {
                                 Some((OpKind::Copy(*src), func.values[*src].ty))
                             } else {
@@ -2154,11 +2172,7 @@ pub(super) fn forward_slice_views(func: &mut Func, table: &TypeTable, fold_field
 
     enum ByteLoadOffset {
         Const(u64),
-        Dynamic {
-            val: ValueId,
-            ty: TypeId,
-            bytes: u8,
-        },
+        Dynamic { val: ValueId, ty: TypeId, bytes: u8 },
     }
 
     enum Rewrite {
@@ -2240,17 +2254,15 @@ pub(super) fn forward_slice_views(func: &mut Func, table: &TypeTable, fold_field
                     ) {
                         continue;
                     }
-                    if table
-                        .pointee(func.values[res].ty)
-                        .map(|p| table.peeled(p))
+                    if table.pointee(func.values[res].ty).map(|p| table.peeled(p))
                         != Some(table.peeled(orig.elem_ty))
                     {
                         continue;
                     }
                     let dominates_src = def_block_of(&du, orig.src_slice)
                         .is_some_and(|def_bb| cfg.doms.dominates(def_bb, bb));
-                    let dominates_idx = def_block_of(&du, idx)
-                        .is_some_and(|def_bb| cfg.doms.dominates(def_bb, bb));
+                    let dominates_idx =
+                        def_block_of(&du, idx).is_some_and(|def_bb| cfg.doms.dominates(def_bb, bb));
                     if dominates_src && dominates_idx {
                         rewrites.push((
                             bb,
@@ -2329,7 +2341,9 @@ pub(super) fn forward_slice_views(func: &mut Func, table: &TypeTable, fold_field
                     let u8_ty = *element;
                     if !(1..=8).contains(&n)
                         || table.int_info(u8_ty) != Some((false, 8))
-                        || table.get(arr_ty).is_some_and(|d| d.js.transparent.is_some())
+                        || table
+                            .get(arr_ty)
+                            .is_some_and(|d| d.js.transparent.is_some())
                     {
                         continue;
                     }
@@ -2342,8 +2356,7 @@ pub(super) fn forward_slice_views(func: &mut Func, table: &TypeTable, fold_field
                     ) {
                         continue;
                     }
-                    let Some(orig) =
-                        trace_ptr_origin(func, table, &du, &views, u8_ty, *ptr, 8)
+                    let Some(orig) = trace_ptr_origin(func, table, &du, &views, u8_ty, *ptr, 8)
                     else {
                         continue;
                     };
@@ -2377,8 +2390,8 @@ pub(super) fn forward_slice_views(func: &mut Func, table: &TypeTable, fold_field
                     {
                         continue;
                     }
-                    let u8_ref_ty = *cached_u8_ref
-                        .get_or_insert_with(|| find_imm_u8_ref_ty(table, u8_ty));
+                    let u8_ref_ty =
+                        *cached_u8_ref.get_or_insert_with(|| find_imm_u8_ref_ty(table, u8_ty));
                     let Some(u8_ref_ty) = u8_ref_ty else {
                         continue;
                     };
@@ -2486,9 +2499,7 @@ pub(super) fn forward_slice_views(func: &mut Func, table: &TypeTable, fold_field
                     active_field: None,
                     fields: bytes,
                 };
-                func.blocks[bb]
-                    .plain_ops
-                    .splice(op_idx..op_idx, inserted);
+                func.blocks[bb].plain_ops.splice(op_idx..op_idx, inserted);
             }
         }
     }
@@ -2544,10 +2555,7 @@ fn is_sinkable_pure_op(func: &Func, table: &TypeTable, op: &Op) -> bool {
         }
         OpKind::Cast {
             kind:
-                CastKind::PtrToPtr
-                | CastKind::Subtype
-                | CastKind::PointerCoercion
-                | CastKind::IntToInt,
+                CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion | CastKind::IntToInt,
             ..
         } => true,
         OpKind::Unary {

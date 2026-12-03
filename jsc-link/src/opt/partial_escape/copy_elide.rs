@@ -388,9 +388,7 @@ fn root_has_disjoint_fields(
     }
     match du.def_kind(func, root) {
         Some(OpKind::Copy(_)) => true,
-        Some(OpKind::Move(src)) => {
-            root_has_disjoint_fields(func, table, cfg, du, *src, depth - 1)
-        }
+        Some(OpKind::Move(src)) => root_has_disjoint_fields(func, table, cfg, du, *src, depth - 1),
         Some(OpKind::Field { base, .. }) => {
             root_has_disjoint_fields(func, table, cfg, du, *base, depth - 1)
         }
@@ -463,7 +461,8 @@ fn is_dead_readonly_borrow_before(
                 ok_before && ok_after
             }
             UseLoc::Term(u_bb) => {
-                let ok_before = u_bb != consume_bb && !can_reach_without(cfg, consume_bb, u_bb, root_bb);
+                let ok_before =
+                    u_bb != consume_bb && !can_reach_without(cfg, consume_bb, u_bb, root_bb);
                 let ok_after = extra_after_bb.is_none_or(|after_bb| {
                     after_bb == root_bb
                         || (after_bb != u_bb && !can_reach_without(cfg, after_bb, u_bb, root_bb))
@@ -908,10 +907,12 @@ fn compute_fresh_owned(
     // Owned by-value entry parameters (non-reference, non-raw-pointer) are exclusively owned by
     // the callee in Rust's calling convention.
     if let Some(entry_block) = func.blocks.get(FuncBuilder::ENTRY) {
-        let entry_has_preds = func
-            .blocks
-            .iter()
-            .any(|b| b.term.successors().into_iter().any(|t| t == FuncBuilder::ENTRY));
+        let entry_has_preds = func.blocks.iter().any(|b| {
+            b.term
+                .successors()
+                .into_iter()
+                .any(|t| t == FuncBuilder::ENTRY)
+        });
         if !entry_has_preds {
             for &param in &entry_block.params {
                 let def = func.values[param];
@@ -1277,8 +1278,8 @@ fn elide_dead_copies_filtered(
                 continue;
             }
             if only_non_scalarizable {
-                let pea_copy_safe = super::super::candidates::shape(table, copy_ty, 0)
-                    .is_some_and(|fields| {
+                let pea_copy_safe =
+                    super::super::candidates::shape(table, copy_ty, 0).is_some_and(|fields| {
                         super::super::candidates::shape_survives_copy(table, &fields)
                     });
                 if pea_copy_safe {
@@ -1574,8 +1575,13 @@ fn elide_replace_take_copies(func: &mut Func, table: &TypeTable, cfg: &Cfg) -> b
     let du = DefUse::of(func);
     let sites = build_use_sites(func);
 
-    let mut materialize_none: Vec<(RBlockId, usize, crate::jir::semantic::TypeId, u32, Option<u32>)> =
-        Vec::new();
+    let mut materialize_none: Vec<(
+        RBlockId,
+        usize,
+        crate::jir::semantic::TypeId,
+        u32,
+        Option<u32>,
+    )> = Vec::new();
     let mut to_move: Vec<(RBlockId, usize)> = Vec::new();
     let mut dead_drops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
 
