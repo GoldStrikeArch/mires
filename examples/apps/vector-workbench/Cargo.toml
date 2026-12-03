@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "vector-workbench"
+version = "0.1.0"
+edition = "2021"
+description = "2D Vector Geometry, Lyon Tessellation & R*-Tree Spatial Index compiled to JS via mires"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+glam = { version = "0.32", default-features = false, features = ["std", "scalar-math"] }
+lyon_tessellation = "1.0"
+mires = { path = "../../../mires" }
+rstar = "0.14"
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = true
