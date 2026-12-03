@@ -605,14 +605,15 @@ fn execute_single_test(should_panic: ShouldPanic, testfn: TestFn) -> Outcome {
 
     let caught = if let Some(caught) = state.caught.take() {
         caught
-    } else if let Some(payload) = std::rt::take_panic_payload(prev_depth) {
-        Err(payload)
-    } else if let Some(abort_msg) = escaped_msg.strip_prefix("rust abort: ") {
-        if abort_msg.starts_with("rustc_codegen_js:") {
+    } else {
+        // An exception escaped `catch_unwind` (e.g. an uncatchable `rust abort:`,
+        // a compiler/runtime abort, or an uncaught host error). Restore panic depth
+        // and discard any stale payload, and fail the test — never satisfy
+        // `#[should_panic]` when unwinding and `Drop` did not run.
+        let _ = std::rt::take_panic_payload(prev_depth);
+        if let Some(abort_msg) = escaped_msg.strip_prefix("rust abort: ") {
             return Outcome::Failed(format!("runtime error: {abort_msg}"));
         }
-        Err(Box::new(String::from(abort_msg)) as Box<dyn Any + Send>)
-    } else {
         return Outcome::Failed(format!("runtime error: {escaped_msg}"));
     };
 

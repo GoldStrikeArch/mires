@@ -1,85 +1,119 @@
---- a/library/core/src/panic.rs	2026-07-29 06:36:18
-+++ b/library/core/src/panic.rs	2026-07-29 06:38:56
-@@ -163,13 +163,17 @@
+--- a/library/core/src/panic.rs
++++ b/library/core/src/panic.rs
+@@ -153,6 +153,7 @@
+ /// where the first message will be printed in const-eval,
+ /// and the second message will be printed at runtime.
+ // All uses of this macro are FIXME(const-hack).
++#[cfg(mires_panic_fmt_minimal)]
+ #[unstable(feature = "panic_internals", issue = "none")]
+ #[doc(hidden)]
+ pub macro const_panic {
+@@ -162,6 +163,43 @@
+         // because both variants will panic, just with different messages.
          #[rustc_allow_const_fn_unstable(const_eval_select)]
          #[inline(always)] // inline the wrapper
-         #[track_caller]
-+        // rustc_codegen_js: both branches now use `$const_msg`, so the captured values are unused.
++        // rustc_codegen_js: in minimal panic-fmt mode both branches use `$const_msg`, so the
++        // captured values are unused.
 +        #[allow(unused_variables)]
++        const fn do_panic($($arg: $ty),*) -> ! {
++            $crate::intrinsics::const_eval_select!(
++                @capture { $($arg: $ty = $arg),* } -> !:
++                if const {
++                    $crate::panic!($const_msg)
++                } else {
++                    $crate::panic!($const_msg)
++                }
++            )
++        }
++
++        do_panic($($val),*)
++    }},
++    // We support leaving away the `val` expressions for *all* arguments
++    // (but not for *some* arguments, that's too tricky).
++    ($const_msg:literal, $runtime_msg:literal, $($arg:ident : $ty:ty),* $(,)?) => {
++        $crate::panic::const_panic!(
++            $const_msg,
++            $runtime_msg,
++            $($arg: $ty = $arg),*
++        )
++    },
++}
++
++#[cfg(not(mires_panic_fmt_minimal))]
++#[unstable(feature = "panic_internals", issue = "none")]
++#[doc(hidden)]
++pub macro const_panic {
++    ($const_msg:literal, $runtime_msg:literal, $($arg:ident : $ty:ty = $val:expr),* $(,)?) => {{
++        // Wrap call to `const_eval_select` in a function so that we can
++        // add the `rustc_allow_const_fn_unstable`. This is okay to do
++        // because both variants will panic, just with different messages.
++        #[rustc_allow_const_fn_unstable(const_eval_select)]
++        #[inline(always)] // inline the wrapper
+         #[track_caller]
          const fn do_panic($($arg: $ty),*) -> ! {
              $crate::intrinsics::const_eval_select!(
-                 @capture { $($arg: $ty = $arg),* } -> !:
-                 if const #[track_caller] {
-                     $crate::panic!($const_msg)
-                 } else #[track_caller] {
--                    $crate::panic!($runtime_msg)
-+                    // rustc_codegen_js: the runtime message is the formatted one, and formatting
-+                    // is out of scope for this backend. Both branches now use the plain message.
-+                    $crate::panic!($const_msg)
-                 }
-             )
-         }
---- a/library/core/src/panicking.rs	2026-07-29 06:36:18
-+++ b/library/core/src/panicking.rs	2026-07-29 06:38:18
-@@ -256,7 +256,12 @@
+--- a/library/core/src/panicking.rs
++++ b/library/core/src/panicking.rs
+@@ -256,6 +256,14 @@
  #[rustc_do_not_const_check] // hooked by const-eval
  #[rustc_const_stable_indirect] // must follow stable const rules since it is exposed to stable
  pub const fn panic_display<T: fmt::Display>(x: &T) -> ! {
--    panic_fmt(format_args!("{}", *x));
-+    // rustc_codegen_js: `format_args!("{}", x)` builds a `&dyn Display` argument, and the vtable
-+    // that goes with it keeps every `Display` impl in the program alive — which is how the whole
-+    // of `core::fmt`, and with it raw pointer arithmetic, becomes reachable from an
-+    // `Option::expect`. The message becomes a fixed string; the panic itself is unchanged.
-+    let _ = x;
-+    panic("panicked with a message that rustc_codegen_js cannot format");
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        // rustc_codegen_js: in minimal panic-fmt mode avoid pulling `<T as Display>::fmt` and
++        // `core::fmt::Formatter` from `Option::expect` / `panic_str_2015`.
++        let _ = x;
++        panic("panicked with a message that rustc_codegen_js cannot format");
++    }
++    #[cfg(not(mires_panic_fmt_minimal))]
+     panic_fmt(format_args!("{}", *x));
  }
  
- #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
-@@ -268,7 +273,11 @@
+@@ -268,6 +276,12 @@
          super::intrinsics::abort()
      }
  
--    panic!("index out of bounds: the len is {len} but the index is {index}")
-+    // rustc_codegen_js: the formatted message would pull `Display for usize` — and with it the
-+    // whole `core::fmt` machinery, which needs raw pointer arithmetic — into every program that
-+    // indexes a slice. The numbers are dropped; the abort is not.
-+    let _ = (index, len);
-+    panic!("index out of bounds")
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        let _ = (index, len);
++        panic("index out of bounds")
++    }
++    #[cfg(not(mires_panic_fmt_minimal))]
+     panic!("index out of bounds: the len is {len} but the index is {index}")
  }
  
- #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
-@@ -392,19 +401,48 @@
+@@ -390,9 +404,10 @@
+ }
+ 
  /// Internal function for `assert_eq!` and `assert_ne!` macros
 -#[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
 -#[cfg_attr(panic = "immediate-abort", inline)]
-+#[inline(always)]
- #[track_caller]
+-#[track_caller]
++#[cfg_attr(mires_panic_fmt_minimal, inline(always))]
++#[cfg_attr(all(not(mires_panic_fmt_minimal), not(panic = "immediate-abort")), inline(never), cold, optimize(size))]
++#[cfg_attr(all(not(mires_panic_fmt_minimal), panic = "immediate-abort"), inline)]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
  #[doc(hidden)]
  pub fn assert_failed<T, U>(
      kind: AssertKind,
-     left: &T,
-     right: &U,
-     args: Option<fmt::Arguments<'_>>,
- ) -> !
- where
+@@ -404,27 +419,53 @@
      T: fmt::Debug + ?Sized,
      U: fmt::Debug + ?Sized,
  {
--    assert_failed_inner(kind, &left, &right, args)
-+    // rustc_codegen_js: see `panic_display`. Dropping the two `&dyn Debug` coercions keeps
-+    // `Debug` impls out of the program, and splitting `None` vs `Some(args)` keeps `core::fmt`
-+    // unreachable from plain `assert_eq!(a, b)` while preserving both the operator (`==`/`!=`)
-+    // and custom message when the caller passes one.
-+    let _ = (left, right);
-+    match args {
-+        None => assert_failed_no_msg(kind),
-+        Some(args) => assert_failed_with_msg(kind, args),
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        let _ = (left, right, args);
++        assert_failed_no_msg(kind)
 +    }
-+}
-+
-+#[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
-+#[cfg_attr(panic = "immediate-abort", inline)]
-+#[track_caller]
++    #[cfg(not(mires_panic_fmt_minimal))]
+     assert_failed_inner(kind, &left, &right, args)
+ }
+ 
+-/// Internal function for `assert_match!`
++#[cfg(mires_panic_fmt_minimal)]
+ #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
+ #[cfg_attr(panic = "immediate-abort", inline)]
+-#[track_caller]
 +fn assert_failed_no_msg(kind: AssertKind) -> ! {
 +    match kind {
 +        AssertKind::Eq => panic("assertion `left == right` failed"),
@@ -88,42 +122,85 @@
 +    }
 +}
 +
-+#[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
-+#[cfg_attr(panic = "immediate-abort", inline)]
-+#[track_caller]
-+fn assert_failed_with_msg(kind: AssertKind, args: fmt::Arguments<'_>) -> ! {
-+    match kind {
-+        AssertKind::Eq => panic_fmt(format_args!("assertion `left == right` failed: {args}")),
-+        AssertKind::Ne => panic_fmt(format_args!("assertion `left != right` failed: {args}")),
-+        AssertKind::Match => panic_fmt(format_args!("assertion `left matches right` failed: {args}")),
++/// Internal function for `assert_match!`
++#[cfg_attr(mires_panic_fmt_minimal, inline(always))]
++#[cfg_attr(all(not(mires_panic_fmt_minimal), not(panic = "immediate-abort")), inline(never), cold, optimize(size))]
++#[cfg_attr(all(not(mires_panic_fmt_minimal), panic = "immediate-abort"), inline)]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+ #[doc(hidden)]
+ pub fn assert_matches_failed<T: fmt::Debug + ?Sized>(
+     left: &T,
+     right: &str,
+     args: Option<fmt::Arguments<'_>>,
+ ) -> ! {
+-    // The pattern is a string so it can be displayed directly.
+-    struct Pattern<'a>(&'a str);
+-    impl fmt::Debug for Pattern<'_> {
+-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-            f.write_str(self.0)
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        let _ = (left, right, args);
++        assert_failed_no_msg(AssertKind::Match)
 +    }
++    #[cfg(not(mires_panic_fmt_minimal))]
++    {
++        // The pattern is a string so it can be displayed directly.
++        struct Pattern<'a>(&'a str);
++        impl fmt::Debug for Pattern<'_> {
++            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++                f.write_str(self.0)
++            }
+         }
++        assert_failed_inner(AssertKind::Match, &left, &Pattern(right), args);
+     }
+-    assert_failed_inner(AssertKind::Match, &left, &Pattern(right), args);
  }
  
- /// Internal function for `assert_match!`
---- a/library/core/src/str/mod.rs
+ /// Non-generic version of the above functions, to avoid code bloat.
 --- a/library/core/src/str/mod.rs
 +++ b/library/core/src/str/mod.rs
-@@ -82,50 +82,11 @@
+@@ -80,52 +80,62 @@
+     panic!("failed to slice string");
+ }
  
- #[track_caller]
+-#[track_caller]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
  fn slice_error_fail_rt(s: &str, begin: usize, end: usize) -> ! {
 -    let len = s.len();
 -
 -    // 1. begin is OOB.
 -    if begin > len {
 -        panic!("start byte index {begin} is out of bounds for string of length {len}");
--    }
--
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        // rustc_codegen_js: in minimal panic-fmt mode avoid pulling `fmt`, escape iterators,
++        // and Unicode tables from every `&s[a..b]`.
++        let _ = (s, begin, end);
++        panic!("failed to slice string");
+     }
++    #[cfg(not(mires_panic_fmt_minimal))]
++    {
++        let len = s.len();
+ 
 -    // 2. end is OOB.
 -    if end > len {
 -        panic!("end byte index {end} is out of bounds for string of length {len}");
 -    }
--
++        // 1. begin is OOB.
++        if begin > len {
++            panic!("start byte index {begin} is out of bounds for string of length {len}");
++        }
+ 
 -    // 3. range is backwards.
 -    if begin > end {
 -        panic!("byte range starts at {begin} but ends at {end}");
 -    }
--
++        // 2. end is OOB.
++        if end > len {
++            panic!("end byte index {end} is out of bounds for string of length {len}");
++        }
+ 
 -    // 4. begin is inside a character.
 -    if !s.is_char_boundary(begin) {
 -        let floor = s.floor_char_boundary(begin);
@@ -134,7 +211,11 @@
 -            "start byte index {begin} is not a char boundary; it is inside {ch:?} (bytes {range:?} of string)"
 -        )
 -    }
--
++        // 3. range is backwards.
++        if begin > end {
++            panic!("byte range starts at {begin} but ends at {end}");
++        }
+ 
 -    // 5. end is inside a character.
 -    if !s.is_char_boundary(end) {
 -        let floor = s.floor_char_boundary(end);
@@ -145,17 +226,39 @@
 -            "end byte index {end} is not a char boundary; it is inside {ch:?} (bytes {range:?} of string)"
 -        )
 -    }
--
++        // 4. begin is inside a character.
++        if !s.is_char_boundary(begin) {
++            let floor = s.floor_char_boundary(begin);
++            let ceil = s.ceil_char_boundary(begin);
++            let range = floor..ceil;
++            let ch = s[floor..ceil].chars().next().unwrap();
++            panic!(
++                "start byte index {begin} is not a char boundary; it is inside {ch:?} (bytes {range:?} of string)"
++            )
++        }
+ 
 -    // 6. end is OOB and range is inclusive (end == len).
 -    // This test cannot be combined with 2. above because for cases like
 -    // `"abcαβγ"[4..9]` the error is that 4 is inside 'α', not that 9 is OOB.
 -    debug_assert_eq!(end, len);
 -    panic!("end byte index {end} is out of bounds for string of length {len}");
-+    // rustc_codegen_js: the formatted messages name the offending `char` with `Debug`,
-+    // which keeps `fmt`, escape iterators, and Unicode tables reachable from every
-+    // `&s[a..b]`. The abort is unchanged; the message matches `slice_error_fail_ct`.
-+    let _ = (s, begin, end);
-+    panic!("failed to slice string");
++        // 5. end is inside a character.
++        if !s.is_char_boundary(end) {
++            let floor = s.floor_char_boundary(end);
++            let ceil = s.ceil_char_boundary(end);
++            let range = floor..ceil;
++            let ch = s[floor..ceil].chars().next().unwrap();
++            panic!(
++                "end byte index {end} is not a char boundary; it is inside {ch:?} (bytes {range:?} of string)"
++            )
++        }
++
++        // 6. end is OOB and range is inclusive (end == len).
++        // This test cannot be combined with 2. above because for cases like
++        // `"abcαβγ"[4..9]` the error is that 4 is inside 'α', not that 9 is OOB.
++        debug_assert_eq!(end, len);
++        panic!("end byte index {end} is out of bounds for string of length {len}");
++    }
  }
  
  impl str {

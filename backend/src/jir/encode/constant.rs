@@ -17,15 +17,15 @@ use super::{EncodeCore, FnEncoder};
 use crate::jir::types::{definition_id, type_name};
 use crate::value::typing_env;
 
-/// The largest anonymous constant allocation decoded into an owned constant tree.
-pub(super) const MAX_CONST_MEMORY_BYTES: u64 = 1_048_576;
+/// The largest anonymous constant allocation decoded into an owned constant tree (16 MiB).
+pub(super) const MAX_CONST_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// ZST slices longer than this encode as `ConstTree::SliceAddress` in O(1) space so constants
 /// like `&[(); usize::MAX]` avoid materializing billions of `ConstTree::Unit` entries.
 const MAX_MATERIALIZED_ZST_SLICE_LEN: u64 = 64;
 
 /// The deepest pointer chain followed while decoding constant memory.
-const MAX_CONST_TREE_DEPTH: u32 = 64;
+const MAX_CONST_TREE_DEPTH: u32 = 256;
 
 impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     pub(super) fn constant(

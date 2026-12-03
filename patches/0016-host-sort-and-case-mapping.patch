@@ -727,7 +727,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 diff -ru a/library/core/src/str/mod.rs b/library/core/src/str/mod.rs
 --- a/library/core/src/str/mod.rs	2026-11-22 22:01:59
 +++ b/library/core/src/str/mod.rs	2026-11-22 22:01:59
-@@ -1076,7 +1076,7 @@
+@@ -1086,7 +1086,7 @@
      #[inline]
      #[rustc_diagnostic_item = "str_chars"]
      pub fn chars(&self) -> Chars<'_> {
@@ -736,7 +736,7 @@ diff -ru a/library/core/src/str/mod.rs b/library/core/src/str/mod.rs
      }
  
      /// Returns an iterator over the [`char`]s of a string slice, and their
-@@ -1156,7 +1156,7 @@
+@@ -1166,7 +1166,7 @@
      #[stable(feature = "rust1", since = "1.0.0")]
      #[inline]
      pub fn bytes(&self) -> Bytes<'_> {

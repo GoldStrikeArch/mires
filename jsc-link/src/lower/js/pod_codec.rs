@@ -67,6 +67,15 @@ pub(crate) struct PodField {
     pub node: PodNode,
 }
 
+/// One non-ZST field inside the untagged variant of a niche-encoded POD enum, with its exact
+/// Rust byte offset from the enum start.
+#[derive(Clone, Debug)]
+pub(crate) struct PodNicheField {
+    pub key: FieldKey,
+    pub offset: u64,
+    pub node: PodNode,
+}
+
 /// Recursive byte-layout description of a POD (or POD + thin raw-pointer) Rust type.
 #[derive(Clone, Debug)]
 pub(crate) enum PodNode {
@@ -86,7 +95,7 @@ pub(crate) enum PodNode {
         fields: Vec<PodField>,
     },
     /// Niche-encoded enum whose inhabited niche variants are ZST and whose untagged variant holds
-    /// a single non-ZST POD payload field.
+    /// one or more non-ZST POD payload fields.
     NicheEnum {
         ty: TypeId,
         repr: EnumRepr,
@@ -94,8 +103,8 @@ pub(crate) enum PodNode {
         niche_offset: u64,
         niche_variants: Vec<(u32, u128)>,
         untagged_variant: u32,
-        payload_key: FieldKey,
-        payload: Box<PodNode>,
+        untagged_zst_keys: Vec<String>,
+        untagged_fields: Vec<PodNicheField>,
     },
     /// Fieldless enum with `physical_tag` recorded on every variant (`Tag` / `IntTag`).
     FieldlessEnum {
@@ -126,8 +135,14 @@ impl PodNode {
                 | PodScalar::NumberEnum { .. },
             ) => true,
             PodNode::FieldlessEnum { .. } => true,
-            PodNode::NicheEnum { repr, payload, .. } => {
-                repr.is_null_or_sentinel_niche() && payload.compares_strict_eq()
+            PodNode::NicheEnum {
+                repr,
+                untagged_fields,
+                ..
+            } => {
+                repr.is_null_or_sentinel_niche()
+                    && untagged_fields.len() == 1
+                    && untagged_fields[0].node.compares_strict_eq()
             }
             PodNode::Scalar(PodScalar::Float { .. } | PodScalar::ThinPtr { .. })
             | PodNode::Array { .. }
@@ -143,12 +158,24 @@ pub(crate) fn niche_field_offset_and_width(
     variants: &[VariantDescriptor],
     niche: &Niche,
 ) -> Option<(u64, u32)> {
+    niche_field_offset_and_width_at(table, variants, niche, 0)
+}
+
+fn niche_field_offset_and_width_at(
+    table: &TypeTable,
+    variants: &[VariantDescriptor],
+    niche: &Niche,
+    depth: usize,
+) -> Option<(u64, u32)> {
     enum StepFields<'a> {
         Fields(&'a [FieldDescriptor]),
         Single(TypeId),
         Array(TypeId, u64),
     }
 
+    if depth > 16 {
+        return None;
+    }
     let mut step_fields =
         StepFields::Fields(&variants.get(niche.untagged_variant as usize)?.fields);
     let mut offset = 0u64;
@@ -183,14 +210,23 @@ pub(crate) fn niche_field_offset_and_width(
             TypeKind::Adt {
                 form: NominalForm::Enum,
                 variants: inner_variants,
+                niche: inner_niche,
                 ..
             } => {
-                let mut inhabited = inner_variants
-                    .iter()
-                    .filter(|v| !v.fields.iter().any(|f| value::is_uninhabited(table, f.ty)));
-                match (inhabited.next(), inhabited.next()) {
-                    (Some(sole), None) => StepFields::Fields(sole.fields.as_slice()),
-                    _ => StepFields::Fields(&[]),
+                if let Some(inner_niche) = inner_niche {
+                    StepFields::Fields(
+                        inner_variants
+                            .get(inner_niche.untagged_variant as usize)
+                            .map_or(&[], |v| v.fields.as_slice()),
+                    )
+                } else {
+                    let mut inhabited = inner_variants
+                        .iter()
+                        .filter(|v| !v.fields.iter().any(|f| value::is_uninhabited(table, f.ty)));
+                    match (inhabited.next(), inhabited.next()) {
+                        (Some(sole), None) => StepFields::Fields(sole.fields.as_slice()),
+                        _ => StepFields::Fields(&[]),
+                    }
                 }
             }
             TypeKind::Adt {
@@ -200,7 +236,18 @@ pub(crate) fn niche_field_offset_and_width(
             _ => StepFields::Fields(&desc.js.fields),
         };
     }
-    leaf_ty?;
+    let leaf = leaf_ty?;
+    if let Some(TypeKind::Adt {
+        form: NominalForm::Enum,
+        variants: inner_variants,
+        niche: Some(inner_niche),
+        ..
+    }) = value::kind(table, table.peeled(leaf))
+    {
+        let (inner_off, bits) =
+            niche_field_offset_and_width_at(table, inner_variants, inner_niche, depth + 1)?;
+        return Some((offset.checked_add(inner_off)?, bits));
+    }
     let bits = value::niche_width(table, variants, niche)?;
     matches!(bits, 8 | 16 | 32 | 64 | 128).then_some((offset, bits))
 }
@@ -392,7 +439,7 @@ fn classify_pod_at(
                     }
                 }
             }
-            // Niche-encoded enum with ZST niche variants and a single non-ZST POD payload field.
+            // Niche-encoded enum with ZST niche variants and one or more non-ZST POD payload fields.
             let niche = niche.as_ref()?;
             let repr = desc.js.enum_repr?;
             let (niche_offset, niche_bits) = niche_field_offset_and_width(table, variants, niche)?;
@@ -409,16 +456,38 @@ fn classify_pod_at(
                 value::enum_value(table, interns, peeled, vi, Vec::new())?;
             }
             let untagged = variants.get(niche.untagged_variant as usize)?;
-            let mut live = untagged.fields.iter().filter(|f| !table.is_zst(f.ty));
-            let payload_field = live.next()?;
-            if live.next().is_some() || payload_field.offset != 0 {
+            let mut untagged_fields = Vec::with_capacity(untagged.fields.len());
+            let mut untagged_zst_keys = Vec::new();
+            for fdesc in &untagged.fields {
+                if table.is_zst(fdesc.ty) {
+                    if !repr.is_null_or_sentinel_niche() {
+                        if let Some(key) = value::key_name(interns, fdesc.key) {
+                            untagged_zst_keys.push(key);
+                        }
+                    }
+                    continue;
+                }
+                if !repr.is_null_or_sentinel_niche()
+                    && value::key_name(interns, fdesc.key).is_none()
+                {
+                    return None;
+                }
+                let fsize = value::size_of(table, fdesc.ty)?;
+                if fdesc.offset.checked_add(fsize)? > total_size {
+                    return None;
+                }
+                let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1)?;
+                untagged_fields.push(PodNicheField {
+                    key: fdesc.key,
+                    offset: fdesc.offset,
+                    node,
+                });
+            }
+            if untagged_fields.is_empty()
+                || (repr.is_null_or_sentinel_niche() && untagged_fields.len() != 1)
+            {
                 return None;
             }
-            let payload_size = value::size_of(table, payload_field.ty)?;
-            if payload_size != total_size {
-                return None;
-            }
-            let payload = classify_pod_at(table, interns, payload_field.ty, policy, depth + 1)?;
             Some(PodNode::NicheEnum {
                 ty: peeled,
                 repr,
@@ -426,8 +495,8 @@ fn classify_pod_at(
                 niche_offset,
                 niche_variants: tags,
                 untagged_variant: niche.untagged_variant,
-                payload_key: payload_field.key,
-                payload: Box::new(payload),
+                untagged_zst_keys,
+                untagged_fields,
             })
         }
         _ => None,
@@ -621,18 +690,30 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                 niche_bits,
                 niche_offset,
                 niche_variants,
-                payload_key,
-                payload,
+                untagged_fields,
                 ..
             } => {
                 let bound = self.bind_if_needed("pn", val, stmts);
-                let payload_in = if repr.is_null_or_sentinel_niche() {
-                    bound.clone()
-                } else {
-                    value::field_expr(self.cx.interns, bound.clone(), *payload_key)
-                };
                 let mut else_stmts = Vec::new();
-                self.emit_pack(&mut else_stmts, off, payload, payload_in);
+                if repr.is_null_or_sentinel_niche() {
+                    let field = &untagged_fields[0];
+                    self.emit_pack(
+                        &mut else_stmts,
+                        &off.add_const(field.offset),
+                        &field.node,
+                        bound.clone(),
+                    );
+                } else {
+                    for field in untagged_fields {
+                        let field_in = value::field_expr(self.cx.interns, bound.clone(), field.key);
+                        self.emit_pack(
+                            &mut else_stmts,
+                            &off.add_const(field.offset),
+                            &field.node,
+                            field_in,
+                        );
+                    }
+                }
                 let mut cur = else_stmts;
                 for &(vi, raw_bits) in niche_variants.iter().rev() {
                     let Some(tag_lit) = value::variant_tag(self.cx.table, self.cx.interns, *ty, vi)
@@ -861,13 +942,13 @@ impl<'a, 'b> CodecGen<'a, 'b> {
             }
             PodNode::NicheEnum {
                 ty,
+                repr,
                 niche_bits,
                 niche_offset,
                 niche_variants,
                 untagged_variant,
-                payload_key,
-                payload,
-                ..
+                untagged_zst_keys,
+                untagged_fields,
             } => {
                 let tag_raw =
                     self.emit_unpack_int(&off.add_const(*niche_offset), false, *niche_bits);
@@ -876,16 +957,66 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                 stmts.push(jsast::let_uninit(res_name.clone()));
 
                 let mut else_stmts = Vec::new();
-                let payload_val = self.emit_unpack(&mut else_stmts, off, payload);
-                let key = value::key_name(self.cx.interns, *payload_key).unwrap_or_default();
-                let filled = value::enum_value(
-                    self.cx.table,
-                    self.cx.interns,
-                    *ty,
-                    *untagged_variant,
-                    vec![(key, payload_val)],
-                )
-                .unwrap_or_else(jsast::undefined);
+                let filled = if repr.is_null_or_sentinel_niche() {
+                    let field = &untagged_fields[0];
+                    let payload_val = self.emit_unpack(
+                        &mut else_stmts,
+                        &off.add_const(field.offset),
+                        &field.node,
+                    );
+                    let key = value::key_name(self.cx.interns, field.key).unwrap_or_default();
+                    value::enum_value(
+                        self.cx.table,
+                        self.cx.interns,
+                        *ty,
+                        *untagged_variant,
+                        vec![(key, payload_val)],
+                    )
+                    .unwrap_or_else(jsast::undefined)
+                } else {
+                    let mut fields =
+                        Vec::with_capacity(untagged_fields.len() + untagged_zst_keys.len());
+                    let mut proto_val = None;
+                    for field in untagged_fields {
+                        let key = value::key_name(self.cx.interns, field.key).unwrap_or_default();
+                        let val = self.emit_unpack(
+                            &mut else_stmts,
+                            &off.add_const(field.offset),
+                            &field.node,
+                        );
+                        if key == "__proto__" {
+                            proto_val = Some(val);
+                        } else {
+                            fields.push((key, val));
+                        }
+                    }
+                    for key in untagged_zst_keys {
+                        if key == "__proto__" {
+                            proto_val = Some(jsast::undefined());
+                        } else {
+                            fields.push((key.clone(), jsast::undefined()));
+                        }
+                    }
+                    let obj = value::enum_value(
+                        self.cx.table,
+                        self.cx.interns,
+                        *ty,
+                        *untagged_variant,
+                        fields,
+                    )
+                    .unwrap_or_else(jsast::undefined);
+                    if let Some(pv) = proto_val {
+                        let obj_name = self.fresh("no");
+                        else_stmts.push(jsast::const_(obj_name.clone(), obj));
+                        else_stmts.push(jsast::expr_stmt(value::define_proto_prop(
+                            jsast::id(obj_name.clone()),
+                            pv,
+                        )));
+                        jsast::id(obj_name)
+                    } else {
+                        obj
+                    }
+                };
                 else_stmts.push(jsast::assign_stmt(jsast::id(res_name.clone()), filled));
 
                 let mut cur = else_stmts;
@@ -1219,11 +1350,13 @@ fn emit_raw_eq_node(cx: &JsCx<'_>, node: &PodNode, lhs: Expr, rhs: Expr, depth: 
             ty,
             repr,
             niche_variants,
-            payload_key,
-            payload,
+            untagged_fields,
             ..
         } => {
-            if repr.is_null_or_sentinel_niche() && payload.compares_strict_eq() {
+            if repr.is_null_or_sentinel_niche()
+                && untagged_fields.len() == 1
+                && untagged_fields[0].node.compares_strict_eq()
+            {
                 return jsast::binary(BinOp::StrictEq, lhs, rhs);
             }
             let l_name = format!("$nl{depth}");
@@ -1234,7 +1367,8 @@ fn emit_raw_eq_node(cx: &JsCx<'_>, node: &PodNode, lhs: Expr, rhs: Expr, depth: 
                 let none_lit = value::niche_none_expr(cx.table, *repr).unwrap_or_else(jsast::null);
                 let l_none = jsast::binary(BinOp::StrictEq, l_id.clone(), none_lit.clone());
                 let r_none = jsast::binary(BinOp::StrictEq, r_id.clone(), none_lit);
-                let payload_eq = emit_raw_eq_node(cx, payload, l_id, r_id, depth + 1);
+                let payload_eq =
+                    emit_raw_eq_node(cx, &untagged_fields[0].node, l_id, r_id, depth + 1);
                 jsast::cond(
                     l_none,
                     r_none.clone(),
@@ -1254,9 +1388,17 @@ fn emit_raw_eq_node(cx: &JsCx<'_>, node: &PodNode, lhs: Expr, rhs: Expr, depth: 
                         });
                     }
                 }
-                let l_pay = value::field_expr(cx.interns, l_id, *payload_key);
-                let r_pay = value::field_expr(cx.interns, r_id, *payload_key);
-                let pay_eq = emit_raw_eq_node(cx, payload, l_pay, r_pay, depth + 1);
+                let mut field_eqs = untagged_fields.iter().map(|field| {
+                    let l_pay = value::field_expr(cx.interns, l_id.clone(), field.key);
+                    let r_pay = value::field_expr(cx.interns, r_id.clone(), field.key);
+                    emit_raw_eq_node(cx, &field.node, l_pay, r_pay, depth + 1)
+                });
+                let pay_eq = match field_eqs.next() {
+                    Some(first) => {
+                        field_eqs.fold(first, |acc, next| jsast::binary(BinOp::And, acc, next))
+                    }
+                    None => jsast::boolean(true),
+                };
                 let rest = match is_niche {
                     Some(niche_test) => jsast::binary(BinOp::Or, niche_test, pay_eq),
                     None => pay_eq,

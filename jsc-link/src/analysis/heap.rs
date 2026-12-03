@@ -5025,6 +5025,91 @@ fn raw_view_may_box(func: &Func, table: &TypeTable, root: &Root, path: &[Proj]) 
     object || (!has_storage && table.is_indirect(ty))
 }
 
+/// Returns the indirect non-ZST container type when a `BorrowView` or `RawView` path projects a
+/// non-transparent zero-sized field out of a bare indirect aggregate (`place.rs::step_field` emits
+/// `__rt.box(container)` so `&` / `&raw` preserves the container's byte-offset address).
+fn zst_field_boxed_container(
+    func: &Func,
+    table: &TypeTable,
+    root: &Root,
+    path: &[Proj],
+) -> Option<TypeId> {
+    let (mut ty, mut has_storage) = match root {
+        Root::Cell(c) => {
+            let cell = func.cells.get(*c)?;
+            (cell.ty, cell.boxed)
+        }
+        Root::Value(v) => (func.ty(*v)?, false),
+    };
+    let mut variant: Option<u32> = None;
+
+    for proj in path {
+        match proj {
+            Proj::Downcast { variant: v } => {
+                variant = Some(*v);
+            }
+            Proj::Deref => {
+                let pointee = value::pointee_of(table, ty)?;
+                if table.is_zst(pointee) {
+                    return None;
+                }
+                let shape = table.peeled(pointee);
+                has_storage = match value::kind(table, shape) {
+                    Some(TypeKind::Dynamic { .. } | TypeKind::Slice(_) | TypeKind::Str) => false,
+                    _ if table.unsized_tail(shape).is_some() => false,
+                    _ => value::is_slot(table, ty),
+                };
+                ty = pointee;
+                variant = None;
+            }
+            Proj::Field {
+                field,
+                ty: field_ty,
+            } => {
+                let desc = table.field(ty, variant, *field)?;
+                let transparent =
+                    matches!(desc.key, rcgjs_object::jir::types::FieldKey::Transparent);
+                if table.is_zst(*field_ty) {
+                    let parent_ty = table.peeled(ty);
+                    let parent_size = table
+                        .get(parent_ty)
+                        .and_then(|d| d.layout.size)
+                        .unwrap_or(0);
+                    if !has_storage && parent_size > 0 && table.is_indirect(parent_ty) {
+                        return Some(parent_ty);
+                    }
+                    return None;
+                }
+                if !transparent {
+                    has_storage = table.get(*field_ty).is_some_and(|d| d.layout.sized);
+                }
+                ty = *field_ty;
+                variant = None;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                let element = match value::kind(table, ty) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
+                    _ => return None,
+                };
+                if table.is_zst(ty) || table.is_zst(element) {
+                    return None;
+                }
+                has_storage = true;
+                ty = element;
+                variant = None;
+            }
+            Proj::Subslice { .. } => {
+                if table.is_zst(ty) {
+                    return None;
+                }
+                has_storage = false;
+                variant = None;
+            }
+        }
+    }
+    None
+}
+
 /// Marks indirect aggregate containers along a `RawView` path whose non-transparent field or
 /// element has a raw pointer taken (`&raw const (*e1).d` produces `{ $b: e1_obj, $o: "d" }`).
 /// Subsequent whole-element writes to the container (`*e1 = ...`, `ptr::swap`, `ptr::copy`)
@@ -5687,7 +5772,15 @@ fn scan_func_for_boxes(
                         }
                     }
                 }
+                OpKind::BorrowView { root, path, .. } => {
+                    if let Some(parent_ty) = zst_field_boxed_container(func, table, root, path) {
+                        mark!(parent_ty);
+                    }
+                }
                 OpKind::RawView { root, path, .. } => {
+                    if let Some(parent_ty) = zst_field_boxed_container(func, table, root, path) {
+                        mark!(parent_ty);
+                    }
                     let root_ty = match root {
                         Root::Cell(c) => func.cells.get(*c).map(|cell| cell.ty),
                         Root::Value(v) => func.ty(*v),

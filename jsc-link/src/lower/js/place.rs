@@ -483,12 +483,46 @@ impl<'a> JsCx<'a> {
                 ))
             }
         };
+        // `TypeTable::field` short-circuits transparent wrappers to `FieldKey::Transparent` with
+        // `offset: 0`, which is exact for the lone non-ZST field but loses the real byte offset of
+        // a trailing ZST field (e.g. `struct S { head: u32, tail: () }` where `tail` is at +4).
+        let field_offset = if matches!(key, FieldKey::Transparent) && table.is_zst(field_ty) {
+            table
+                .get(state.ty)
+                .and_then(|d| match &d.kind {
+                    TypeKind::Adt { variants, form, .. } => {
+                        let vi = if *form == rcgjs_object::jir::types::NominalForm::Enum {
+                            state.variant.unwrap_or(0) as usize
+                        } else {
+                            0
+                        };
+                        variants
+                            .get(vi)?
+                            .fields
+                            .get(field as usize)
+                            .map(|f| f.offset)
+                    }
+                    _ => d.js.fields.get(field as usize).map(|f| f.offset),
+                })
+                .unwrap_or(field_offset)
+        } else {
+            field_offset
+        };
         state.object &= matches!(key, FieldKey::Transparent);
         state.smi_u32 = state.variant.is_none() && self.is_smi_u32_field(state.ty, field);
         if let JsPlace::SoaElem { buf, off, elem_ty } = &state.current {
             let (buf, off, elem_ty) = (buf.clone(), off.clone(), *elem_ty);
             if table.is_zst(field_ty) {
-                state.current = JsPlace::Unit(jsast::undefined());
+                let parent_size = table
+                    .get(table.peeled(elem_ty))
+                    .and_then(|d| d.layout.size)
+                    .unwrap_or(0);
+                let addr = if parent_size > 0 {
+                    self.zst_field_addr(ptr::slot(buf, off), parent_size, field_offset)
+                } else {
+                    jsast::undefined()
+                };
+                state.current = JsPlace::Unit(addr);
             } else if let Some(col) = self.soa_layout(elem_ty).and_then(|l| l.field(field)) {
                 if col.scalar.is_bool() {
                     state.current = JsPlace::SoaBool {
@@ -516,20 +550,7 @@ impl<'a> JsCx<'a> {
             // Still no storage, and still the same address.
             state.field_slot = false;
             state.field_parent_slot = None;
-        } else if table.is_zst(field_ty)
-            && matches!(
-                table.enum_repr(table.peeled(state.ty)),
-                Some(
-                    rcgjs_object::jir::types::EnumRepr::IntTag { fieldless: true }
-                        | rcgjs_object::jir::types::EnumRepr::NullNiche { .. }
-                        | rcgjs_object::jir::types::EnumRepr::SentinelNiche { .. }
-                )
-            )
-        {
-            state.current = JsPlace::Unit(jsast::undefined());
-            state.field_slot = false;
-            state.field_parent_slot = None;
-        } else if matches!(key, FieldKey::Transparent) {
+        } else if matches!(key, FieldKey::Transparent) && !table.is_zst(field_ty) {
             state.carry = carried;
         } else if !table.get(field_ty).is_some_and(|d| d.layout.sized) {
             let (tail, raw_tail) = match carried {
@@ -543,68 +564,59 @@ impl<'a> JsCx<'a> {
             state.field_slot = false;
             state.field_parent_slot = None;
         } else if table.is_zst(field_ty) {
-            // A zero-sized field inside a slot-pointed non-ZST container (such as
-            // `ArcInner<Zst>::data` at byte offset 8) has no storage of its own, but taking
-            // `&raw const (*ptr).data` must preserve the container's byte-offset address so
-            // `Arc::from_raw` / `ptr::byte_sub` can recover the enclosing container pointer.
-            let zst_addr = match &state.current {
-                JsPlace::Slot { pointer, .. } => {
-                    let parent_size = table
-                        .get(table.peeled(state.ty))
-                        .and_then(|d| d.layout.size)
-                        .unwrap_or(0);
-                    if parent_size > 0 {
-                        let scaled = jsast::rt_call(
-                            "scale",
-                            vec![pointer.clone(), jsast::num(parent_size as f64)],
-                        );
-                        if field_offset == 0 {
-                            Some(scaled)
-                        } else {
-                            let (setup, slot) = self.reread(scaled, &[BUF, OFF, ptr::SCALE]);
-                            let num_branch = jsast::binary(
-                                BinOp::UShr,
-                                jsast::binary(
-                                    BinOp::Add,
-                                    slot.clone(),
-                                    jsast::num(field_offset as f64),
-                                ),
-                                jsast::num(0),
-                            );
-                            let slot_branch = Expr::Object(vec![
-                                (BUF.to_owned(), ptr::slot_buf(slot.clone())),
-                                (
-                                    OFF.to_owned(),
-                                    jsast::binary(
-                                        BinOp::Add,
-                                        ptr::slot_off(slot.clone()),
-                                        jsast::num(field_offset as f64),
-                                    ),
-                                ),
-                                (
-                                    ptr::SCALE.to_owned(),
-                                    jsast::member(slot.clone(), ptr::SCALE),
-                                ),
-                            ]);
-                            let shifted = jsast::cond(
-                                jsast::binary(
-                                    BinOp::StrictEq,
-                                    jsast::type_of(slot),
-                                    jsast::string("number"),
-                                ),
-                                num_branch,
-                                slot_branch,
-                            );
-                            Some(super::ptr::sequenced(setup, shifted))
-                        }
-                    } else {
-                        None
+            // A zero-sized field inside a non-ZST container (such as `ArcInner<Zst>::data` at
+            // byte offset 8, or `slab::Entry::<()>::Occupied(())` inside `Vec<Entry<()>>`) has
+            // no storage of its own, but taking `&` or `&raw` of it must preserve the enclosing
+            // container's byte-offset address so `Arc::from_raw`, `ptr::byte_sub`, and
+            // `Slab::key_of` can recover the container pointer or element index.
+            let parent_ty = table.peeled(state.ty);
+            let parent_size = table
+                .get(parent_ty)
+                .and_then(|d| d.layout.size)
+                .unwrap_or(0);
+            let parent_slot = if parent_size > 0 {
+                match &state.current {
+                    JsPlace::Slot { pointer, .. } | JsPlace::Array(pointer, _) => {
+                        Some(pointer.clone())
                     }
+                    JsPlace::SoaElem { buf, off, .. } => Some(ptr::slot(buf.clone(), off.clone())),
+                    JsPlace::Deref(value) if table.is_indirect(parent_ty) => {
+                        Some(jsast::rt_call("box", vec![value.clone()]))
+                    }
+                    JsPlace::Var(value) if state.object && table.is_indirect(parent_ty) => {
+                        Some(jsast::rt_call("box", vec![value.clone()]))
+                    }
+                    JsPlace::Var(Expr::Index(base, idx)) => {
+                        Some(reborrowed(base, idx).cloned().unwrap_or_else(|| {
+                            ptr::slot(base.as_ref().clone(), idx.as_ref().clone())
+                        }))
+                    }
+                    JsPlace::Var(Expr::Member(base, name)) => Some(ptr::slot(
+                        base.as_ref().clone(),
+                        jsast::string(name.clone()),
+                    )),
+                    JsPlace::Var(value) if table.is_indirect(parent_ty) => {
+                        Some(jsast::rt_call("box", vec![value.clone()]))
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
             };
-            if let Some(addr) = zst_addr {
+            if let Some(slot) = parent_slot {
+                let addr = self.zst_field_addr(slot, parent_size, field_offset);
                 state.current = JsPlace::Unit(addr);
+                state.field_slot = false;
+                state.field_parent_slot = None;
+            } else if matches!(
+                table.enum_repr(parent_ty),
+                Some(
+                    rcgjs_object::jir::types::EnumRepr::IntTag { fieldless: true }
+                        | rcgjs_object::jir::types::EnumRepr::NullNiche { .. }
+                        | rcgjs_object::jir::types::EnumRepr::SentinelNiche { .. }
+                )
+            ) {
+                state.current = JsPlace::Unit(jsast::undefined());
                 state.field_slot = false;
                 state.field_parent_slot = None;
             } else {
@@ -654,6 +666,45 @@ impl<'a> JsCx<'a> {
         state.ty = field_ty;
         state.variant = None;
         Ok(())
+    }
+
+    /// Byte-offset address of a zero-sized field inside a `parent_size`-byte container slot.
+    fn zst_field_addr(&mut self, pointer: Expr, parent_size: u64, field_offset: u64) -> Expr {
+        let scaled = jsast::rt_call("scale", vec![pointer, jsast::num(parent_size as f64)]);
+        if field_offset == 0 {
+            return scaled;
+        }
+        let (setup, slot) = self.reread(scaled, &[BUF, OFF, ptr::SCALE]);
+        let num_branch = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::Add, slot.clone(), jsast::num(field_offset as f64)),
+            jsast::num(0),
+        );
+        let slot_branch = Expr::Object(vec![
+            (BUF.to_owned(), ptr::slot_buf(slot.clone())),
+            (
+                OFF.to_owned(),
+                jsast::binary(
+                    BinOp::Add,
+                    ptr::slot_off(slot.clone()),
+                    jsast::num(field_offset as f64),
+                ),
+            ),
+            (
+                ptr::SCALE.to_owned(),
+                jsast::member(slot.clone(), ptr::SCALE),
+            ),
+        ]);
+        let shifted = jsast::cond(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::type_of(slot),
+                jsast::string("number"),
+            ),
+            num_branch,
+            slot_branch,
+        );
+        super::ptr::sequenced(setup, shifted)
     }
 
     fn step_index(

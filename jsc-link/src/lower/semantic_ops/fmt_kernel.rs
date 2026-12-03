@@ -1209,24 +1209,38 @@ pub(crate) fn decode_template(bytes: &[u8]) -> Option<(Vec<String>, Vec<Placehol
                     DEFAULT_FLAGS
                 };
                 let width = if header & 2 != 0 {
+                    if (flags & WIDTH_FLAG) == 0 {
+                        return None;
+                    }
                     let raw = bytes.get(cursor..cursor + 2)?;
                     cursor += 2;
                     Some(u16::from_le_bytes([raw[0], raw[1]]))
+                } else if (flags & WIDTH_FLAG) != 0 {
+                    // `core::fmt::write` initializes `FormattingOptions { width: 0, .. }`, so
+                    // rustc elides the 2-byte width payload when `width == 0` while setting
+                    // `WIDTH_FLAG` in `flags`.
+                    Some(0)
                 } else {
                     None
                 };
                 let precision = if header & 4 != 0 {
+                    if (flags & PRECISION_FLAG) == 0 {
+                        return None;
+                    }
                     let raw = bytes.get(cursor..cursor + 2)?;
                     cursor += 2;
                     Some(u16::from_le_bytes([raw[0], raw[1]]))
+                } else if (flags & PRECISION_FLAG) != 0 {
+                    // `core::fmt::write` initializes `FormattingOptions { precision: 0, .. }`, so
+                    // rustc elides the 2-byte precision payload for `{:.0}` while setting
+                    // `PRECISION_FLAG` in `flags`.
+                    Some(0)
                 } else {
                     None
                 };
                 if (flags & FILL_MASK) != DEFAULT_FILL
                     || (flags & ALIGN_BITS) != ALIGN_UNKNOWN
                     || (flags & UNSUPPORTED_FLAGS_MASK) != 0
-                    || ((flags & WIDTH_FLAG) != 0) != width.is_some()
-                    || ((flags & PRECISION_FLAG) != 0) != precision.is_some()
                 {
                     return None;
                 }
@@ -3660,5 +3674,24 @@ mod tests {
                 )),
             "SpecWriteFmt must be tagged StringFmtWriteFmt"
         );
+    }
+
+    #[test]
+    fn decode_template_accepts_elided_zero_precision_and_zero_width() {
+        let mut bytes = vec![0xc1];
+        bytes.extend_from_slice(&(super::DEFAULT_FLAGS | super::PRECISION_FLAG).to_le_bytes());
+        bytes.push(0xc1);
+        bytes.extend_from_slice(
+            &(super::DEFAULT_FLAGS | super::WIDTH_FLAG | super::PRECISION_FLAG).to_le_bytes(),
+        );
+        bytes.push(0);
+
+        let (pieces, specs) = super::decode_template(&bytes).expect("elided zero width/precision");
+        assert_eq!(pieces, vec!["", "", ""]);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].width, None);
+        assert_eq!(specs[0].precision, Some(0));
+        assert_eq!(specs[1].width, Some(0));
+        assert_eq!(specs[1].precision, Some(0));
     }
 }
