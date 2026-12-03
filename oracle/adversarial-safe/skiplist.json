@@ -1,13 +1,5 @@
 {
   "schema": 1,
-  "description": "Explicitly tracked skips for oracle/adversarial-safe. All 8 WAVE1C_PENDING entries were unskipped and verified passing after Wave 1C landed; only newly discovered compiler bugs (NEW_BUG_*) remain.",
-  "skips": [
-    {
-      "target": "js_hostility_and_proto",
-      "test": "js_hostile_enum_slice_swap_in_place",
-      "profiles": ["release-size", "release-speed"],
-      "status": "NEW_BUG_VEC_ENUM_SWAP_RELEASE",
-      "reason": "Newly discovered release-only miscompilation: Vec<Enum>::swap on mixed unit+payload enum lowers MaybeUninit<E> temp to two __rt.box(void 0) calls, throwing TypeError: Invalid value used as weak map key"
-    }
-  ]
+  "description": "Explicitly tracked skips for oracle/adversarial-safe. ZERO skips remaining — all 58 #![forbid(unsafe_code)] tests pass across dev, release-size, and release-speed on Node, Bun, and Deno (clean & polluted Object.prototype).",
+  "skips": []
 }
