@@ -23,6 +23,19 @@ pub struct PanicHookInfo<'a> {
 pub type PanicInfo<'a> = PanicHookInfo<'a>;
 
 impl<'a> PanicHookInfo<'a> {
+    #[inline]
+    pub(crate) fn new(
+        payload: &'a (dyn Any + Send),
+        location: &'static Location<'static>,
+        can_unwind: bool,
+    ) -> Self {
+        PanicHookInfo {
+            payload,
+            location,
+            can_unwind,
+        }
+    }
+
     /// Returns the payload associated with the panic.
     #[must_use]
     #[inline]
@@ -68,6 +81,41 @@ impl fmt::Display for PanicHookInfo<'_> {
         }
         Ok(())
     }
+}
+
+/// Registers a custom panic hook, replacing the previously registered hook.
+///
+/// # Panics
+///
+/// Panics if called from a panicking thread.
+pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>) {
+    crate::panicking::set_hook(hook);
+}
+
+/// Unregisters the current panic hook and returns it, registering the default hook in its place.
+///
+/// # Panics
+///
+/// Panics if called from a panicking thread.
+#[must_use]
+pub fn take_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send> {
+    crate::panicking::take_hook()
+}
+
+/// Replaces the current panic hook with a new hook that receives the previous hook and the
+/// [`PanicHookInfo`].
+///
+/// # Panics
+///
+/// Panics if called from a panicking thread.
+pub fn update_hook<F>(hook_fn: F)
+where
+    F: Fn(&(dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static), &PanicHookInfo<'_>)
+        + Sync
+        + Send
+        + 'static,
+{
+    crate::panicking::update_hook(hook_fn);
 }
 
 /// Invokes a closure, capturing the cause of an unwinding panic if one occurs.

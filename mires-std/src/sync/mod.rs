@@ -93,7 +93,9 @@ impl<T> fmt::Display for TryLockError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             TryLockError::Poisoned(_) => f.write_str("poisoned lock: another task failed inside"),
-            TryLockError::WouldBlock => f.write_str("try_lock failed because the operation would block"),
+            TryLockError::WouldBlock => {
+                f.write_str("try_lock failed because the operation would block")
+            }
         }
     }
 }

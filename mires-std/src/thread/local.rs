@@ -71,17 +71,26 @@ impl<T> __LazyLocalStorage<T> {
         self.inner
             .get_or_init_with_msg(init, "cannot recursively initialize a thread_local! key")
     }
+
+    #[inline]
+    pub fn get_or_init_with(&self, override_val: Option<&mut Option<T>>, init: fn() -> T) -> &T {
+        self.inner.get_or_init_or_insert(
+            override_val,
+            init,
+            "cannot recursively initialize a thread_local! key",
+        )
+    }
 }
 
 /// A thread-local storage key which owns its contents.
 pub struct LocalKey<T: 'static> {
-    inner: fn() -> &'static T,
+    inner: fn(Option<&mut Option<T>>) -> &'static T,
 }
 
 impl<T: 'static> LocalKey<T> {
     #[doc(hidden)]
     #[inline]
-    pub const fn __new(inner: fn() -> &'static T) -> LocalKey<T> {
+    pub const fn __new(inner: fn(Option<&mut Option<T>>) -> &'static T) -> LocalKey<T> {
         LocalKey { inner }
     }
 
@@ -91,7 +100,7 @@ impl<T: 'static> LocalKey<T> {
     where
         F: FnOnce(&T) -> R,
     {
-        f((self.inner)())
+        f((self.inner)(None))
     }
 
     /// Acquires a reference to the value in this TLS key, returning an error if destroyed.
@@ -100,15 +109,19 @@ impl<T: 'static> LocalKey<T> {
     where
         F: FnOnce(&T) -> R,
     {
-        Ok(f((self.inner)()))
+        Ok(f((self.inner)(None)))
     }
 }
 
 impl<T: 'static> LocalKey<Cell<T>> {
-    /// Sets or initializes the contained value.
+    /// Sets or initializes the contained value without running the lazy initializer if uninitialized.
     #[inline]
     pub fn set(&'static self, value: T) {
-        self.with(|c| c.set(value));
+        let mut init = Some(Cell::new(value));
+        let cell = (self.inner)(Some(&mut init));
+        if let Some(value) = init {
+            cell.set(value.into_inner());
+        }
     }
 
     /// Returns a copy of the contained value.
@@ -155,10 +168,14 @@ impl<T: 'static> LocalKey<RefCell<T>> {
         self.with(|cell| f(&mut cell.borrow_mut()))
     }
 
-    /// Sets the contained value.
+    /// Sets or initializes the contained value without running the lazy initializer if uninitialized.
     #[inline]
     pub fn set(&'static self, value: T) {
-        self.with(|cell| *cell.borrow_mut() = value);
+        let mut init = Some(RefCell::new(value));
+        let cell = (self.inner)(Some(&mut init));
+        if let Some(value) = init {
+            *cell.borrow_mut() = value.into_inner();
+        }
     }
 
     /// Takes the contained value, leaving `Default::default()` in its place.

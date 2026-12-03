@@ -104,7 +104,7 @@ impl<R: Read + ?Sized> BufRead for BufReader<R> {
 
     #[inline]
     fn consume(&mut self, amt: usize) {
-        self.pos = cmp::min(self.pos + amt, self.filled);
+        self.pos = cmp::min(self.pos.saturating_add(amt), self.filled);
     }
 }
 
@@ -187,6 +187,7 @@ impl<W> From<IntoInnerError<W>> for Error {
 pub struct BufWriter<W: ?Sized + Write> {
     buf: Vec<u8>,
     capacity: usize,
+    panicked: bool,
     inner: W,
 }
 
@@ -203,6 +204,7 @@ impl<W: Write> BufWriter<W> {
         BufWriter {
             buf: Vec::with_capacity(capacity),
             capacity,
+            panicked: false,
             inner,
         }
     }
@@ -249,11 +251,29 @@ impl<W: ?Sized + Write> BufWriter<W> {
     }
 
     fn flush_buf(&mut self) -> Result<()> {
-        let mut written = 0;
-        let len = self.buf.len();
+        struct BufGuard<'a> {
+            buffer: &'a mut Vec<u8>,
+            written: usize,
+        }
+        impl Drop for BufGuard<'_> {
+            fn drop(&mut self) {
+                if self.written > 0 {
+                    self.buffer.drain(..self.written);
+                }
+            }
+        }
+
+        let mut guard = BufGuard {
+            buffer: &mut self.buf,
+            written: 0,
+        };
+        let len = guard.buffer.len();
         let mut ret = Ok(());
-        while written < len {
-            match self.inner.write(&self.buf[written..]) {
+        while guard.written < len {
+            self.panicked = true;
+            let r = self.inner.write(&guard.buffer[guard.written..]);
+            self.panicked = false;
+            match r {
                 Ok(0) => {
                     ret = Err(Error::from_static_message(
                         ErrorKind::WriteZero,
@@ -261,7 +281,7 @@ impl<W: ?Sized + Write> BufWriter<W> {
                     ));
                     break;
                 }
-                Ok(n) => written += n,
+                Ok(n) => guard.written += n,
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
                     ret = Err(e);
@@ -269,20 +289,20 @@ impl<W: ?Sized + Write> BufWriter<W> {
                 }
             }
         }
-        if written > 0 {
-            self.buf.drain(..written);
-        }
         ret
     }
 }
 
 impl<W: ?Sized + Write> Write for BufWriter<W> {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        if self.buf.len() + buf.len() > self.capacity {
+        if buf.len() > self.capacity.saturating_sub(self.buf.len()) {
             self.flush_buf()?;
         }
         if buf.len() >= self.capacity {
-            self.inner.write(buf)
+            self.panicked = true;
+            let r = self.inner.write(buf);
+            self.panicked = false;
+            r
         } else {
             self.buf.extend_from_slice(buf);
             Ok(buf.len())
@@ -290,11 +310,14 @@ impl<W: ?Sized + Write> Write for BufWriter<W> {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
-        if self.buf.len() + buf.len() > self.capacity {
+        if buf.len() > self.capacity.saturating_sub(self.buf.len()) {
             self.flush_buf()?;
         }
         if buf.len() >= self.capacity {
-            self.inner.write_all(buf)
+            self.panicked = true;
+            let r = self.inner.write_all(buf);
+            self.panicked = false;
+            r
         } else {
             self.buf.extend_from_slice(buf);
             Ok(())
@@ -315,7 +338,9 @@ impl<W: ?Sized + Write + Seek> Seek for BufWriter<W> {
 
 impl<W: ?Sized + Write> Drop for BufWriter<W> {
     fn drop(&mut self) {
-        let _ = self.flush_buf();
+        if !self.panicked {
+            let _ = self.flush_buf();
+        }
     }
 }
 

@@ -120,7 +120,7 @@ macro_rules! __thread_local_inner {
         $vis static $name: $crate::thread::LocalKey<$t> = {
             static __KEY: $crate::thread::__ConstLocalStorage<$t> =
                 $crate::thread::__ConstLocalStorage::new(const $init);
-            fn __get() -> &'static $t {
+            fn __get(_override: $crate::option::Option<&mut $crate::option::Option<$t>>) -> &'static $t {
                 __KEY.get()
             }
             $crate::thread::LocalKey::__new(__get)
@@ -134,8 +134,8 @@ macro_rules! __thread_local_inner {
             fn __init() -> $t {
                 $init
             }
-            fn __get() -> &'static $t {
-                __KEY.get_or_init(__init)
+            fn __get(override_val: $crate::option::Option<&mut $crate::option::Option<$t>>) -> &'static $t {
+                __KEY.get_or_init_with(override_val, __init)
             }
             $crate::thread::LocalKey::__new(__get)
         };

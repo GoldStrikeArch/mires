@@ -308,6 +308,15 @@ impl<K> ExactSizeIterator for Iter<'_, K> {
 
 impl<K> FusedIterator for Iter<'_, K> {}
 
+impl<K> Default for Iter<'_, K> {
+    #[inline]
+    fn default() -> Self {
+        Iter {
+            iter: hash_map::Keys::default(),
+        }
+    }
+}
+
 impl<K: fmt::Debug> fmt::Debug for Iter<'_, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
@@ -342,6 +351,21 @@ impl<K> ExactSizeIterator for IntoIter<K> {
 
 impl<K> FusedIterator for IntoIter<K> {}
 
+impl<K> Default for IntoIter<K> {
+    #[inline]
+    fn default() -> Self {
+        IntoIter {
+            iter: hash_map::IntoKeys::default(),
+        }
+    }
+}
+
+impl<K: fmt::Debug> fmt::Debug for IntoIter<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.iter, f)
+    }
+}
+
 /// A draining iterator over the items of a [`HashSet`].
 pub struct Drain<'a, K: 'a> {
     iter: hash_map::Drain<'a, K, ()>,
@@ -369,6 +393,12 @@ impl<K> ExactSizeIterator for Drain<'_, K> {
 }
 
 impl<K> FusedIterator for Drain<'_, K> {}
+
+impl<K: fmt::Debug> fmt::Debug for Drain<'_, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter.keys_iter()).finish()
+    }
+}
 
 /// A lazy iterator producing elements in the difference of `HashSet`s.
 pub struct Difference<'a, T: 'a, S: 'a> {
@@ -407,6 +437,12 @@ where
 
 impl<T: Eq + Hash, S: BuildHasher> FusedIterator for Difference<'_, T, S> {}
 
+impl<T: fmt::Debug + Eq + Hash, S: BuildHasher> fmt::Debug for Difference<'_, T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
 /// A lazy iterator producing elements in the intersection of `HashSet`s.
 pub struct Intersection<'a, T: 'a, S: 'a> {
     iter: Iter<'a, T>,
@@ -444,6 +480,12 @@ where
 
 impl<T: Eq + Hash, S: BuildHasher> FusedIterator for Intersection<'_, T, S> {}
 
+impl<T: fmt::Debug + Eq + Hash, S: BuildHasher> fmt::Debug for Intersection<'_, T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
 /// A lazy iterator producing elements in the symmetric difference of `HashSet`s.
 pub struct SymmetricDifference<'a, T: 'a, S: 'a> {
     iter: Chain<Difference<'a, T, S>, Difference<'a, T, S>>,
@@ -478,6 +520,12 @@ where
 
 impl<T: Eq + Hash, S: BuildHasher> FusedIterator for SymmetricDifference<'_, T, S> {}
 
+impl<T: fmt::Debug + Eq + Hash, S: BuildHasher> fmt::Debug for SymmetricDifference<'_, T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
 /// A lazy iterator producing elements in the union of `HashSet`s.
 pub struct Union<'a, T: 'a, S: 'a> {
     iter: Chain<Iter<'a, T>, Difference<'a, T, S>>,
@@ -511,6 +559,12 @@ where
 }
 
 impl<T: Eq + Hash, S: BuildHasher> FusedIterator for Union<'_, T, S> {}
+
+impl<T: fmt::Debug + Eq + Hash, S: BuildHasher> fmt::Debug for Union<'_, T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
 
 impl<T: Clone, S: Clone> Clone for HashSet<T, S> {
     fn clone(&self) -> HashSet<T, S> {

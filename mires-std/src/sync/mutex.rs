@@ -22,6 +22,10 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 #[must_use = "if unused the Mutex will immediately unlock"]
 pub struct MutexGuard<'a, T: ?Sized + 'a> {
     lock: &'a Mutex<T>,
+    was_panicking: bool,
+    // Marks `MutexGuard` as `!Send` (matching upstream `std`), while `Sync` is
+    // explicitly implemented below when `T: Sync`.
+    _not_send: crate::marker::PhantomData<*const ()>,
 }
 
 // SAFETY: `MutexGuard` is `Sync` when `T: Sync` (matching upstream `std`).
@@ -59,7 +63,11 @@ impl<T: ?Sized> Mutex<T> {
             panic!("cannot recursively lock a Mutex on a single-threaded target");
         }
         self.locked.set(true);
-        let guard = MutexGuard { lock: self };
+        let guard = MutexGuard {
+            lock: self,
+            was_panicking: crate::panicking::panicking(),
+            _not_send: crate::marker::PhantomData,
+        };
         if self.poisoned.get() {
             Err(PoisonError::new(guard))
         } else {
@@ -74,7 +82,11 @@ impl<T: ?Sized> Mutex<T> {
             return Err(TryLockError::WouldBlock);
         }
         self.locked.set(true);
-        let guard = MutexGuard { lock: self };
+        let guard = MutexGuard {
+            lock: self,
+            was_panicking: crate::panicking::panicking(),
+            _not_send: crate::marker::PhantomData,
+        };
         if self.poisoned.get() {
             Err(TryLockError::Poisoned(PoisonError::new(guard)))
         } else {
@@ -161,7 +173,7 @@ impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
 impl<T: ?Sized> Drop for MutexGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        if crate::panicking::panicking() {
+        if !self.was_panicking && crate::panicking::panicking() {
             self.lock.poisoned.set(true);
         }
         self.lock.locked.set(false);

@@ -468,12 +468,139 @@ fn make_hash_pair<Q: Hash + ?Sized, S: BuildHasher>(hash_builder: &S, val: &Q) -
 }
 
 #[inline]
-fn capacity_for_items(items: usize) -> usize {
+const fn max_load(cap: usize) -> usize {
+    cap - (cap >> 2)
+}
+
+#[inline]
+fn try_capacity_for_items(items: usize) -> Option<usize> {
     if items == 0 {
-        return 0;
+        return Some(0);
     }
-    let needed = items.saturating_mul(4) / 3 + 1;
-    needed.max(MIN_CAPACITY).next_power_of_two()
+    let extra = (items / 3) + usize::from(items % 3 != 0);
+    let needed = items.checked_add(extra)?;
+    needed.max(MIN_CAPACITY).checked_next_power_of_two()
+}
+
+#[inline]
+fn capacity_for_items(items: usize) -> usize {
+    try_capacity_for_items(items).expect("HashMap capacity overflow")
+}
+
+fn try_rehash_slots<K, V>(
+    slots: &mut Vec<Slot<K, V>>,
+    tombstones: &mut usize,
+    new_cap: usize,
+) -> Result<(), crate::collections::TryReserveError> {
+    if new_cap == 0 {
+        slots.clear();
+        slots.shrink_to_fit();
+        *tombstones = 0;
+        return Ok(());
+    }
+    // Allocate `new_slots` before taking `slots` so allocation failure leaves `self` consistent.
+    let mut new_slots = Vec::new();
+    new_slots.try_reserve_exact(new_cap)?;
+    for _ in 0..new_cap {
+        new_slots.push(Slot::Empty);
+    }
+    let old_slots = mem::take(slots);
+    let mask = new_cap - 1;
+    for slot in old_slots {
+        if let Slot::Occupied {
+            hash_lo,
+            hash_hi,
+            key,
+            value,
+        } = slot
+        {
+            let mut idx = (hash_lo as usize) & mask;
+            while matches!(new_slots[idx], Slot::Occupied { .. }) {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = Slot::Occupied {
+                hash_lo,
+                hash_hi,
+                key,
+                value,
+            };
+        }
+    }
+    *slots = new_slots;
+    *tombstones = 0;
+    Ok(())
+}
+
+fn rehash_slots<K, V>(slots: &mut Vec<Slot<K, V>>, tombstones: &mut usize, new_cap: usize) {
+    if new_cap == 0 {
+        slots.clear();
+        slots.shrink_to_fit();
+        *tombstones = 0;
+        return;
+    }
+    // Allocate `new_slots` before taking `slots` so allocation panics leave `self` consistent.
+    let mut new_slots = Vec::with_capacity(new_cap);
+    for _ in 0..new_cap {
+        new_slots.push(Slot::Empty);
+    }
+    let old_slots = mem::take(slots);
+    let mask = new_cap - 1;
+    for slot in old_slots {
+        if let Slot::Occupied {
+            hash_lo,
+            hash_hi,
+            key,
+            value,
+        } = slot
+        {
+            let mut idx = (hash_lo as usize) & mask;
+            while matches!(new_slots[idx], Slot::Occupied { .. }) {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = Slot::Occupied {
+                hash_lo,
+                hash_hi,
+                key,
+                value,
+            };
+        }
+    }
+    *slots = new_slots;
+    *tombstones = 0;
+}
+
+fn ensure_capacity_for_one_parts<K, V>(
+    slots: &mut Vec<Slot<K, V>>,
+    len: usize,
+    tombstones: &mut usize,
+) {
+    let cap = slots.len();
+    if cap == 0 {
+        rehash_slots(slots, tombstones, MIN_CAPACITY);
+        return;
+    }
+    let used = len.saturating_add(*tombstones);
+    if used >= max_load(cap) {
+        let new_cap = if len < (cap >> 1) {
+            cap
+        } else {
+            cap.checked_mul(2).expect("HashMap capacity overflow")
+        };
+        rehash_slots(slots, tombstones, new_cap);
+    }
+}
+
+fn find_vacant_slot<K, V>(slots: &[Slot<K, V>], hash_lo: u32) -> usize {
+    let cap = slots.len();
+    let mask = cap - 1;
+    let mut idx = (hash_lo as usize) & mask;
+    for _ in 0..cap {
+        if !matches!(slots[idx], Slot::Occupied { .. }) {
+            return idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+    unreachable!("rehash guarantees at least one non-occupied slot")
 }
 
 impl<K, V> HashMap<K, V, RandomState> {
@@ -525,7 +652,7 @@ impl<K, V, S> HashMap<K, V, S> {
     #[must_use]
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.slots.len() * 3 / 4
+        max_load(self.slots.len())
     }
 
     /// Returns the number of elements in the map.
@@ -618,12 +745,14 @@ impl<K, V, S> HashMap<K, V, S> {
     /// Clears the map, returning all key-value pairs as an iterator.
     #[inline]
     pub fn drain(&mut self) -> Drain<'_, K, V> {
+        let slots = mem::take(&mut self.slots);
         let remaining = self.len;
         self.len = 0;
         self.tombstones = 0;
         Drain {
-            inner: self.slots.iter_mut(),
+            inner: slots.into_iter(),
             remaining,
+            _marker: crate::marker::PhantomData,
         }
     }
 
@@ -657,58 +786,34 @@ where
     }
 
     fn rehash(&mut self, new_cap: usize) {
-        let old_slots = mem::take(&mut self.slots);
+        rehash_slots(&mut self.slots, &mut self.tombstones, new_cap);
         if new_cap == 0 {
             self.len = 0;
-            self.tombstones = 0;
-            return;
         }
-        let mut new_slots = Vec::with_capacity(new_cap);
-        for _ in 0..new_cap {
-            new_slots.push(Slot::Empty);
-        }
-        let mask = new_cap - 1;
-        for slot in old_slots {
-            if let Slot::Occupied {
-                hash_lo,
-                hash_hi,
-                key,
-                value,
-            } = slot
-            {
-                let mut idx = (hash_lo as usize) & mask;
-                while matches!(new_slots[idx], Slot::Occupied { .. }) {
-                    idx = (idx + 1) & mask;
-                }
-                new_slots[idx] = Slot::Occupied {
-                    hash_lo,
-                    hash_hi,
-                    key,
-                    value,
-                };
-            }
-        }
-        self.slots = new_slots;
-        self.tombstones = 0;
     }
 
     fn ensure_capacity_for_one(&mut self) {
-        let cap = self.slots.len();
-        if cap == 0 {
-            self.rehash(MIN_CAPACITY);
-            return;
-        }
-        if (self.len + self.tombstones + 1) * 4 > cap * 3 {
-            let new_cap = if self.len * 2 < cap { cap } else { cap * 2 };
-            self.rehash(new_cap);
-        }
+        ensure_capacity_for_one_parts(&mut self.slots, self.len, &mut self.tombstones);
     }
 
     /// Reserves capacity for at least `additional` more elements.
     pub fn reserve(&mut self, additional: usize) {
-        let needed_cap = capacity_for_items(self.len.saturating_add(additional));
-        if needed_cap > self.slots.len() {
+        let total = self
+            .len
+            .checked_add(additional)
+            .expect("HashMap capacity overflow");
+        let needed_cap = capacity_for_items(total);
+        let cap = self.slots.len();
+        if needed_cap > cap {
             self.rehash(needed_cap);
+        } else if self.tombstones > 0
+            && self
+                .len
+                .saturating_add(self.tombstones)
+                .saturating_add(additional)
+                > max_load(cap)
+        {
+            self.rehash(cap);
         }
     }
 
@@ -717,7 +822,25 @@ where
         &mut self,
         additional: usize,
     ) -> Result<(), crate::collections::TryReserveError> {
-        self.reserve(additional);
+        let overflow = || {
+            crate::collections::TryReserveError::from(
+                crate::collections::TryReserveErrorKind::CapacityOverflow,
+            )
+        };
+        let total = self.len.checked_add(additional).ok_or_else(overflow)?;
+        let needed_cap = try_capacity_for_items(total).ok_or_else(overflow)?;
+        let cap = self.slots.len();
+        if needed_cap > cap {
+            try_rehash_slots(&mut self.slots, &mut self.tombstones, needed_cap)?;
+        } else if self.tombstones > 0
+            && self
+                .len
+                .saturating_add(self.tombstones)
+                .saturating_add(additional)
+                > max_load(cap)
+        {
+            try_rehash_slots(&mut self.slots, &mut self.tombstones, cap)?;
+        }
         Ok(())
     }
 
@@ -899,9 +1022,23 @@ where
     }
 
     /// Gets the given key's corresponding entry in the map for in-place manipulation.
+    ///
+    /// Does not eagerly allocate storage for an empty or full map until a value
+    /// is actually inserted through the returned [`VacantEntry`].
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-        self.ensure_capacity_for_one();
         let (hash_lo, hash_hi) = self.hash_pair(&key);
+        let cap = self.slots.len();
+        if cap == 0 {
+            return Entry::Vacant(VacantEntry {
+                slots: &mut self.slots,
+                len: &mut self.len,
+                tombstones: &mut self.tombstones,
+                index: None,
+                hash_lo,
+                hash_hi,
+                key,
+            });
+        }
         match self.find_or_insert_slot(hash_lo, hash_hi, &key) {
             Ok(index) => Entry::Occupied(OccupiedEntry {
                 slots: &mut self.slots,
@@ -909,15 +1046,18 @@ where
                 tombstones: &mut self.tombstones,
                 index,
             }),
-            Err(index) => Entry::Vacant(VacantEntry {
-                slots: &mut self.slots,
-                len: &mut self.len,
-                tombstones: &mut self.tombstones,
-                index,
-                hash_lo,
-                hash_hi,
-                key,
-            }),
+            Err(idx) => {
+                let has_room = self.len.saturating_add(self.tombstones) < max_load(cap);
+                Entry::Vacant(VacantEntry {
+                    slots: &mut self.slots,
+                    len: &mut self.len,
+                    tombstones: &mut self.tombstones,
+                    index: if has_room { Some(idx) } else { None },
+                    hash_lo,
+                    hash_hi,
+                    key,
+                })
+            }
         }
     }
 }
@@ -940,10 +1080,10 @@ pub struct OccupiedEntry<'a, K: 'a, V: 'a> {
 
 /// A view into a vacant entry in a [`HashMap`].
 pub struct VacantEntry<'a, K: 'a, V: 'a> {
-    slots: &'a mut [Slot<K, V>],
+    slots: &'a mut Vec<Slot<K, V>>,
     len: &'a mut usize,
     tombstones: &'a mut usize,
-    index: usize,
+    index: Option<usize>,
     hash_lo: u32,
     hash_hi: u32,
     key: K,
@@ -1127,10 +1267,17 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
     /// Sets the value of the entry with the `VacantEntry`'s key, returning an [`OccupiedEntry`].
     #[inline]
     pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
-        if matches!(self.slots[self.index], Slot::Tombstone) {
+        let index = match self.index {
+            Some(idx) => idx,
+            None => {
+                ensure_capacity_for_one_parts(self.slots, *self.len, self.tombstones);
+                find_vacant_slot(self.slots, self.hash_lo)
+            }
+        };
+        if matches!(self.slots[index], Slot::Tombstone) {
             *self.tombstones -= 1;
         }
-        self.slots[self.index] = Slot::Occupied {
+        self.slots[index] = Slot::Occupied {
             hash_lo: self.hash_lo,
             hash_hi: self.hash_hi,
             key: self.key,
@@ -1138,10 +1285,10 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
         };
         *self.len += 1;
         OccupiedEntry {
-            slots: self.slots,
+            slots: self.slots.as_mut_slice(),
             len: self.len,
             tombstones: self.tombstones,
-            index: self.index,
+            index,
         }
     }
 }
@@ -1197,6 +1344,16 @@ impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
 
 impl<K, V> FusedIterator for Iter<'_, K, V> {}
 
+impl<K, V> Default for Iter<'_, K, V> {
+    #[inline]
+    fn default() -> Self {
+        Iter {
+            inner: [].iter(),
+            remaining: 0,
+        }
+    }
+}
+
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Iter<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
@@ -1238,6 +1395,27 @@ impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {
 
 impl<K, V> FusedIterator for IterMut<'_, K, V> {}
 
+impl<K, V> Default for IterMut<'_, K, V> {
+    #[inline]
+    fn default() -> Self {
+        IterMut {
+            inner: [].iter_mut(),
+            remaining: 0,
+        }
+    }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.inner.as_slice().iter().filter_map(|slot| match slot {
+                Slot::Occupied { key, value, .. } => Some((key, value)),
+                _ => None,
+            }))
+            .finish()
+    }
+}
+
 /// An owning iterator over the entries of a [`HashMap`].
 pub struct IntoIter<K, V> {
     inner: crate::vec::IntoIter<Slot<K, V>>,
@@ -1272,6 +1450,27 @@ impl<K, V> ExactSizeIterator for IntoIter<K, V> {
 }
 
 impl<K, V> FusedIterator for IntoIter<K, V> {}
+
+impl<K, V> Default for IntoIter<K, V> {
+    #[inline]
+    fn default() -> Self {
+        IntoIter {
+            inner: Vec::new().into_iter(),
+            remaining: 0,
+        }
+    }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IntoIter<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.inner.as_slice().iter().filter_map(|slot| match slot {
+                Slot::Occupied { key, value, .. } => Some((key, value)),
+                _ => None,
+            }))
+            .finish()
+    }
+}
 
 /// An iterator over the keys of a [`HashMap`].
 pub struct Keys<'a, K: 'a, V: 'a> {
@@ -1310,6 +1509,15 @@ impl<K, V> ExactSizeIterator for Keys<'_, K, V> {
 
 impl<K, V> FusedIterator for Keys<'_, K, V> {}
 
+impl<K, V> Default for Keys<'_, K, V> {
+    #[inline]
+    fn default() -> Self {
+        Keys {
+            inner: Iter::default(),
+        }
+    }
+}
+
 impl<K: fmt::Debug, V> fmt::Debug for Keys<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
@@ -1343,6 +1551,32 @@ impl<K, V> ExactSizeIterator for IntoKeys<K, V> {
 }
 
 impl<K, V> FusedIterator for IntoKeys<K, V> {}
+
+impl<K, V> Default for IntoKeys<K, V> {
+    #[inline]
+    fn default() -> Self {
+        IntoKeys {
+            inner: IntoIter::default(),
+        }
+    }
+}
+
+impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(
+                self.inner
+                    .inner
+                    .as_slice()
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        Slot::Occupied { key, .. } => Some(key),
+                        _ => None,
+                    }),
+            )
+            .finish()
+    }
+}
 
 /// An iterator over the values of a [`HashMap`].
 pub struct Values<'a, K: 'a, V: 'a> {
@@ -1381,6 +1615,15 @@ impl<K, V> ExactSizeIterator for Values<'_, K, V> {
 
 impl<K, V> FusedIterator for Values<'_, K, V> {}
 
+impl<K, V> Default for Values<'_, K, V> {
+    #[inline]
+    fn default() -> Self {
+        Values {
+            inner: Iter::default(),
+        }
+    }
+}
+
 impl<K, V: fmt::Debug> fmt::Debug for Values<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
@@ -1415,6 +1658,32 @@ impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {
 
 impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
 
+impl<K, V> Default for ValuesMut<'_, K, V> {
+    #[inline]
+    fn default() -> Self {
+        ValuesMut {
+            inner: IterMut::default(),
+        }
+    }
+}
+
+impl<K, V: fmt::Debug> fmt::Debug for ValuesMut<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(
+                self.inner
+                    .inner
+                    .as_slice()
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        Slot::Occupied { value, .. } => Some(value),
+                        _ => None,
+                    }),
+            )
+            .finish()
+    }
+}
+
 /// An owning iterator over the values of a [`HashMap`].
 pub struct IntoValues<K, V> {
     inner: IntoIter<K, V>,
@@ -1443,10 +1712,49 @@ impl<K, V> ExactSizeIterator for IntoValues<K, V> {
 
 impl<K, V> FusedIterator for IntoValues<K, V> {}
 
+impl<K, V> Default for IntoValues<K, V> {
+    #[inline]
+    fn default() -> Self {
+        IntoValues {
+            inner: IntoIter::default(),
+        }
+    }
+}
+
+impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(
+                self.inner
+                    .inner
+                    .as_slice()
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        Slot::Occupied { value, .. } => Some(value),
+                        _ => None,
+                    }),
+            )
+            .finish()
+    }
+}
+
 /// A draining iterator over the entries of a [`HashMap`].
+///
+/// Owns the taken slot buffer so leaking the iterator (`mem::forget(map.drain())`)
+/// still leaves the source `HashMap` completely empty and valid.
 pub struct Drain<'a, K: 'a, V: 'a> {
-    inner: crate::slice::IterMut<'a, Slot<K, V>>,
+    inner: crate::vec::IntoIter<Slot<K, V>>,
     remaining: usize,
+    _marker: crate::marker::PhantomData<&'a mut (K, V)>,
+}
+
+impl<K, V> Drain<'_, K, V> {
+    pub(crate) fn keys_iter(&self) -> impl Iterator<Item = &K> {
+        self.inner.as_slice().iter().filter_map(|slot| match slot {
+            Slot::Occupied { key, .. } => Some(key),
+            _ => None,
+        })
+    }
 }
 
 impl<K, V> Iterator for Drain<'_, K, V> {
@@ -1455,13 +1763,9 @@ impl<K, V> Iterator for Drain<'_, K, V> {
     #[inline]
     fn next(&mut self) -> Option<(K, V)> {
         for slot in self.inner.by_ref() {
-            if matches!(slot, Slot::Occupied { .. }) {
+            if let Slot::Occupied { key, value, .. } = slot {
                 self.remaining -= 1;
-                if let Slot::Occupied { key, value, .. } = mem::replace(slot, Slot::Empty) {
-                    return Some((key, value));
-                }
-            } else {
-                *slot = Slot::Empty;
+                return Some((key, value));
             }
         }
         None
@@ -1482,11 +1786,21 @@ impl<K, V> ExactSizeIterator for Drain<'_, K, V> {
 
 impl<K, V> FusedIterator for Drain<'_, K, V> {}
 
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Drain<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.inner.as_slice().iter().filter_map(|slot| match slot {
+                Slot::Occupied { key, value, .. } => Some((key, value)),
+                _ => None,
+            }))
+            .finish()
+    }
+}
+
 impl<K, V> Drop for Drain<'_, K, V> {
     fn drop(&mut self) {
-        for slot in self.inner.by_ref() {
-            *slot = Slot::Empty;
-        }
+        // Explicitly drain remaining occupied entries before freeing the backing Vec.
+        for _ in self.inner.by_ref() {}
     }
 }
 

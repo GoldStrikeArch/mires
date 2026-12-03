@@ -18,6 +18,7 @@
     edition_panic,
     lang_items,
     never_type,
+    panic_can_unwind,
     panic_internals,
     rustc_attrs,
     test,
@@ -65,11 +66,11 @@ pub use core_crate::default;
 pub use core_crate::error;
 pub use core_crate::future;
 pub use core_crate::hint;
-pub use core_crate::i128;
+pub use core_crate::i8;
 pub use core_crate::i16;
 pub use core_crate::i32;
 pub use core_crate::i64;
-pub use core_crate::i8;
+pub use core_crate::i128;
 pub use core_crate::isize;
 pub use core_crate::iter;
 pub use core_crate::marker;
@@ -81,11 +82,11 @@ pub use core_crate::pin;
 pub use core_crate::primitive;
 pub use core_crate::ptr;
 pub use core_crate::result;
-pub use core_crate::u128;
+pub use core_crate::u8;
 pub use core_crate::u16;
 pub use core_crate::u32;
 pub use core_crate::u64;
-pub use core_crate::u8;
+pub use core_crate::u128;
 pub use core_crate::usize;
 
 // Re-export `alloc` modules.
@@ -302,16 +303,20 @@ pub use core_crate::{
 /// message.
 #[panic_handler]
 fn panic_handler(info: &core_crate::panic::PanicInfo<'_>) -> ! {
+    let location = info
+        .location()
+        .unwrap_or_else(core_crate::panic::Location::caller);
+    let can_unwind = info.can_unwind();
     if let Some(msg) = info.message().as_str() {
-        panicking::panic_with_static_str(msg)
+        panicking::panic_with_static_str_at(msg, location, can_unwind)
     } else {
         #[cfg(mires_panic_fmt_minimal)]
         {
-            panicking::panic_with_static_str("panicked")
+            panicking::panic_with_static_str_at("panicked", location, can_unwind)
         }
         #[cfg(not(mires_panic_fmt_minimal))]
         {
-            panicking::panic_with_fmt(format_args!("{}", info.message()))
+            panicking::panic_with_fmt_at(format_args!("{}", info.message()), location, can_unwind)
         }
     }
 }

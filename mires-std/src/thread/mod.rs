@@ -16,7 +16,7 @@ use crate::string::String;
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::time::Duration;
 
-pub use local::{AccessError, LocalKey, __ConstLocalStorage, __LazyLocalStorage};
+pub use local::{__ConstLocalStorage, __LazyLocalStorage, AccessError, LocalKey};
 
 /// Single-permit parking token for the sole JS main thread.
 ///
@@ -138,9 +138,7 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    Builder::new()
-        .spawn(f)
-        .expect("failed to spawn thread")
+    Builder::new().spawn(f).expect("failed to spawn thread")
 }
 
 /// Gets a handle to the thread that invokes it.
@@ -161,8 +159,11 @@ pub fn panicking() -> bool {
     crate::panicking::panicking()
 }
 
-/// Puts the current thread to sleep (unsupported blocking sleep on JS).
-pub fn sleep(_dur: Duration) {
+/// Puts the current thread to sleep (no-op for `Duration::ZERO`, unsupported blocking sleep on JS).
+pub fn sleep(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
     panic!("thread::sleep is not supported on single-threaded JavaScript targets")
 }
 
@@ -175,8 +176,8 @@ pub fn park() {
 }
 
 /// Blocks unless or until the current thread's token is made available or `dur` elapses.
-pub fn park_timeout(_dur: Duration) {
-    if MAIN_PARK_TOKEN.swap(false, Ordering::AcqRel) {
+pub fn park_timeout(dur: Duration) {
+    if MAIN_PARK_TOKEN.swap(false, Ordering::AcqRel) || dur.is_zero() {
         return;
     }
     panic!("thread::park_timeout is not supported on single-threaded JavaScript targets")
