@@ -744,10 +744,52 @@ impl JsCx<'_> {
         if !self.is_str_val(*s)? {
             return Ok(None);
         }
-        let s = self.hold_str_val(*s, prelude)?;
+        let s_val = *s;
+        let s = self.hold_str_val(s_val, prelude)?;
         let Some(shape) = self.decompose_str_range(*range, prelude)? else {
             return Ok(None);
         };
+        if let Some(raw_text) = self.const_utf8_str(s_val) {
+            let const_idx = |n: f64| -> Option<usize> {
+                if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u32::MAX as f64 {
+                    usize::try_from(n as u64).ok()
+                } else {
+                    None
+                }
+            };
+            let folded = match &shape {
+                StrRange::Full => Some(raw_text),
+                StrRange::Bounds {
+                    start: Expr::Num(a),
+                    end: Expr::Num(b),
+                    ..
+                } => const_idx(*a)
+                    .zip(const_idx(*b))
+                    .and_then(|(a, b)| raw_text.get(a..b)),
+                StrRange::From {
+                    start: Expr::Num(a),
+                    ..
+                } => const_idx(*a).and_then(|a| raw_text.get(a..)),
+                StrRange::To {
+                    end: Expr::Num(b), ..
+                } => const_idx(*b).and_then(|b| raw_text.get(..b)),
+                _ => None,
+            };
+            if let Some(sub) = folded {
+                let encoded = if self.bstr_enabled() {
+                    crate::lower::bstr::byte_string(sub)
+                } else {
+                    sub.to_owned()
+                };
+                if !jsast::is_droppable(&s) {
+                    prelude.push(jsast::expr_stmt(s));
+                }
+                return Ok(Some(Lowered::Value(
+                    std::mem::take(prelude),
+                    jsast::string(encoded),
+                )));
+            }
+        }
         let (helper, mut sub_args, range_expr) = match shape {
             StrRange::Full => return Ok(Some(Lowered::Value(std::mem::take(prelude), s))),
             StrRange::Bounds { start, end, range } => {
@@ -1547,9 +1589,8 @@ impl JsCx<'_> {
         None
     }
 
-    /// Resolves a constant `&str` / `str` value to its JS string representation (`byte_string`
-    /// under `js-str=bytes`, raw UTF-8 otherwise).
-    fn const_str_value(&self, mut v: ValueId) -> Option<String> {
+    /// Resolves a constant `&str` / `str` value to its original UTF-8 text.
+    fn const_utf8_str(&self, mut v: ValueId) -> Option<&str> {
         for _ in 0..8 {
             let def = self.def_of(v)?;
             match &def.kind {
@@ -1573,17 +1614,23 @@ impl JsCx<'_> {
                     let ConstTree::Str(id) = cur else {
                         return None;
                     };
-                    let text = self.interns.str(*id)?;
-                    return Some(if self.bstr_enabled() {
-                        crate::lower::bstr::byte_string(text)
-                    } else {
-                        text.to_owned()
-                    });
+                    return self.interns.str(*id);
                 }
                 _ => return None,
             }
         }
         None
+    }
+
+    /// Resolves a constant `&str` / `str` value to its JS string representation (`byte_string`
+    /// under `js-str=bytes`, raw UTF-8 otherwise).
+    fn const_str_value(&self, v: ValueId) -> Option<String> {
+        let text = self.const_utf8_str(v)?;
+        Some(if self.bstr_enabled() {
+            crate::lower::bstr::byte_string(text)
+        } else {
+            text.to_owned()
+        })
     }
 
     /// Statically guaranteed minimum byte length of a mutable byte slice `&mut [u8]`.

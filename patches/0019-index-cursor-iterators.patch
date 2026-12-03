@@ -1,6 +1,6 @@
 --- a/library/alloc/src/vec/in_place_collect.rs	2026-11-23 21:55:42
 +++ b/library/alloc/src/vec/in_place_collect.rs	2026-11-23 21:58:18
-@@ -283,14 +283,14 @@
+@@ -269,14 +269,14 @@
      I: Iterator<Item = T> + InPlaceCollect,
      <I as SourceIter>::Source: AsVecIntoIter,
  {
@@ -18,7 +18,7 @@
              // SAFETY: the multiplication can not overflow, since `inner.cap * size_of::<I::SRC>()` is the size of the allocation.
              inner.cap.unchecked_mul(size_of::<I::Src>()) / size_of::<T>(),
          )
-@@ -308,9 +308,9 @@
+@@ -294,9 +294,9 @@
      // check InPlaceIterable contract. This is only possible if the iterator advanced the
      // source pointer at all. If it uses unchecked access via TrustedRandomAccess
      // then the source pointer will stay in its initial position and we can't use it as reference

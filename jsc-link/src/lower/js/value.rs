@@ -1823,19 +1823,28 @@ fn niche_width_at(
             TypeKind::Adt {
                 form: NominalForm::Enum,
                 variants,
+                niche: inner_niche,
                 ..
             } => {
-                // Only a single-inhabited-variant enum (`Variants::Single`) has an unambiguous
-                // field list to descend into; 0 or >1 inhabited variants stop the path.
-                let mut inhabited = variants.iter().filter(|variant| {
-                    !variant
-                        .fields
-                        .iter()
-                        .any(|field| is_uninhabited(table, field.ty))
-                });
-                match (inhabited.next(), inhabited.next()) {
-                    (Some(sole), None) => StepFields::Fields(sole.fields.as_slice()),
-                    _ => StepFields::Fields(&[]),
+                if let Some(inner_niche) = inner_niche {
+                    StepFields::Fields(
+                        variants
+                            .get(inner_niche.untagged_variant as usize)
+                            .map_or(&[], |v| v.fields.as_slice()),
+                    )
+                } else {
+                    // Only a single-inhabited-variant enum (`Variants::Single`) has an unambiguous
+                    // field list to descend into; 0 or >1 inhabited variants stop the path.
+                    let mut inhabited = variants.iter().filter(|variant| {
+                        !variant
+                            .fields
+                            .iter()
+                            .any(|field| is_uninhabited(table, field.ty))
+                    });
+                    match (inhabited.next(), inhabited.next()) {
+                        (Some(sole), None) => StepFields::Fields(sole.fields.as_slice()),
+                        _ => StepFields::Fields(&[]),
+                    }
                 }
             }
             TypeKind::Adt { variants, .. } => {

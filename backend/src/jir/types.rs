@@ -845,12 +845,25 @@ fn niche_facts<'tcx>(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> Option<Nic
     // Walk down the untagged variant's fields to the scalar holding the niche. Bounded: a type
     // cannot nest deeper than its size in bytes, but a malformed layout must not spin.
     for _ in 0..64 {
-        // A scalar is the end of the walk; a nested multi-variant layout has no field the niche
-        // sits in from this model's point of view, so the path stops at it.
-        if matches!(current.fields, FieldsShape::Primitive)
-            || matches!(current.variants, Variants::Multiple { .. })
-        {
+        // A scalar is the end of the walk. For a nested niche-encoded enum, descend into its
+        // untagged variant so multi-niche layouts record the exact path to the niche scalar. A
+        // direct-tagged multi-variant enum's niche lives in its own tag, so the path stops there.
+        if matches!(current.fields, FieldsShape::Primitive) {
             break;
+        }
+        if let Variants::Multiple { tag_encoding, .. } = &current.variants {
+            match tag_encoding {
+                TagEncoding::Niche {
+                    untagged_variant: inner_untagged,
+                    ..
+                } => {
+                    current = current.for_variant(&layout_cx, *inner_untagged);
+                    if matches!(current.fields, FieldsShape::Primitive) {
+                        break;
+                    }
+                }
+                TagEncoding::Direct => break,
+            }
         }
         let count = current.fields.count();
         let mut next = None;

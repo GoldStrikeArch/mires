@@ -117,10 +117,10 @@ impl<'a> JsCx<'a> {
     }
 
     fn const_expr_at(&mut self, tree: &ConstTree, ty: TypeId, depth: u32) -> Res<Expr> {
-        if depth > 64 {
+        if depth > 256 {
             return Err(decline(
                 OpClass::Constant,
-                "constant tree deeper than 64 levels",
+                "constant tree deeper than 256 levels",
             ));
         }
         let table = self.table;
@@ -285,10 +285,10 @@ impl<'a> JsCx<'a> {
     }
 
     fn scalar_expr_at(&self, bits: u128, ty: TypeId, depth: u32) -> Res<Expr> {
-        if depth > 64 {
+        if depth > 256 {
             return Err(decline(
                 OpClass::Constant,
-                "scalar constant type deeper than 64 levels",
+                "scalar constant type deeper than 256 levels",
             ));
         }
         let table = self.table;
