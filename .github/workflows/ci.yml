@@ -90,13 +90,17 @@ jobs:
           done
       - name: Package compiler bundle
         run: |
-          tar -cf compiler-bundle.tar \
-            target/release/librustc_codegen_mires.so \
-            target/release/jsc-link \
-            target/release/cargo-mires \
-            build/sysroots \
-            build/sysroot \
+          paths=(
+            target/release/librustc_codegen_mires.so
+            target/release/jsc-link
+            target/release/cargo-mires
+            build/sysroots
             build/corpus
+          )
+          if [ -L build/sysroot ] || [ -e build/sysroot ]; then
+            paths+=(build/sysroot)
+          fi
+          tar -cf compiler-bundle.tar "${paths[@]}"
       - name: Upload compiler bundle
         uses: actions/upload-artifact@v4
         with:
