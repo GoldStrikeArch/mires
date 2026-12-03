@@ -992,6 +992,7 @@ fn registry_drop_may_unwind(
             | StandardOperation::BoxDrop
             | StandardOperation::BTreeMapClear
             | StandardOperation::BTreeMapDrop
+            | StandardOperation::BTreeMapIntoIterDrop
     ) {
         return false;
     }
@@ -1015,7 +1016,9 @@ fn registry_drop_may_unwind(
         TypeKind::Adt { args, .. } => {
             if matches!(
                 operation,
-                StandardOperation::BTreeMapClear | StandardOperation::BTreeMapDrop
+                StandardOperation::BTreeMapClear
+                    | StandardOperation::BTreeMapDrop
+                    | StandardOperation::BTreeMapIntoIterDrop
             ) {
                 args.get(1).copied()
             } else {

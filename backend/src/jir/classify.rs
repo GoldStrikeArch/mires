@@ -274,6 +274,7 @@ fn associated_item_op<'tcx>(
         .or_else(|| vec_op(&call, name))
         .or_else(|| string_op(&call, name))
         .or_else(|| btree_map_op(&call, name))
+        .or_else(|| btree_map_iter_op(&call, name))
 }
 
 /// Formatting, `Display`/`ToString`, and float `FromStr` operations.
@@ -497,19 +498,25 @@ fn string_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperati
         .then_some(StandardOperation::StringWithCapacity)
 }
 
-/// `BTreeMap<K, V>` inherent methods, `Drop`, and constructors (`new` / `default`).
+/// `BTreeMap<K, V>` inherent methods, `Drop`, `IntoIterator`, `Clone`, and constructors (`new` / `default`).
 fn btree_map_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
     let tcx = call.tcx;
     let lang = tcx.lang_items();
     if call.receiver == Some(RepresentationCandidate::BTreeMap) {
         if call.standard_impl == Some(RepresentationCandidate::BTreeMap) {
-            let key_ty = call
-                .owner
-                .and_then(|ty| btree_map_key_ty(tcx, ty))
-                .filter(|&k| is_native_map_key_ty(tcx, k))?;
+            let owner = call.owner?;
+            let key_ty = btree_map_key_ty(tcx, owner).filter(|&k| is_native_map_key_ty(tcx, k))?;
             let valid_lookup = || {
                 call.signature.inputs().len() == 2
                     && is_native_map_lookup_key_ty(tcx, key_ty, call.signature.inputs()[1])
+            };
+            let is_shared_global = || {
+                call.signature.inputs().len() == 1
+                    && matches!(
+                        call.signature.inputs()[0].kind(),
+                        ty::Ref(_, _, Mutability::Not)
+                    )
+                    && btree_map_global_kv(tcx, owner).is_some()
             };
             return match name {
                 "len" if call.signature.inputs().len() == 1 => Some(StandardOperation::BTreeMapLen),
@@ -526,6 +533,9 @@ fn btree_map_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOper
                     Some(StandardOperation::BTreeMapInsert)
                 }
                 "remove" if valid_lookup() => Some(StandardOperation::BTreeMapRemove),
+                "iter" if is_shared_global() => Some(StandardOperation::BTreeMapIter),
+                "keys" if is_shared_global() => Some(StandardOperation::BTreeMapKeys),
+                "values" if is_shared_global() => Some(StandardOperation::BTreeMapValues),
                 _ => None,
             };
         }
@@ -536,6 +546,37 @@ fn btree_map_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOper
                 .is_some_and(|k| is_native_map_key_ty(tcx, k))
                 .then_some(StandardOperation::BTreeMapDrop);
         }
+        let btree_map_did = tcx.get_diagnostic_item(Symbol::intern("BTreeMap"))?;
+        if call.definition.krate != btree_map_did.krate {
+            return None;
+        }
+        let (key_ty, val_ty) = call
+            .receiver_ty
+            .and_then(|ty| btree_map_global_kv(tcx, ty))?;
+        if !is_native_map_key_ty(tcx, key_ty) {
+            return None;
+        }
+        if call.has_trait_diag("IntoIterator")
+            && name == "into_iter"
+            && call.signature.inputs().len() == 1
+        {
+            return match call.signature.inputs()[0].kind() {
+                ty::Ref(_, _, Mutability::Not) => Some(StandardOperation::BTreeMapIter),
+                ty::Adt(..) => Some(StandardOperation::BTreeMapIntoIter),
+                _ => None,
+            };
+        }
+        if call.has_trait_diag("Clone")
+            && name == "clone"
+            && call.signature.inputs().len() == 1
+            && matches!(
+                call.signature.inputs()[0].kind(),
+                ty::Ref(_, _, Mutability::Not)
+            )
+            && is_native_map_clone_val_ty(tcx, val_ty)
+        {
+            return Some(StandardOperation::BTreeMapClone);
+        }
         return None;
     }
 
@@ -545,6 +586,107 @@ fn btree_map_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOper
             || (call.has_trait_diag("Default") && name == "default"))
         && btree_map_key_ty(tcx, call.result_ty).is_some_and(|k| is_native_map_key_ty(tcx, k)))
     .then_some(StandardOperation::BTreeMapNew)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BTreeMapIterKind {
+    Iter,
+    Keys,
+    Values,
+    IntoIter,
+}
+
+/// `alloc::collections::btree_map::{Iter, Keys, Values, IntoIter}` trait impls
+/// (`Iterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `Clone`, `Default`, `Drop`).
+fn btree_map_iter_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    if !matches!(call.associated.container, ty::AssocContainer::TraitImpl(_)) {
+        return None;
+    }
+    let tcx = call.tcx;
+    let btree_map_did = tcx.get_diagnostic_item(Symbol::intern("BTreeMap"))?;
+    if call.definition.krate != btree_map_did.krate {
+        return None;
+    }
+    let self_ty = tcx.normalize_erasing_regions(
+        typing_env(),
+        tcx.type_of(tcx.parent(call.definition))
+            .instantiate(tcx, call.arguments),
+    );
+    let (kind, key_ty) = btree_map_iter_kind(tcx, btree_map_did, self_ty)?;
+    if !is_native_map_key_ty(tcx, key_ty) {
+        return None;
+    }
+
+    let inputs = call.signature.inputs();
+    if call.has_trait_diag("Default") && name == "default" && inputs.is_empty() {
+        return Some(match kind {
+            BTreeMapIterKind::Iter => StandardOperation::BTreeMapIterDefault,
+            BTreeMapIterKind::Keys => StandardOperation::BTreeMapKeysDefault,
+            BTreeMapIterKind::Values => StandardOperation::BTreeMapValuesDefault,
+            BTreeMapIterKind::IntoIter => StandardOperation::BTreeMapIntoIterDefault,
+        });
+    }
+    if inputs.len() != 1 {
+        return None;
+    }
+    let mut_self = matches!(inputs[0].kind(), ty::Ref(_, _, Mutability::Mut));
+    let ref_self = matches!(inputs[0].kind(), ty::Ref(_, _, Mutability::Not));
+    let lang = tcx.lang_items();
+
+    if call.has_trait_diag("Iterator") {
+        return match name {
+            "next" if mut_self => Some(match kind {
+                BTreeMapIterKind::Iter => StandardOperation::BTreeMapIterNext,
+                BTreeMapIterKind::Keys => StandardOperation::BTreeMapKeysNext,
+                BTreeMapIterKind::Values => StandardOperation::BTreeMapValuesNext,
+                BTreeMapIterKind::IntoIter => StandardOperation::BTreeMapIntoIterNext,
+            }),
+            "size_hint" if ref_self => Some(match kind {
+                BTreeMapIterKind::Iter => StandardOperation::BTreeMapIterSizeHint,
+                BTreeMapIterKind::Keys => StandardOperation::BTreeMapKeysSizeHint,
+                BTreeMapIterKind::Values => StandardOperation::BTreeMapValuesSizeHint,
+                BTreeMapIterKind::IntoIter => StandardOperation::BTreeMapIntoIterSizeHint,
+            }),
+            _ => None,
+        };
+    }
+    if call.has_trait_diag("DoubleEndedIterator") && name == "next_back" && mut_self {
+        return Some(match kind {
+            BTreeMapIterKind::Iter => StandardOperation::BTreeMapIterNextBack,
+            BTreeMapIterKind::Keys => StandardOperation::BTreeMapKeysNextBack,
+            BTreeMapIterKind::Values => StandardOperation::BTreeMapValuesNextBack,
+            BTreeMapIterKind::IntoIter => StandardOperation::BTreeMapIntoIterNextBack,
+        });
+    }
+    if call
+        .trait_id
+        .is_some_and(|tid| is_exact_size_iterator_trait(tcx, tid))
+        && name == "len"
+        && ref_self
+    {
+        return Some(match kind {
+            BTreeMapIterKind::Iter => StandardOperation::BTreeMapIterLen,
+            BTreeMapIterKind::Keys => StandardOperation::BTreeMapKeysLen,
+            BTreeMapIterKind::Values => StandardOperation::BTreeMapValuesLen,
+            BTreeMapIterKind::IntoIter => StandardOperation::BTreeMapIntoIterLen,
+        });
+    }
+    if call.has_trait_diag("Clone") && name == "clone" && ref_self {
+        return match kind {
+            BTreeMapIterKind::Iter => Some(StandardOperation::BTreeMapIterClone),
+            BTreeMapIterKind::Keys => Some(StandardOperation::BTreeMapKeysClone),
+            BTreeMapIterKind::Values => Some(StandardOperation::BTreeMapValuesClone),
+            BTreeMapIterKind::IntoIter => None,
+        };
+    }
+    if lang.drop_trait() == call.trait_id
+        && name == "drop"
+        && mut_self
+        && kind == BTreeMapIterKind::IntoIter
+    {
+        return Some(StandardOperation::BTreeMapIntoIterDrop);
+    }
+    None
 }
 
 /// The `str` call-site identity of a resolved method instance (`StandardOperation::is_str`), for
@@ -823,6 +965,63 @@ fn btree_map_key_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         return None;
     }
     args.types().next()
+}
+
+fn btree_map_global_kv<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
+    let ty::Adt(definition, args) = ty.kind() else {
+        return None;
+    };
+    if !tcx
+        .get_diagnostic_name(definition.did())
+        .is_some_and(|name| name.as_str() == "BTreeMap")
+    {
+        return None;
+    }
+    if allocator_matches_global(tcx, args, 2) != Some(true) {
+        return None;
+    }
+    let mut types = args.types();
+    Some((types.next()?, types.next()?))
+}
+
+fn btree_map_iter_kind<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    btree_map_did: DefId,
+    ty: Ty<'tcx>,
+) -> Option<(BTreeMapIterKind, Ty<'tcx>)> {
+    let ty::Adt(definition, args) = ty.kind() else {
+        return None;
+    };
+    if tcx.parent(definition.did()) != tcx.parent(btree_map_did) {
+        return None;
+    }
+    let kind = match tcx.item_name(definition.did()).as_str() {
+        "Iter" => BTreeMapIterKind::Iter,
+        "Keys" => BTreeMapIterKind::Keys,
+        "Values" => BTreeMapIterKind::Values,
+        "IntoIter" => BTreeMapIterKind::IntoIter,
+        _ => return None,
+    };
+    if kind == BTreeMapIterKind::IntoIter && allocator_matches_global(tcx, args, 2) != Some(true) {
+        return None;
+    }
+    Some((kind, args.types().next()?))
+}
+
+fn is_exact_size_iterator_trait(tcx: TyCtxt<'_>, trait_id: DefId) -> bool {
+    let Some(iter_did) = tcx.get_diagnostic_item(Symbol::intern("Iterator")) else {
+        return false;
+    };
+    trait_id.krate == iter_did.krate && tcx.item_name(trait_id).as_str() == "ExactSizeIterator"
+}
+
+fn is_native_map_clone_val_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    is_trivial_clone_primitive_ty(ty)
+        || is_shared_str_ref(ty)
+        || matches!(
+            ty.kind(),
+            ty::Adt(definition, _) if tcx.lang_items().string() == Some(definition.did())
+        )
 }
 
 fn is_shared_str_ref(ty: Ty<'_>) -> bool {

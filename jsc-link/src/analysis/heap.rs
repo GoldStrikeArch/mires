@@ -4394,6 +4394,37 @@ fn is_native_vec_hook_item(item: Option<&LinkItem>) -> bool {
     matches_any(name) || matches_any(dp)
 }
 
+/// Whether `callee` is a dead fallback body (typed-heap/native-string/native-vec hook or
+/// `String` drop glue) that will never execute under `heap`.
+pub fn is_dead_native_hook_item(heap: &HeapPlan, callee: &LinkItem) -> bool {
+    (heap.typed_heap_enabled && is_typed_heap_hook_item(Some(callee)))
+        || (heap.native_string_enabled
+            && (is_native_string_hook_item(Some(callee)) || is_string_drop_glue(Some(callee))))
+        || (heap.native_vec_enabled
+            && (is_native_vec_hook_item(Some(callee))
+                || is_noop_global_vec_drop_glue(
+                    Some(callee),
+                    heap.native_string_enabled,
+                    heap.native_vec_enabled,
+                )))
+}
+
+/// If `item` is `DropGlue(Vec<T, Global>)` under `heap.native_vec_enabled`, returns `Some(T)` so
+/// callers can follow only `DropGlue(T)` instead of the dead `RawVec::deallocate` fallback body.
+pub fn native_vec_drop_glue_elem(heap: &HeapPlan, item: &LinkItem) -> Option<TypeId> {
+    if !heap.native_vec_enabled || !is_global_vec_drop_glue(Some(item)) {
+        return None;
+    }
+    let BodySemantic::DropGlue(ty) = item.jir.body.as_ref()?.semantic else {
+        return None;
+    };
+    let table = &item.jir.interns()?.types;
+    let TypeKind::Adt { args, .. } = &table.get(table.peeled(ty))?.kind else {
+        return None;
+    };
+    args.first().copied()
+}
+
 /// Whether `ty` (after peeling transparent wrappers) is `alloc::vec::Vec<T, Global>`.
 pub fn is_global_vec_ty(table: &TypeTable, ty: TypeId) -> bool {
     table.get(table.peeled(ty)).is_some_and(|d| {

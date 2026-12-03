@@ -1532,9 +1532,11 @@ impl Analysis {
 
     /// Peels slice-length-preserving constructors and wrappers off `pointer`.
     ///
-    /// Returns `Ok(len)` when a length-supplying op (`SliceView` or sysroot `slice_from_parts`)
-    /// is reached, or `Err(root)` with the innermost slice pointer value after peeling copies,
-    /// whole-slice reborrows, lossless slice casts, and sysroot `byte_slice_ref` calls.
+    /// Returns `Ok(len)` when a length-supplying op (`SliceView`, `Aggregate`,
+    /// `Intrinsic("aggregate_raw_ptr")`, sysroot `slice_from_parts`, or a slice merge param whose
+    /// incoming edges all supply the same length) is reached, or `Err(root)` with the innermost
+    /// slice pointer value after peeling copies, whole-slice reborrows, carrier conversions,
+    /// aggregate field extracts, lossless slice casts/transmutes, and sysroot `byte_slice_ref`.
     fn peel_slice_source(
         &self,
         func: &Func,
@@ -1543,15 +1545,56 @@ impl Analysis {
         pointer: ValueId,
         expected_bits: Option<u32>,
     ) -> Result<ValueId, ValueId> {
+        self.peel_slice_source_at(func, table, interns, pointer, expected_bits, 0)
+    }
+
+    fn peel_slice_source_at(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        pointer: ValueId,
+        expected_bits: Option<u32>,
+        depth: u8,
+    ) -> Result<ValueId, ValueId> {
         let mut pointer = self.canon(pointer);
         for _ in 0..8 {
             let ptr_ty = func.values[pointer].ty;
             match self.def_kind(func, pointer) {
-                Some(OpKind::SliceView { len, .. }) => return Ok(self.canon(*len)),
+                Some(OpKind::SliceView { len, .. })
+                    if is_slice_pointer(table, ptr_ty)
+                        && expected_bits.is_none_or(|b| self.widths[len.0 as usize] == Some(b))
+                        && self.widths[len.0 as usize].is_some() =>
+                {
+                    return Ok(self.canon(*len));
+                }
                 Some(OpKind::Aggregate { ty, fields, .. })
-                    if fields.len() == 2 && is_slice_pointer(table, *ty) =>
+                    if fields.len() == 2
+                        && is_slice_pointer(table, *ty)
+                        && expected_bits
+                            .is_none_or(|b| self.widths[fields[1].0 as usize] == Some(b))
+                        && self.widths[fields[1].0 as usize].is_some() =>
                 {
                     return Ok(self.canon(fields[1]));
+                }
+                Some(OpKind::Intrinsic { name, args, .. })
+                    if args.len() == 2
+                        && is_slice_pointer(table, ptr_ty)
+                        && expected_bits
+                            .is_none_or(|b| self.widths[args[1].0 as usize] == Some(b))
+                        && self.widths[args[1].0 as usize].is_some()
+                        && interns.is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
+                {
+                    return Ok(self.canon(args[1]));
+                }
+                Some(OpKind::Intrinsic { name, args, .. })
+                    if args.len() == 1
+                        && interns.is_some_and(|i| {
+                            matches!(i.str(*name), Some("transmute" | "transmute_unchecked"))
+                        })
+                        && same_slice_or_str_pointer(table, ptr_ty, func.values[args[0]].ty) =>
+                {
+                    pointer = self.canon(args[0]);
                 }
                 Some(OpKind::Call {
                     callee:
@@ -1614,8 +1657,52 @@ impl Analysis {
                 }) if same_slice_or_str_pointer(table, *to, *from) => {
                     pointer = self.canon(*source);
                 }
+                Some(OpKind::Convert { v: source, .. })
+                    if same_slice_or_str_pointer(table, ptr_ty, func.values[*source].ty) =>
+                {
+                    pointer = self.canon(*source);
+                }
+                Some(OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                }) if is_slice_pointer(table, ptr_ty) => {
+                    let base_canon = self.canon(*base);
+                    if let Some(OpKind::Aggregate {
+                        variant: agg_v,
+                        active_field: None,
+                        fields,
+                        ..
+                    }) = self.def_kind(func, base_canon)
+                    {
+                        if variant.unwrap_or(0) == *agg_v
+                            && !self.aggregate_base_is_mutated(func, base_canon)
+                        {
+                            if let Some(&fval) = fields.get(*field as usize) {
+                                if same_slice_or_str_pointer(table, ptr_ty, func.values[fval].ty) {
+                                    pointer = self.canon(fval);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
                 Some(OpKind::Copy(source) | OpKind::Move(source)) => {
                     pointer = self.canon(*source);
+                }
+                None if depth < 2 && is_slice_pointer(table, ptr_ty) => {
+                    if let Some((blk_id, pos)) = find_non_entry_param(func, pointer) {
+                        if let Some(common_len) = self.peel_slice_param_len(
+                            (func, table, interns),
+                            (blk_id, pos, pointer),
+                            expected_bits,
+                            depth,
+                        ) {
+                            return Ok(common_len);
+                        }
+                    }
+                    break;
                 }
                 _ => break,
             }
@@ -1623,8 +1710,60 @@ impl Analysis {
         Err(pointer)
     }
 
+    fn peel_slice_param_len(
+        &self,
+        (func, table, interns): (&Func, &TypeTable, Option<&Interns>),
+        (blk_id, pos, param): (RBlockId, usize, ValueId),
+        expected_bits: Option<u32>,
+        depth: u8,
+    ) -> Option<ValueId> {
+        let preds = &self.preds[blk_id.0 as usize];
+        if preds.is_empty() {
+            return None;
+        }
+        let mut common: Option<ValueId> = None;
+        for &pred in preds {
+            for (target, args) in func.blocks[RBlockId(pred)].term.edges() {
+                if target != blk_id {
+                    continue;
+                }
+                let &arg = args.get(pos)?;
+                let arg_c = self.canon(arg);
+                if arg_c == param {
+                    continue;
+                }
+                let Ok(len) = self.peel_slice_source_at(
+                    func,
+                    table,
+                    interns,
+                    arg_c,
+                    expected_bits,
+                    depth + 1,
+                ) else {
+                    return None;
+                };
+                match common {
+                    None => common = Some(len),
+                    Some(prev) if prev == len => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        common
+    }
+
     /// The exact/bounded length exposed by a slice view or subslice.
     fn metadata_interval(&self, ctx: RangeInputs<'_>, pointer: ValueId, bits: u32) -> Iv {
+        self.metadata_interval_at(ctx, pointer, bits, 0)
+    }
+
+    fn metadata_interval_at(
+        &self,
+        ctx: RangeInputs<'_>,
+        pointer: ValueId,
+        bits: u32,
+        depth: u8,
+    ) -> Iv {
         let func = ctx.func;
         let table = ctx.table;
         let interns = ctx.interns;
@@ -1665,13 +1804,50 @@ impl Analysis {
                         return Iv::point(len.saturating_sub(trim).min(max));
                     }
                 }
-                Some(OpKind::SliceView { len, .. }) => {
+                Some(OpKind::SliceView { len, .. })
+                    if is_slice_pointer(table, ptr_ty)
+                        && self.widths[len.0 as usize] == Some(bits) =>
+                {
                     let Some(mut interval) = self.interval(*len) else {
                         return self.metadata_bound(func, table, pointer, bits);
                     };
                     interval.lo = interval.lo.saturating_sub(trim);
                     interval.hi = interval.hi.saturating_sub(trim);
                     return interval;
+                }
+                Some(OpKind::Aggregate { ty, fields, .. })
+                    if fields.len() == 2
+                        && is_slice_pointer(table, *ty)
+                        && self.widths[fields[1].0 as usize] == Some(bits) =>
+                {
+                    let Some(mut interval) = self.interval(fields[1]) else {
+                        return self.metadata_bound(func, table, pointer, bits);
+                    };
+                    interval.lo = interval.lo.saturating_sub(trim);
+                    interval.hi = interval.hi.saturating_sub(trim);
+                    return interval;
+                }
+                Some(OpKind::Intrinsic { name, args, .. })
+                    if args.len() == 2
+                        && is_slice_pointer(table, ptr_ty)
+                        && self.widths[args[1].0 as usize] == Some(bits)
+                        && interns.is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
+                {
+                    let Some(mut interval) = self.interval(args[1]) else {
+                        return self.metadata_bound(func, table, pointer, bits);
+                    };
+                    interval.lo = interval.lo.saturating_sub(trim);
+                    interval.hi = interval.hi.saturating_sub(trim);
+                    return interval;
+                }
+                Some(OpKind::Intrinsic { name, args, .. })
+                    if args.len() == 1
+                        && interns.is_some_and(|i| {
+                            matches!(i.str(*name), Some("transmute" | "transmute_unchecked"))
+                        })
+                        && same_slice_or_str_pointer(table, ptr_ty, func.values[args[0]].ty) =>
+                {
+                    pointer = self.canon(args[0]);
                 }
                 Some(OpKind::Call {
                     callee:
@@ -1744,19 +1920,70 @@ impl Analysis {
                     _ => break,
                 },
                 Some(OpKind::Cast {
-                    kind:
-                        CastKind::PtrToPtr
-                        | CastKind::PointerCoercion
-                        | CastKind::Subtype
-                        | CastKind::Transmute,
+                    kind: CastKind::PointerCoercion,
+                    from,
+                    to,
+                    ..
+                }) if is_slice_pointer(table, *to) => {
+                    if let Some(arr_len) = array_pointer_length(table, *from) {
+                        return Iv::point(u128::from(arr_len).saturating_sub(trim).min(max));
+                    }
+                    if same_slice_or_str_pointer(table, *to, *from) {
+                        if let Some(OpKind::Cast { v: source, .. }) = self.def_kind(func, pointer) {
+                            pointer = self.canon(*source);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Some(OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::Transmute,
                     v: source,
                     from,
                     to,
                 }) if same_slice_or_str_pointer(table, *to, *from) => {
                     pointer = self.canon(*source);
                 }
+                Some(OpKind::Convert { v: source, .. })
+                    if same_slice_or_str_pointer(table, ptr_ty, func.values[*source].ty) =>
+                {
+                    pointer = self.canon(*source);
+                }
+                Some(OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                }) if is_slice_pointer(table, ptr_ty) => {
+                    let base_canon = self.canon(*base);
+                    if let Some(OpKind::Aggregate {
+                        variant: agg_v,
+                        active_field: None,
+                        fields,
+                        ..
+                    }) = self.def_kind(func, base_canon)
+                    {
+                        if variant.unwrap_or(0) == *agg_v
+                            && !self.aggregate_base_is_mutated(func, base_canon)
+                        {
+                            if let Some(&fval) = fields.get(*field as usize) {
+                                if same_slice_or_str_pointer(table, ptr_ty, func.values[fval].ty) {
+                                    pointer = self.canon(fval);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
                 Some(OpKind::Copy(source) | OpKind::Move(source)) => {
                     pointer = self.canon(*source);
+                }
+                None if depth < 2 && is_slice_pointer(table, ptr_ty) => {
+                    if let Some(iv) = self.metadata_param_interval(ctx, pointer, bits, trim, depth)
+                    {
+                        return iv;
+                    }
+                    break;
                 }
                 _ => break,
             }
@@ -1765,6 +1992,72 @@ impl Analysis {
         interval.lo = interval.lo.saturating_sub(trim);
         interval.hi = interval.hi.saturating_sub(trim);
         interval
+    }
+
+    /// True if `base_canon` (an `Aggregate` SSA value) is mutated anywhere in `func` via
+    /// `SetField`, mutable `BorrowView`, or `RawView` (so `Field` cannot soundly peel back to the
+    /// initial `Aggregate` operand).
+    fn aggregate_base_is_mutated(&self, func: &Func, base_canon: ValueId) -> bool {
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::SetField { base, .. } if self.canon(*base) == base_canon => {
+                        return true;
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        mutable: true,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        ..
+                    } if self.canon(*v) == base_canon => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Joins slice-length intervals across incoming edges of an acyclic non-entry block param.
+    fn metadata_param_interval(
+        &self,
+        ctx: RangeInputs<'_>,
+        pointer: ValueId,
+        bits: u32,
+        trim: u128,
+        depth: u8,
+    ) -> Option<Iv> {
+        let (blk_id, pos) = find_non_entry_param(ctx.func, pointer)?;
+        let preds = &self.preds[blk_id.0 as usize];
+        if preds.is_empty()
+            || preds
+                .iter()
+                .any(|&p| self.doms.dominates(blk_id, RBlockId(p)))
+        {
+            return None;
+        }
+        let mut joined: Option<Iv> = None;
+        for &pred in preds {
+            for (target, args) in ctx.func.blocks[RBlockId(pred)].term.edges() {
+                if target != blk_id {
+                    continue;
+                }
+                let &arg = args.get(pos)?;
+                let iv = self.metadata_interval_at(ctx, arg, bits, depth + 1);
+                joined = Some(match joined {
+                    None => iv,
+                    Some(prev) => prev.join(iv),
+                });
+            }
+        }
+        let mut iv = joined?;
+        iv.lo = iv.lo.saturating_sub(trim);
+        iv.hi = iv.hi.saturating_sub(trim);
+        Some(iv)
     }
 
     /// Peels a chain of `+ constant` / `- constant` off `v` where the intervals at `block` certify
@@ -2029,6 +2322,24 @@ fn slice_pointee_element(table: &TypeTable, ty: TypeId) -> Option<Option<TypeId>
         Some(TypeKind::Str) => Some(None),
         _ => None,
     }
+}
+
+fn array_pointer_length(table: &TypeTable, ty: TypeId) -> Option<u64> {
+    let pointee = table.pointee(ty)?;
+    match table.get(table.peeled(pointee)).map(|d| &d.kind) {
+        Some(TypeKind::Array { length, .. }) => Some(*length),
+        _ => None,
+    }
+}
+
+fn find_non_entry_param(func: &Func, value: ValueId) -> Option<(RBlockId, usize)> {
+    func.blocks.iter().skip(1).find_map(|block| {
+        block
+            .params
+            .iter()
+            .position(|&p| p == value)
+            .map(|pos| (block.id, pos))
+    })
 }
 
 fn same_slice_pointer(table: &TypeTable, a: TypeId, b: TypeId) -> bool {

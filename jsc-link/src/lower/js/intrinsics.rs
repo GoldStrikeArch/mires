@@ -25,9 +25,11 @@ use rcgjs_object::evaluation::OperandEvaluation;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::repr::{Op, OpKind, ValueId};
+use rcgjs_object::jir::repr::{Carrier, CellId, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use rcgjs_object::jir::semantic::{BinaryOp, CastKind, ConstTree, DirectItemRef};
-use rcgjs_object::jir::types::{IntRepr, NominalForm, TypeId, TypeKind};
+use rcgjs_object::jir::types::{
+    IntRepr, NominalForm, PointerForm, RepresentationCandidate, TypeId, TypeKind,
+};
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt};
 use rcgjs_object::ptr;
 
@@ -53,6 +55,358 @@ enum Outcome {
     Pair((Expr, Expr)),
     /// Statements that are the whole lowering; there is no value.
     Done(Vec<Stmt>),
+}
+
+/// Direct field access pattern for `typed_swap_nonoverlapping` on a plain indirect struct/tuple.
+enum BareSwapAccess {
+    /// Named property keys on a plain JS object (`a.k`, `b.k`).
+    Props(Vec<String>),
+    /// Positional indices on a non-empty JS tuple array (`a[0]`, `b[0]`, ...).
+    Indices(usize),
+}
+
+fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess> {
+    let table = cx.table;
+    if table.is_zst(pointee)
+        || table.crosses_transparent_union(pointee)
+        || cx.soa_layout(pointee).is_some()
+    {
+        return None;
+    }
+    let peeled = table.peeled(pointee);
+    if !table.is_indirect(peeled)
+        || !value::is_slot_pointee(table, peeled)
+        || table.unsized_tail(peeled).is_some()
+        || value::is_str(table, peeled)
+    {
+        return None;
+    }
+    let desc = table.get(peeled)?;
+    match &desc.kind {
+        TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        } => {
+            if cx.heap().native_string_enabled
+                && desc.meta.candidate == RepresentationCandidate::String
+            {
+                return Some(BareSwapAccess::Props(vec![
+                    "s".to_owned(),
+                    "cap".to_owned(),
+                ]));
+            }
+            if cx.heap().native_vec_enabled
+                && crate::analysis::heap::is_direct_global_vec_ty(table, peeled)
+            {
+                return Some(BareSwapAccess::Props(vec![
+                    "buf".to_owned(),
+                    "len".to_owned(),
+                ]));
+            }
+            let candidate_safe = match desc.meta.candidate {
+                RepresentationCandidate::None => true,
+                RepresentationCandidate::Vec
+                | RepresentationCandidate::String
+                | RepresentationCandidate::Box => cx.all_baseline_carriers(),
+                RepresentationCandidate::BTreeMap => {
+                    !cx.nested_clone.map && cx.all_baseline_carriers()
+                }
+            };
+            let [variant] = variants.as_slice() else {
+                return None;
+            };
+            if !candidate_safe || variant.fields.is_empty() || variant.fields.len() > 12 {
+                return None;
+            }
+            let mut keys = Vec::with_capacity(variant.fields.len());
+            for field in &variant.fields {
+                let k = value::key_name(cx.interns, field.key)?;
+                if k == "__proto__" || keys.contains(&k) {
+                    return None;
+                }
+                keys.push(k);
+            }
+            Some(BareSwapAccess::Props(keys))
+        }
+        TypeKind::Tuple(elems) if !elems.is_empty() && elems.len() <= 12 => {
+            Some(BareSwapAccess::Indices(elems.len()))
+        }
+        _ => None,
+    }
+}
+
+fn is_thin_ref_to_peeled_for(
+    table: &rcgjs_object::jir::TypeTable,
+    from: TypeId,
+    to: TypeId,
+    peeled: TypeId,
+) -> bool {
+    if value::is_raw(table, from)
+        || !value::is_raw(table, to)
+        || table.pointer_form(from) != Some(PointerForm::Thin)
+    {
+        return false;
+    }
+    let (Some(from_pt), Some(to_pt)) =
+        (value::pointee_of(table, from), value::pointee_of(table, to))
+    else {
+        return false;
+    };
+    !table.crosses_transparent_union(from_pt)
+        && !table.crosses_transparent_union(to_pt)
+        && table.peeled(from_pt) == peeled
+        && table.peeled(to_pt) == peeled
+}
+
+fn both_baseline_for(cx: &JsCx<'_>, a: ValueId, b: ValueId) -> bool {
+    cx.func
+        .values
+        .get(a)
+        .is_some_and(|d| d.carrier == Carrier::Baseline)
+        && cx
+            .func
+            .values
+            .get(b)
+            .is_some_and(|d| d.carrier == Carrier::Baseline)
+}
+
+fn cell_unmodified_before_swap_for(
+    cx: &JsCx<'_>,
+    def_val: ValueId,
+    cell: CellId,
+    swap_args: &[ValueId],
+) -> bool {
+    let Some((blk_idx, def_op_idx)) = cx.def_loc(def_val) else {
+        return false;
+    };
+    let Some(block) = cx.func.blocks.get(RBlockId(blk_idx)) else {
+        return false;
+    };
+    let mut found_swap = false;
+    let mut saw_store_before_swap = false;
+    for op in block.all_ops().skip(def_op_idx as usize + 1) {
+        match &op.kind {
+            OpKind::CellStore { cell: c, .. } if *c == cell => {
+                if !found_swap {
+                    saw_store_before_swap = true;
+                }
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if cx.interns.str(*name) == Some("typed_swap_nonoverlapping")
+                    && args.as_slice() == swap_args =>
+            {
+                if found_swap || saw_store_before_swap {
+                    return false;
+                }
+                found_swap = true;
+            }
+            _ => {}
+        }
+    }
+    found_swap
+}
+
+/// Checks whether `val` is a single-use `Cast`/`RawView` chain feeding `typed_swap_nonoverlapping`
+/// that can bypass `__rt.box` completely and return the bare JS object/cell directly.
+fn collect_direct_swap_chain(
+    cx: &JsCx<'_>,
+    val: ValueId,
+    peeled: TypeId,
+    swap_args: &[ValueId],
+    use_counts: &[u32],
+    out_chain: &mut Vec<ValueId>,
+) -> bool {
+    let table = cx.table;
+    let mut cur = val;
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.insert(cur) {
+        if use_counts.get(cur.0 as usize).copied().unwrap_or(0) != 1 {
+            return false;
+        }
+        out_chain.push(cur);
+        let Some(op) = cx.def_of(cur) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => cur = *inner,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                v,
+                from,
+                to,
+            } => {
+                return is_thin_ref_to_peeled_for(table, *from, *to, peeled)
+                    && both_baseline_for(cx, cur, *v);
+            }
+            OpKind::RawView {
+                root: Root::Value(v),
+                path,
+                ..
+            } if matches!(path.as_slice(), [Proj::Deref]) => {
+                let (Ok(from), Ok(to)) = (cx.ty_of(*v), cx.ty_of(cur)) else {
+                    return false;
+                };
+                return is_thin_ref_to_peeled_for(table, from, to, peeled)
+                    && both_baseline_for(cx, cur, *v);
+            }
+            OpKind::RawView {
+                root: Root::Value(v),
+                path,
+                ..
+            } if path.is_empty() => {
+                let (Ok(val_ty), Ok(to_ty)) = (cx.ty_of(*v), cx.ty_of(cur)) else {
+                    return false;
+                };
+                let Some(to_pt) = value::pointee_of(table, to_ty) else {
+                    return false;
+                };
+                return value::is_raw(table, to_ty)
+                    && !table.crosses_transparent_union(val_ty)
+                    && !table.crosses_transparent_union(to_pt)
+                    && table.peeled(val_ty) == peeled
+                    && table.peeled(to_pt) == peeled
+                    && both_baseline_for(cx, cur, *v);
+            }
+            OpKind::RawView {
+                root: Root::Cell(cell),
+                path,
+                ..
+            } if path.is_empty() => {
+                if cx.cell_boxed(*cell)
+                    || cx.is_unboxed_map_key_cell(*cell)
+                    || cx
+                        .func
+                        .values
+                        .get(cur)
+                        .is_none_or(|d| d.carrier != Carrier::Baseline)
+                {
+                    return false;
+                }
+                let (Ok(cell_ty), Ok(to_ty)) = (cx.cell_ty(*cell), cx.ty_of(cur)) else {
+                    return false;
+                };
+                let Some(to_pt) = value::pointee_of(table, to_ty) else {
+                    return false;
+                };
+                return value::is_raw(table, to_ty)
+                    && !table.crosses_transparent_union(cell_ty)
+                    && !table.crosses_transparent_union(to_pt)
+                    && table.peeled(cell_ty) == peeled
+                    && table.peeled(to_pt) == peeled
+                    && cell_unmodified_before_swap_for(cx, cur, *cell, swap_args);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Computes single-use `Cast`/`RawView` values whose sole consumer is a direct bare-aggregate
+/// `typed_swap_nonoverlapping` intrinsic so `emit.rs` can bypass `__rt.box` for them.
+pub(super) fn direct_swap_bare_args(cx: &mut JsCx<'_>) -> std::collections::BTreeSet<ValueId> {
+    let mut use_counts = vec![0u32; cx.func.values.len()];
+    for block in &cx.func.blocks {
+        for op in block.all_ops() {
+            op.kind.for_each_use(|v| {
+                if let Some(slot) = use_counts.get_mut(v.0 as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+            });
+        }
+        block.term.for_each_use(|v| {
+            if let Some(slot) = use_counts.get_mut(v.0 as usize) {
+                *slot = slot.saturating_add(1);
+            }
+        });
+    }
+
+    let mut swaps: Vec<(TypeId, Vec<ValueId>)> = Vec::new();
+    for block in &cx.func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Intrinsic {
+                name, types, args, ..
+            } = &op.kind
+            {
+                if cx.interns.str(*name) == Some("typed_swap_nonoverlapping")
+                    && args.len() >= 2
+                    && !types.is_empty()
+                {
+                    swaps.push((types[0], args.clone()));
+                }
+            }
+        }
+    }
+
+    let mut out = std::collections::BTreeSet::new();
+    for (pointee, args) in swaps {
+        if bare_swap_access_for(cx, pointee).is_none() {
+            continue;
+        }
+        let peeled = cx.table.peeled(pointee);
+        let mut chain_x = Vec::new();
+        let mut chain_y = Vec::new();
+        let x_ok = cx.is_direct_ref_copy_cast(args[0])
+            || collect_direct_swap_chain(cx, args[0], peeled, &args, &use_counts, &mut chain_x);
+        if !x_ok {
+            continue;
+        }
+        let y_ok = cx.is_direct_ref_copy_cast(args[1])
+            || collect_direct_swap_chain(cx, args[1], peeled, &args, &use_counts, &mut chain_y);
+        if !y_ok {
+            continue;
+        }
+        out.extend(chain_x);
+        out.extend(chain_y);
+    }
+    out
+}
+
+/// How an argument of `typed_swap_nonoverlapping` maps to its underlying bare JS object.
+enum BareSwapArg {
+    /// Already lowered as a bare JS object via `is_direct_ref_copy_cast`.
+    DirectArg,
+    /// Inline pointer expression whose lowering may be `__rt.box(inner)`.
+    InlineBox,
+    /// Non-inline SSA thin-reference value whose JS expression is the bare object itself.
+    DirectSsaValue(ValueId),
+    /// Non-boxed indirect local cell unmodified between its `RawView` and this swap.
+    DirectCell(CellId),
+    /// Materialized `__rt.box(...)` slot local, safe to dereference via `slot.$b[slot.$o]`.
+    BoxedSlotArg,
+}
+
+/// Peels any leading `Expr::Seq` and unwraps a tail `__rt.box(inner)` call into `(prefix, inner)`.
+fn unwrap_inline_rt_box(expr: Expr) -> Result<(Vec<Expr>, Expr), Expr> {
+    let (prefix, tail) = match expr {
+        Expr::Seq(mut items) if !items.is_empty() => {
+            let tail = items.pop().expect("non-empty seq");
+            (items, tail)
+        }
+        other => (Vec::new(), other),
+    };
+    match tail {
+        Expr::Call(callee, mut args)
+            if args.len() == 1
+                && matches!(
+                    callee.as_ref(),
+                    Expr::Member(obj, name)
+                        if name == "box"
+                            && matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt")
+                ) =>
+        {
+            Ok((prefix, args.pop().expect("1 arg")))
+        }
+        other => {
+            if prefix.is_empty() {
+                Err(other)
+            } else {
+                let mut items = prefix;
+                items.push(other);
+                Err(Expr::Seq(items))
+            }
+        }
+    }
 }
 
 /// Lowers one `OpKind::Intrinsic`.
@@ -2002,6 +2356,9 @@ impl Intrinsic<'_, '_> {
     /// `typed_swap_nonoverlapping(x, y)`: exchange the two pointees.
     fn typed_swap(&mut self) -> Res<Outcome> {
         let pointee = self.type_at(0)?;
+        if let Some(stmts) = self.try_direct_bare_aggregate_swap(pointee)? {
+            return Ok(Outcome::Done(stmts));
+        }
         let x_direct = self
             .args
             .first()
@@ -2050,6 +2407,216 @@ impl Intrinsic<'_, '_> {
             self.cx.deref_write(pointee, y, saved)?
         });
         Ok(Outcome::Done(statements))
+    }
+
+    /// Lowers `typed_swap_nonoverlapping::<T>(x, y)` on plain indirect structs/tuples directly to
+    /// field-by-field swaps when both pointers provably name bare indirect aggregate objects
+    /// (bypassing temporary clone object allocations, `__rt._put`/`__rt._put_tracked`, and
+    /// `__rt.overwrite` while preserving both object identities).
+    fn try_direct_bare_aggregate_swap(&mut self, pointee: TypeId) -> Res<Option<Vec<Stmt>>> {
+        if !self.cx.opts.is_optimized() || self.args.len() < 2 {
+            return Ok(None);
+        }
+        let Some(access) = self.bare_swap_access(pointee) else {
+            return Ok(None);
+        };
+        let peeled = self.cx.table.peeled(pointee);
+        let Some(x_kind) = self.classify_bare_swap_arg(self.args[0], peeled) else {
+            return Ok(None);
+        };
+        let Some(y_kind) = self.classify_bare_swap_arg(self.args[1], peeled) else {
+            return Ok(None);
+        };
+        let mut stmts = Vec::new();
+        let a_expr = self.materialize_bare_swap_arg(0, x_kind, &mut stmts)?;
+        let b_expr = self.materialize_bare_swap_arg(1, y_kind, &mut stmts)?;
+        let a = self.cx.bind_temp_if_needed(a_expr, &mut stmts);
+        let b = self.cx.bind_temp_if_needed(b_expr, &mut stmts);
+        let tmp = jsast::id(self.cx.alloc_temp());
+        match access {
+            BareSwapAccess::Props(keys) => {
+                for key in keys {
+                    let a_f = jsast::member(a.clone(), key.clone());
+                    let b_f = jsast::member(b.clone(), key);
+                    stmts.push(jsast::assign_stmt(tmp.clone(), a_f.clone()));
+                    stmts.push(jsast::assign_stmt(a_f, b_f.clone()));
+                    stmts.push(jsast::assign_stmt(b_f, tmp.clone()));
+                }
+            }
+            BareSwapAccess::Indices(len) => {
+                for idx in 0..len {
+                    let k = jsast::num(idx as f64);
+                    let a_f = jsast::index(a.clone(), k.clone());
+                    let b_f = jsast::index(b.clone(), k);
+                    stmts.push(jsast::assign_stmt(tmp.clone(), a_f.clone()));
+                    stmts.push(jsast::assign_stmt(a_f, b_f.clone()));
+                    stmts.push(jsast::assign_stmt(b_f, tmp.clone()));
+                }
+            }
+        }
+        Ok(Some(stmts))
+    }
+
+    fn bare_swap_access(&self, pointee: TypeId) -> Option<BareSwapAccess> {
+        bare_swap_access_for(self.cx, pointee)
+    }
+
+    fn classify_bare_swap_arg(&mut self, val: ValueId, peeled: TypeId) -> Option<BareSwapArg> {
+        if self.cx.is_direct_ref_copy_cast(val) || self.cx.is_direct_swap_bare_arg(val) {
+            return Some(BareSwapArg::DirectArg);
+        }
+        let table = self.cx.table;
+        let mut cur = val;
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(cur) {
+            let op = self.cx.def_of(cur)?;
+            match &op.kind {
+                OpKind::Copy(inner) | OpKind::Move(inner) => cur = *inner,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v,
+                    from,
+                    to,
+                } => {
+                    if !self.is_thin_ref_to_peeled(*from, *to, peeled)
+                        || !self.both_baseline(cur, *v)
+                    {
+                        return None;
+                    }
+                    return Some(if self.cx.is_inline(val) {
+                        BareSwapArg::InlineBox
+                    } else if !self.cx.is_inline(*v) {
+                        BareSwapArg::DirectSsaValue(*v)
+                    } else {
+                        BareSwapArg::BoxedSlotArg
+                    });
+                }
+                OpKind::RawView {
+                    root: Root::Value(v),
+                    path,
+                    ..
+                } if matches!(path.as_slice(), [Proj::Deref]) => {
+                    let (from, to) = (self.cx.ty_of(*v).ok()?, self.cx.ty_of(cur).ok()?);
+                    if !self.is_thin_ref_to_peeled(from, to, peeled) || !self.both_baseline(cur, *v)
+                    {
+                        return None;
+                    }
+                    return Some(if self.cx.is_inline(val) {
+                        BareSwapArg::InlineBox
+                    } else if !self.cx.is_inline(*v) {
+                        BareSwapArg::DirectSsaValue(*v)
+                    } else {
+                        BareSwapArg::BoxedSlotArg
+                    });
+                }
+                OpKind::RawView {
+                    root: Root::Value(v),
+                    path,
+                    ..
+                } if path.is_empty() => {
+                    let (val_ty, to_ty) = (self.cx.ty_of(*v).ok()?, self.cx.ty_of(cur).ok()?);
+                    let to_pt = value::pointee_of(table, to_ty)?;
+                    if !value::is_raw(table, to_ty)
+                        || table.crosses_transparent_union(val_ty)
+                        || table.crosses_transparent_union(to_pt)
+                        || table.peeled(val_ty) != peeled
+                        || table.peeled(to_pt) != peeled
+                        || !self.both_baseline(cur, *v)
+                    {
+                        return None;
+                    }
+                    return Some(if self.cx.is_inline(val) {
+                        BareSwapArg::InlineBox
+                    } else if !self.cx.is_inline(*v) {
+                        BareSwapArg::DirectSsaValue(*v)
+                    } else {
+                        BareSwapArg::BoxedSlotArg
+                    });
+                }
+                OpKind::RawView {
+                    root: Root::Cell(cell),
+                    path,
+                    ..
+                } if path.is_empty() => {
+                    if self.cx.cell_boxed(*cell)
+                        || self.cx.is_unboxed_map_key_cell(*cell)
+                        || self
+                            .cx
+                            .func
+                            .values
+                            .get(cur)
+                            .is_none_or(|d| d.carrier != Carrier::Baseline)
+                    {
+                        return None;
+                    }
+                    let cell_ty = self.cx.cell_ty(*cell).ok()?;
+                    let to_ty = self.cx.ty_of(cur).ok()?;
+                    let to_pt = value::pointee_of(table, to_ty)?;
+                    if !value::is_raw(table, to_ty)
+                        || table.crosses_transparent_union(cell_ty)
+                        || table.crosses_transparent_union(to_pt)
+                        || table.peeled(cell_ty) != peeled
+                        || table.peeled(to_pt) != peeled
+                    {
+                        return None;
+                    }
+                    return Some(if self.cx.is_inline(val) {
+                        BareSwapArg::InlineBox
+                    } else if self.cell_unmodified_before_swap(cur, *cell) {
+                        BareSwapArg::DirectCell(*cell)
+                    } else {
+                        BareSwapArg::BoxedSlotArg
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_thin_ref_to_peeled(&self, from: TypeId, to: TypeId, peeled: TypeId) -> bool {
+        is_thin_ref_to_peeled_for(self.cx.table, from, to, peeled)
+    }
+
+    fn both_baseline(&self, a: ValueId, b: ValueId) -> bool {
+        both_baseline_for(self.cx, a, b)
+    }
+
+    /// True when `def_val` and this `typed_swap_nonoverlapping` op lie in the same block with no
+    /// intervening `CellStore` to `cell` (and no duplicate identical swap in that block).
+    fn cell_unmodified_before_swap(&self, def_val: ValueId, cell: CellId) -> bool {
+        cell_unmodified_before_swap_for(self.cx, def_val, cell, self.args)
+    }
+
+    fn materialize_bare_swap_arg(
+        &mut self,
+        index: usize,
+        kind: BareSwapArg,
+        stmts: &mut Vec<Stmt>,
+    ) -> Res<Expr> {
+        match kind {
+            BareSwapArg::DirectArg => self.arg(index),
+            BareSwapArg::DirectSsaValue(v) => self.cx.expr_of(v),
+            BareSwapArg::DirectCell(cell) => self.cx.cell_expr(cell),
+            BareSwapArg::InlineBox => {
+                let expr = self.arg(index)?;
+                match unwrap_inline_rt_box(expr) {
+                    Ok((prefix, inner)) => {
+                        stmts.extend(prefix.into_iter().map(jsast::expr_stmt));
+                        Ok(inner)
+                    }
+                    Err(slot) => {
+                        let slot = self.cx.bind_temp_if_needed(slot, stmts);
+                        Ok(ptr::slot_element(slot))
+                    }
+                }
+            }
+            BareSwapArg::BoxedSlotArg => {
+                let slot = self.arg(index)?;
+                let slot = self.cx.bind_temp_if_needed(slot, stmts);
+                Ok(ptr::slot_element(slot))
+            }
+        }
     }
 
     /// `copy` and `copy_nonoverlapping`, and their volatile spellings.
@@ -5924,5 +6491,579 @@ mod tests {
             lower_guard(&mut interns, "assert_mem_uninitialized_valid", never_ty)
                 .contains("js_abort")
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "self-contained MIR fixture covering direct ref, cell RawView, tuple, and fail-closed raw pointer typed_swap"
+    )]
+    fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::jir::repr::{CellDef, CellId, Root};
+        use rcgjs_object::jir::semantic::CastKind;
+        use rcgjs_object::jir::types::{FieldDescriptor, FieldKey, NominalForm, VariantDescriptor};
+
+        let mut interns = Interns::new();
+        let swap_name = interns.intern_str("typed_swap_nonoverlapping");
+        let f_a = interns.intern_str("a");
+        let f_b = interns.intern_str("b");
+        let f_0 = interns.intern_str("_0");
+
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let pair_ty = TypeId(3);
+        let ref_pair = TypeId(4);
+        let ptr_pair = TypeId(5);
+        let sid_ty = TypeId(6);
+        let ptr_sid = TypeId(7);
+        let tup_ty = TypeId(8);
+        let ref_tup = TypeId(9);
+        let ptr_tup = TypeId(10);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+        ));
+
+        let mut pair_desc = mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 100,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: interns.intern_str("Pair"),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_a),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_b),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ],
+                }],
+                niche: None,
+            },
+            8,
+        );
+        pair_desc.js.is_indirect = true;
+        pair_desc.js.needs_clone = true;
+        interns.types.insert(pair_desc);
+
+        let mut ref_pair_desc = mk_desc(
+            4,
+            TypeKind::Reference {
+                pointee: pair_ty,
+                mutable: true,
+            },
+            4,
+        );
+        ref_pair_desc.js.pointer_form = Some(PointerForm::Thin);
+        interns.types.insert(ref_pair_desc);
+
+        let mut ptr_pair_desc = mk_desc(
+            5,
+            TypeKind::RawPointer {
+                pointee: pair_ty,
+                mutable: true,
+            },
+            4,
+        );
+        ptr_pair_desc.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(ptr_pair_desc);
+
+        let mut sid_desc = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: interns.intern_str("StateID"),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_0),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                }],
+                niche: None,
+            },
+            4,
+        );
+        sid_desc.js.is_indirect = true;
+        sid_desc.js.needs_clone = true;
+        interns.types.insert(sid_desc);
+
+        let mut ptr_sid_desc = mk_desc(
+            7,
+            TypeKind::RawPointer {
+                pointee: sid_ty,
+                mutable: true,
+            },
+            4,
+        );
+        ptr_sid_desc.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(ptr_sid_desc);
+
+        let mut tup_desc = mk_desc(8, TypeKind::Tuple(vec![u32_ty, u32_ty]), 8);
+        tup_desc.js.is_indirect = true;
+        tup_desc.js.needs_clone = true;
+        interns.types.insert(tup_desc);
+
+        let mut ref_tup_desc = mk_desc(
+            9,
+            TypeKind::Reference {
+                pointee: tup_ty,
+                mutable: true,
+            },
+            4,
+        );
+        ref_tup_desc.js.pointer_form = Some(PointerForm::Thin);
+        interns.types.insert(ref_tup_desc);
+
+        let mut ptr_tup_desc = mk_desc(
+            10,
+            TypeKind::RawPointer {
+                pointee: tup_ty,
+                mutable: true,
+            },
+            4,
+        );
+        ptr_tup_desc.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(ptr_tup_desc);
+
+        let lower_fn = |name: &str, func: &Func, bv: ByteViewPlan| -> String {
+            let body = Body {
+                item: func.item,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            };
+            let summary = ItemSummary {
+                key: SemanticKey {
+                    link_name: name.to_owned(),
+                    item: None,
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: Availability::Available,
+                deps: Vec::new(),
+                abi: None,
+                physical: None,
+                kind: ItemKind::Fn,
+                linkage: Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: ItemClass::default(),
+            };
+            let js_name = JsName::new(name.to_owned());
+            let opts = Opts {
+                optimizer: crate::opts::OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                ..Opts::default()
+            };
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let heap = crate::analysis::heap::HeapPlan {
+                typed_heap_enabled: true,
+                non_rc_raw_alloc_reachable: false,
+                ..crate::analysis::heap::HeapPlan::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: &body,
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                spills: &[],
+                abi: None,
+                final_lowering: false,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                bigints: None,
+                byte_views: bv,
+                heap: Some(&heap),
+                nested_clone: NestedClone::default(),
+                fat_str: false,
+                track_panic_unwind: false,
+            };
+            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+        };
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+
+        // 1. Direct struct swap via Cast(&mut Pair -> *mut Pair).
+        let f_pair = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 40,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ref_pair, ref_pair],
+                result: unit,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0), ValueId(1)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(ref_pair),
+                vdef(ref_pair),
+                vdef(ptr_pair),
+                vdef(ptr_pair),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: ref_pair,
+                            to: ptr_pair,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: ref_pair,
+                            to: ptr_pair,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: swap_name,
+                            types: vec![pair_ty],
+                            fallback: None,
+                            args: vec![ValueId(2), ValueId(3)],
+                            track_caller: super::CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        // 2. Local cell RawView swap (exact `regex $e3` pattern) with `elide_scale_scalar = false`.
+        let f_cell = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 41,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![u32_ty, u32_ty],
+                result: u32_ty,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0), ValueId(1)],
+            cells: IndexVec::from(vec![
+                CellDef {
+                    ty: sid_ty,
+                    boxed: false,
+                    origin: OriginId(0),
+                },
+                CellDef {
+                    ty: sid_ty,
+                    boxed: false,
+                    origin: OriginId(0),
+                },
+            ]),
+            values: IndexVec::from(vec![
+                vdef(u32_ty),
+                vdef(u32_ty),
+                vdef(sid_ty),
+                vdef(sid_ty),
+                vdef(ptr_sid),
+                vdef(ptr_sid),
+                vdef(sid_ty),
+                vdef(u32_ty),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Aggregate {
+                            ty: sid_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(0)],
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::Aggregate {
+                            ty: sid_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(1)],
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(2),
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(1),
+                            v: ValueId(3),
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::RawView {
+                            root: Root::Cell(CellId(0)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(5),
+                        OpKind::RawView {
+                            root: Root::Cell(CellId(1)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: swap_name,
+                            types: vec![sid_ty],
+                            fallback: None,
+                            args: vec![ValueId(4), ValueId(5)],
+                            track_caller: super::CallerLocation::None,
+                        },
+                    ),
+                    mk_op(Some(6), OpKind::CellLoad(CellId(0))),
+                    mk_op(
+                        Some(7),
+                        OpKind::Field {
+                            base: ValueId(6),
+                            variant: None,
+                            field: 0,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(7))),
+            }]),
+        };
+
+        // 3. Direct tuple swap via Cast(&mut (u32, u32) -> *mut (u32, u32)).
+        let f_tup = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 42,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ref_tup, ref_tup],
+                result: unit,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0), ValueId(1)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(ref_tup),
+                vdef(ref_tup),
+                vdef(ptr_tup),
+                vdef(ptr_tup),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: ref_tup,
+                            to: ptr_tup,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: ref_tup,
+                            to: ptr_tup,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: swap_name,
+                            types: vec![tup_ty],
+                            fallback: None,
+                            args: vec![ValueId(2), ValueId(3)],
+                            track_caller: super::CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        // 4. Fail-closed: arbitrary `*mut Pair` raw pointer params must keep generic `deref_write`.
+        let f_raw = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 43,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ptr_pair, ptr_pair],
+                result: unit,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0), ValueId(1)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(ptr_pair), vdef(ptr_pair)]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![mk_op(
+                    None,
+                    OpKind::Intrinsic {
+                        name: swap_name,
+                        types: vec![pair_ty],
+                        fallback: None,
+                        args: vec![ValueId(0), ValueId(1)],
+                        track_caller: super::CallerLocation::None,
+                    },
+                )],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let clean_bv = ByteViewPlan {
+            raw_byte_derefs: false,
+            elide_scale_scalar: true,
+        };
+        let scaled_bv = ByteViewPlan {
+            raw_byte_derefs: false,
+            elide_scale_scalar: false,
+        };
+
+        let js_pair = lower_fn("swap_pair", &f_pair, clean_bv);
+        let js_pair_scaled = lower_fn("swap_pair_scaled", &f_pair, scaled_bv);
+        let js_cell = lower_fn("swap_cell", &f_cell, scaled_bv);
+        let js_tup = lower_fn("swap_tup", &f_tup, clean_bv);
+        let js_raw = lower_fn("swap_raw", &f_raw, clean_bv);
+
+        for (label, js) in [
+            ("swap_pair", &js_pair),
+            ("swap_pair_scaled", &js_pair_scaled),
+            ("swap_tup", &js_tup),
+        ] {
+            assert!(
+                !js.contains("__rt.box")
+                    && !js.contains("__rt._put")
+                    && !js.contains("__rt.overwrite"),
+                "{label} must emit direct field swaps without box/put/overwrite:\n{js}"
+            );
+        }
+        assert!(
+            !js_cell.contains("__rt._put")
+                && !js_cell.contains("__rt.overwrite")
+                && !js_cell.contains("$b["),
+            "swap_cell must emit direct field swaps without _put/overwrite/slot derefs:\n{js_cell}"
+        );
+        assert!(
+            js_raw.contains("__rt._put") || js_raw.contains("$b["),
+            "external raw pointer swap must fail closed to slot deref/put:\n{js_raw}"
+        );
+
+        let script = format!(
+            "{shim}\n{js_pair}\n{js_pair_scaled}\n{js_cell}\n{js_tup}\n{js_raw}\n\
+             const p1 = {{ a: 1, b: 2 }}, p2 = {{ a: 3, b: 4 }};\n\
+             swap_pair(p1, p2);\n\
+             if (p1.a !== 3 || p1.b !== 4 || p2.a !== 1 || p2.b !== 2) throw new Error('swap_pair');\n\
+             swap_pair_scaled(p1, p2);\n\
+             if (p1.a !== 1 || p1.b !== 2 || p2.a !== 3 || p2.b !== 4) throw new Error('swap_pair_scaled');\n\
+             if (swap_cell(10, 20) !== 20) throw new Error('swap_cell');\n\
+             const t1 = [7, 8], t2 = [9, 10];\n\
+             swap_tup(t1, t2);\n\
+             if (t1[0] !== 9 || t1[1] !== 10 || t2[0] !== 7 || t2[1] !== 8) throw new Error('swap_tup');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
     }
 }

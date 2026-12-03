@@ -1,7 +1,7 @@
-//! Whole-type native lowering for `Box<T, Global>` drop-glue elision and order-unobserved
-//! `BTreeMap<K, V, Global>` / `std::collections::HashMap<K, V, RandomState>` /
-//! `std::collections::HashSet<T, RandomState>` / `mires_js::collections::HashMap<K, V>` -> JS
-//! `Map` / `Set` (replaces the Gen-1 B1 min-cut planner).
+//! Whole-type native lowering for `Box<T, Global>` drop-glue elision and native JS `Map` / `Set`
+//! lowering for `BTreeMap<K, V, Global>` (including ordered iterators and `Clone`),
+//! `std::collections::HashMap<K, V, RandomState>`, `std::collections::HashSet<T, RandomState>`,
+//! and `mires_js::collections::HashMap<K, V>` (replaces the Gen-1 B1 min-cut planner).
 //!
 //! Gen-2 universal `String` (`{ s, cap }`) and `Vec` (`{ buf, len }` / `{ buf, len, cap }`)
 //! in `analysis/heap.rs` and `lower/js/call.rs` now serve all release profiles directly.
@@ -14,12 +14,14 @@
 //!    `Box<T>` keeps its exact baseline `{ buf, off }` shape, direct and indirect callers agree
 //!    without any private `$n1` version cloning.
 //! 2. **Whole-type native JS `Map` / `Set` lowering (`Carrier::NativeMap`)**: when every reachable
-//!    use of a concrete `BTreeMap<K, V, Global>`, `std::collections::HashMap<K, V, RandomState>`,
+//!    use of a concrete `BTreeMap<K, V, Global>` (and any `Iter`/`Keys`/`Values`/`IntoIter` it
+//!    produces), `std::collections::HashMap<K, V, RandomState>`,
 //!    `std::collections::HashSet<T, RandomState>`, or `mires_js::collections::HashMap<K, V>`
-//!    `TypeId` only passes through supported order-free operations plus plain moves/borrows/field
-//!    containment, replace all reachable collection methods and `DropGlue` bodies for that type
-//!    with native JS `Map` / `Set` bodies (storing direct non-`undefined` values unboxed whenever
-//!    `get_mut` is unreachable and `get` reference identity is unobserved).
+//!    `TypeId` only passes through supported operations plus plain moves/borrows/field containment,
+//!    replace all reachable collection, iterator, and `DropGlue` bodies for that type with native
+//!    JS `Map` / `Set` + sorted-snapshot iterator bodies (storing direct non-`undefined` values
+//!    unboxed whenever `preserve_key`, `get_mut`, and `&V`-yielding iterators are absent and `get`
+//!    reference identity is unobserved).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -28,18 +30,19 @@ use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, ConstTree, DropGlue, HostPayload, StandardOperation,
+    BodyKind, BodySemantic, CallSemantic, Callee, ConstTree, DropGlue, HostPayload,
+    StandardOperation,
 };
 use rcgjs_object::jir::types::{
     AllocatorIdentity, NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId, TypeKind,
-    TypeTable,
+    TypeTable, TypeWalk,
 };
 use rcgjs_object::jsast;
 
 use crate::item::{JsName, LinkItem};
 use crate::link::lane::{ReprBlock, ReprDecision};
 use crate::lower::semantic_ops::map::{self, MapOp, MapRewriteOpts, NativeCollectionKind};
-use crate::lower::semantic_ops::{self, LowerCx, SemanticDecline};
+use crate::lower::semantic_ops::{self, LowerCx, MapLowerConfig, SemanticDecline};
 
 /// What one lane pass hands the whole-type native-container planner.
 pub(crate) struct ReprCx<'a> {
@@ -111,14 +114,150 @@ pub(crate) fn clone_link_item(mut source: LinkItem, name: &JsName) -> LinkItem {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CollectionItemOp {
+    /// Collection method lowered via `map::rewrite_collection` (`BTreeMap` basic ops, `StdHashMap`,
+    /// `StdHashSet`, `HostHashMap`).
+    Basic(MapOp),
+    /// Ordered `BTreeMap` method, `BTreeMapClone`, iterator method, or `DropGlue(IntoIter)`.
+    BTreeOrdered(StandardOperation),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SupportedMapItem {
     kind: NativeCollectionKind,
     map_ty: TypeId,
-    op: MapOp,
+    op: CollectionItemOp,
 }
 
-/// Whole-type planner entry point for `Box<T, Global>` drop elision and order-unobserved
-/// `BTreeMap` / `StdHashMap` / `StdHashSet` / `HostHashMap` -> JS `Map` / `Set`.
+/// Indexed collection and `BTreeMap` iterator items discovered across `live`.
+struct CollectionIndex {
+    /// Every supported collection method, `DropGlue(collection)`, `BTreeMap` iterator method, and
+    /// `DropGlue(IntoIter)` item mapped to its owning collection `TypeId` and op kind.
+    supported_map_items: BTreeMap<JsName, SupportedMapItem>,
+    /// Every candidate collection `TypeId` observed across `live`.
+    all_seen_maps: BTreeMap<TypeId, NativeCollectionKind>,
+    /// Iterator `TypeId` (`Iter`, `Keys`, `Values`, `IntoIter`) mapped to its unique owning
+    /// `BTreeMap<K, V, Global>` `TypeId`.
+    iter_to_map: BTreeMap<TypeId, TypeId>,
+    /// `DropGlue(IntoIter)` items whose body lowers as `BTreeMapIntoIterDrop`.
+    into_iter_drop_glues: BTreeSet<JsName>,
+    /// `BTreeMap` `TypeId`s disqualified up-front due to ambiguous iterator type ownership.
+    conflicting_maps: BTreeSet<TypeId>,
+}
+
+fn index_collection_items(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+) -> CollectionIndex {
+    let mut supported_map_items: BTreeMap<JsName, SupportedMapItem> = BTreeMap::new();
+    let mut all_seen_maps: BTreeMap<TypeId, NativeCollectionKind> = BTreeMap::new();
+    let mut iter_owners: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+    let mut into_iter_tys: BTreeSet<TypeId> = BTreeSet::new();
+
+    // Pass 1: index direct collection methods and `DropGlue(collection)` items, and record
+    // iterator types produced by `BTreeMap::{iter, keys, values, into_iter}` on `Global` maps.
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
+            continue;
+        };
+        if let Some(info) = classify_collection_item(item, interns, body) {
+            all_seen_maps.entry(info.map_ty).or_insert(info.kind);
+            supported_map_items.insert(name.clone(), info);
+            if info.kind == NativeCollectionKind::BTreeMap {
+                if let BodySemantic::Standard(op) = body.semantic {
+                    if op.is_btree_map_iter_producer()
+                        && interns
+                            .types
+                            .get(info.map_ty)
+                            .is_some_and(|d| d.meta.allocator == AllocatorIdentity::Global)
+                    {
+                        let iter_ty = interns.types.peeled(body.signature.result);
+                        iter_owners.entry(iter_ty).or_default().insert(info.map_ty);
+                        if op == StandardOperation::BTreeMapIntoIter {
+                            into_iter_tys.insert(iter_ty);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut iter_to_map: BTreeMap<TypeId, TypeId> = BTreeMap::new();
+    let mut conflicting_maps: BTreeSet<TypeId> = BTreeSet::new();
+    for (iter_ty, owners) in iter_owners {
+        if owners.len() == 1 {
+            iter_to_map.insert(iter_ty, *owners.iter().next().expect("non-empty"));
+        } else {
+            conflicting_maps.extend(owners);
+        }
+    }
+
+    // Pass 2: attach `btree_map::{Iter, Keys, Values, IntoIter}` method items and
+    // `DropGlue(IntoIter)` items to their unique owning `BTreeMap<K, V, Global>`.
+    let mut into_iter_drop_glues: BTreeSet<JsName> = BTreeSet::new();
+    for name in live {
+        if supported_map_items.contains_key(name) {
+            continue;
+        }
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
+            continue;
+        };
+        match body.semantic {
+            BodySemantic::Standard(op) if op.is_btree_map_iter_method() => {
+                if let Some(iter_ty) =
+                    btree_map_iter_ty_of_semantic(&interns.types, op, &body.signature)
+                {
+                    if let Some(&map_ty) = iter_to_map.get(&iter_ty) {
+                        supported_map_items.insert(
+                            name.clone(),
+                            SupportedMapItem {
+                                kind: NativeCollectionKind::BTreeMap,
+                                map_ty,
+                                op: CollectionItemOp::BTreeOrdered(op),
+                            },
+                        );
+                    }
+                }
+            }
+            BodySemantic::DropGlue(dropped) => {
+                let iter_ty = interns.types.peeled(dropped);
+                if into_iter_tys.contains(&iter_ty) {
+                    if let Some(&map_ty) = iter_to_map.get(&iter_ty) {
+                        supported_map_items.insert(
+                            name.clone(),
+                            SupportedMapItem {
+                                kind: NativeCollectionKind::BTreeMap,
+                                map_ty,
+                                op: CollectionItemOp::BTreeOrdered(
+                                    StandardOperation::BTreeMapIntoIterDrop,
+                                ),
+                            },
+                        );
+                        into_iter_drop_glues.insert(name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    CollectionIndex {
+        supported_map_items,
+        all_seen_maps,
+        iter_to_map,
+        into_iter_drop_glues,
+        conflicting_maps,
+    }
+}
+
+/// Whole-type planner entry point for `Box<T, Global>` drop elision and native JS `Map` / `Set`
+/// lowering (`BTreeMap` with ordered iterators, `StdHashMap`, `StdHashSet`, `HostHashMap`).
 pub(crate) fn plan_and_commit(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
@@ -136,28 +275,15 @@ pub(crate) fn plan_and_commit(
     outcome.block.emits = cx.opts.is_optimized();
     outcome.block.families = 2;
 
-    // 1. Index every reachable supported collection method / `DropGlue` item.
-    let mut supported_map_items: BTreeMap<JsName, SupportedMapItem> = BTreeMap::new();
-    let mut all_seen_maps: BTreeMap<TypeId, NativeCollectionKind> = BTreeMap::new();
-    for name in live {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
-            continue;
-        };
-        if let Some(info) = classify_collection_item(item, interns, body) {
-            all_seen_maps.entry(info.map_ty).or_insert(info.kind);
-            supported_map_items.insert(name.clone(), info);
-        }
-    }
+    // 1. Index every reachable supported collection method, `BTreeMap` iterator, and `DropGlue`.
+    let index = index_collection_items(table, live);
 
     // 1b. Resolve required element drop glues (for `StdHashMap` / `HostHashMap` with custom `Drop`
-    //     values) and check default-allocator constraints before entering the reachability fixpoint.
+    //     values) and check default-allocator / iterator-conflict constraints before the fixpoint.
     let mut active_maps: BTreeSet<TypeId> = BTreeSet::new();
     let mut decline_reasons: BTreeMap<TypeId, String> = BTreeMap::new();
     let mut collection_drop_glues: BTreeMap<TypeId, JsName> = BTreeMap::new();
-    for (&map_ty, &kind) in &all_seen_maps {
+    for (&map_ty, &kind) in &index.all_seen_maps {
         if !default_allocator && kind != NativeCollectionKind::HostHashMap {
             decline_reasons.insert(
                 map_ty,
@@ -165,10 +291,20 @@ pub(crate) fn plan_and_commit(
             );
             continue;
         }
-        let sample_interns = supported_map_items
+        if index.conflicting_maps.contains(&map_ty) {
+            decline_reasons.insert(
+                map_ty,
+                "legality.order-or-escape BTreeMap iterator shared by multiple map types"
+                    .to_owned(),
+            );
+            continue;
+        }
+        let sample_interns = index
+            .supported_map_items
             .iter()
-            .find(|(_, info)| info.map_ty == map_ty)
-            .and_then(|(name, _)| table.get(name)?.jir.interns());
+            .filter(|(_, info)| info.map_ty == map_ty)
+            .filter_map(|(name, _)| table.get(name)?.jir.interns())
+            .find(|interns| interns.types.get(map_ty).is_some());
         let Some(interns) = sample_interns else {
             decline_reasons.insert(
                 map_ty,
@@ -202,27 +338,41 @@ pub(crate) fn plan_and_commit(
     }
 
     // 2. Fixpoint: compute the items reachable from program roots WITHOUT descending into the
-    //    bodies of still-candidate collection items (whose internal `btree::*` / `hash_map::*` /
-    //    `MapEntry` helpers become dead once replaced with JS `Map`/`Set` bodies), while still
-    //    enqueuing any resolved element `DropGlue(V)` that the replacement `clear`/`drop` calls.
-    //    If any candidate collection TypeId is disqualified by user code or fails `map.rs`
-    //    legality, demote it and re-run so its unreplaced bodies' callees are also audited.
+    //    bodies of still-candidate collection / iterator items (whose internal `btree::*`,
+    //    `hash_map::*`, `LazyLeafRange`, or `MapEntry` helpers become dead once replaced with JS
+    //    `Map`/`Set` bodies), while still enqueuing any resolved element `DropGlue(V)` that
+    //    replaced `clear`/`drop` bodies call. If any candidate collection `TypeId` is disqualified
+    //    by user code or fails `map.rs` legality, demote it and re-run so its unreplaced bodies'
+    //    callees are also audited.
     let (final_audit, final_map_items, validated_rewrites) = loop {
+        let active_iter_types: BTreeMap<TypeId, TypeId> = index
+            .iter_to_map
+            .iter()
+            .filter(|(_, map_ty)| active_maps.contains(map_ty))
+            .map(|(&iter_ty, &map_ty)| (iter_ty, map_ty))
+            .collect();
         let reachable = user_reachable_excluding_maps(
             table,
             funcs,
             live,
-            &cx.opts.roots,
-            &supported_map_items,
+            cx,
+            &index.supported_map_items,
             &active_maps,
             &collection_drop_glues,
         );
-        let audit =
-            audit_reachable_items(table, funcs, &reachable, &supported_map_items, &active_maps);
+        let audit = audit_reachable_items(
+            table,
+            funcs,
+            &reachable,
+            cx.heap,
+            &index.supported_map_items,
+            &active_maps,
+            &active_iter_types,
+        );
 
         let mut map_items: BTreeMap<TypeId, Vec<JsName>> = BTreeMap::new();
         for name in &reachable {
-            if let Some(info) = supported_map_items.get(name) {
+            if let Some(info) = index.supported_map_items.get(name) {
                 map_items.entry(info.map_ty).or_default().push(name.clone());
             }
         }
@@ -231,7 +381,7 @@ pub(crate) fn plan_and_commit(
         let mut next_rewrites: BTreeMap<TypeId, Vec<(JsName, NativeBody)>> = BTreeMap::new();
         let candidates: Vec<TypeId> = active_maps.iter().copied().collect();
         for map_ty in candidates {
-            let kind = all_seen_maps[&map_ty];
+            let kind = index.all_seen_maps[&map_ty];
             if audit.disqualified_maps.contains(&map_ty) {
                 active_maps.remove(&map_ty);
                 decline_reasons.insert(
@@ -252,7 +402,8 @@ pub(crate) fn plan_and_commit(
                 kind,
                 map_ty,
                 items_for_map,
-                &supported_map_items,
+                &index.supported_map_items,
+                &index.into_iter_drop_glues,
                 &audit,
                 collection_drop_glues.get(&map_ty),
                 cx,
@@ -285,9 +436,9 @@ pub(crate) fn plan_and_commit(
 
     // 4. Commit surviving collection -> JS `Map` / `Set` plans and record decisions.
     commit_collections(
-        &all_seen_maps,
+        &index.all_seen_maps,
         &final_map_items,
-        &supported_map_items,
+        &index.supported_map_items,
         &active_maps,
         &decline_reasons,
         validated_rewrites,
@@ -303,7 +454,8 @@ struct TypeAudit {
     /// `Box<T>` TypeIds observed through raw pointers, unsafe `Box` provenance, or host boundaries.
     disqualified_boxes: BTreeSet<TypeId>,
     /// Collection TypeIds touched by any unsupported op, raw view, cast, const, unsafe store,
-    /// host boundary, export signature, or unlowered/declined item.
+    /// host boundary, export signature, or unlowered/declined item (either directly or through
+    /// any of a `BTreeMap`'s `Iter`/`Keys`/`Values`/`IntoIter` iterator types).
     disqualified_maps: BTreeSet<TypeId>,
     /// Map TypeIds whose `get_mut` operation is reachable (must keep `[v]` boxed slots for direct `V`).
     maps_with_get_mut: BTreeSet<TypeId>,
@@ -361,10 +513,10 @@ struct AuditTypeMemo {
     all_boxes: HashMap<usize, HashSet<TypeId>>,
 }
 
-/// Visits `ty` and every type transitively reachable via `TypeWalk::WithAdtArgs`, skipping any
-/// `TypeId` already recorded in `visited`. Because `visited` is updated only when a node and all
-/// of its children are scheduled onto `stack`, skipping an already-visited node is exact whenever
-/// `f` populates a monotone set.
+/// Visits `ty` and every non-ZST type transitively reachable via `TypeWalk::WithAdtArgs`, skipping
+/// any `TypeId` already recorded in `visited`. Because `visited` is updated only when a node and
+/// all of its children are scheduled onto `stack`, skipping an already-visited node is exact
+/// whenever `f` populates a monotone set.
 fn visit_types_with_memo(
     table: &TypeTable,
     ty: TypeId,
@@ -380,6 +532,11 @@ fn visit_types_with_memo(
         let Some(descriptor) = table.get(current) else {
             continue;
         };
+        // Zero-sized marker types (`PhantomData<BTreeMap<K, V>>`, `serde`'s `MapVisitor`, etc.)
+        // carry no runtime value of their type arguments and must not disqualify `BTreeMap`/`Box`.
+        if descriptor.layout.zst {
+            continue;
+        }
         let mut push = |child: TypeId| {
             if visited.insert(child) {
                 stack.push(child);
@@ -529,12 +686,18 @@ fn classify_collection_item(
             return Some(SupportedMapItem {
                 kind,
                 map_ty,
-                op: MapOp::Drop,
+                op: CollectionItemOp::Basic(MapOp::Drop),
             });
         }
         BodySemantic::Standard(std_op) => {
-            let op = btree_map_op_of(std_op)?;
-            let raw = if op == MapOp::New {
+            let op = if let Some(basic) = btree_map_op_of(std_op) {
+                CollectionItemOp::Basic(basic)
+            } else if std_op.is_btree_map_direct_op() {
+                CollectionItemOp::BTreeOrdered(std_op)
+            } else {
+                return None;
+            };
+            let raw = if std_op == StandardOperation::BTreeMapNew {
                 sig.result
             } else {
                 *sig.arguments.first()?
@@ -632,7 +795,72 @@ fn classify_collection_item(
         }
         NativeCollectionKind::BTreeMap => false,
     };
-    valid_for_kind.then_some(SupportedMapItem { kind, map_ty, op })
+    valid_for_kind.then_some(SupportedMapItem {
+        kind,
+        map_ty,
+        op: CollectionItemOp::Basic(op),
+    })
+}
+
+fn btree_map_iter_ty_of_semantic(
+    table: &TypeTable,
+    op: StandardOperation,
+    sig: &rcgjs_object::jir::semantic::Signature,
+) -> Option<TypeId> {
+    let raw = match op {
+        StandardOperation::BTreeMapIterDefault
+        | StandardOperation::BTreeMapKeysDefault
+        | StandardOperation::BTreeMapValuesDefault
+        | StandardOperation::BTreeMapIntoIterDefault => sig.result,
+        op if op.is_btree_map_iter_method() => *sig.arguments.first()?,
+        _ => return None,
+    };
+    let peeled = table.peeled(raw);
+    let desc = table.get(peeled)?;
+    let target = match desc.kind {
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+            table.peeled(pointee)
+        }
+        _ => peeled,
+    };
+    Some(target)
+}
+
+fn collect_contained_iter_maps(
+    table: &TypeTable,
+    ty: TypeId,
+    walk: TypeWalk,
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
+    out: &mut BTreeSet<TypeId>,
+) {
+    if active_iter_types.is_empty() {
+        return;
+    }
+    table.visit_types(ty, walk, &mut |current| {
+        let peeled = table.peeled(current);
+        if let Some(&map_ty) = active_iter_types.get(&peeled) {
+            out.insert(map_ty);
+        }
+    });
+}
+
+fn deref_iter_map(
+    table: &TypeTable,
+    ty: TypeId,
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
+) -> Option<TypeId> {
+    if active_iter_types.is_empty() {
+        return None;
+    }
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    let target = match desc.kind {
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+            table.peeled(pointee)
+        }
+        _ => peeled,
+    };
+    active_iter_types.get(&target).copied()
 }
 
 /// BFS from program roots within `live`, treating every `supported_map_items` entry whose
@@ -643,11 +871,14 @@ fn user_reachable_excluding_maps(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     live: &BTreeSet<JsName>,
-    extra_roots: &[String],
+    cx: &ReprCx<'_>,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
     collection_drop_glues: &BTreeMap<TypeId, JsName>,
 ) -> BTreeSet<JsName> {
+    let extra_roots = &cx.opts.roots;
+    let heap = cx.heap;
+    let drop_glue = cx.drop_glue;
     let mut queue: VecDeque<JsName> = live
         .iter()
         .filter(|name| {
@@ -690,9 +921,39 @@ fn user_reachable_excluding_maps(
         let Some(item) = table.get(&name) else {
             continue;
         };
+        if crate::analysis::heap::is_dead_native_hook_item(heap, item) {
+            continue;
+        }
+        // Under `heap.native_vec_enabled`, `DropGlue(Vec<T, Global>)` runs a native JS loop over
+        // `vec.buf[0..vec.len]` calling only `DropGlue(T)` — its Rust `RawVec::deallocate` body is
+        // dead and must not disqualify collections stored inside `T`.
+        if let Some(elem_ty) = crate::analysis::heap::native_vec_drop_glue_elem(heap, item) {
+            let peeled_elem_ty = item
+                .jir
+                .interns()
+                .map_or(elem_ty, |interns| interns.types.peeled(elem_ty));
+            if let Some(elem_glue) = drop_glue
+                .get(&elem_ty)
+                .or_else(|| drop_glue.get(&peeled_elem_ty))
+            {
+                if let Some(target) = live.get(elem_glue.as_str()) {
+                    if seen.insert(target.clone()) {
+                        queue.push_back(target.clone());
+                    }
+                }
+            }
+            continue;
+        }
         for referenced in &item.refs {
-            if live.contains(referenced) && seen.insert(referenced.clone()) {
-                queue.push_back(referenced.clone());
+            if live.contains(referenced) {
+                if table.get(referenced).is_some_and(|callee| {
+                    crate::analysis::heap::is_dead_native_hook_item(heap, callee)
+                }) {
+                    continue;
+                }
+                if seen.insert(referenced.clone()) {
+                    queue.push_back(referenced.clone());
+                }
             }
         }
         // Also follow direct calls / drop glues spliced in by pre-B1 inlining.
@@ -712,6 +973,11 @@ fn user_reachable_excluding_maps(
                     };
                     if let Some(target_str) = direct_name {
                         if let Some(target) = live.get(target_str) {
+                            if table.get(target).is_some_and(|callee| {
+                                crate::analysis::heap::is_dead_native_hook_item(heap, callee)
+                            }) {
+                                continue;
+                            }
                             if seen.insert(target.clone()) {
                                 queue.push_back(target.clone());
                             }
@@ -728,8 +994,10 @@ fn audit_reachable_items(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     reachable: &BTreeSet<JsName>,
+    heap: &crate::analysis::heap::HeapPlan,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
 ) -> TypeAudit {
     let mut audit = TypeAudit::default();
     let mut memo = AuditTypeMemo::default();
@@ -743,7 +1011,8 @@ fn audit_reachable_items(
         };
         let types = &interns.types;
 
-        // Exported / root functions cannot change their ABI for native collections or escape `Box`.
+        // Exported / root functions cannot change their ABI for native collections / iterators or
+        // escape `Box` to host.
         if item.linkage.exported || item.linkage.root {
             if let Some(body) = &item.jir.body {
                 for &ty in body
@@ -753,6 +1022,13 @@ fn audit_reachable_items(
                     .chain(std::iter::once(&body.signature.result))
                 {
                     memo.collect_collections(types, ty, &mut audit.disqualified_maps);
+                    collect_contained_iter_maps(
+                        types,
+                        ty,
+                        TypeWalk::WithAdtArgs,
+                        active_iter_types,
+                        &mut audit.disqualified_maps,
+                    );
                 }
             }
         }
@@ -771,17 +1047,24 @@ fn audit_reachable_items(
             }
         }
 
-        // Active collection bodies will be replaced wholesale.
+        // Active collection / iterator / `DropGlue` bodies and intercepted `NativeVec` drop bodies
+        // will be replaced wholesale.
         if let Some(info) = supported_map_items.get(name) {
             if active_maps.contains(&info.map_ty) {
-                if info.op == MapOp::GetMut {
+                if info.op == CollectionItemOp::Basic(MapOp::GetMut) {
                     audit.maps_with_get_mut.insert(info.map_ty);
                 }
                 continue;
             }
         }
+        if crate::analysis::heap::is_dead_native_hook_item(heap, item)
+            || crate::analysis::heap::native_vec_drop_glue_elem(heap, item).is_some()
+        {
+            continue;
+        }
 
-        // Unlowered/declined functions, statics, and vtables disqualify any collection they touch.
+        // Unlowered/declined functions, statics, and vtables disqualify any collection / iterator
+        // they touch.
         let func = match funcs.get(name) {
             Some(Ok(func)) => func,
             _ => {
@@ -794,6 +1077,23 @@ fn audit_reachable_items(
                         .chain(body.function_locals().iter().map(|l| &l.ty))
                     {
                         memo.collect_collections(types, ty, &mut audit.disqualified_maps);
+                        collect_contained_iter_maps(
+                            types,
+                            ty,
+                            TypeWalk::WithAdtArgs,
+                            active_iter_types,
+                            &mut audit.disqualified_maps,
+                        );
+                    }
+                    if let BodyKind::Vtable { concrete, .. } = body.kind {
+                        memo.collect_collections(types, concrete, &mut audit.disqualified_maps);
+                        collect_contained_iter_maps(
+                            types,
+                            concrete,
+                            TypeWalk::WithAdtArgs,
+                            active_iter_types,
+                            &mut audit.disqualified_maps,
+                        );
                     }
                 }
                 continue;
@@ -809,6 +1109,7 @@ fn audit_reachable_items(
             supported_map_items,
             active_maps,
             &mut memo,
+            active_iter_types,
             &mut audit,
         );
     }
@@ -1153,6 +1454,7 @@ fn audit_func(
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
     memo: &mut AuditTypeMemo,
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
     audit: &mut TypeAudit,
 ) {
     let val_ty = |v: ValueId| func.values.get(v).map(|d| d.ty);
@@ -1178,8 +1480,9 @@ fn audit_func(
     }
 
     // Disqualify any `StdHashMap` / `StdHashSet` stored into a `Cell` that may be overwritten
-    // (multiple `CellStore`s or a single `CellStore` inside a CFG cycle), since `emit.rs` uses
-    // `overwrite_indirect` on identity-preserving cells without a `StdHashMap`/`StdHashSet` guard.
+    // (multiple `CellStore`s or a single `CellStore` inside a CFG cycle), and any active
+    // `BTreeMap` iterator stored into a multi-store `Cell` (`emit.rs::cell_preserves_identity`
+    // only triggers on `stores > 1`, where `overwrite_indirect` would copy baseline fields).
     let mut lazy_in_cycle: Option<Vec<bool>> = None;
     for (ci, cell_def) in func.cells.iter().enumerate() {
         let (count, first_bb) = cell_store_counts[ci];
@@ -1192,11 +1495,27 @@ fn audit_func(
         if unsafe_cell {
             memo.collect_std_hash(types, cell_def.ty, &mut audit.disqualified_maps);
         }
+        if count > 1 {
+            collect_contained_iter_maps(
+                types,
+                cell_def.ty,
+                TypeWalk::ByValue,
+                active_iter_types,
+                &mut audit.disqualified_maps,
+            );
+        }
     }
 
     let mut lazy_uses: Option<FuncUses<'_>> = None;
     let disqualify_all_maps = |ty: TypeId, memo: &mut AuditTypeMemo, audit: &mut TypeAudit| {
         memo.collect_collections(types, ty, &mut audit.disqualified_maps);
+        collect_contained_iter_maps(
+            types,
+            ty,
+            TypeWalk::WithAdtArgs,
+            active_iter_types,
+            &mut audit.disqualified_maps,
+        );
     };
     let disqualify_all_boxes = |ty: TypeId, memo: &mut AuditTypeMemo, audit: &mut TypeAudit| {
         memo.collect_boxes(types, ty, &mut audit.disqualified_boxes);
@@ -1207,34 +1526,72 @@ fn audit_func(
             let res_ty = op.result.and_then(val_ty);
             match &op.kind {
                 OpKind::Const(tree) => {
-                    if let Some(ty) = res_ty {
-                        disqualify_all_maps(ty, memo, audit);
-                    }
-                    if matches!(tree, ConstTree::Global { .. }) {
+                    // A fieldless enum variant (e.g. `Option::<&mut Service>::None`,
+                    // `Option::<BTreeMap<K, V>>::None`) or zero-field aggregate carries no
+                    // collection or iterator value at runtime.
+                    let is_empty_const = matches!(
+                        tree,
+                        ConstTree::Variant { fields, .. } | ConstTree::Aggregate(fields)
+                            if fields.is_empty()
+                    );
+                    if !is_empty_const {
                         if let Some(ty) = res_ty {
                             disqualify_all_maps(ty, memo, audit);
                         }
                     }
                 }
                 OpKind::Copy(src) | OpKind::Deref(src) => {
-                    // `value::clone_expr_with` only guards `RepresentationCandidate::BTreeMap`,
-                    // not `StdHashMap` / `StdHashSet`. Fail closed on any copy/deref containing them.
+                    // `value::clone_expr_with` only guards `RepresentationCandidate::BTreeMap` via
+                    // `nested_clone.map`, not `StdHashMap` / `StdHashSet` or native iterator
+                    // structs (`{ a, i, e }`): cloning an iterator by baseline fields would read
+                    // `.range` / `.length`.
                     if let Some(ty) = val_ty(*src) {
                         memo.collect_std_hash(types, ty, &mut audit.disqualified_maps);
+                        if matches!(op.kind, OpKind::Copy(_)) {
+                            collect_contained_iter_maps(
+                                types,
+                                ty,
+                                TypeWalk::ByValue,
+                                active_iter_types,
+                                &mut audit.disqualified_maps,
+                            );
+                        }
                     }
                     if let Some(ty) = res_ty {
                         memo.collect_std_hash(types, ty, &mut audit.disqualified_maps);
+                        collect_contained_iter_maps(
+                            types,
+                            ty,
+                            TypeWalk::ByValue,
+                            active_iter_types,
+                            &mut audit.disqualified_maps,
+                        );
                     }
                 }
                 OpKind::Repeat { v, .. } => {
                     if let Some(ty) = val_ty(*v) {
                         memo.collect_std_hash(types, ty, &mut audit.disqualified_maps);
+                        collect_contained_iter_maps(
+                            types,
+                            ty,
+                            TypeWalk::ByValue,
+                            active_iter_types,
+                            &mut audit.disqualified_maps,
+                        );
                     }
                     if let Some(ty) = res_ty {
                         memo.collect_std_hash(types, ty, &mut audit.disqualified_maps);
+                        collect_contained_iter_maps(
+                            types,
+                            ty,
+                            TypeWalk::ByValue,
+                            active_iter_types,
+                            &mut audit.disqualified_maps,
+                        );
                     }
                 }
                 OpKind::Aggregate { ty, fields, .. } => {
+                    // Directly constructing a collection or iterator struct literal (not enclosing it).
                     if let Some((kind, map_ty)) = map::collection_kind_of(types, *ty) {
                         let safe_inlined_host_new = kind == NativeCollectionKind::HostHashMap
                             && fields.iter().all(|&f| {
@@ -1263,6 +1620,9 @@ fn audit_func(
                             audit.disqualified_maps.insert(map_ty);
                         }
                     }
+                    if let Some(&map_ty) = active_iter_types.get(&types.peeled(*ty)) {
+                        audit.disqualified_maps.insert(map_ty);
+                    }
                 }
                 OpKind::Field { base, .. } => {
                     if let Some(ty) = val_ty(*base) {
@@ -1277,6 +1637,9 @@ fn audit_func(
                                 audit.disqualified_maps.insert(map_ty);
                             }
                         }
+                        if let Some(map_ty) = deref_iter_map(types, ty, active_iter_types) {
+                            audit.disqualified_maps.insert(map_ty);
+                        }
                     }
                 }
                 OpKind::SetField { base, .. } => {
@@ -1284,45 +1647,75 @@ fn audit_func(
                         if let Some((_, map_ty)) = map::deref_collection_kind(types, ty) {
                             audit.disqualified_maps.insert(map_ty);
                         }
+                        if let Some(map_ty) = deref_iter_map(types, ty, active_iter_types) {
+                            audit.disqualified_maps.insert(map_ty);
+                        }
                     }
                 }
                 OpKind::BorrowView { root, path, .. } | OpKind::Drop { root, path, .. } => {
                     if let Some(r_ty) = func.root_ty(*root) {
-                        check_path_field_into_map(types, r_ty, path, &mut audit.disqualified_maps);
+                        check_path_field_into_map(
+                            types,
+                            r_ty,
+                            path,
+                            active_iter_types,
+                            &mut audit.disqualified_maps,
+                        );
                     }
                 }
                 OpKind::StoreThrough { ptr, v } => {
                     // `ptr::try_inline_overwrite` / `__rt.overwrite` cannot overwrite a JS `Map`
-                    // or `Set` directly. For `StdHashMap` / `StdHashSet`, fail closed on any
-                    // `StoreThrough` containing them; for `BTreeMap`, keep the member-store path.
+                    // or `Set` directly, and writing through `&mut Iter` would overwrite baseline
+                    // `{ range, length }` fields. For `StdHashMap` / `StdHashSet`, fail closed on
+                    // any `StoreThrough` containing them; for `BTreeMap` and active iterators,
+                    // storing into a struct field or array slot (`s.map = m`, `arr[i] = m`) is
+                    // safe because it assigns the property/index directly.
                     if let Some(v_ty) = val_ty(*v) {
                         memo.collect_std_hash(types, v_ty, &mut audit.disqualified_maps);
-                        if let Some((RepresentationCandidate::BTreeMap, map_ty)) =
-                            candidate_of(types, v_ty)
-                        {
-                            let is_member_store = matches!(
-                                def_map.get(ptr.0 as usize).copied().flatten(),
-                                Some(OpKind::BorrowView { path, .. })
-                                    if matches!(
-                                        path.last(),
-                                        Some(Proj::Field { .. } | Proj::Index(_) | Proj::ConstantIndex { .. })
-                                    )
-                            );
-                            if !is_member_store {
+                        let is_member_store = matches!(
+                            def_map.get(ptr.0 as usize).copied().flatten(),
+                            Some(OpKind::BorrowView { path, .. })
+                                if matches!(
+                                    path.last(),
+                                    Some(Proj::Field { .. } | Proj::Index(_) | Proj::ConstantIndex { .. })
+                                )
+                        );
+                        if !is_member_store {
+                            if let Some((RepresentationCandidate::BTreeMap, map_ty)) =
+                                candidate_of(types, v_ty)
+                            {
                                 audit.disqualified_maps.insert(map_ty);
                             }
+                            collect_contained_iter_maps(
+                                types,
+                                v_ty,
+                                TypeWalk::ByValue,
+                                active_iter_types,
+                                &mut audit.disqualified_maps,
+                            );
                         }
                     }
                 }
                 OpKind::RawView { root, path, .. } => {
+                    let is_slice_ptr_raw_view = res_ty.is_some_and(|ty| {
+                        is_slice_or_elem_non_map_ptr(types, ty, active_iter_types)
+                    }) && func.root_ty(*root).is_some_and(|r_ty| {
+                        is_slice_or_elem_non_map_ptr(types, r_ty, active_iter_types)
+                    });
+                    if !is_slice_ptr_raw_view {
+                        if let Some(r_ty) = func.root_ty(*root) {
+                            disqualify_all_maps(r_ty, memo, audit);
+                        }
+                        if let Some(ty) = res_ty {
+                            disqualify_all_maps(ty, memo, audit);
+                        }
+                    }
                     if let Some(r_ty) = func.root_ty(*root) {
-                        disqualify_all_maps(r_ty, memo, audit);
                         if !box_internal {
                             disqualify_all_boxes(r_ty, memo, audit);
                         }
                     }
                     if let Some(ty) = res_ty {
-                        disqualify_all_maps(ty, memo, audit);
                         if !box_internal {
                             disqualify_all_boxes(ty, memo, audit);
                         }
@@ -1330,8 +1723,19 @@ fn audit_func(
                     let _ = path;
                 }
                 OpKind::Cast { v, kind, .. } => {
+                    let is_same_elem_ptr_cast = matches!(
+                        kind,
+                        rcgjs_object::jir::semantic::CastKind::PtrToPtr
+                            | rcgjs_object::jir::semantic::CastKind::PointerCoercion
+                            | rcgjs_object::jir::semantic::CastKind::Subtype
+                            | rcgjs_object::jir::semantic::CastKind::Transmute
+                    ) && val_ty(*v).zip(res_ty).is_some_and(
+                        |(s, d)| is_harmless_container_ptr_cast(types, s, d, active_iter_types),
+                    );
                     if let Some(s_ty) = val_ty(*v) {
-                        disqualify_all_maps(s_ty, memo, audit);
+                        if !is_same_elem_ptr_cast {
+                            disqualify_all_maps(s_ty, memo, audit);
+                        }
                         if !box_internal
                             && !matches!(
                                 kind,
@@ -1346,22 +1750,53 @@ fn audit_func(
                         }
                     }
                     if let Some(d_ty) = res_ty {
-                        disqualify_all_maps(d_ty, memo, audit);
+                        if !is_same_elem_ptr_cast {
+                            disqualify_all_maps(d_ty, memo, audit);
+                        }
                     }
                 }
                 OpKind::Intrinsic {
-                    args, types: targs, ..
+                    name,
+                    args,
+                    types: targs,
+                    ..
                 } => {
-                    for &arg in args {
-                        if let Some(ty) = val_ty(arg) {
+                    // Pure compile-time metadata intrinsics (`size_of`, `min_align_of`,
+                    // `needs_drop`, etc.) take no runtime value arguments and lower to constants
+                    // without observing any JS carrier layout (e.g. `Layout::new::<Service>()` in
+                    // `RawVec::deallocate`).
+                    let is_const_meta = args.is_empty()
+                        && matches!(
+                            interns.str(*name),
+                            Some(
+                                "size_of"
+                                    | "min_align_of"
+                                    | "pref_align_of"
+                                    | "needs_drop"
+                                    | "type_id"
+                                    | "type_name"
+                            )
+                        );
+                    // Pointer arithmetic (`offset`/`arith_offset`) over elements of a container
+                    // struct `T` (e.g. `slice::IterMut<Service>`) only advances `$o` and never
+                    // observes a nested collection field's JS carrier layout.
+                    let is_container_ptr_offset =
+                        matches!(interns.str(*name), Some("offset" | "arith_offset"))
+                            && args.first().and_then(|&a| val_ty(a)).is_some_and(|ty| {
+                                is_non_map_elem_ptr(types, ty, active_iter_types)
+                            });
+                    if !is_const_meta && !is_container_ptr_offset {
+                        for &arg in args {
+                            if let Some(ty) = val_ty(arg) {
+                                disqualify_all_maps(ty, memo, audit);
+                            }
+                        }
+                        for &ty in targs {
                             disqualify_all_maps(ty, memo, audit);
                         }
-                    }
-                    for &ty in targs {
-                        disqualify_all_maps(ty, memo, audit);
-                    }
-                    if let Some(ty) = res_ty {
-                        disqualify_all_maps(ty, memo, audit);
+                        if let Some(ty) = res_ty {
+                            disqualify_all_maps(ty, memo, audit);
+                        }
                     }
                 }
                 OpKind::Host { args, .. } => {
@@ -1406,19 +1841,42 @@ fn audit_func(
                                 let CallSemantic::Standard(std_op) = semantic else {
                                     return None;
                                 };
-                                let op = btree_map_op_of(*std_op)?;
-                                let raw = if op == MapOp::New {
-                                    res_ty?
+                                if let Some(op) = btree_map_op_of(*std_op) {
+                                    let raw = if op == MapOp::New {
+                                        res_ty?
+                                    } else {
+                                        val_ty(*args.first()?)?
+                                    };
+                                    let (_, map_ty) = map::deref_collection_kind(types, raw)?;
+                                    Some((map_ty, CollectionItemOp::Basic(op)))
+                                } else if std_op.is_btree_map_direct_op() {
+                                    let raw = val_ty(*args.first()?)?;
+                                    let (_, map_ty) = map::deref_collection_kind(types, raw)?;
+                                    Some((map_ty, CollectionItemOp::BTreeOrdered(*std_op)))
+                                } else if std_op.is_btree_map_iter_method() {
+                                    let iter_ty = if matches!(
+                                        std_op,
+                                        StandardOperation::BTreeMapIterDefault
+                                            | StandardOperation::BTreeMapKeysDefault
+                                            | StandardOperation::BTreeMapValuesDefault
+                                            | StandardOperation::BTreeMapIntoIterDefault
+                                    ) {
+                                        res_ty?
+                                    } else {
+                                        val_ty(*args.first()?)?
+                                    };
+                                    let map_ty = deref_iter_map(types, iter_ty, active_iter_types)?;
+                                    Some((map_ty, CollectionItemOp::BTreeOrdered(*std_op)))
                                 } else {
-                                    val_ty(*args.first()?)?
-                                };
-                                let (_, map_ty) = map::deref_collection_kind(types, raw)?;
-                                Some((map_ty, op))
+                                    None
+                                }
                             });
                             if let Some((map_ty, op_kind)) = call_op {
-                                if op_kind == MapOp::GetMut {
+                                if op_kind == CollectionItemOp::Basic(MapOp::GetMut) {
                                     audit.maps_with_get_mut.insert(map_ty);
-                                } else if op_kind == MapOp::Get && active_maps.contains(&map_ty) {
+                                } else if op_kind == CollectionItemOp::Basic(MapOp::Get)
+                                    && active_maps.contains(&map_ty)
+                                {
                                     if let Some(res) = op.result {
                                         let uses =
                                             lazy_uses.get_or_insert_with(|| FuncUses::build(func));
@@ -1461,11 +1919,91 @@ fn audit_func(
     }
 }
 
-/// Checks if a projection path steps `Proj::Field` directly into a native collection struct.
+/// True if `ty` is a slice reference/raw-pointer (`&[T]`, `&mut [T]`, `*const [T]`, `*mut [T]`)
+/// whose element `T` is NOT itself a native collection or active iterator.
+fn is_slice_or_elem_non_map_ptr(
+    types: &TypeTable,
+    ty: TypeId,
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
+) -> bool {
+    let peeled = types.peeled(ty);
+    let pointee = match types.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            types.peeled(*pointee)
+        }
+        _ => return false,
+    };
+    let elem = match types.get(pointee).map(|d| &d.kind) {
+        Some(TypeKind::Slice(e)) => types.peeled(*e),
+        _ => return false,
+    };
+    !is_direct_map_or_iter(types, elem, active_iter_types)
+}
+
+/// True if `ty` is a raw pointer / reference to a sized container `T` that is NOT directly a
+/// native collection or active iterator.
+fn is_non_map_elem_ptr(
+    types: &TypeTable,
+    ty: TypeId,
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
+) -> bool {
+    let peeled = types.peeled(ty);
+    let pointee = match types.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            types.peeled(*pointee)
+        }
+        _ => return false,
+    };
+    !is_direct_map_or_iter(types, pointee, active_iter_types)
+}
+
+fn is_direct_map_or_iter(
+    types: &TypeTable,
+    ty: TypeId,
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
+) -> bool {
+    let peeled = types.peeled(ty);
+    map::collection_kind_of(types, ty).is_some() || active_iter_types.contains_key(&peeled)
+}
+
+/// True if `from` -> `to` is a non-type-punning pointer/ref cast between `T` and `T` or between
+/// `[T]`/`[T; N]` and `T`, where `T` is NOT directly a native collection or active iterator.
+fn is_harmless_container_ptr_cast(
+    types: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
+) -> bool {
+    let pointee = |ty: TypeId| -> Option<TypeId> {
+        let p = types.peeled(ty);
+        match types.get(p).map(|d| &d.kind)? {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                Some(types.peeled(*pointee))
+            }
+            _ => None,
+        }
+    };
+    let (Some(a), Some(b)) = (pointee(from), pointee(to)) else {
+        return false;
+    };
+    let unwrap_seq = |ty: TypeId| -> TypeId {
+        match types.get(ty).map(|d| &d.kind) {
+            Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => types.peeled(*e),
+            _ => ty,
+        }
+    };
+    let ea = unwrap_seq(a);
+    let eb = unwrap_seq(b);
+    ea == eb && !is_direct_map_or_iter(types, ea, active_iter_types)
+}
+
+/// Checks if a projection path steps `Proj::Field` directly into a native collection or active
+/// iterator struct.
 fn check_path_field_into_map(
     types: &TypeTable,
     mut ty: TypeId,
     path: &[Proj],
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
     disqualified: &mut BTreeSet<TypeId>,
 ) {
     for step in path {
@@ -1496,6 +2034,10 @@ fn check_path_field_into_map(
             },
             Proj::Field { ty: field_ty, .. } => {
                 if let Some((_, map_ty)) = map::collection_kind_of(types, ty) {
+                    disqualified.insert(map_ty);
+                    return;
+                }
+                if let Some(&map_ty) = active_iter_types.get(&ty) {
                     disqualified.insert(map_ty);
                     return;
                 }
@@ -1673,9 +2215,66 @@ fn plan_box_drops(
     }
 }
 
+fn op_needs_preserved_key(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::BTreeMapIter
+            | StandardOperation::BTreeMapKeys
+            | StandardOperation::BTreeMapIntoIter
+    ) || (op.is_btree_map_iter_method()
+        && !matches!(
+            op,
+            StandardOperation::BTreeMapValuesNext
+                | StandardOperation::BTreeMapValuesNextBack
+                | StandardOperation::BTreeMapValuesSizeHint
+                | StandardOperation::BTreeMapValuesLen
+                | StandardOperation::BTreeMapValuesClone
+                | StandardOperation::BTreeMapValuesDefault
+        ))
+}
+
+fn op_yields_value_ref(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::BTreeMapIter
+            | StandardOperation::BTreeMapIterNext
+            | StandardOperation::BTreeMapIterNextBack
+            | StandardOperation::BTreeMapValues
+            | StandardOperation::BTreeMapValuesNext
+            | StandardOperation::BTreeMapValuesNextBack
+    )
+}
+
+fn map_has_owned_string_key(
+    table: &BTreeMap<JsName, LinkItem>,
+    map_ty: TypeId,
+    items_for_map: &[JsName],
+) -> bool {
+    for name in items_for_map {
+        let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
+            continue;
+        };
+        if let Some(desc) = interns.types.get(map_ty) {
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                if let Some(&k_ty) = args.first() {
+                    return interns
+                        .types
+                        .get(interns.types.peeled(k_ty))
+                        .is_some_and(|k| {
+                            k.meta.candidate == RepresentationCandidate::String
+                                && k.meta.allocator == AllocatorIdentity::Global
+                                && !k.layout.has_own_drop
+                        });
+                }
+            }
+        }
+    }
+    false
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "collection validation reads linker tables, audit flags, drop glue, and repr context"
+    reason = "collection validation reads linker tables, iterator drop glues, audit flags, drop glue, and repr context"
 )]
 fn validate_collection_items(
     table: &BTreeMap<JsName, LinkItem>,
@@ -1683,22 +2282,43 @@ fn validate_collection_items(
     map_ty: TypeId,
     items_for_map: &[JsName],
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
+    into_iter_drop_glues: &BTreeSet<JsName>,
     audit: &TypeAudit,
     element_glue: Option<&JsName>,
     cx: &ReprCx<'_>,
 ) -> Result<Vec<(JsName, NativeBody)>, String> {
+    let bstr = crate::lower::bstr::enabled_for(cx.opts);
+    let needs_key = kind == NativeCollectionKind::BTreeMap
+        && items_for_map.iter().any(|name| {
+            into_iter_drop_glues.contains(name)
+                || supported_map_items.get(name).is_some_and(|info| {
+                    matches!(info.op, CollectionItemOp::BTreeOrdered(op) if op_needs_preserved_key(op))
+                })
+        });
+    let preserve_key = needs_key && map_has_owned_string_key(table, map_ty, items_for_map);
+    let map_cfg = MapLowerConfig { bstr, preserve_key };
+
+    let has_value_ref_iter = kind == NativeCollectionKind::BTreeMap
+        && items_for_map.iter().any(|name| {
+            supported_map_items.get(name).is_some_and(|info| {
+                matches!(info.op, CollectionItemOp::BTreeOrdered(op) if op_yields_value_ref(op))
+            })
+        });
     let has_get_mut = audit.maps_with_get_mut.contains(&map_ty)
         || items_for_map.iter().any(|name| {
             supported_map_items
                 .get(name)
-                .is_some_and(|info| info.op == MapOp::GetMut)
+                .is_some_and(|info| info.op == CollectionItemOp::Basic(MapOp::GetMut))
         });
     let get_identity = audit.maps_with_get_identity.contains(&map_ty);
     let sample_interns = items_for_map
-        .first()
-        .and_then(|name| table.get(name)?.jir.interns());
-    let unboxed_values = !has_get_mut
+        .iter()
+        .filter_map(|name| table.get(name)?.jir.interns())
+        .find(|interns| interns.types.get(map_ty).is_some());
+    let unboxed_values = !preserve_key
+        && !has_get_mut
         && !get_identity
+        && !has_value_ref_iter
         && sample_interns.is_some_and(|interns| {
             map::collection_value_ty(&interns.types, kind, map_ty).is_some_and(|raw_v_ty| {
                 let peeled = interns.types.peeled(raw_v_ty);
@@ -1736,8 +2356,13 @@ fn validate_collection_items(
                 )));
             }
         }
+        let semantic = if into_iter_drop_glues.contains(name) {
+            BodySemantic::Standard(StandardOperation::BTreeMapIntoIterDrop)
+        } else {
+            body.semantic
+        };
         let lcx = LowerCx {
-            semantic: body.semantic,
+            semantic,
             sig: &body.signature,
             table: &interns.types,
             interns,
@@ -1746,18 +2371,29 @@ fn validate_collection_items(
             native_vec_enabled: cx.heap.native_vec_enabled,
             fat_str: cx.heap.fat_str,
         };
-        match map::rewrite_collection(&lcx, kind, info.op, opts) {
-            Ok(rewrite) => {
-                rewrites.push((
-                    name.clone(),
-                    NativeBody {
-                        parameters: rewrite.parameters,
-                        statements: rewrite.statements,
-                    },
-                ));
+        let native_body = if kind == NativeCollectionKind::BTreeMap {
+            match semantic_ops::rewrite_map_with_opts(&lcx, map_cfg, opts.unboxed_values) {
+                Ok(rewrite) => NativeBody {
+                    parameters: rewrite.parameters,
+                    statements: rewrite.statements,
+                },
+                Err(decline) => return Err(decline_label(decline)),
             }
-            Err(decline) => return Err(decline_label(decline)),
-        }
+        } else {
+            let CollectionItemOp::Basic(map_op) = info.op else {
+                return Err(decline_label(SemanticDecline::WrongNativeType(
+                    semantic_ops::SignatureSlot::Argument(0),
+                )));
+            };
+            match map::rewrite_collection(&lcx, kind, map_op, opts) {
+                Ok(rewrite) => NativeBody {
+                    parameters: rewrite.parameters,
+                    statements: rewrite.statements,
+                },
+                Err(decline) => return Err(decline_label(decline)),
+            }
+        };
+        rewrites.push((name.clone(), native_body));
     }
     Ok(rewrites)
 }
@@ -1828,6 +2464,678 @@ fn commit_collections(
             alternatives,
             decline: Some(reason),
             items: item_set,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::heap::HeapPlan;
+    use crate::item::Linkage as ItemLinkage;
+    use crate::lower::js::host::DropGlueIndex;
+    use crate::opts::{Opts, StrRepr};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+    use rcgjs_object::jir::repr::{FuncBuilder, RTerm, Root};
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, DefinitionId, InlineHint, ItemId, Signature,
+    };
+    use rcgjs_object::jir::types::{
+        EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
+        PointerForm, TypeDescriptor, TypeMeta, VariantDescriptor,
+    };
+    use rcgjs_object::object::ItemKind;
+
+    const O: OriginId = OriginId(0);
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, bits } => Some(IntFacts {
+                signed,
+                bits,
+                repr: if bits > 32 {
+                    IntRepr::BigInt
+                } else {
+                    IntRepr::Number
+                },
+            }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size: Some(size),
+                align: Some(size.max(1)),
+                sized: true,
+                zst: size == 0,
+                ..LayoutFacts::default()
+            },
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: is_indirect,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                is_primitive_enum: false,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+            meta: TypeMeta::default(),
+        }
+    }
+
+    fn mk_option(interns: &mut Interns, id: u128, payload: TypeId) -> TypeId {
+        let none_name = interns.intern_str("None");
+        let some_name = interns.intern_str("Some");
+        let f0 = interns.intern_str("_0");
+        let mut opt = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                form: NominalForm::Enum,
+                args: vec![payload],
+                variants: vec![
+                    VariantDescriptor {
+                        name: none_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: some_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0),
+                            ty: payload,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            8,
+            true,
+        );
+        opt.js.enum_repr = Some(EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        });
+        interns.types.insert(opt);
+        TypeId(id)
+    }
+
+    fn mk_ref(interns: &mut Interns, id: u128, pointee: TypeId, mutable: bool) -> TypeId {
+        let mut r = mk_desc(id, TypeKind::Reference { pointee, mutable }, 4, false);
+        r.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(r);
+        TypeId(id)
+    }
+
+    fn mk_sig(arguments: Vec<TypeId>, result: TypeId) -> Signature {
+        Signature {
+            abi: AbiSignature {
+                parameters: u16::try_from(arguments.len()).unwrap(),
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments,
+            result,
+        }
+    }
+
+    fn mk_item(
+        name: &str,
+        id_hash: u64,
+        interns: &Interns,
+        semantic: BodySemantic,
+        sig: Signature,
+        refs: Vec<&str>,
+        root: bool,
+    ) -> LinkItem {
+        let mut item = LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: refs
+                .into_iter()
+                .map(|r| JsName::new(r.to_owned()))
+                .collect(),
+            zombies: Vec::new(),
+            linkage: if root {
+                let mut l = ItemLinkage::internal();
+                l.root = true;
+                l
+            } else {
+                ItemLinkage::internal()
+            },
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            order: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir: Default::default(),
+        };
+        item.jir.use_interns(interns.clone());
+        item.jir.body = Some(Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id_hash,
+                },
+                instantiation: u128::from(id_hash),
+            },
+            kind: BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+            },
+            semantic,
+            signature: sig,
+        });
+        item
+    }
+
+    struct MapPlanFixture {
+        interns: Interns,
+        unit: TypeId,
+        usize_ty: TypeId,
+        str_ty: TypeId,
+        u64_ty: TypeId,
+        map_ty: TypeId,
+        map_ref: TypeId,
+        map_mut_ref: TypeId,
+        iter_ty: TypeId,
+        iter_ref: TypeId,
+        iter_mut_ref: TypeId,
+        opt_u64: TypeId,
+        opt_kv_ref: TypeId,
+        size_hint_ty: TypeId,
+    }
+
+    fn build_plan_fixture() -> MapPlanFixture {
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        let usize_ty = TypeId(2);
+        let str_ty = TypeId(10);
+        let u64_ty = TypeId(11);
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            false,
+        ));
+        let mut s_desc = mk_desc(
+            10,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: Vec::new(),
+                niche: None,
+            },
+            12,
+            true,
+        );
+        s_desc.meta.candidate = RepresentationCandidate::String;
+        s_desc.meta.allocator = AllocatorIdentity::Global;
+        s_desc.layout.needs_drop = true;
+        interns.types.insert(s_desc);
+        interns.types.insert(mk_desc(
+            11,
+            TypeKind::Integer {
+                signed: false,
+                bits: 64,
+            },
+            8,
+            false,
+        ));
+        let str_ref = mk_ref(&mut interns, 12, str_ty, false);
+        let u64_ref = mk_ref(&mut interns, 13, u64_ty, false);
+
+        let map_ty = TypeId(15);
+        let mut map_desc = mk_desc(
+            15,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 150,
+                },
+                form: NominalForm::Struct,
+                args: vec![str_ty, u64_ty],
+                variants: Vec::new(),
+                niche: None,
+            },
+            24,
+            true,
+        );
+        map_desc.meta.candidate = RepresentationCandidate::BTreeMap;
+        map_desc.meta.allocator = AllocatorIdentity::Global;
+        interns.types.insert(map_desc);
+        let map_ref = mk_ref(&mut interns, 16, map_ty, false);
+        let map_mut_ref = mk_ref(&mut interns, 17, map_ty, true);
+
+        let iter_ty = TypeId(20);
+        interns.types.insert(mk_desc(
+            20,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 200,
+                },
+                form: NominalForm::Struct,
+                args: vec![str_ty, u64_ty],
+                variants: Vec::new(),
+                niche: None,
+            },
+            16,
+            true,
+        ));
+        let iter_ref = mk_ref(&mut interns, 21, iter_ty, false);
+        let iter_mut_ref = mk_ref(&mut interns, 22, iter_ty, true);
+
+        let kv_ref = TypeId(30);
+        interns.types.insert(mk_desc(
+            30,
+            TypeKind::Tuple(vec![str_ref, u64_ref]),
+            8,
+            true,
+        ));
+        let opt_u64 = mk_option(&mut interns, 40, u64_ty);
+        let opt_kv_ref = mk_option(&mut interns, 41, kv_ref);
+        let opt_usize = mk_option(&mut interns, 42, usize_ty);
+        let size_hint_ty = TypeId(43);
+        interns.types.insert(mk_desc(
+            43,
+            TypeKind::Tuple(vec![usize_ty, opt_usize]),
+            8,
+            true,
+        ));
+
+        MapPlanFixture {
+            interns,
+            unit,
+            usize_ty,
+            str_ty,
+            u64_ty,
+            map_ty,
+            map_ref,
+            map_mut_ref,
+            iter_ty,
+            iter_ref,
+            iter_mut_ref,
+            opt_u64,
+            opt_kv_ref,
+            size_hint_ty,
+        }
+    }
+
+    struct TestProgram {
+        table: BTreeMap<JsName, LinkItem>,
+        funcs: BTreeMap<JsName, Result<Func, Decline>>,
+        live: BTreeSet<JsName>,
+    }
+
+    fn build_base_program(f: &MapPlanFixture, extra_root_ref: Option<&str>) -> TestProgram {
+        let mut root_refs = vec![
+            "m_new",
+            "m_insert",
+            "m_iter",
+            "it_next",
+            "it_size_hint",
+            "it_len",
+            "m_clone",
+            "m_drop",
+        ];
+        if let Some(extra) = extra_root_ref {
+            root_refs.push(extra);
+        }
+        let root_sig = mk_sig(vec![], f.unit);
+        let mut root_b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            root_sig.clone(),
+        );
+        root_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let items = vec![
+            mk_item(
+                "entry",
+                1,
+                &f.interns,
+                BodySemantic::Ordinary,
+                root_sig,
+                root_refs,
+                true,
+            ),
+            mk_item(
+                "m_new",
+                2,
+                &f.interns,
+                BodySemantic::Standard(StandardOperation::BTreeMapNew),
+                mk_sig(vec![], f.map_ty),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "m_insert",
+                3,
+                &f.interns,
+                BodySemantic::Standard(StandardOperation::BTreeMapInsert),
+                mk_sig(vec![f.map_mut_ref, f.str_ty, f.u64_ty], f.opt_u64),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "m_iter",
+                4,
+                &f.interns,
+                BodySemantic::Standard(StandardOperation::BTreeMapIter),
+                mk_sig(vec![f.map_ref], f.iter_ty),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "it_next",
+                5,
+                &f.interns,
+                BodySemantic::Standard(StandardOperation::BTreeMapIterNext),
+                mk_sig(vec![f.iter_mut_ref], f.opt_kv_ref),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "it_size_hint",
+                6,
+                &f.interns,
+                BodySemantic::Standard(StandardOperation::BTreeMapIterSizeHint),
+                mk_sig(vec![f.iter_ref], f.size_hint_ty),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "it_len",
+                7,
+                &f.interns,
+                BodySemantic::Standard(StandardOperation::BTreeMapIterLen),
+                mk_sig(vec![f.iter_ref], f.usize_ty),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "m_clone",
+                8,
+                &f.interns,
+                BodySemantic::Standard(StandardOperation::BTreeMapClone),
+                mk_sig(vec![f.map_ref], f.map_ty),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "m_drop",
+                9,
+                &f.interns,
+                BodySemantic::DropGlue(f.map_ty),
+                mk_sig(vec![f.map_mut_ref], f.unit),
+                vec![],
+                false,
+            ),
+        ];
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for item in items {
+            live.insert(item.name.clone());
+            table.insert(item.name.clone(), item);
+        }
+        let mut funcs = BTreeMap::new();
+        funcs.insert(JsName::new("entry".to_owned()), Ok(root_b.finish()));
+        TestProgram { table, funcs, live }
+    }
+
+    #[test]
+    fn ordered_btree_map_commits_under_bstr_and_declines_under_utf16_or_fat_str() {
+        let f = build_plan_fixture();
+        let prog = build_base_program(&f, None);
+        let drop_glue = DropGlueIndex::default();
+
+        // 1. Under js-str=bytes + native_string_enabled + !fat_str: commits all 8 items!
+        let heap = HeapPlan {
+            native_string_enabled: true,
+            fat_str: false,
+            ..HeapPlan::default()
+        };
+        let opts_bstr = Opts {
+            str_repr: StrRepr::Bytes,
+            ..Opts::default()
+        };
+        let cx_ok = ReprCx {
+            opts: &opts_bstr,
+            drop_glue: &drop_glue,
+            heap: &heap,
+        };
+        let out_ok = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx_ok);
+        assert!(
+            out_ok.has_native_map,
+            "ordered BTreeMap<String, u64> must commit under bstr"
+        );
+        for name in [
+            "m_new",
+            "m_insert",
+            "m_iter",
+            "it_next",
+            "it_size_hint",
+            "it_len",
+            "m_clone",
+            "m_drop",
+        ] {
+            assert!(
+                out_ok.bodies.contains_key(&JsName::new(name.to_owned())),
+                "expected native body for {name}"
+            );
+        }
+        let insert_body = &out_ok.bodies[&JsName::new("m_insert".to_owned())];
+        let insert_js = jsast::stmt_to_string(&jsast::function(
+            "m_insert",
+            insert_body.parameters.clone(),
+            insert_body.statements.clone(),
+        ));
+        assert!(
+            insert_js.contains("[$native2, $native1]"),
+            "ordered OwnedString map must preserve original key in [v, k]:\n{insert_js}"
+        );
+
+        // 2. Under UTF-16 mode: declines cleanly (0 rewritten bodies)!
+        let opts_utf16 = Opts {
+            str_repr: StrRepr::Utf16,
+            ..Opts::default()
+        };
+        let cx_utf16 = ReprCx {
+            opts: &opts_utf16,
+            drop_glue: &drop_glue,
+            heap: &heap,
+        };
+        let out_utf16 = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx_utf16);
+        assert!(!out_utf16.has_native_map);
+        assert!(out_utf16.bodies.is_empty());
+
+        // 3. Under fat_str = true: declines cleanly!
+        let heap_fat = HeapPlan {
+            native_string_enabled: false,
+            fat_str: true,
+            ..HeapPlan::default()
+        };
+        let cx_fat = ReprCx {
+            opts: &opts_bstr,
+            drop_glue: &drop_glue,
+            heap: &heap_fat,
+        };
+        let out_fat = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx_fat);
+        assert!(!out_fat.has_native_map);
+        assert!(out_fat.bodies.is_empty());
+    }
+
+    #[test]
+    fn unsupported_op_on_btree_map_iter_disqualifies_owning_map() {
+        let f = build_plan_fixture();
+        let drop_glue = DropGlueIndex::default();
+        let heap = HeapPlan {
+            native_string_enabled: true,
+            ..HeapPlan::default()
+        };
+        let opts = Opts {
+            str_repr: StrRepr::Bytes,
+            ..Opts::default()
+        };
+        let cx = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap,
+        };
+
+        let run_case = |label: &str, bad_sig: Signature, build_bad: &dyn Fn(&mut FuncBuilder)| {
+            let mut prog = build_base_program(&f, Some("bad_iter_user"));
+            let bad_item = mk_item(
+                "bad_iter_user",
+                99,
+                &f.interns,
+                BodySemantic::Ordinary,
+                bad_sig.clone(),
+                vec![],
+                false,
+            );
+            let mut b = FuncBuilder::new(bad_item.jir.body.as_ref().unwrap().item, bad_sig);
+            build_bad(&mut b);
+            prog.live.insert(bad_item.name.clone());
+            prog.table.insert(bad_item.name.clone(), bad_item);
+            prog.funcs
+                .insert(JsName::new("bad_iter_user".to_owned()), Ok(b.finish()));
+
+            let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
+            assert!(
+                !out.has_native_map && out.bodies.is_empty(),
+                "case `{label}` must disqualify owning BTreeMap and rewrite 0 items"
+            );
+        };
+
+        // 1. Field read on Iter
+        run_case("field_on_iter", mk_sig(vec![f.iter_ref], f.unit), &|b| {
+            let p = b.param(f.iter_ref, O);
+            let _ = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p,
+                    variant: None,
+                    field: 0,
+                },
+                f.usize_ty,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        });
+
+        // 2. OpKind::Copy on Iter
+        run_case("copy_iter", mk_sig(vec![f.iter_ty], f.unit), &|b| {
+            let p = b.param(f.iter_ty, O);
+            let _ = b.op(FuncBuilder::ENTRY, OpKind::Copy(p), f.iter_ty, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        });
+
+        // 3. Aggregate constructing baseline Iter (e.g. from CustomAlloc BTreeMap::iter or IterMut::iter)
+        run_case("aggregate_iter", mk_sig(vec![], f.iter_ty), &|b| {
+            let it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: f.iter_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                f.iter_ty,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(it)));
+        });
+
+        // 4. Direct StoreThrough on &mut Iter (non-member overwrite)
+        run_case(
+            "store_through_iter",
+            mk_sig(vec![f.iter_mut_ref, f.iter_ty], f.unit),
+            &|b| {
+                let ptr = b.param(f.iter_mut_ref, O);
+                let v = b.param(f.iter_ty, O);
+                b.effect(FuncBuilder::ENTRY, OpKind::StoreThrough { ptr, v }, O);
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            },
+        );
+
+        // 5. RawView on Iter
+        run_case("raw_view_iter", mk_sig(vec![f.iter_ty], f.unit), &|b| {
+            let p = b.param(f.iter_ty, O);
+            let _ = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::RawView {
+                    root: Root::Value(p),
+                    path: vec![],
+                    mutable: false,
+                },
+                f.iter_ref,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        });
+
+        // 6. Control: indirect call with Iter
+        let mut f_sig = mk_sig(vec![f.iter_ref], f.unit);
+        f_sig.abi.parameters = 1;
+        run_case("indirect_call_iter", f_sig, &|b| {
+            let p = b.param(f.iter_ref, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Indirect {
+                        signature: f.iter_ref,
+                    },
+                    function: None,
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         });
     }
 }

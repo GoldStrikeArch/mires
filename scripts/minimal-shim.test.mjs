@@ -134,7 +134,7 @@ test("module mode emits lexical ESM bindings, elides unused _boxes, and deduplic
 
   const withBox = minimalShim(["__rt._put(b, 0, v); __rt.box(v);"], fullShim, { module: true });
   parse(withBox.source, { ecmaVersion: 2018, sourceType: "module" });
-  assert.match(withBox.source, /let \$rt__boxes = new WeakMap\(\);/);
+  assert.match(withBox.source, /let \$rt__boxes = \(\(\) => \{/);
   assert.match(withBox.source, /\$rt__boxes\.set\(value, \{ \$b: buf, \$o: off \}\);/);
 
   const literalShim = `${shim}globalThis.__rt.str = () => "__rt.outer";\n`;

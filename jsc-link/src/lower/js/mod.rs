@@ -367,6 +367,9 @@ pub(super) struct EmitState {
     /// Single-use `Cast(&T -> *const T)` values feeding a constant-1 `copy`/`copy_nonoverlapping`
     /// under Tier A without raw allocs; lowered without `__rt.box` (populated lazily on first use).
     pub(super) direct_ref_copy_casts: Option<BTreeSet<ValueId>>,
+    /// Single-use `Cast(&mut T -> *mut T)` / `RawView` values feeding only a direct bare-aggregate
+    /// `typed_swap_nonoverlapping` intrinsic; lowered without `__rt.box` (populated lazily).
+    pub(super) direct_swap_bare_args: Option<BTreeSet<ValueId>>,
 }
 
 impl EmitState {
@@ -1440,6 +1443,7 @@ impl<'a> JsCx<'a> {
             &self.env.heap().smi_u32_fields,
         );
         self.state.direct_ref_copy_casts = None;
+        self.state.direct_swap_bare_args = None;
         self
     }
 
@@ -1471,6 +1475,22 @@ impl<'a> JsCx<'a> {
                 crate::analysis::heap::direct_ref_copy_one_casts(env.func, env.table, env.interns)
             })
             .contains(&value)
+    }
+
+    /// True when `value` is a single-use `Cast` or `RawView` whose sole consumer is a direct
+    /// bare-aggregate `typed_swap_nonoverlapping` intrinsic, so it can bypass `__rt.box`.
+    pub(super) fn is_direct_swap_bare_arg(&mut self, value: ValueId) -> bool {
+        if !self.env.opts.is_optimized() {
+            return false;
+        }
+        if self.state.direct_swap_bare_args.is_none() {
+            let set = intrinsics::direct_swap_bare_args(self);
+            self.state.direct_swap_bare_args = Some(set);
+        }
+        self.state
+            .direct_swap_bare_args
+            .as_ref()
+            .is_some_and(|set| set.contains(&value))
     }
 
     /// Gives a semantic value a physical JavaScript expression. Slice-lane parameters use this

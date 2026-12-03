@@ -80,6 +80,9 @@ struct LoopMatch {
     removed_invariant_params: BTreeMap<RBlockId, Vec<usize>>,
     rewrite_blocks: BTreeSet<RBlockId>,
     pass_item_ref: bool,
+    mutable: bool,
+    direct_ptr_access: bool,
+    old_ptr_param: ValueId,
     exit: RBlockId,
     source: ValueId,
     len: ValueId,
@@ -131,6 +134,7 @@ struct CursorBounds {
     end_param_idx: Option<usize>,
     elem_ty: TypeId,
     usize_ty: TypeId,
+    mutable: bool,
 }
 
 struct DriverMatch {
@@ -139,6 +143,7 @@ struct DriverMatch {
     removed_invariant_params: BTreeMap<RBlockId, Vec<usize>>,
     old_item_ref: Option<ValueId>,
     old_item: Option<ValueId>,
+    direct_ptr_access: bool,
     item_ref_ty: TypeId,
     origin: OriginId,
 }
@@ -157,6 +162,7 @@ struct LocalityCheck<'a> {
     bypassed_driver: Option<RBlockId>,
     removed_params: &'a [usize],
     exposed: &'a [Option<ValueId>],
+    direct_ptr_param: Option<ValueId>,
     extra_backedge_roots: &'a [ValueId],
 }
 
@@ -236,7 +242,7 @@ fn cursor_type_for_slice(table: &TypeTable, usize_ty: TypeId, usize_bytes: u8) -
     }
 }
 
-fn ref_to_type(table: &TypeTable, pointee: TypeId) -> Option<TypeId> {
+fn ref_to_type(table: &TypeTable, pointee: TypeId, mutable: bool) -> Option<TypeId> {
     table
         .descriptors()
         .iter()
@@ -245,8 +251,8 @@ fn ref_to_type(table: &TypeTable, pointee: TypeId) -> Option<TypeId> {
                 d.kind,
                 TypeKind::Reference {
                     pointee: found,
-                    mutable: false,
-                } if found == pointee
+                    mutable: m,
+                } if found == pointee && m == mutable
             )
         })
         .map(|d| d.id)
@@ -260,22 +266,19 @@ fn bool_type(table: &TypeTable) -> Option<TypeId> {
         .map(|descriptor| descriptor.id)
 }
 
-fn sized_non_zst_slice_element(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
-    let pointee = match table.get(ty).map(|descriptor| &descriptor.kind) {
-        Some(TypeKind::Reference {
+fn sized_non_zst_slice_element(table: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
+    let (pointee, mutable) = match table.get(ty).map(|descriptor| &descriptor.kind) {
+        Some(TypeKind::Reference { pointee, mutable }) => (*pointee, *mutable),
+        Some(TypeKind::RawPointer {
             pointee,
             mutable: false,
-        })
-        | Some(TypeKind::RawPointer {
-            pointee,
-            mutable: false,
-        }) => *pointee,
+        }) => (*pointee, false),
         _ => return None,
     };
     let TypeKind::Slice(element) = table.get(pointee)?.kind else {
         return None;
     };
-    is_sized_non_zst(table, element).then_some(element)
+    is_sized_non_zst(table, element).then_some((element, mutable))
 }
 
 impl<'a> MatchCx<'a> {
@@ -482,22 +485,27 @@ impl<'a> MatchCx<'a> {
         let ptr_root = self.strip_ptr_wrapper_stop_params(&header.params, ptr_side)?;
         let p_idx = header.params.iter().position(|p| *p == ptr_root)?;
         let raw = self.strip_ptr_wrapper(preheader_args[p_idx])?;
-        let source = match self.definition(raw).map(|op| &op.kind) {
+        let (source, raw_mutable) = match self.definition(raw).map(|op| &op.kind) {
             Some(OpKind::RawView {
                 root: Root::Value(source),
                 path,
-                mutable: false,
-            }) if path.as_slice() == [Proj::Deref] => *source,
-            Some(OpKind::SliceView { .. }) => raw,
-            _ if is_immutable_slice_ref(self.func, self.table, raw) => raw,
-            _ => return None,
+                mutable,
+            }) if path.as_slice() == [Proj::Deref] => (*source, *mutable),
+            Some(OpKind::SliceView { .. }) => {
+                let (_, m) = sized_non_zst_slice_element(self.table, self.value_ty(raw)?)?;
+                (raw, m)
+            }
+            _ => (raw, is_slice_ref(self.func, self.table, raw)?),
         };
         let source_block = self.value_def_block(source)?;
         if region.scc.contains(&source_block) || !doms.dominates(source_block, region.preheader) {
             return None;
         }
-        let elem_ty = sized_non_zst_slice_element(self.table, self.value_ty(source)?)?;
-        if !is_raw_ptr_to(self.table, shape.cmp_ty, elem_ty) {
+        let (elem_ty, mutable) = sized_non_zst_slice_element(self.table, self.value_ty(source)?)?;
+        if mutable != raw_mutable {
+            return None;
+        }
+        if !is_raw_ptr_to(self.table, shape.cmp_ty, elem_ty, mutable) {
             return None;
         }
         let end_leaf = self.strip_ptr_wrapper_until(&header.params, end_side)?;
@@ -532,7 +540,7 @@ impl<'a> MatchCx<'a> {
         else {
             return None;
         };
-        if !is_raw_ptr_to(self.table, end_ty, elem_ty) {
+        if !is_raw_ptr_to(self.table, end_ty, elem_ty, mutable) {
             return None;
         }
         let end_base_root = self.strip_ptr_wrapper(end_base)?;
@@ -540,6 +548,16 @@ impl<'a> MatchCx<'a> {
             return None;
         }
         if !self.source_length_matches(source, len) {
+            return None;
+        }
+        if mutable
+            && !self.mutable_source_unaliased_in_loop(
+                region,
+                source,
+                (p_idx, end_param_idx),
+                (preheader_args[p_idx], len, end_root),
+            )
+        {
             return None;
         }
         let usize_ty = self.value_ty(len)?;
@@ -558,6 +576,7 @@ impl<'a> MatchCx<'a> {
             end_param_idx,
             elem_ty,
             usize_ty,
+            mutable,
         })
     }
 
@@ -590,7 +609,7 @@ impl<'a> MatchCx<'a> {
                 ty: next_ty,
             } = op.kind
             {
-                if is_raw_ptr_to(self.table, next_ty, bounds.elem_ty)
+                if is_raw_ptr_to(self.table, next_ty, bounds.elem_ty, bounds.mutable)
                     && self.strip_ptr_wrapper(base) == Some(bounds.ptr_param)
                     && self.is_scalar(one, 1)
                 {
@@ -654,10 +673,11 @@ impl<'a> MatchCx<'a> {
         let removed_invariant_params =
             self.validate_dead_invariant_params(region, bounds.p_idx, &invariant_param_candidates)?;
 
-        // Find old_item_ref and/or old_item in driver.
+        // Find old_item_ref and/or old_item (or direct mutable StoreThrough on ptr_param) in driver.
         let mut old_item_ref = None;
         let mut old_item_ref_op = None;
         let mut old_item = None;
+        let mut direct_ptr_access = false;
         let mut item_ref_ty = None;
         let mut origin = shape.cmp_origin;
 
@@ -665,15 +685,16 @@ impl<'a> MatchCx<'a> {
             if let OpKind::BorrowView {
                 root: Root::Value(ptr),
                 path,
-                mutable: false,
+                mutable,
             } = &op.kind
             {
-                if path.as_slice() == [Proj::Deref]
+                if *mutable == bounds.mutable
+                    && path.as_slice() == [Proj::Deref]
                     && self.strip_ptr_wrapper(*ptr) == Some(bounds.ptr_param)
                 {
                     if let Some(res) = op.result {
                         if let Some(ty) = self.value_ty(res) {
-                            if is_ref_to(self.table, ty, bounds.elem_ty) {
+                            if is_ref_to(self.table, ty, bounds.elem_ty, bounds.mutable) {
                                 old_item_ref = Some(res);
                                 old_item_ref_op = Some(op_idx);
                                 item_ref_ty = Some(ty);
@@ -694,19 +715,35 @@ impl<'a> MatchCx<'a> {
         }
         if let Some(ref_val) = old_item_ref {
             removed_driver_ops.insert(old_item_ref_op?);
-            for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
-                if let OpKind::Deref(target) = op.kind {
-                    if self.strip_copies_local(driver, target) == ref_val {
-                        if let Some(res) = op.result {
-                            if self.value_ty(res) == Some(bounds.elem_ty) {
-                                old_item = Some(res);
-                                origin = op.origin;
-                                removed_driver_ops.insert(op_idx);
-                                break;
+            // For immutable loops, hoist an immediate `Deref(item_ref)` into `direct`. For mutable
+            // loops, leave `Deref(item_ref)` in place so relative ordering against `StoreThrough`
+            // on `item_ref` is always preserved.
+            if !bounds.mutable {
+                for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
+                    if let OpKind::Deref(target) = op.kind {
+                        if self.strip_copies_local(driver, target) == ref_val {
+                            if let Some(res) = op.result {
+                                if self.value_ty(res) == Some(bounds.elem_ty) {
+                                    old_item = Some(res);
+                                    origin = op.origin;
+                                    removed_driver_ops.insert(op_idx);
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+            }
+        } else if bounds.mutable {
+            let has_direct_store = driver_block.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::StoreThrough { ptr, v } if ptr == bounds.ptr_param && v != bounds.ptr_param
+                )
+            });
+            if has_direct_store {
+                direct_ptr_access = true;
+                item_ref_ty = ref_to_type(self.table, bounds.elem_ty, true);
             }
         } else {
             for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
@@ -730,10 +767,10 @@ impl<'a> MatchCx<'a> {
                     }
                 }
             }
-            item_ref_ty = ref_to_type(self.table, bounds.elem_ty);
+            item_ref_ty = ref_to_type(self.table, bounds.elem_ty, false);
         }
         let item_ref_ty = item_ref_ty?;
-        if old_item_ref.is_none() && old_item.is_none() {
+        if old_item_ref.is_none() && old_item.is_none() && !direct_ptr_access {
             return None;
         }
         self.collect_unused_zst_ops_in_block(driver, zst_candidates, &mut removed_driver_ops);
@@ -744,6 +781,7 @@ impl<'a> MatchCx<'a> {
             removed_invariant_params,
             old_item_ref,
             old_item,
+            direct_ptr_access,
             item_ref_ty,
             origin,
         })
@@ -803,6 +841,7 @@ impl<'a> MatchCx<'a> {
                     bypassed_driver: None,
                     removed_params: &candidate_params,
                     exposed: &[Some(idx_param), driver.old_item_ref, driver.old_item],
+                    direct_ptr_param: driver.direct_ptr_access.then_some(bounds.ptr_param),
                     extra_backedge_roots: &[next_idx],
                 }) {
                     removed_driver_ops.extend(counter_ops);
@@ -870,6 +909,7 @@ impl<'a> MatchCx<'a> {
         }
 
         let bypassed_driver = (body != driver.driver).then_some(driver.driver);
+        let direct_ptr_param = driver.direct_ptr_access.then_some(bounds.ptr_param);
         if !self.removed_ops_are_local(&LocalityCheck {
             region: &region,
             removed_ops: &removed_ops,
@@ -885,6 +925,7 @@ impl<'a> MatchCx<'a> {
                 },
                 driver.old_item,
             ],
+            direct_ptr_param,
             extra_backedge_roots: &[],
         }) {
             return None;
@@ -897,8 +938,9 @@ impl<'a> MatchCx<'a> {
             enumerated.old_index,
             driver.old_item_ref,
             driver.old_item,
+            direct_ptr_param,
         );
-        if !self.non_escaping(&region.scc, &tainted) {
+        if !self.non_escaping(&region.scc, &tainted, direct_ptr_param) {
             return None;
         }
 
@@ -936,6 +978,9 @@ impl<'a> MatchCx<'a> {
             removed_invariant_params: driver.removed_invariant_params,
             rewrite_blocks: region.scc,
             pass_item_ref,
+            mutable: bounds.mutable,
+            direct_ptr_access: driver.direct_ptr_access,
+            old_ptr_param: bounds.ptr_param,
             exit,
             source: bounds.source,
             len: bounds.len,
@@ -1501,8 +1546,19 @@ impl<'a> MatchCx<'a> {
                 {
                     continue;
                 }
+                let allowed_direct_ptr = check.direct_ptr_param.is_some_and(|dp| {
+                    region.scc.contains(&block.id)
+                        && !is_bypassed
+                        && match &op.kind {
+                            OpKind::StoreThrough { ptr, v } => *ptr == dp && *v != dp,
+                            OpKind::Deref(ptr) => *ptr == dp,
+                            _ => false,
+                        }
+                });
                 if op_uses_any(&op.kind, |value| {
-                    removed.contains(&value) && !allowed.contains(&value)
+                    removed.contains(&value)
+                        && !allowed.contains(&value)
+                        && !(allowed_direct_ptr && Some(value) == check.direct_ptr_param)
                 }) {
                     return false;
                 }
@@ -1558,12 +1614,152 @@ impl<'a> MatchCx<'a> {
         true
     }
 
+    fn mutable_source_unaliased_in_loop(
+        &self,
+        region: &LoopRegion,
+        source: ValueId,
+        (p_idx, end_param_idx): (usize, Option<usize>),
+        (preheader_ptr, len, end_root): (ValueId, ValueId, ValueId),
+    ) -> bool {
+        // Collect values that legitimately form the preheader cursor/end setup from `source`.
+        let mut cursor_setup: BTreeSet<ValueId> = BTreeSet::new();
+        let mut collect_chain = |mut v: ValueId| {
+            for _ in 0..24 {
+                if !cursor_setup.insert(v) {
+                    break;
+                }
+                let Some(op) = self.definition(v) else {
+                    break;
+                };
+                match &op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) => v = *s,
+                    OpKind::Cast {
+                        kind,
+                        v: s,
+                        from,
+                        to,
+                    } if is_lossless_ptr_cast(self.table, *kind, *from, *to) => v = *s,
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } if self
+                        .value_ty(*base)
+                        .and_then(|ty| ptr_wrapper_field(self.table, ty))
+                        == Some(*field as usize) =>
+                    {
+                        v = *base;
+                    }
+                    OpKind::Aggregate {
+                        ty,
+                        variant: 0,
+                        active_field: None,
+                        fields,
+                        ..
+                    } => {
+                        let Some(idx) = ptr_wrapper_aggregate_field(self.table, *ty, fields.len())
+                        else {
+                            break;
+                        };
+                        v = fields[idx];
+                    }
+                    OpKind::RawView {
+                        root: Root::Value(s),
+                        path,
+                        ..
+                    } if path.as_slice() == [Proj::Deref] => v = *s,
+                    _ => break,
+                }
+            }
+        };
+        collect_chain(preheader_ptr);
+        collect_chain(end_root);
+        if let Some(OpKind::Binary {
+            op: BinaryOp::Offset,
+            l,
+            ..
+        }) = self.definition(end_root).map(|op| &op.kind)
+        {
+            collect_chain(*l);
+        }
+        cursor_setup.remove(&source);
+        cursor_setup.insert(len);
+
+        // Compute transitive aliases of `source` (excluding `cursor_setup` and `len`).
+        let mut aliases: BTreeSet<ValueId> = BTreeSet::from([source]);
+        for _ in 0..self.func.values.len().max(1) {
+            let before = aliases.len();
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else {
+                        // Any store of `source` or an alias (or raw cursor pointer) into a cell,
+                        // field, or pointee lets unsafe code read/mutate it inside the loop.
+                        if matches!(
+                            op.kind,
+                            OpKind::CellStore { .. }
+                                | OpKind::SetField { .. }
+                                | OpKind::StoreThrough { .. }
+                        ) && op_uses_any(&op.kind, |u| {
+                            aliases.contains(&u) || cursor_setup.contains(&u)
+                        }) {
+                            return false;
+                        }
+                        continue;
+                    };
+                    if cursor_setup.contains(&res) {
+                        continue;
+                    }
+                    if matches!(
+                        op.kind,
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            ..
+                        }
+                    ) {
+                        continue;
+                    }
+                    if op_uses_any(&op.kind, |u| aliases.contains(&u)) {
+                        aliases.insert(res);
+                    }
+                }
+                for (target, args) in block.term.edges() {
+                    for (pos, arg) in args.iter().enumerate() {
+                        if target == region.header && (pos == p_idx || Some(pos) == end_param_idx) {
+                            continue;
+                        }
+                        if aliases.contains(arg) {
+                            if let Some(&param) = self.func.blocks[target].params.get(pos) {
+                                aliases.insert(param);
+                            }
+                        }
+                    }
+                }
+            }
+            if aliases.len() == before {
+                break;
+            }
+        }
+
+        for &b in &region.scc {
+            let block = &self.func.blocks[b];
+            if block
+                .all_ops()
+                .any(|op| op_uses_any(&op.kind, |u| aliases.contains(&u)))
+                || term_uses_any(&block.term, |u| aliases.contains(&u))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn tainted_values(
         &self,
         seeds: &[ValueId],
         old_index: Option<ValueId>,
         old_item_ref: Option<ValueId>,
         old_byte: Option<ValueId>,
+        direct_ptr_param: Option<ValueId>,
     ) -> BTreeSet<ValueId> {
         let mut tainted: BTreeSet<ValueId> = seeds.iter().copied().collect();
         for _ in 0..self.func.values.len().max(1) {
@@ -1579,6 +1775,11 @@ impl<'a> MatchCx<'a> {
                     }
                 }
                 for op in block.all_ops() {
+                    if let OpKind::Deref(ptr) = op.kind {
+                        if direct_ptr_param == Some(ptr) {
+                            continue;
+                        }
+                    }
                     if op_uses_any(&op.kind, |value| tainted.contains(&value)) {
                         if let Some(result) = op.result {
                             if Some(result) != old_index
@@ -1598,7 +1799,12 @@ impl<'a> MatchCx<'a> {
         tainted
     }
 
-    fn non_escaping(&self, loop_blocks: &BTreeSet<RBlockId>, tainted: &BTreeSet<ValueId>) -> bool {
+    fn non_escaping(
+        &self,
+        loop_blocks: &BTreeSet<RBlockId>,
+        tainted: &BTreeSet<ValueId>,
+        direct_ptr_param: Option<ValueId>,
+    ) -> bool {
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 if !op_uses_any(&op.kind, |value| tainted.contains(&value)) {
@@ -1619,8 +1825,11 @@ impl<'a> MatchCx<'a> {
                     OpKind::Aggregate { .. } => op.result.is_some_and(|r| tainted.contains(&r)),
                     OpKind::Intrinsic { fallback: None, .. } => op.result.is_some(),
                     OpKind::SetField { base, .. } => tainted.contains(base),
-                    OpKind::StoreThrough { ptr, .. } => {
-                        tainted.contains(ptr) && self.mutable_borrow(*ptr)
+                    OpKind::StoreThrough { ptr, v } => {
+                        (tainted.contains(ptr) && self.mutable_borrow(*ptr))
+                            || (direct_ptr_param == Some(*ptr)
+                                && loop_blocks.contains(&block.id)
+                                && !tainted.contains(v))
                     }
                     OpKind::Assert { .. } => true,
                     _ => false,
@@ -1823,10 +2032,11 @@ impl<'a> MatchCx<'a> {
     }
 }
 
-fn is_raw_ptr_to(table: &TypeTable, ptr: TypeId, pointee: TypeId) -> bool {
+fn is_raw_ptr_to(table: &TypeTable, ptr: TypeId, pointee: TypeId, require_mut: bool) -> bool {
     matches!(
         table.get(ptr).map(|descriptor| &descriptor.kind),
-        Some(TypeKind::RawPointer { pointee: found, .. }) if *found == pointee
+        Some(TypeKind::RawPointer { pointee: found, mutable })
+            if *found == pointee && (!require_mut || *mutable)
     )
 }
 
@@ -2039,7 +2249,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         kind: OpKind::BorrowView {
             root: Root::Value(found.source),
             path: vec![Proj::Deref, Proj::Index(body_cursor)],
-            mutable: false,
+            mutable: found.mutable,
         },
     });
     if let Some(byte) = byte {
@@ -2117,7 +2327,9 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     let rewrite = |value: ValueId| {
         if Some(value) == found.old_index {
             index
-        } else if Some(value) == found.old_item_ref {
+        } else if Some(value) == found.old_item_ref
+            || (found.direct_ptr_access && value == found.old_ptr_param)
+        {
             item_ref
         } else if Some(value) == found.old_byte {
             byte.expect("matched old_byte implies new byte")
@@ -2162,17 +2374,16 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     }
 }
 
-fn is_immutable_slice_ref(func: &Func, table: &TypeTable, value: ValueId) -> bool {
-    let Some(def) = func.values.get(value) else {
-        return false;
-    };
+fn is_slice_ref(func: &Func, table: &TypeTable, value: ValueId) -> Option<bool> {
+    let def = func.values.get(value)?;
     if !matches!(def.carrier, Carrier::Baseline | Carrier::SliceView) {
-        return false;
+        return None;
     }
-    matches!(
-        table.get(def.ty).map(|d| &d.kind),
-        Some(TypeKind::Reference { mutable: false, .. })
-    ) && sized_non_zst_slice_element(table, def.ty).is_some()
+    let TypeKind::Reference { mutable, .. } = &table.get(def.ty)?.kind else {
+        return None;
+    };
+    sized_non_zst_slice_element(table, def.ty)?;
+    Some(*mutable)
 }
 
 fn is_str_ref_to_byte_slice_ref(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
@@ -2299,9 +2510,453 @@ fn term_uses_any(term: &RTerm, mut pred: impl FnMut(ValueId) -> bool) -> bool {
     found
 }
 
-fn is_ref_to(table: &TypeTable, reference: TypeId, pointee: TypeId) -> bool {
-    matches!(table.get(reference).map(|descriptor| &descriptor.kind), Some(TypeKind::Reference { pointee: found, mutable: false }) if *found == pointee)
+fn is_ref_to(table: &TypeTable, reference: TypeId, pointee: TypeId, mutable: bool) -> bool {
+    matches!(
+        table.get(reference).map(|descriptor| &descriptor.kind),
+        Some(TypeKind::Reference { pointee: found, mutable: m })
+            if *found == pointee && *m == mutable
+    )
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod mut_tests {
+    use super::*;
+    use crate::jir::repr::FuncBuilder;
+    use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature, UnaryOp};
+    use crate::jir::types::{IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+
+    const BOOL: TypeId = TypeId(1);
+    const U8: TypeId = TypeId(2);
+    const USIZE: TypeId = TypeId(3);
+    const ISIZE: TypeId = TypeId(4);
+    const SLICE_U8: TypeId = TypeId(5);
+    const MUT_REF_SLICE: TypeId = TypeId(6);
+    const MUT_PTR_SLICE: TypeId = TypeId(7);
+    const MUT_PTR_U8: TypeId = TypeId(8);
+    const MUT_REF_U8: TypeId = TypeId(9);
+    const O: OriginId = OriginId(1);
+
+    #[derive(Clone, Copy)]
+    enum MutCase {
+        BorrowViewReadModifyWrite,
+        DirectStoreThrough,
+        Enumerate,
+        AliasedSourceInLoop,
+        RawMutSliceSource,
+    }
+
+    fn mut_table() -> TypeTable {
+        let mut tbl = TypeTable::new();
+        let mk = |id, kind, int, size, byte_element| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size,
+                sized: size.is_some(),
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element,
+                fields: Vec::new(),
+            },
+        };
+        let int_f = |signed, bits| {
+            Some(IntFacts {
+                signed,
+                bits,
+                repr: IntRepr::Number,
+            })
+        };
+        tbl.insert(mk(BOOL, TypeKind::Bool, None, Some(1), false));
+        tbl.insert(mk(
+            U8,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            int_f(false, 8),
+            Some(1),
+            true,
+        ));
+        tbl.insert(mk(
+            USIZE,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            int_f(false, 32),
+            Some(4),
+            false,
+        ));
+        tbl.insert(mk(
+            ISIZE,
+            TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            int_f(true, 32),
+            Some(4),
+            false,
+        ));
+        tbl.insert(mk(SLICE_U8, TypeKind::Slice(U8), None, None, false));
+        tbl.insert(mk(
+            MUT_REF_SLICE,
+            TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: true,
+            },
+            None,
+            Some(8),
+            false,
+        ));
+        tbl.insert(mk(
+            MUT_PTR_SLICE,
+            TypeKind::RawPointer {
+                pointee: SLICE_U8,
+                mutable: true,
+            },
+            None,
+            Some(8),
+            false,
+        ));
+        tbl.insert(mk(
+            MUT_PTR_U8,
+            TypeKind::RawPointer {
+                pointee: U8,
+                mutable: true,
+            },
+            None,
+            Some(4),
+            false,
+        ));
+        tbl.insert(mk(
+            MUT_REF_U8,
+            TypeKind::Reference {
+                pointee: U8,
+                mutable: true,
+            },
+            None,
+            Some(4),
+            false,
+        ));
+        tbl
+    }
+
+    fn build_mut_loop(case: MutCase) -> (Func, TypeTable, Vec<SliceIteratorLoop>) {
+        let tbl = mut_table();
+        let src_ty = if matches!(case, MutCase::RawMutSliceSource) {
+            MUT_PTR_SLICE
+        } else {
+            MUT_REF_SLICE
+        };
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![src_ty],
+                result: USIZE,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let header = b.block();
+        let driver = b.block();
+        let exit = b.block();
+        let slice = b.param(src_ty, O);
+
+        let raw_slice = if matches!(case, MutCase::RawMutSliceSource) {
+            slice
+        } else {
+            b.op(
+                entry,
+                OpKind::RawView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+                MUT_PTR_SLICE,
+                O,
+            )
+        };
+        let start_ptr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_slice,
+                from: MUT_PTR_SLICE,
+                to: MUT_PTR_U8,
+            },
+            MUT_PTR_U8,
+            O,
+        );
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: src_ty,
+            },
+            USIZE,
+            O,
+        );
+        let end_ptr = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: start_ptr,
+                r: len,
+                ty: MUT_PTR_U8,
+            },
+            MUT_PTR_U8,
+            O,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        let cur_param = b.block_param(header, MUT_PTR_U8, O);
+        let idx_param = matches!(case, MutCase::Enumerate).then(|| b.block_param(header, USIZE, O));
+        let init_args = match idx_param {
+            Some(_) => vec![start_ptr, zero],
+            None => vec![start_ptr],
+        };
+        b.terminate(entry, RTerm::Goto(header, init_args));
+
+        let eq = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: cur_param,
+                r: end_ptr,
+                ty: MUT_PTR_U8,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: eq,
+                scrut_ty: BOOL,
+                cases: vec![(0, driver, Vec::new())],
+                default: (exit, Vec::new()),
+            },
+        );
+
+        let one = b.op(
+            driver,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        let next_ptr = b.op(
+            driver,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: cur_param,
+                r: one,
+                ty: MUT_PTR_U8,
+            },
+            MUT_PTR_U8,
+            O,
+        );
+        let one_u8 = b.op(
+            driver,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            U8,
+            O,
+        );
+        match case {
+            MutCase::DirectStoreThrough => {
+                b.effect(
+                    driver,
+                    OpKind::StoreThrough {
+                        ptr: cur_param,
+                        v: one_u8,
+                    },
+                    O,
+                );
+            }
+            MutCase::Enumerate => {
+                let item_ref = b.op(
+                    driver,
+                    OpKind::BorrowView {
+                        root: Root::Value(cur_param),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    MUT_REF_U8,
+                    O,
+                );
+                let idx_v = idx_param.expect("enumerate has index param");
+                let idx_u8 = b.op(
+                    driver,
+                    OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: idx_v,
+                        from: USIZE,
+                        to: U8,
+                    },
+                    U8,
+                    O,
+                );
+                b.effect(
+                    driver,
+                    OpKind::StoreThrough {
+                        ptr: item_ref,
+                        v: idx_u8,
+                    },
+                    O,
+                );
+            }
+            MutCase::BorrowViewReadModifyWrite
+            | MutCase::AliasedSourceInLoop
+            | MutCase::RawMutSliceSource => {
+                let item_ref = b.op(
+                    driver,
+                    OpKind::BorrowView {
+                        root: Root::Value(cur_param),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    MUT_REF_U8,
+                    O,
+                );
+                let cur_val = b.op(driver, OpKind::Deref(item_ref), U8, O);
+                let bumped = b.op(
+                    driver,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: cur_val,
+                        r: one_u8,
+                        ty: U8,
+                    },
+                    U8,
+                    O,
+                );
+                b.effect(
+                    driver,
+                    OpKind::StoreThrough {
+                        ptr: item_ref,
+                        v: bumped,
+                    },
+                    O,
+                );
+                if matches!(case, MutCase::AliasedSourceInLoop) {
+                    let _ = b.op(
+                        driver,
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            v: slice,
+                            ty: src_ty,
+                        },
+                        USIZE,
+                        O,
+                    );
+                }
+            }
+        }
+        let back_args = match idx_param {
+            Some(idx_v) => {
+                let next_idx = b.op(
+                    driver,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: idx_v,
+                        r: one,
+                        ty: USIZE,
+                    },
+                    USIZE,
+                    O,
+                );
+                vec![next_ptr, next_idx]
+            }
+            None => vec![next_ptr],
+        };
+        b.terminate(driver, RTerm::Goto(header, back_args));
+        b.terminate(exit, RTerm::Return(Some(len)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-pass Func::verify");
+        let loops = run(&mut func, &tbl);
+        (func, tbl, loops)
+    }
+
+    #[test]
+    fn mutable_slice_iter_lowers_borrow_store_enumerate_and_rejects_aliased_or_raw() {
+        for (label, case, expected_adapter) in [
+            (
+                "iter_mut_rmw",
+                MutCase::BorrowViewReadModifyWrite,
+                IteratorIdentity::Slice,
+            ),
+            (
+                "iter_mut_direct_store",
+                MutCase::DirectStoreThrough,
+                IteratorIdentity::Slice,
+            ),
+            (
+                "iter_mut_enumerate",
+                MutCase::Enumerate,
+                IteratorIdentity::Enumerate,
+            ),
+        ] {
+            let (mut func, tbl, loops) = build_mut_loop(case);
+            assert_eq!(loops.len(), 1, "{label} must lower");
+            assert_eq!(loops[0].adapter, expected_adapter);
+            assert_eq!(loops[0].cursor_ty, ISIZE);
+            assert!(
+                loops[0].byte.is_none(),
+                "{label} must NOT hoist Deref ahead of mutable body stores"
+            );
+            let direct_ops = &func.blocks[loops[0].direct].plain_ops;
+            assert!(
+                direct_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::BorrowView { mutable: true, .. })),
+                "{label} must emit mutable BorrowView in direct block"
+            );
+            crate::opt::dce::run(&mut func, &tbl);
+            func.verify(&tbl).expect("post-dce Func::verify");
+            assert!(
+                func.blocks.iter().any(|blk| blk
+                    .all_ops()
+                    .any(|op| matches!(op.kind, OpKind::StoreThrough { .. }))),
+                "{label} must preserve StoreThrough after DCE"
+            );
+        }
+
+        for (label, case) in [
+            ("aliased_source_in_loop", MutCase::AliasedSourceInLoop),
+            ("raw_mut_slice_source", MutCase::RawMutSliceSource),
+        ] {
+            let (_func, _tbl, loops) = build_mut_loop(case);
+            assert!(loops.is_empty(), "{label} must NOT lower");
+        }
+    }
+}

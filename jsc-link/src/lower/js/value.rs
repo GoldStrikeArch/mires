@@ -864,6 +864,119 @@ pub fn clone_expr(table: &TypeTable, interns: &Interns, ty: TypeId, value: Expr)
     )
 }
 
+/// Returns `true` when `expr` already evaluates to a freshly allocated (or immutable niche/unit)
+/// JavaScript value of `ty` whose nested fields require no further deep cloning, so emitting a
+/// second structural clone wrapper around `expr` is a no-op.
+fn is_fresh_shallow_value(table: &TypeTable, interns: &Interns, ty: TypeId, expr: &Expr) -> bool {
+    is_fresh_shallow_value_at(table, interns, ty, expr, 0)
+}
+
+fn is_fresh_shallow_value_at(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    expr: &Expr,
+    depth: u8,
+) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    let peeled = table.peeled(ty);
+    if peeled != ty {
+        if !table.needs_clone(peeled) {
+            return true;
+        }
+        if table.crosses_transparent_union(ty) && matches!(expr, Expr::Undefined) {
+            return true;
+        }
+        return is_fresh_shallow_value_at(table, interns, peeled, expr, depth + 1);
+    }
+    if !table.needs_clone(ty) {
+        return true;
+    }
+    let Some(descriptor) = table.get(ty) else {
+        return false;
+    };
+    match &descriptor.kind {
+        TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        } if descriptor.meta.candidate == RepresentationCandidate::None => {
+            let Some(variant) = variants.first() else {
+                return false;
+            };
+            let all_shallow_plain = variant.fields.iter().all(|field| {
+                !table.needs_clone(field.ty)
+                    && key_name(interns, field.key).as_deref() != Some("__proto__")
+            });
+            if !all_shallow_plain {
+                return false;
+            }
+            match expr {
+                Expr::Object(_) => true,
+                Expr::Cond(_, t, e) => {
+                    is_fresh_shallow_value_at(table, interns, ty, t, depth + 1)
+                        && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1)
+                }
+                _ => false,
+            }
+        }
+        TypeKind::Adt {
+            form: NominalForm::Enum,
+            variants,
+            ..
+        } => {
+            if let Some(repr) = descriptor.js.enum_repr {
+                if let Some((_, some_variant, some_field)) = repr.niche_variants() {
+                    let Some(payload_ty) = variants
+                        .get(some_variant as usize)
+                        .and_then(|v| v.fields.get(some_field as usize))
+                        .map(|f| f.ty)
+                    else {
+                        return false;
+                    };
+                    let Some(none_expr) = niche_none_expr(table, repr) else {
+                        return false;
+                    };
+                    if expr == &none_expr {
+                        return true;
+                    }
+                    if let Expr::Cond(_, t, e) = expr {
+                        return is_fresh_shallow_value_at(table, interns, ty, t, depth + 1)
+                            && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1);
+                    }
+                    return is_fresh_shallow_value_at(table, interns, payload_ty, expr, depth + 1);
+                }
+            }
+            if enum_payload_needs_deep_or_proto_clone(table, interns, variants) {
+                return false;
+            }
+            let uniform_len = uniform_int_tag_keys(table, interns, peeled).map(|k| 1 + k.len());
+            match expr {
+                Expr::Object(entries) => uniform_len.is_none_or(|n| entries.len() == n),
+                Expr::Cond(_, t, e) => {
+                    is_fresh_shallow_value_at(table, interns, ty, t, depth + 1)
+                        && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1)
+                }
+                _ => false,
+            }
+        }
+        TypeKind::Tuple(_) | TypeKind::Closure { .. } => {
+            let all_shallow = descriptor
+                .js
+                .fields
+                .iter()
+                .all(|field| !table.needs_clone(field.ty));
+            all_shallow && matches!(expr, Expr::Array(_))
+        }
+        TypeKind::Array { element, .. } => {
+            !table.needs_clone(*element) && matches!(expr, Expr::Array(_))
+        }
+        _ => false,
+    }
+}
+
 /// Like [`clone_expr`], guarding `Vec`/`String` struct fields against native carriers when
 /// `nested_clone` indicates this function may hold nested `NativeVec`/`SliceView` or native
 /// `String` carriers inside an aggregate.
@@ -874,6 +987,9 @@ pub fn clone_expr_with(
     value: Expr,
     nested_clone: crate::lower::NestedClone,
 ) -> Expr {
+    if is_fresh_shallow_value(table, interns, ty, &value) {
+        return value;
+    }
     let peeled = table.peeled(ty);
     if peeled != ty {
         if !table.needs_clone(peeled) {
@@ -2757,6 +2873,234 @@ mod tests {
         assert!(
             helper_js.contains("{ TAG: $v.TAG, a: $v.a, b: $v.b }"),
             "default arm must copy uniform keys directly:\n{helper_js}"
+        );
+    }
+
+    #[test]
+    fn clone_expr_skips_redundant_clone_on_fresh_shallow_values_and_keeps_aliasing_or_deep() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let arr_ty = TypeId(2);
+        let tree_idx_ty = TypeId(40);
+        let opt_tree_idx_ty = TypeId(41);
+        let deep_struct_ty = TypeId(42);
+        let tup_ty = TypeId(43);
+
+        interns.intern_type(mk_u32(u32_ty));
+        interns.intern_type(mk_arr(arr_ty, u32_ty, 4));
+        let d_tree = mk_struct(
+            &mut interns,
+            tree_idx_ty,
+            40,
+            &[("_0", u32_ty)],
+            RepresentationCandidate::None,
+        );
+        interns.intern_type(d_tree);
+        let d_deep = mk_struct(
+            &mut interns,
+            deep_struct_ty,
+            42,
+            &[("arr", arr_ty)],
+            RepresentationCandidate::None,
+        );
+        interns.intern_type(d_deep);
+
+        let none_name = interns.intern_str("None");
+        let some_name = interns.intern_str("Some");
+        let f0_name = interns.intern_str("_0");
+        interns.intern_type(TypeDescriptor {
+            id: opt_tree_idx_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 41,
+                },
+                args: vec![tree_idx_ty],
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: none_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: some_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: tree_idx_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: opt_tree_idx_ty,
+                unsized_tail: None,
+                enum_repr: Some(EnumRepr::NullNiche {
+                    none_variant: 0,
+                    some_variant: 1,
+                }),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: tup_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty, u32_ty]),
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: tup_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: u32_ty,
+                        offset: 4,
+                    },
+                ],
+            },
+        });
+
+        // Fresh shallow values skip redundant wrapping.
+        let fresh_idx = jsast::object_of(vec![("_0", jsast::id("x"))]);
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                tree_idx_ty,
+                fresh_idx.clone()
+            )),
+            "{ _0: x }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                opt_tree_idx_ty,
+                Expr::Null
+            )),
+            "null"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                opt_tree_idx_ty,
+                fresh_idx
+            )),
+            "{ _0: x }"
+        );
+        let fresh_opt = jsast::cond(
+            jsast::binary(BinOp::StrictNe, jsast::id("c"), Expr::Null),
+            jsast::object_of(vec![("_0", jsast::member(jsast::id("c"), "_0"))]),
+            Expr::Null,
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                opt_tree_idx_ty,
+                fresh_opt
+            )),
+            "c !== null ? { _0: c._0 } : null"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                tup_ty,
+                jsast::array(vec![jsast::id("a"), jsast::id("b")])
+            )),
+            "[a, b]"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                arr_ty,
+                jsast::array(vec![
+                    jsast::num(1),
+                    jsast::num(2),
+                    jsast::num(3),
+                    jsast::num(4)
+                ])
+            )),
+            "[1, 2, 3, 4]"
+        );
+
+        // Soundness: aliased identifiers and structs with `needs_clone` fields MUST still clone!
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                tree_idx_ty,
+                jsast::id("v")
+            )),
+            "{ _0: v._0 }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                opt_tree_idx_ty,
+                jsast::id("opt")
+            )),
+            "opt !== null ? { _0: opt._0 } : null"
+        );
+        let deep_lit = jsast::object_of(vec![("arr", jsast::id("a"))]);
+        let deep_cloned = jsast::expr_to_string(&clone_expr(
+            &interns.types,
+            &interns,
+            deep_struct_ty,
+            deep_lit,
+        ));
+        assert!(
+            deep_cloned.contains(".slice()"),
+            "struct with nested needs_clone array field must still deep-clone: {deep_cloned}"
         );
     }
 }

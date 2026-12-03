@@ -2725,11 +2725,18 @@ impl<'a> JsCx<'a> {
                 path,
                 mutable,
             } => {
-                if self.is_direct_ref_copy_cast(result) {
-                    if let (Root::Value(v), [rcgjs_object::jir::repr::Proj::Deref]) =
-                        (root, path.as_slice())
-                    {
-                        return self.expr_of(*v);
+                if self.is_direct_ref_copy_cast(result) || self.is_direct_swap_bare_arg(result) {
+                    match (root, path.as_slice()) {
+                        (Root::Value(v), [rcgjs_object::jir::repr::Proj::Deref]) => {
+                            return self.expr_of(*v);
+                        }
+                        (Root::Value(v), []) if self.is_direct_swap_bare_arg(result) => {
+                            return self.expr_of(*v);
+                        }
+                        (Root::Cell(cell), []) if self.is_direct_swap_bare_arg(result) => {
+                            return self.cell_expr(*cell);
+                        }
+                        _ => {}
                     }
                 }
                 self.raw_view(root, path, *mutable)
@@ -2748,7 +2755,7 @@ impl<'a> JsCx<'a> {
                 self.unary(*un, *ty, operand, int32_only)
             }
             OpKind::Cast { kind, v, from, to } => {
-                if self.is_direct_ref_copy_cast(result) {
+                if self.is_direct_ref_copy_cast(result) || self.is_direct_swap_bare_arg(result) {
                     self.expr_of(*v)
                 } else {
                     let operand = self.expr_of(*v)?;

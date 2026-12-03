@@ -4864,7 +4864,7 @@ export { demo as demo, a as a, b as b, };
         assert!(out.contains("var $rt__addrNext = 4096;"), "{out}");
         assert!(out.contains("var $rt__live_addrs = null;"), "{out}");
         assert!(out.contains("var $rt__bsub_prop = null;"), "{out}");
-        assert!(out.contains("const $rt__boxes = new WeakMap();"), "{out}");
+        assert!(out.contains("const $rt__boxes = (() => {"), "{out}");
         assert!(out.contains("const $rt__typed_array ="), "{out}");
         assert!(out.contains("const $rt_host_future_async = async"), "{out}");
         assert!(out.contains("function $rt_bstr_bytes_const(s) {"), "{out}");

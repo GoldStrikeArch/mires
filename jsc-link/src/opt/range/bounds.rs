@@ -605,6 +605,12 @@ impl Analysis {
                         | "ctpop"
                         | "bswap"
                         | "bitreverse"
+                        | "aggregate_raw_ptr"
+                        | "offset"
+                        | "arith_offset"
+                        | "slice_get_unchecked"
+                        | "transmute"
+                        | "transmute_unchecked"
                 )
             }),
             _ => false,
@@ -1098,5 +1104,376 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(stats_eff.asserts_removed, 0);
+    }
+
+    fn push_const_bounds_assert(
+        b: &mut FuncBuilder,
+        blk: crate::jir::repr::RBlockId,
+        slice: crate::jir::repr::ValueId,
+        slice_ty: TypeId,
+        index: u128,
+    ) {
+        let len = b.op(
+            blk,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: slice_ty,
+            },
+            USIZE,
+            O,
+        );
+        let idx = b.op(
+            blk,
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar {
+                bits: index,
+                bytes: 4,
+            }),
+            USIZE,
+            O,
+        );
+        let cmp = b.op(
+            blk,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: len,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        b.effect(
+            blk,
+            OpKind::Assert {
+                cond: cmp,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len,
+                    index: idx,
+                },
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+    }
+
+    #[test]
+    fn split_at_mut_aggregate_raw_ptr_tuple_field_and_merge_elide_with_witness() {
+        const MUT_PTR_U8: TypeId = TypeId(7);
+        const MUT_PTR_SLICE_U8: TypeId = TypeId(8);
+        const MUT_REF_SLICE_U8: TypeId = TypeId(9);
+        const TUPLE_SLICE_PAIR: TypeId = TypeId(10);
+
+        let mut interns = make_interns();
+        for (id, kind, size) in [
+            (
+                MUT_PTR_U8,
+                TypeKind::RawPointer {
+                    pointee: U8,
+                    mutable: true,
+                },
+                4,
+            ),
+            (
+                MUT_PTR_SLICE_U8,
+                TypeKind::RawPointer {
+                    pointee: SLICE_U8,
+                    mutable: true,
+                },
+                8,
+            ),
+            (
+                MUT_REF_SLICE_U8,
+                TypeKind::Reference {
+                    pointee: SLICE_U8,
+                    mutable: true,
+                },
+                8,
+            ),
+            (
+                TUPLE_SLICE_PAIR,
+                TypeKind::Tuple(vec![MUT_REF_SLICE_U8, MUT_REF_SLICE_U8]),
+                16,
+            ),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts {
+                    size: Some(size),
+                    sized: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(id),
+            });
+        }
+        let agg_raw_name = interns.intern_str("aggregate_raw_ptr");
+
+        // 1. `aggregate_raw_ptr(ptr, 2)` -> `Cast(&mut [u8])`: `0 < J` & `1 < J` elided, `2 < J` kept.
+        let mut b = FuncBuilder::new(
+            item(10),
+            Signature {
+                arguments: vec![MUT_PTR_U8],
+                result: USIZE,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let ptr = b.param(MUT_PTR_U8, O);
+        let two = b.op(
+            entry,
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 2, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        let raw_slice = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: agg_raw_name,
+                types: vec![MUT_PTR_SLICE_U8],
+                fallback: None,
+                args: vec![ptr, two],
+                track_caller: CallerLocation::None,
+            },
+            MUT_PTR_SLICE_U8,
+            O,
+        );
+        let slice_ref = b.op(
+            entry,
+            OpKind::Cast {
+                kind: crate::jir::semantic::CastKind::Transmute,
+                v: raw_slice,
+                from: MUT_PTR_SLICE_U8,
+                to: MUT_REF_SLICE_U8,
+            },
+            MUT_REF_SLICE_U8,
+            O,
+        );
+        push_const_bounds_assert(&mut b, entry, slice_ref, MUT_REF_SLICE_U8, 0);
+        push_const_bounds_assert(&mut b, entry, slice_ref, MUT_REF_SLICE_U8, 1);
+        push_const_bounds_assert(&mut b, entry, slice_ref, MUT_REF_SLICE_U8, 2);
+        b.terminate(entry, RTerm::Return(Some(two)));
+        let mut func = b.finish();
+        let mut witnesses = Vec::new();
+        let stats = run_with_interns_facts_and_effects(
+            &mut func,
+            &interns.types,
+            &interns,
+            None,
+            None,
+            &mut witnesses,
+        );
+        assert_eq!(
+            stats.asserts_removed, 2,
+            "0 < 2 and 1 < 2 elide; 2 < 2 stays"
+        );
+        func.verify(&interns.types).expect("func verifies");
+        witness::check_all(&witnesses, &func, &interns.types).expect("witness checks");
+
+        // 2. `Aggregate` raw slice packed into a tuple, extracted via `Field`, and `Convert`ed.
+        let mut b2 = FuncBuilder::new(
+            item(11),
+            Signature {
+                arguments: vec![MUT_PTR_U8],
+                result: USIZE,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e2 = FuncBuilder::ENTRY;
+        let ptr2 = b2.param(MUT_PTR_U8, O);
+        let two2 = b2.op(
+            e2,
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 2, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        let raw_agg = b2.op(
+            e2,
+            OpKind::Aggregate {
+                ty: MUT_PTR_SLICE_U8,
+                variant: 0,
+                active_field: None,
+                fields: vec![ptr2, two2],
+            },
+            MUT_PTR_SLICE_U8,
+            O,
+        );
+        let ref_slice = b2.op(
+            e2,
+            OpKind::Cast {
+                kind: crate::jir::semantic::CastKind::Transmute,
+                v: raw_agg,
+                from: MUT_PTR_SLICE_U8,
+                to: MUT_REF_SLICE_U8,
+            },
+            MUT_REF_SLICE_U8,
+            O,
+        );
+        let tup = b2.op(
+            e2,
+            OpKind::Aggregate {
+                ty: TUPLE_SLICE_PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![ref_slice, ref_slice],
+            },
+            TUPLE_SLICE_PAIR,
+            O,
+        );
+        let left = b2.op(
+            e2,
+            OpKind::Field {
+                base: tup,
+                variant: None,
+                field: 0,
+            },
+            MUT_REF_SLICE_U8,
+            O,
+        );
+        push_const_bounds_assert(&mut b2, e2, left, MUT_REF_SLICE_U8, 0);
+        push_const_bounds_assert(&mut b2, e2, left, MUT_REF_SLICE_U8, 1);
+        push_const_bounds_assert(&mut b2, e2, left, MUT_REF_SLICE_U8, 2);
+        b2.terminate(e2, RTerm::Return(Some(two2)));
+        let mut func2 = b2.finish();
+        let mut w2 = Vec::new();
+        let stats2 = run_with_interns_facts_and_effects(
+            &mut func2,
+            &interns.types,
+            &interns,
+            None,
+            None,
+            &mut w2,
+        );
+        assert_eq!(stats2.asserts_removed, 2);
+        func2.verify(&interns.types).expect("func2 verifies");
+        witness::check_all(&w2, &func2, &interns.types).expect("witness2 checks");
+    }
+
+    #[test]
+    fn merge_param_slice_view_bounds_elide_with_witness() {
+        const MUT_PTR_U8: TypeId = TypeId(7);
+        const MUT_REF_SLICE_U8: TypeId = TypeId(9);
+        let mut interns = make_interns();
+        for (id, kind, size) in [
+            (
+                MUT_PTR_U8,
+                TypeKind::RawPointer {
+                    pointee: U8,
+                    mutable: true,
+                },
+                4,
+            ),
+            (
+                MUT_REF_SLICE_U8,
+                TypeKind::Reference {
+                    pointee: SLICE_U8,
+                    mutable: true,
+                },
+                8,
+            ),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts {
+                    size: Some(size),
+                    sized: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(id),
+            });
+        }
+        // Acyclic merge block param joining SliceView(len=2) and SliceView(len=3):
+        // 0 < [2,3] and 1 < [2,3] elide; 2 < [2,3] MUST stay.
+        let mut b3 = FuncBuilder::new(
+            item(12),
+            Signature {
+                arguments: vec![BOOL, MUT_PTR_U8],
+                result: USIZE,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e3 = FuncBuilder::ENTRY;
+        let b_then = b3.block();
+        let b_else = b3.block();
+        let b_join = b3.block();
+        let cond = b3.param(BOOL, O);
+        let ptr3 = b3.param(MUT_PTR_U8, O);
+        let joined_slice = b3.block_param(b_join, MUT_REF_SLICE_U8, O);
+        b3.terminate(
+            e3,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![(0, b_else, Vec::new())],
+                default: (b_then, Vec::new()),
+            },
+        );
+        let c2 = b3.op(
+            b_then,
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 2, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        let sv2 = b3.op(
+            b_then,
+            OpKind::SliceView { ptr: ptr3, len: c2 },
+            MUT_REF_SLICE_U8,
+            O,
+        );
+        b3.terminate(b_then, RTerm::Goto(b_join, vec![sv2]));
+        let c3 = b3.op(
+            b_else,
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 3, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        let sv3 = b3.op(
+            b_else,
+            OpKind::SliceView { ptr: ptr3, len: c3 },
+            MUT_REF_SLICE_U8,
+            O,
+        );
+        b3.terminate(b_else, RTerm::Goto(b_join, vec![sv3]));
+        push_const_bounds_assert(&mut b3, b_join, joined_slice, MUT_REF_SLICE_U8, 0);
+        push_const_bounds_assert(&mut b3, b_join, joined_slice, MUT_REF_SLICE_U8, 1);
+        push_const_bounds_assert(&mut b3, b_join, joined_slice, MUT_REF_SLICE_U8, 2);
+        let zero = b3.op(
+            b_join,
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        b3.terminate(b_join, RTerm::Return(Some(zero)));
+        let mut func3 = b3.finish();
+        let mut w3 = Vec::new();
+        let stats3 = run_with_interns_facts_and_effects(
+            &mut func3,
+            &interns.types,
+            &interns,
+            None,
+            None,
+            &mut w3,
+        );
+        assert_eq!(
+            stats3.asserts_removed, 2,
+            "merge [2,3] elides 0 and 1, keeps 2"
+        );
+        func3.verify(&interns.types).expect("func3 verifies");
+        witness::check_all(&w3, &func3, &interns.types).expect("witness3 checks");
     }
 }

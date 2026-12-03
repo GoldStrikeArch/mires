@@ -12,6 +12,8 @@ pub mod fmt_kernel;
 pub mod map;
 pub mod num;
 
+pub use map::MapLowerConfig;
+
 use std::collections::BTreeSet;
 
 use crate::item::{JsName, LinkItem};
@@ -290,6 +292,8 @@ macro_rules! op {
     };
 }
 
+const NO_SLOTS: &[SlotRequirement] = &[];
+
 #[rustfmt::skip]
 mod ops {
     use super::*;
@@ -316,6 +320,64 @@ mod ops {
         map::legality_remove, map::btree_map_remove, &[]);
     op!(BTREE_MAP_DROP, BTreeMapDrop, 1, MUT_RECEIVER_MAP, NATIVE_MAP, MUTATES,
         map::legality_unit, map::btree_map_clear, &[]);
+    op!(BTREE_MAP_ITER, BTreeMapIter, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_ITER_NEXT, BTreeMapIterNext, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_ITER_NEXT_BACK, BTreeMapIterNextBack, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_ITER_SIZE_HINT, BTreeMapIterSizeHint, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_ITER_LEN, BTreeMapIterLen, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_ITER_CLONE, BTreeMapIterClone, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_ITER_DEFAULT, BTreeMapIterDefault, 0, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_KEYS, BTreeMapKeys, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_KEYS_NEXT, BTreeMapKeysNext, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_KEYS_NEXT_BACK, BTreeMapKeysNextBack, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_KEYS_SIZE_HINT, BTreeMapKeysSizeHint, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_KEYS_LEN, BTreeMapKeysLen, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_KEYS_CLONE, BTreeMapKeysClone, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_KEYS_DEFAULT, BTreeMapKeysDefault, 0, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_VALUES, BTreeMapValues, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_VALUES_NEXT, BTreeMapValuesNext, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_VALUES_NEXT_BACK, BTreeMapValuesNextBack, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_VALUES_SIZE_HINT, BTreeMapValuesSizeHint, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_VALUES_LEN, BTreeMapValuesLen, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_VALUES_CLONE, BTreeMapValuesClone, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_VALUES_DEFAULT, BTreeMapValuesDefault, 0, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_INTO_ITER, BTreeMapIntoIter, 1, VALUE_RECEIVER_MAP, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_INTO_ITER_NEXT, BTreeMapIntoIterNext, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_INTO_ITER_NEXT_BACK, BTreeMapIntoIterNextBack, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_INTO_ITER_SIZE_HINT, BTreeMapIntoIterSizeHint, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_INTO_ITER_LEN, BTreeMapIntoIterLen, 1, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_INTO_ITER_DROP, BTreeMapIntoIterDrop, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_INTO_ITER_DEFAULT, BTreeMapIntoIterDefault, 0, NO_SLOTS, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
+    op!(BTREE_MAP_CLONE, BTreeMapClone, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
+        map::legality_default, map::lower_default, &[]);
 }
 
 /// The registry of whole-body standard operations (`BoxDrop` and `BTreeMap*`).
@@ -333,6 +395,35 @@ pub fn registry(operation: StandardOperation) -> Option<&'static SemanticOp> {
         StandardOperation::BTreeMapInsert => &BTREE_MAP_INSERT,
         StandardOperation::BTreeMapRemove => &BTREE_MAP_REMOVE,
         StandardOperation::BTreeMapDrop => &BTREE_MAP_DROP,
+        StandardOperation::BTreeMapIter => &BTREE_MAP_ITER,
+        StandardOperation::BTreeMapIterNext => &BTREE_MAP_ITER_NEXT,
+        StandardOperation::BTreeMapIterNextBack => &BTREE_MAP_ITER_NEXT_BACK,
+        StandardOperation::BTreeMapIterSizeHint => &BTREE_MAP_ITER_SIZE_HINT,
+        StandardOperation::BTreeMapIterLen => &BTREE_MAP_ITER_LEN,
+        StandardOperation::BTreeMapIterClone => &BTREE_MAP_ITER_CLONE,
+        StandardOperation::BTreeMapIterDefault => &BTREE_MAP_ITER_DEFAULT,
+        StandardOperation::BTreeMapKeys => &BTREE_MAP_KEYS,
+        StandardOperation::BTreeMapKeysNext => &BTREE_MAP_KEYS_NEXT,
+        StandardOperation::BTreeMapKeysNextBack => &BTREE_MAP_KEYS_NEXT_BACK,
+        StandardOperation::BTreeMapKeysSizeHint => &BTREE_MAP_KEYS_SIZE_HINT,
+        StandardOperation::BTreeMapKeysLen => &BTREE_MAP_KEYS_LEN,
+        StandardOperation::BTreeMapKeysClone => &BTREE_MAP_KEYS_CLONE,
+        StandardOperation::BTreeMapKeysDefault => &BTREE_MAP_KEYS_DEFAULT,
+        StandardOperation::BTreeMapValues => &BTREE_MAP_VALUES,
+        StandardOperation::BTreeMapValuesNext => &BTREE_MAP_VALUES_NEXT,
+        StandardOperation::BTreeMapValuesNextBack => &BTREE_MAP_VALUES_NEXT_BACK,
+        StandardOperation::BTreeMapValuesSizeHint => &BTREE_MAP_VALUES_SIZE_HINT,
+        StandardOperation::BTreeMapValuesLen => &BTREE_MAP_VALUES_LEN,
+        StandardOperation::BTreeMapValuesClone => &BTREE_MAP_VALUES_CLONE,
+        StandardOperation::BTreeMapValuesDefault => &BTREE_MAP_VALUES_DEFAULT,
+        StandardOperation::BTreeMapIntoIter => &BTREE_MAP_INTO_ITER,
+        StandardOperation::BTreeMapIntoIterNext => &BTREE_MAP_INTO_ITER_NEXT,
+        StandardOperation::BTreeMapIntoIterNextBack => &BTREE_MAP_INTO_ITER_NEXT_BACK,
+        StandardOperation::BTreeMapIntoIterSizeHint => &BTREE_MAP_INTO_ITER_SIZE_HINT,
+        StandardOperation::BTreeMapIntoIterLen => &BTREE_MAP_INTO_ITER_LEN,
+        StandardOperation::BTreeMapIntoIterDrop => &BTREE_MAP_INTO_ITER_DROP,
+        StandardOperation::BTreeMapIntoIterDefault => &BTREE_MAP_INTO_ITER_DEFAULT,
+        StandardOperation::BTreeMapClone => &BTREE_MAP_CLONE,
         _ => return None,
     })
 }
@@ -372,7 +463,27 @@ fn standard_effects(operation: StandardOperation) -> Option<Effects> {
         | StandardOperation::BTreeMapLen
         | StandardOperation::BTreeMapIsEmpty
         | StandardOperation::BTreeMapContainsKey
-        | StandardOperation::BTreeMapGet => PURE,
+        | StandardOperation::BTreeMapGet
+        | StandardOperation::BTreeMapIter
+        | StandardOperation::BTreeMapIterSizeHint
+        | StandardOperation::BTreeMapIterLen
+        | StandardOperation::BTreeMapIterClone
+        | StandardOperation::BTreeMapIterDefault
+        | StandardOperation::BTreeMapKeys
+        | StandardOperation::BTreeMapKeysSizeHint
+        | StandardOperation::BTreeMapKeysLen
+        | StandardOperation::BTreeMapKeysClone
+        | StandardOperation::BTreeMapKeysDefault
+        | StandardOperation::BTreeMapValues
+        | StandardOperation::BTreeMapValuesSizeHint
+        | StandardOperation::BTreeMapValuesLen
+        | StandardOperation::BTreeMapValuesClone
+        | StandardOperation::BTreeMapValuesDefault
+        | StandardOperation::BTreeMapIntoIter
+        | StandardOperation::BTreeMapIntoIterSizeHint
+        | StandardOperation::BTreeMapIntoIterLen
+        | StandardOperation::BTreeMapIntoIterDefault
+        | StandardOperation::BTreeMapClone => PURE,
 
         StandardOperation::StringWithCapacity
         | StandardOperation::VecWithCapacity
@@ -396,7 +507,16 @@ fn standard_effects(operation: StandardOperation) -> Option<Effects> {
         | StandardOperation::BTreeMapGetMut
         | StandardOperation::BTreeMapInsert
         | StandardOperation::BTreeMapRemove
-        | StandardOperation::BTreeMapDrop => MUTATES,
+        | StandardOperation::BTreeMapDrop
+        | StandardOperation::BTreeMapIterNext
+        | StandardOperation::BTreeMapIterNextBack
+        | StandardOperation::BTreeMapKeysNext
+        | StandardOperation::BTreeMapKeysNextBack
+        | StandardOperation::BTreeMapValuesNext
+        | StandardOperation::BTreeMapValuesNextBack
+        | StandardOperation::BTreeMapIntoIterNext
+        | StandardOperation::BTreeMapIntoIterNextBack
+        | StandardOperation::BTreeMapIntoIterDrop => MUTATES,
 
         StandardOperation::StringPush
         | StandardOperation::StringPushStr
@@ -420,7 +540,7 @@ fn standard_effects(operation: StandardOperation) -> Option<Effects> {
 }
 
 /// Returns the sound effect summary for a standard call site, guarding `Clone`-invoking `Vec`
-/// operations so only primitive elements with trivial pure `Clone` bypass body inspection.
+/// and `BTreeMap` operations so only proven pure `Clone` elements bypass body inspection.
 pub fn call_effects_entry(
     operation: StandardOperation,
     types: Option<&TypeTable>,
@@ -429,6 +549,34 @@ pub fn call_effects_entry(
     args: &[crate::jir::repr::ValueId],
 ) -> Option<Effects> {
     let effects = standard_effects(operation)?;
+    if operation == StandardOperation::BTreeMapClone {
+        let types = types?;
+        let map_val = *args.first()?;
+        let mut map_ty = types.peeled(func.ty(map_val)?);
+        if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+            types.get(map_ty).map(|descriptor| &descriptor.kind)
+        {
+            map_ty = types.peeled(*pointee);
+        }
+        let map_desc = types.get(map_ty)?;
+        if map_desc.meta.candidate != RepresentationCandidate::BTreeMap
+            || map_desc.meta.allocator != AllocatorIdentity::Global
+        {
+            return None;
+        }
+        let TypeKind::Adt { args: ty_args, .. } = &map_desc.kind else {
+            return None;
+        };
+        let key_desc = types.get(types.peeled(*ty_args.first()?))?;
+        let val_desc = types.get(types.peeled(*ty_args.get(1)?))?;
+        let pure_clone = |d: &TypeDescriptor| {
+            is_trivial_clone_primitive(d)
+                || is_shared_str(types, d.id)
+                || (d.meta.candidate == RepresentationCandidate::String
+                    && d.meta.allocator == AllocatorIdentity::Global)
+        };
+        return (pure_clone(key_desc) && pure_clone(val_desc)).then_some(effects);
+    }
     if !matches!(
         operation,
         StandardOperation::VecClone
@@ -663,6 +811,49 @@ pub fn rewrite(cx: &LowerCx<'_>, selected: &[Carrier]) -> Result<Rewrite, Semant
     let statements = (op.lower)(
         cx,
         selected.first().copied(),
+        &mut runtime_helpers,
+        &mut item_references,
+    )?;
+    Ok(Rewrite {
+        operation: op.id,
+        parameters,
+        statements,
+        runtime_helpers,
+        item_references,
+    })
+}
+
+/// Builds a native `BTreeMap` or `btree_map::{Iter, Keys, Values, IntoIter}` replacement body
+/// using the whole-map configuration (`bstr` string ordering and `preserve_key` entry layout).
+pub fn rewrite_map(cx: &LowerCx<'_>, cfg: MapLowerConfig) -> Result<Rewrite, SemanticDecline> {
+    rewrite_map_with_opts(cx, cfg, false)
+}
+
+/// Builds a native `BTreeMap` or `btree_map::{Iter, Keys, Values, IntoIter}` replacement body
+/// using both the ordered-map configuration (`bstr`, `preserve_key`) and the unboxed-value flag.
+pub(crate) fn rewrite_map_with_opts(
+    cx: &LowerCx<'_>,
+    cfg: MapLowerConfig,
+    unboxed_values: bool,
+) -> Result<Rewrite, SemanticDecline> {
+    let (op, slots) = support_of(cx)?;
+    if !op.id.is_btree_map_op() {
+        return Err(SemanticDecline::UnsupportedOperation(op.id));
+    }
+    validate_abi(cx, op)?;
+    validate_slot_types(cx, slots)?;
+    map::legality_with_config(cx, op.id, cfg)?;
+
+    let parameters = (0..op.parameters)
+        .map(|index| format!("$native{index}"))
+        .collect();
+    let mut runtime_helpers = BTreeSet::new();
+    let mut item_references = BTreeSet::new();
+    let statements = map::lower_with_opts(
+        cx,
+        op.id,
+        cfg,
+        unboxed_values,
         &mut runtime_helpers,
         &mut item_references,
     )?;

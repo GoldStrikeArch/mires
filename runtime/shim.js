@@ -177,10 +177,80 @@ globalThis.__rt.overwrite = (target, value) => {
 // two raw pointers taken from the same object are the same record and
 // `ptr::eq` on them is true; `buf[0]` is the object itself, so a write through
 // the pointer reaches every other alias.
-globalThis.__rt._boxes = new WeakMap();
+//
+// Symbol-backed with lazy WeakMap fallback for non-extensible/frozen keys:
+// non-enumerable Symbol property avoids WeakMap/EphemeronHashTable overhead on
+// hot lookups while staying invisible to `Object.keys`, `for..in`, `JSON.stringify`,
+// `{ ...obj }`, `Object.assign`, and `assert.deepStrictEqual`. Checking
+// `v.$b[v.$o] === k` on reads avoids `hasOwnProperty` on the hot path while
+// keeping prototype children and stale slots distinct.
+globalThis.__rt._boxes = (() => {
+  const _sym = Symbol("mires.box");
+  const _has = Object.prototype.hasOwnProperty;
+  const _desc = { value: undefined, writable: true, configurable: true };
+  let _fb = null;
+  return {
+    get: (k) => {
+      if (k === null || (typeof k !== "object" && typeof k !== "function")) return undefined;
+      if (_fb !== null) {
+        const fv = _fb.get(k);
+        if (fv !== undefined) return fv;
+      }
+      const v = k[_sym];
+      if (v !== undefined && v.$b !== undefined && v.$b[v.$o] === k) return v;
+      return undefined;
+    },
+    has: (k) => {
+      if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
+      if (_fb !== null && _fb.has(k)) return true;
+      const v = k[_sym];
+      return v !== undefined && v.$b !== undefined && v.$b[v.$o] === k;
+    },
+    set(k, v) {
+      if (k === null || (typeof k !== "object" && typeof k !== "function")) return this;
+      if (k[_sym] !== undefined && _has.call(k, _sym)) {
+        try {
+          k[_sym] = v;
+          if (_fb !== null) _fb.delete(k);
+          return this;
+        } catch (_) {}
+      } else {
+        try {
+          _desc.value = v;
+          Object.defineProperty(k, _sym, _desc);
+          _desc.value = undefined;
+          return this;
+        } catch (_) {
+          _desc.value = undefined;
+        }
+      }
+      if (_fb === null) _fb = new WeakMap();
+      _fb.set(k, v);
+      return this;
+    },
+    delete: (k) => {
+      if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
+      let removed = _fb !== null && _fb.delete(k);
+      if (k[_sym] !== undefined && _has.call(k, _sym)) {
+        try {
+          k[_sym] = undefined;
+          return true;
+        } catch (_) {}
+      }
+      return removed;
+    },
+  };
+})();
 // The buffers this made, so that `_put` can tell the one place that stands for a
-// local from an element of a real buffer. See `_put`.
-globalThis.__rt._boxed = new WeakSet();
+// local from an element of a real buffer. See `_put`. Every `slot.$b` is a fresh
+// extensible 1-element JS array created in `box`, so a direct Symbol tag needs no WeakSet.
+globalThis.__rt._boxed = (() => {
+  const _sym = Symbol("mires.boxed");
+  return {
+    add: (b) => { b[_sym] = true; },
+    has: (b) => b != null && b[_sym] === true,
+  };
+})();
 let _has_boxed = false;
 globalThis.__rt.box = (value) => {
   let slot = globalThis.__rt._boxes.get(value);
@@ -784,10 +854,15 @@ globalThis.__rt.addr = (p, size) => {
 // addr_diff(a, b): exact `((addr(a, 1) >>> 0) - (addr(b, 1) >>> 0)) >>> 0` without
 // minting synthetic addresses when both pointers name the same plain buffer.
 globalThis.__rt.addr_diff = (a, b) => {
+  if (a === b) {
+    if (a === null || typeof a === "number" || (typeof a === "object" && (a.$b !== undefined || !("$b" in a)))) {
+      return 0;
+    }
+  }
   if (
     a !== null && b !== null && typeof a === "object" && typeof b === "object" &&
     a.$b === b.$b && a.$s === b.$s &&
-    a.$es === undefined && b.$es === undefined &&
+    a.$es === b.$es && (a.$es === undefined || a.$es === 1) &&
     a.$w === undefined && b.$w === undefined &&
     a.$f === undefined && b.$f === undefined &&
     a.$pr === undefined && b.$pr === undefined &&
@@ -799,7 +874,8 @@ globalThis.__rt.addr_diff = (a, b) => {
       typeof ao === "number" && typeof bo === "number" &&
       (ao | 0) === ao && (bo | 0) === bo &&
       buf[globalThis.__rt._view_sym] === undefined &&
-      ((ArrayBuffer.isView(buf) && !(buf instanceof DataView)) ||
+      (buf instanceof Uint8Array ||
+        (ArrayBuffer.isView(buf) && !(buf instanceof DataView)) ||
         (Array.isArray(buf) && !(_has_boxed && globalThis.__rt._boxed.has(buf))))
     ) {
       return (ao - bo) >>> 0;
@@ -1201,6 +1277,15 @@ globalThis.__rt.ptr_is_null = (ptr, size = 1) => {
 // sits in the *other* buffer. Identity finds it: an aggregate is one JavaScript
 // object, and it is in a buffer at most once.
 globalThis.__rt.offset_from = (a, b) => {
+  if (a === b) return 0;
+  if (
+    a !== null && b !== null && typeof a === "object" && typeof b === "object" &&
+    a.$b !== undefined && a.$b === b.$b &&
+    a.$pr === undefined && b.$pr === undefined &&
+    a.$w === undefined && b.$w === undefined
+  ) {
+    return a.$o === b.$o ? 0 : a.$o - b.$o;
+  }
   if (typeof a === "number" && globalThis.__rt._live_addrs !== null && a >= 4096) {
     a = globalThis.__rt.resolve_addr(a);
   }
@@ -1670,9 +1755,9 @@ globalThis.__rt.ptr_eq = (a, b) => {
 
 // Metadata participates in equality of two pointers to the same unsized type.
 globalThis.__rt.slice_ptr_eq = (a, b) =>
-  a.$l === b.$l && globalThis.__rt.ptr_eq(a, b);
+  a === b || (a.$l === b.$l && globalThis.__rt.ptr_eq(a, b));
 globalThis.__rt.fat_ptr_eq = (a, b) =>
-  a.$m === b.$m && globalThis.__rt.ptr_eq(a.$p, b.$p);
+  a === b || (a.$m === b.$m && globalThis.__rt.ptr_eq(a.$p, b.$p));
 
 // `<`, `<=`, `>`, `>=` and `Ord` on two pointers, as -1, 0 or 1. Two slots into
 // one buffer compare by offset, which is exact. Anything else falls back to the
@@ -2461,6 +2546,14 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
             aOk = aBlk === undefined || (aBlk.es === 1 && aBlk.typed === undefined);
           }
           if (aOk) {
+            if (ab === bb) {
+              if (ao === bo) return 0;
+              for (let i = 0; i < count; i++) {
+                const d = ab[ao + i] - bb[bo + i];
+                if (d !== 0) return d;
+              }
+              return 0;
+            }
             let bOk = false;
             if ((bU8 || bb instanceof Int8Array) && bb[globalThis.__rt._retyped] !== true && bb[globalThis.__rt._freed] !== true) {
               const bBlk = globalThis.__rt._blk_get(bb);
@@ -3135,15 +3228,54 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
 // Offset-0 direct-field chain recorded when an indirect aggregate is type-erased to `*const ()` /
 // `*mut ()`, enabling `Bytes::from_owner`-style `owned.cast::<AtomicUsize>()` recovery without
 // changing the erased object identity (`Box<Owned<T>>::from_raw` still recovers the full struct).
+// Lazily initialized to a Symbol-backed store (with WeakMap fallback for non-extensible keys) so
+// bundles that never call `note_prefix` still prune `_offset0_of` completely.
 globalThis.__rt._offset0_of = null;
 globalThis.__rt.note_prefix = (obj, chain) => {
   if (obj !== null && typeof obj === "object") {
-    let m = globalThis.__rt._offset0_of;
-    if (m === null) {
-      m = new WeakMap();
-      globalThis.__rt._offset0_of = m;
+    let store = globalThis.__rt._offset0_of;
+    if (store === null) {
+      const _sym = Symbol("mires.offset0");
+      const _has = Object.prototype.hasOwnProperty;
+      const _desc = { value: undefined, writable: true, configurable: true };
+      let _fb = null;
+      store = {
+        get: (k) => {
+          if (k === null || typeof k !== "object") return undefined;
+          if (_fb !== null) {
+            const fv = _fb.get(k);
+            if (fv !== undefined) return fv;
+          }
+          const v = k[_sym];
+          if (v !== undefined && _has.call(k, _sym)) return v;
+          return undefined;
+        },
+        set: (k, v) => {
+          const cur = k[_sym];
+          if (cur !== undefined && _has.call(k, _sym)) {
+            if (cur === v && (_fb === null || !_fb.has(k))) return;
+            try {
+              k[_sym] = v;
+              if (_fb !== null) _fb.delete(k);
+              return;
+            } catch (_) {}
+          } else {
+            try {
+              _desc.value = v;
+              Object.defineProperty(k, _sym, _desc);
+              _desc.value = undefined;
+              return;
+            } catch (_) {
+              _desc.value = undefined;
+            }
+          }
+          if (_fb === null) _fb = new WeakMap();
+          _fb.set(k, v);
+        },
+      };
+      globalThis.__rt._offset0_of = store;
     }
-    m.set(obj, chain);
+    store.set(obj, chain);
   }
   return obj;
 };
@@ -4091,6 +4223,7 @@ globalThis.__rt._bv_enable = (() => {
       return globalThis.__rt._unwrap_view(p);
     },
     ptr_eq(a, b) {
+      if (a === b) return true;
       const aNum = typeof a === "number";
       const bNum = typeof b === "number";
       if (!aNum && !bNum && "$b" in a && "$b" in b) {
@@ -7373,6 +7506,21 @@ globalThis.__rt.bytes_str = (buf, off, len) => {
 // `String.fromCharCode` takes a bounded run of arguments, so long runs chunk.
 globalThis.__rt._bstr_units = (buf, off, len) => {
   if (len <= 0) return "";
+  if (buf instanceof Uint8Array) {
+    if (len <= 16) return _bstr_u8_16(buf, off, len);
+    if (len <= 32) {
+      return _bstr_u8_16(buf, off, 16) + _bstr_u8_16(buf, off + 16, len - 16);
+    }
+    if (_bstr_u8_to_latin1 !== null) {
+      return _bstr_u8_to_latin1(buf, off, len);
+    }
+    let out = "";
+    for (let at = 0; at < len; at += 4096) {
+      const end = Math.min(len, at + 4096);
+      out += String.fromCharCode.apply(null, buf.subarray(off + at, off + end));
+    }
+    return out;
+  }
   if (len === 1) return String.fromCharCode(buf[off] & 0xff);
   if (len === 2) return String.fromCharCode(buf[off] & 0xff, buf[off + 1] & 0xff);
   if (len === 3) {
@@ -7386,23 +7534,13 @@ globalThis.__rt._bstr_units = (buf, off, len) => {
       buf[off + 3] & 0xff,
     );
   }
-  if (buf instanceof Uint8Array) {
-    if (len > 32 && _bstr_u8_to_latin1 !== null) {
-      return _bstr_u8_to_latin1(buf, off, len);
-    }
-    if (len <= 32) {
-      return String.fromCharCode.apply(null, buf.subarray(off, off + len));
-    }
-    let out = "";
-    for (let at = 0; at < len; at += 4096) {
-      const end = Math.min(len, at + 4096);
-      out += String.fromCharCode.apply(null, buf.subarray(off + at, off + end));
-    }
-    return out;
+  if (len <= 16) {
+    for (let i = 0; i < len; i++) _bstr_u_buf[i] = buf[off + i] & 0xff;
+    return _bstr_u8_16(_bstr_u_buf, 0, len);
   }
   if (len <= 32) {
     for (let i = 0; i < len; i++) _bstr_u_buf[i] = buf[off + i] & 0xff;
-    return String.fromCharCode.apply(null, _bstr_u_buf.subarray(0, len));
+    return _bstr_u8_16(_bstr_u_buf, 0, 16) + _bstr_u8_16(_bstr_u_buf, 16, len - 16);
   }
   let out = "";
   for (let at = 0; at < len; at += 4096) {
@@ -7413,6 +7551,26 @@ globalThis.__rt._bstr_units = (buf, off, len) => {
   }
   return out;
 };
+function _bstr_u8_16(b, o, n) {
+  switch (n) {
+    case 1: return String.fromCharCode(b[o]);
+    case 2: return String.fromCharCode(b[o], b[o + 1]);
+    case 3: return String.fromCharCode(b[o], b[o + 1], b[o + 2]);
+    case 4: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+    case 5: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4]);
+    case 6: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5]);
+    case 7: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6]);
+    case 8: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]);
+    case 9: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8]);
+    case 10: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9]);
+    case 11: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10]);
+    case 12: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11]);
+    case 13: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12]);
+    case 14: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12], b[o + 13]);
+    case 15: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12], b[o + 13], b[o + 14]);
+    default: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12], b[o + 13], b[o + 14], b[o + 15]);
+  }
+}
 const _bstr_u_buf = new Uint8Array(32);
 const _bstr_u8_to_latin1 =
   typeof Buffer === "function" && typeof Buffer.from === "function"

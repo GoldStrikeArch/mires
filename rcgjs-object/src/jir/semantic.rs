@@ -491,6 +491,65 @@ pub enum StandardOperation {
     NativeVecPop,
     /// `alloc::vec::rcgjs_vec_into_boxed_slice<T>(v: Vec<T>) -> Box<[T]>`.
     NativeVecIntoBoxedSlice,
+    /// `BTreeMap::iter(&self) -> btree_map::Iter<'_, K, V>` or
+    /// `<&BTreeMap<K, V, A> as IntoIterator>::into_iter(&self) -> btree_map::Iter<'_, K, V>`.
+    BTreeMapIter,
+    /// `<btree_map::Iter<'_, K, V> as Iterator>::next(&mut self) -> Option<(&K, &V)>`.
+    BTreeMapIterNext,
+    /// `<btree_map::Iter<'_, K, V> as DoubleEndedIterator>::next_back(&mut self) -> Option<(&K, &V)>`.
+    BTreeMapIterNextBack,
+    /// `<btree_map::Iter<'_, K, V> as Iterator>::size_hint(&self) -> (usize, Option<usize>)`.
+    BTreeMapIterSizeHint,
+    /// `<btree_map::Iter<'_, K, V> as ExactSizeIterator>::len(&self) -> usize`.
+    BTreeMapIterLen,
+    /// `<btree_map::Iter<'_, K, V> as Clone>::clone(&self) -> btree_map::Iter<'_, K, V>`.
+    BTreeMapIterClone,
+    /// `<btree_map::Iter<'_, K, V> as Default>::default() -> btree_map::Iter<'_, K, V>`.
+    BTreeMapIterDefault,
+    /// `BTreeMap::keys(&self) -> btree_map::Keys<'_, K, V>`.
+    BTreeMapKeys,
+    /// `<btree_map::Keys<'_, K, V> as Iterator>::next(&mut self) -> Option<&K>`.
+    BTreeMapKeysNext,
+    /// `<btree_map::Keys<'_, K, V> as DoubleEndedIterator>::next_back(&mut self) -> Option<&K>`.
+    BTreeMapKeysNextBack,
+    /// `<btree_map::Keys<'_, K, V> as Iterator>::size_hint(&self) -> (usize, Option<usize>)`.
+    BTreeMapKeysSizeHint,
+    /// `<btree_map::Keys<'_, K, V> as ExactSizeIterator>::len(&self) -> usize`.
+    BTreeMapKeysLen,
+    /// `<btree_map::Keys<'_, K, V> as Clone>::clone(&self) -> btree_map::Keys<'_, K, V>`.
+    BTreeMapKeysClone,
+    /// `<btree_map::Keys<'_, K, V> as Default>::default() -> btree_map::Keys<'_, K, V>`.
+    BTreeMapKeysDefault,
+    /// `BTreeMap::values(&self) -> btree_map::Values<'_, K, V>`.
+    BTreeMapValues,
+    /// `<btree_map::Values<'_, K, V> as Iterator>::next(&mut self) -> Option<&V>`.
+    BTreeMapValuesNext,
+    /// `<btree_map::Values<'_, K, V> as DoubleEndedIterator>::next_back(&mut self) -> Option<&V>`.
+    BTreeMapValuesNextBack,
+    /// `<btree_map::Values<'_, K, V> as Iterator>::size_hint(&self) -> (usize, Option<usize>)`.
+    BTreeMapValuesSizeHint,
+    /// `<btree_map::Values<'_, K, V> as ExactSizeIterator>::len(&self) -> usize`.
+    BTreeMapValuesLen,
+    /// `<btree_map::Values<'_, K, V> as Clone>::clone(&self) -> btree_map::Values<'_, K, V>`.
+    BTreeMapValuesClone,
+    /// `<btree_map::Values<'_, K, V> as Default>::default() -> btree_map::Values<'_, K, V>`.
+    BTreeMapValuesDefault,
+    /// `<BTreeMap<K, V, A> as IntoIterator>::into_iter(self) -> btree_map::IntoIter<K, V, A>`.
+    BTreeMapIntoIter,
+    /// `<btree_map::IntoIter<K, V, A> as Iterator>::next(&mut self) -> Option<(K, V)>`.
+    BTreeMapIntoIterNext,
+    /// `<btree_map::IntoIter<K, V, A> as DoubleEndedIterator>::next_back(&mut self) -> Option<(K, V)>`.
+    BTreeMapIntoIterNextBack,
+    /// `<btree_map::IntoIter<K, V, A> as Iterator>::size_hint(&self) -> (usize, Option<usize>)`.
+    BTreeMapIntoIterSizeHint,
+    /// `<btree_map::IntoIter<K, V, A> as ExactSizeIterator>::len(&self) -> usize`.
+    BTreeMapIntoIterLen,
+    /// `<btree_map::IntoIter<K, V, A> as Drop>::drop(&mut self)`.
+    BTreeMapIntoIterDrop,
+    /// `<btree_map::IntoIter<K, V, A> as Default>::default() -> btree_map::IntoIter<K, V, A>`.
+    BTreeMapIntoIterDefault,
+    /// `<BTreeMap<K, V, A> as Clone>::clone(&self) -> BTreeMap<K, V, A>`.
+    BTreeMapClone,
 }
 
 impl StandardOperation {
@@ -605,6 +664,73 @@ impl StandardOperation {
                 | Self::StrByteAt
                 | Self::StrSliceUnchecked
         )
+    }
+
+    /// Whether this is a direct `BTreeMap<K, V, A>` method/constructor/drop/clone operation.
+    pub fn is_btree_map_direct_op(self) -> bool {
+        matches!(
+            self,
+            Self::BTreeMapNew
+                | Self::BTreeMapLen
+                | Self::BTreeMapIsEmpty
+                | Self::BTreeMapClear
+                | Self::BTreeMapContainsKey
+                | Self::BTreeMapGet
+                | Self::BTreeMapGetMut
+                | Self::BTreeMapInsert
+                | Self::BTreeMapRemove
+                | Self::BTreeMapDrop
+                | Self::BTreeMapIter
+                | Self::BTreeMapKeys
+                | Self::BTreeMapValues
+                | Self::BTreeMapIntoIter
+                | Self::BTreeMapClone
+        )
+    }
+
+    /// Whether this `BTreeMap` operation produces one of the supported iterator types
+    /// (`Iter`, `Keys`, `Values`, `IntoIter`).
+    pub fn is_btree_map_iter_producer(self) -> bool {
+        matches!(
+            self,
+            Self::BTreeMapIter | Self::BTreeMapKeys | Self::BTreeMapValues | Self::BTreeMapIntoIter
+        )
+    }
+
+    /// Whether this is a method/constructor/drop on `btree_map::{Iter, Keys, Values, IntoIter}`.
+    pub fn is_btree_map_iter_method(self) -> bool {
+        matches!(
+            self,
+            Self::BTreeMapIterNext
+                | Self::BTreeMapIterNextBack
+                | Self::BTreeMapIterSizeHint
+                | Self::BTreeMapIterLen
+                | Self::BTreeMapIterClone
+                | Self::BTreeMapIterDefault
+                | Self::BTreeMapKeysNext
+                | Self::BTreeMapKeysNextBack
+                | Self::BTreeMapKeysSizeHint
+                | Self::BTreeMapKeysLen
+                | Self::BTreeMapKeysClone
+                | Self::BTreeMapKeysDefault
+                | Self::BTreeMapValuesNext
+                | Self::BTreeMapValuesNextBack
+                | Self::BTreeMapValuesSizeHint
+                | Self::BTreeMapValuesLen
+                | Self::BTreeMapValuesClone
+                | Self::BTreeMapValuesDefault
+                | Self::BTreeMapIntoIterNext
+                | Self::BTreeMapIntoIterNextBack
+                | Self::BTreeMapIntoIterSizeHint
+                | Self::BTreeMapIntoIterLen
+                | Self::BTreeMapIntoIterDrop
+                | Self::BTreeMapIntoIterDefault
+        )
+    }
+
+    /// Whether this operation belongs to the native `BTreeMap` family (map or iterator).
+    pub fn is_btree_map_op(self) -> bool {
+        self.is_btree_map_direct_op() || self.is_btree_map_iter_method()
     }
 }
 

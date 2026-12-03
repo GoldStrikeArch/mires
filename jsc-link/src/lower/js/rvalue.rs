@@ -1327,7 +1327,24 @@ impl<'a> JsCx<'a> {
         };
         let shift_amount = |rhs: Expr| {
             let amount = match (repr, table.int_repr(rhs_ty)) {
-                (IntRepr::BigInt, IntRepr::Number) => self.to_bigint(rhs),
+                (IntRepr::BigInt, IntRepr::Number) => {
+                    if self.opts.is_optimized() {
+                        if let Some(integer) = crate::lower::bigint::integer_literal(&rhs) {
+                            return jsast::bigint((integer as u128) & u128::from(bits - 1));
+                        }
+                    }
+                    self.to_bigint(rhs)
+                }
+                (IntRepr::BigInt, IntRepr::BigInt) => {
+                    if self.opts.is_optimized() {
+                        if let Expr::BigInt(ref digits) = rhs {
+                            if let Ok(integer) = digits.parse::<i128>() {
+                                return jsast::bigint((integer as u128) & u128::from(bits - 1));
+                            }
+                        }
+                    }
+                    rhs
+                }
                 (IntRepr::Number, IntRepr::BigInt) => {
                     jsast::to_number(jsast::bigint_mask(false, 32, rhs))
                 }
@@ -1448,7 +1465,15 @@ impl<'a> JsCx<'a> {
                 } else {
                     lhs
                 };
-                mask(jsast::binary(js_op, lhs, shift_amount(rhs)))
+                let shifted = jsast::binary(js_op, lhs, shift_amount(rhs));
+                // Every unsigned BigInt value is already normalized to `[0, 2^bits)` and the
+                // masked shift amount is non-negative, so `lhs >> k` remains in `[0, 2^bits)`
+                // without an outer `BigInt.asUintN(bits, ...)`.
+                if self.opts.is_optimized() && repr == IntRepr::BigInt && !signed {
+                    shifted
+                } else {
+                    mask(shifted)
+                }
             }
             _ => {
                 return Err(decline(
@@ -2132,6 +2157,11 @@ impl<'a> JsCx<'a> {
                 let len = *length;
                 if len == 0 && !raw {
                     if !table.is_zst(*element) {
+                        if matches!(&value, Expr::Array(items) if items.is_empty())
+                            || matches!(value, Expr::Undefined)
+                        {
+                            return Ok(self.empty_slice_expr(value, *element));
+                        }
                         if let Expr::Num(n) = value {
                             if n > 0.0 && n < 4096.0 {
                                 return Ok(jsast::rt_call(
@@ -2142,11 +2172,7 @@ impl<'a> JsCx<'a> {
                         }
                         return Ok(jsast::rt_call("unwindow_slice", vec![value, jsast::num(0)]));
                     }
-                    return Ok(ptr::fat_slice(
-                        jsast::binary(jsast::BinOp::Or, value, jsast::array(Vec::new())),
-                        jsast::num(0),
-                        jsast::num(0),
-                    ));
+                    return Ok(self.empty_slice_expr(value, *element));
                 }
                 if !raw || table.is_zst(*element) {
                     return Ok(ptr::fat_slice(value, jsast::num(0), jsast::num(len as f64)));
@@ -2187,6 +2213,69 @@ impl<'a> JsCx<'a> {
                 "an unsizing coercion with no known row",
             )),
         }
+    }
+
+    /// Lowers a non-raw zero-length array-to-slice unsizing (`&[T; 0] -> &[T]` /
+    /// `&mut [T; 0] -> &mut [T]`) without redundant `[] || []` expressions or per-call empty
+    /// buffer allocations.
+    fn empty_slice_expr(&mut self, value: Expr, element: TypeId) -> Expr {
+        let can_hoist = self.opts.is_optimized()
+            && !self.items.is_empty()
+            && self
+                .table
+                .get(self.table.peeled(element))
+                .and_then(|d| d.layout.align)
+                .unwrap_or(1)
+                <= 16;
+        match value {
+            Expr::Array(ref items) if items.is_empty() => {
+                if can_hoist {
+                    self.hoisted_empty_slice()
+                } else {
+                    ptr::fat_slice(value, jsast::num(0), jsast::num(0))
+                }
+            }
+            Expr::Undefined => {
+                if can_hoist {
+                    self.hoisted_empty_slice()
+                } else {
+                    ptr::fat_slice(jsast::array(Vec::new()), jsast::num(0), jsast::num(0))
+                }
+            }
+            Expr::Array(_) | Expr::Object(_) => ptr::fat_slice(value, jsast::num(0), jsast::num(0)),
+            other => {
+                let fallback = if can_hoist {
+                    self.hoisted_empty_buf()
+                } else {
+                    jsast::array(Vec::new())
+                };
+                ptr::fat_slice(
+                    jsast::binary(JsBinOp::Or, other, fallback),
+                    jsast::num(0),
+                    jsast::num(0),
+                )
+            }
+        }
+    }
+
+    fn hoisted_empty_buf(&mut self) -> Expr {
+        const NAME: &str = "$es_ebuf";
+        self.state
+            .hoisted_consts
+            .entry(rcgjs_object::item::JsName::new(NAME.to_owned()))
+            .or_insert_with(|| jsast::array(Vec::new()));
+        jsast::id(NAME)
+    }
+
+    fn hoisted_empty_slice(&mut self) -> Expr {
+        const NAME: &str = "$es_esl";
+        self.state
+            .hoisted_consts
+            .entry(rcgjs_object::item::JsName::new(NAME.to_owned()))
+            .or_insert_with(|| {
+                ptr::fat_slice(jsast::array(Vec::new()), jsast::num(0), jsast::num(0))
+            });
+        jsast::id(NAME)
     }
 
     /// `as` between two integer types (`rvalue.rs::codegen_int_to_int`).
@@ -4780,5 +4869,338 @@ mod tests {
                 assert_eq!(r, x % c, "rem mismatch for {x} % {c}");
             }
         }
+    }
+
+    #[test]
+    fn empty_slice_fatten_eliminates_fallback_and_hoists_shared_const() {
+        use crate::lower::js::{host, ItemSummary, Plan, ProgramPlans};
+        use crate::opts::{Opts, Profile};
+        use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
+        use rcgjs_object::jir::repr::{Func, RBlock, RBlockId, RTerm};
+        use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+        use rcgjs_object::jir::ItemClass;
+        use rcgjs_object::object::BlobRef;
+
+        let interns = Interns::default();
+        let t_u8 = TypeId(1);
+        let t_arr0 = TypeId(2);
+        let t_slice_u8 = TypeId(3);
+        let t_over = TypeId(4);
+        let t_arr0_over = TypeId(5);
+        let t_slice_over = TypeId(6);
+
+        let mut table = TypeTable::new();
+        table.insert(scalar_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            Some((false, 8)),
+        ));
+        table.insert(scalar_desc(
+            2,
+            TypeKind::Array {
+                element: t_u8,
+                length: 0,
+            },
+            0,
+            None,
+        ));
+        table.insert(scalar_desc(3, TypeKind::Slice(t_u8), 0, None));
+        let mut over = scalar_desc(4, TypeKind::Tuple(Vec::new()), 0, None);
+        over.layout.align = Some(32);
+        table.insert(over);
+        table.insert(scalar_desc(
+            5,
+            TypeKind::Array {
+                element: t_over,
+                length: 0,
+            },
+            0,
+            None,
+        ));
+        table.insert(scalar_desc(6, TypeKind::Slice(t_over), 0, None));
+
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 201,
+            },
+            instantiation: 1,
+        };
+        let func = Func {
+            item: item_id,
+            sig: Signature {
+                arguments: Vec::new(),
+                result: t_u8,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            params: Vec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let plan = Plan::default();
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: "f".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let opts = Opts {
+            optimizer: crate::opts::OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        // Non-linked mode: eliminates `[] || []` redundant fallback.
+        let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.fatten(jsast::array(Vec::new()), t_arr0, t_slice_u8, false)
+                    .unwrap()
+            ),
+            "{ $b: [], $o: 0, $l: 0 }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.fatten(Expr::Undefined, t_arr0, t_slice_u8, false)
+                    .unwrap()
+            ),
+            "{ $b: [], $o: 0, $l: 0 }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.fatten(jsast::id("p"), t_arr0, t_slice_u8, false)
+                    .unwrap()
+            ),
+            "{ $b: p || [], $o: 0, $l: 0 }"
+        );
+
+        // Linked optimized mode: hoists shared `$es_esl` / `$es_ebuf` when `align <= 16`.
+        let mut items = host::ItemIndex::new();
+        items.insert(
+            item_id,
+            host::ItemEntry {
+                name: "f".to_owned(),
+                params: 0,
+                abi_known: true,
+                result: Some(t_u8),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let mut cx_linked = JsCx::with_plans(
+            &func,
+            &plan,
+            &table,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                ..ProgramPlans::default()
+            },
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx_linked
+                    .fatten(jsast::array(Vec::new()), t_arr0, t_slice_u8, false)
+                    .unwrap()
+            ),
+            "$es_esl"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx_linked
+                    .fatten(jsast::id("p"), t_arr0, t_slice_u8, false)
+                    .unwrap()
+            ),
+            "{ $b: p || $es_ebuf, $o: 0, $l: 0 }"
+        );
+        assert!(cx_linked.state.hoisted_consts.contains_key("$es_esl"));
+        assert!(cx_linked.state.hoisted_consts.contains_key("$es_ebuf"));
+        // Overaligned empty slice (align = 32 > 16) must not share `$es_esl`.
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx_linked
+                    .fatten(jsast::array(Vec::new()), t_arr0_over, t_slice_over, false)
+                    .unwrap()
+            ),
+            "{ $b: [], $o: 0, $l: 0 }"
+        );
+    }
+
+    #[test]
+    fn u128_shift_folds_const_amount_and_omits_redundant_shr_mask() {
+        use crate::lower::js::{ItemSummary, Plan};
+        use crate::opts::{EcmaTarget, Opts, Profile};
+        use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
+        use rcgjs_object::jir::repr::{Func, RBlock, RBlockId, RTerm};
+        use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+        use rcgjs_object::jir::ItemClass;
+        use rcgjs_object::object::BlobRef;
+
+        let interns = Interns::default();
+        let t_u32 = TypeId(1);
+        let t_u128 = TypeId(2);
+        let t_i128 = TypeId(3);
+        let mut table = TypeTable::new();
+        table.insert(scalar_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            Some((false, 32)),
+        ));
+        for (id, signed) in [(2, false), (3, true)] {
+            let mut d = scalar_desc(id, TypeKind::Integer { signed, bits: 128 }, 16, None);
+            d.js.int = Some(IntFacts {
+                signed,
+                bits: 128,
+                repr: IntRepr::BigInt,
+            });
+            table.insert(d);
+        }
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 202,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: t_u32,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            params: Vec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let plan = Plan::default();
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: "f".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let opts = Opts {
+            optimizer: crate::opts::OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
+
+        let mk_shift = |op: BinaryOp, ty: TypeId, rhs: Expr| BinaryArgs {
+            op,
+            ty,
+            rhs_ty: t_u32,
+            result_ty: ty,
+            lhs: jsast::id("a"),
+            rhs,
+            int32_only: false,
+        };
+        let u128_shr_const = cx
+            .binary(mk_shift(BinaryOp::Shr, t_u128, jsast::num(64)))
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&u128_shr_const), "a >> 64n");
+        assert_eq!(
+            jsast::expr_to_string_styled_for_target(
+                &u128_shr_const,
+                jsast::Style::Readable,
+                EcmaTarget::Es2018
+            ),
+            "a >> BigInt(\"64\")"
+        );
+        let i128_shr_const = cx
+            .binary(mk_shift(BinaryOp::Shr, t_i128, jsast::num(64)))
+            .unwrap();
+        assert_eq!(
+            jsast::expr_to_string(&i128_shr_const),
+            "BigInt.asIntN(128, a >> 64n)"
+        );
+        let u128_shl_const = cx
+            .binary(mk_shift(BinaryOp::Shl, t_u128, jsast::num(64)))
+            .unwrap();
+        assert_eq!(
+            jsast::expr_to_string(&u128_shl_const),
+            "BigInt.asUintN(128, a << 64n)"
+        );
+        let u128_shr_dyn = cx
+            .binary(mk_shift(BinaryOp::Shr, t_u128, jsast::id("s")))
+            .unwrap();
+        assert_eq!(
+            jsast::expr_to_string(&u128_shr_dyn),
+            "a >> (BigInt(s) & 127n)"
+        );
+
+        let dev_opts = Opts::default();
+        let mut cx_dev = JsCx::new(&func, &plan, &table, &interns, &dev_opts, &summary, None);
+        let dev_u128_shr = cx_dev
+            .binary(mk_shift(BinaryOp::Shr, t_u128, jsast::num(64)))
+            .unwrap();
+        assert_eq!(
+            jsast::expr_to_string(&dev_u128_shr),
+            "BigInt.asUintN(128, a >> (BigInt(64) & 127n))"
+        );
     }
 }

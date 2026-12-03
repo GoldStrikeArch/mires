@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, VisitMut};
 
 use super::super::ast_util::{
-    exact_i32, exact_u32, expr_has_side_effect, has_unlabeled_switch_break, is_pos_zero,
-    math_member, negate_bool_expr, num_expr_i32, to_i32_bits,
+    exact_i32, exact_int_lit, exact_u32, expr_has_side_effect, has_unlabeled_switch_break,
+    is_pos_zero, math_member, negate_bool_expr, num_expr_i32, to_i32_bits,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,8 +89,63 @@ fn is_bool_expr(expr: &Expr) -> bool {
     }
 }
 
+/// Matches `Number(BigInt.asIntN(bits, x))` (`signed = true`) or
+/// `Number(BigInt.asUintN(bits, x))` (`signed = false`) with an exact `bits` in `1..=64`.
+fn number_bigint_as_n(expr: &Expr) -> Option<(bool, u32)> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    if !matches!(callee.as_ref(), Expr::Ident(id) if id == "Number") || args.len() != 1 {
+        return None;
+    }
+    let Expr::Call(inner_callee, inner_args) = &args[0] else {
+        return None;
+    };
+    if inner_args.len() != 2 {
+        return None;
+    }
+    let Expr::Member(obj, prop) = inner_callee.as_ref() else {
+        return None;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt") {
+        return None;
+    }
+    let signed = match prop.as_str() {
+        "asIntN" => true,
+        "asUintN" => false,
+        _ => return None,
+    };
+    let bits = exact_u32(&inner_args[0])?;
+    (1..=64).contains(&bits).then_some((signed, bits))
+}
+
+/// Extracts an exact constant `i128` value from a BigInt literal (`64n`, `-1n`) or
+/// `BigInt(<int_lit | numeric_str | bigint_lit>)` call.
+fn exact_bigint_lit(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::BigInt(digits) => digits.parse::<i128>().ok(),
+        Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
+            Expr::BigInt(digits) => digits.parse::<i128>().ok().and_then(i128::checked_neg),
+            _ => None,
+        },
+        Expr::Call(callee, args)
+            if matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt") && args.len() == 1 =>
+        {
+            match &args[0] {
+                Expr::BigInt(digits) => digits.parse::<i128>().ok(),
+                Expr::Str(digits) => digits.parse::<i128>().ok(),
+                other => exact_int_lit(other).map(i128::from),
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(in super::super) fn is_already_i32_expr(expr: &Expr) -> bool {
     if is_proven_nonneg_i31(expr) {
+        return true;
+    }
+    if number_bigint_as_n(expr).is_some_and(|(signed, bits)| signed && (1..=32).contains(&bits)) {
         return true;
     }
     match expr {
@@ -126,6 +181,9 @@ pub(in super::super) fn is_already_i32_expr(expr: &Expr) -> bool {
 /// Returns `true` iff `expr` is provably an exact integer in `[0, 0x7fff_ffff]` (never `-0.0`,
 /// `NaN`, or negative), where signed `Int32` and unsigned `Uint32` are identical.
 pub(in super::super) fn is_proven_nonneg_i31(expr: &Expr) -> bool {
+    if number_bigint_as_n(expr).is_some_and(|(signed, bits)| !signed && (1..=31).contains(&bits)) {
+        return true;
+    }
     match expr {
         Expr::Num(n) => {
             n.is_finite()
@@ -150,11 +208,16 @@ fn is_proven_u32_int(expr: &Expr) -> bool {
     is_proven_nonneg_i31(expr)
         || exact_u32(expr).is_some()
         || matches!(expr, Expr::Binary(BinOp::UShr, _, _))
+        || number_bigint_as_n(expr)
+            .is_some_and(|(signed, bits)| !signed && (1..=32).contains(&bits))
 }
 
 /// Returns `true` iff `expr` is guaranteed to evaluate to an exact integer (never a string, bool,
 /// `-0.0`, or object), so `0 + expr` and `expr + 0` are strictly equal to `expr`.
 fn is_guaranteed_int_expr(expr: &Expr) -> bool {
+    if number_bigint_as_n(expr).is_some_and(|(_, bits)| (1..=32).contains(&bits)) {
+        return true;
+    }
     match expr {
         Expr::Num(n) => {
             n.is_finite()
@@ -170,6 +233,10 @@ fn is_guaranteed_int_expr(expr: &Expr) -> bool {
             _,
             _,
         ) => true,
+        Expr::Binary(BinOp::Add | BinOp::Sub, l, r) => {
+            (is_already_i32_expr(l) || matches!(l.as_ref(), Expr::Binary(BinOp::UShr, _, _)))
+                && (is_already_i32_expr(r) || matches!(r.as_ref(), Expr::Binary(BinOp::UShr, _, _)))
+        }
         Expr::Call(callee, args) => matches!(
             (math_member(callee), args.len()),
             (Some("imul"), 2) | (Some("clz32"), 1)
@@ -362,7 +429,9 @@ fn fold_member_or_index(expr: &mut Expr, changed: &mut bool) -> Option<Expr> {
     }
 }
 
-/// Folds `Math.imul(c1, c2)` -> exact i32 product and `Math.imul(x, 1)` / `Math.imul(1, x)` -> `x | 0`.
+/// Folds `Math.imul(c1, c2)` -> exact i32 product, `Math.imul(x, 0)` / `Math.imul(0, x)` -> `0`
+/// when `x` is side-effect-free, `Math.imul(x, 1)` / `Math.imul(1, x)` -> `x | 0`, and
+/// `Math.imul(x, -1)` / `Math.imul(-1, x)` -> `-x | 0`.
 fn fold_call(callee: &Expr, args: &[Expr]) -> Option<Expr> {
     if args.len() != 2 || math_member(callee) != Some("imul") {
         return None;
@@ -378,10 +447,21 @@ fn fold_call(callee: &Expr, args: &[Expr]) -> Option<Expr> {
             )
         }
     };
+    let neg_i32 = |arg: &Expr| {
+        Expr::Binary(
+            BinOp::BitOr,
+            Box::new(Expr::Unary(UnOp::Neg, Box::new(arg.clone()))),
+            Box::new(Expr::Num(0.0)),
+        )
+    };
     match (to_i32_bits(&args[0]), to_i32_bits(&args[1])) {
         (Some(a), Some(b)) => Some(num_expr_i32(a.wrapping_mul(b))),
+        (None, Some(0)) if !expr_has_side_effect(&args[0]) => Some(Expr::Num(0.0)),
+        (Some(0), None) if !expr_has_side_effect(&args[1]) => Some(Expr::Num(0.0)),
         (None, Some(1)) => Some(coerce_i32(&args[0])),
         (Some(1), None) => Some(coerce_i32(&args[1])),
+        (None, Some(-1)) => Some(neg_i32(&args[0])),
+        (Some(-1), None) => Some(neg_i32(&args[1])),
         _ => None,
     }
 }
@@ -525,7 +605,10 @@ fn fold_ushr(l: &Expr, r: &Expr) -> Option<Expr> {
     if exact_i32(r) != Some(0) {
         return None;
     }
-    if matches!(l, Expr::Binary(BinOp::UShr, _, _)) || is_proven_nonneg_i31(l) {
+    if matches!(l, Expr::Binary(BinOp::UShr, _, _))
+        || is_proven_nonneg_i31(l)
+        || number_bigint_as_n(l).is_some_and(|(signed, bits)| !signed && (1..=32).contains(&bits))
+    {
         return Some(l.clone());
     }
     if let Expr::Binary(BinOp::BitOr, inner, zero) = l {
@@ -577,8 +660,9 @@ fn fold_binary(op: BinOp, l: &Expr, r: &Expr) -> Option<Expr> {
             _ => None,
         },
         BinOp::Or => match (l, r) {
-            (Expr::Bool(false), _) => Some(r.clone()),
+            (Expr::Bool(false) | Expr::Null | Expr::Undefined, _) => Some(r.clone()),
             (Expr::Bool(true), _) => Some(Expr::Bool(true)),
+            (Expr::Array(_) | Expr::Object(_), _) => Some(l.clone()),
             (_, Expr::Bool(false)) if is_bool_expr(l) => Some(l.clone()),
             _ => None,
         },
@@ -586,17 +670,23 @@ fn fold_binary(op: BinOp, l: &Expr, r: &Expr) -> Option<Expr> {
             (Some(a), Some(b)) => Some(num_expr_i32(a | b)),
             (None, Some(0)) => fold_bit_or_zero(l),
             (Some(0), None) => fold_bit_or_zero(r),
-            _ => None,
+            _ => exact_bigint_lit(l)
+                .zip(exact_bigint_lit(r))
+                .map(|(a, b)| jsast::bigint(a | b)),
         },
         BinOp::BitAnd => match (to_i32_bits(l), to_i32_bits(r)) {
             (Some(a), Some(b)) => Some(num_expr_i32(a & b)),
             (None, Some(m2)) => fold_nested_bit_and(l, m2),
             (Some(m1), None) => fold_nested_bit_and(r, m1),
-            _ => None,
+            _ => exact_bigint_lit(l)
+                .zip(exact_bigint_lit(r))
+                .map(|(a, b)| jsast::bigint(a & b)),
         },
         BinOp::BitXor => match (to_i32_bits(l), to_i32_bits(r)) {
             (Some(a), Some(b)) => Some(num_expr_i32(a ^ b)),
-            _ => None,
+            _ => exact_bigint_lit(l)
+                .zip(exact_bigint_lit(r))
+                .map(|(a, b)| jsast::bigint(a ^ b)),
         },
         BinOp::Shl => match (to_i32_bits(l), to_i32_bits(r)) {
             (Some(a), Some(b)) => Some(num_expr_i32(a.wrapping_shl(b as u32))),
@@ -796,4 +886,179 @@ pub(super) fn fold_stmt_list(stmts: &mut Vec<Stmt>, local_names: &HashSet<String
     };
     folder.visit_block_mut(stmts);
     folder.changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opts::EcmaTarget;
+
+    fn fold_str(mut expr: Expr) -> String {
+        fold_expr(&mut expr);
+        jsast::expr_to_string(&expr)
+    }
+
+    fn imul(a: Expr, b: Expr) -> Expr {
+        jsast::call(jsast::member(jsast::id("Math"), "imul"), vec![a, b])
+    }
+
+    fn num_bigint_as(method: &str, bits: f64, v: Expr) -> Expr {
+        jsast::call(
+            jsast::id("Number"),
+            vec![jsast::call(
+                jsast::member(jsast::id("BigInt"), method),
+                vec![jsast::num(bits), v],
+            )],
+        )
+    }
+
+    #[test]
+    fn folds_math_imul_zero_one_neg_one_and_preserves_side_effects() {
+        // `Math.imul(0, e) + Math.imul(t, v) + Math.imul(c, 0)` (foldhash pattern).
+        let hash_sum = jsast::binary(
+            BinOp::Add,
+            jsast::binary(
+                BinOp::Add,
+                imul(jsast::num(0), jsast::id("e")),
+                imul(jsast::id("t"), jsast::id("v")),
+            ),
+            imul(jsast::id("c"), jsast::num(0)),
+        );
+        assert_eq!(fold_str(hash_sum), "Math.imul(t, v)");
+
+        // Impure operand must NOT be dropped by `Math.imul(0, f())`.
+        let impure = imul(jsast::num(0), jsast::call(jsast::id("f"), vec![]));
+        assert_eq!(fold_str(impure), "Math.imul(0, f())");
+
+        // `Math.imul(1, x)` -> `x | 0`, `Math.imul(-1, x)` -> `-x | 0`.
+        assert_eq!(fold_str(imul(jsast::num(1), jsast::id("x"))), "x | 0");
+        assert_eq!(fold_str(imul(jsast::num(-1), jsast::id("x"))), "-x | 0");
+        assert_eq!(
+            fold_str(imul(jsast::num(1), imul(jsast::id("a"), jsast::id("b")))),
+            "Math.imul(a, b)"
+        );
+    }
+
+    #[test]
+    fn folds_truthy_array_object_or_and_const_bigint_bitwise() {
+        // `[] || []` -> `[]`, `{ a: 1 } || fallback` -> `{ a: 1 }`.
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::Or,
+                jsast::array(Vec::new()),
+                jsast::array(Vec::new())
+            )),
+            "[]"
+        );
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::Or,
+                jsast::object_of(vec![("a", jsast::num(1))]),
+                jsast::id("fallback")
+            )),
+            "{ a: 1 }"
+        );
+        assert_eq!(
+            fold_str(jsast::binary(BinOp::Or, Expr::Null, jsast::id("fallback"))),
+            "fallback"
+        );
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::Or,
+                Expr::Undefined,
+                jsast::id("fallback")
+            )),
+            "fallback"
+        );
+
+        // `BigInt(64) & 127n` -> `64n` (and prints `BigInt("64")` under ES2018).
+        let mut bi_mask = jsast::binary(
+            BinOp::BitAnd,
+            jsast::call(jsast::id("BigInt"), vec![jsast::num(64)]),
+            jsast::bigint(127),
+        );
+        fold_expr(&mut bi_mask);
+        assert_eq!(jsast::expr_to_string(&bi_mask), "64n");
+        assert_eq!(
+            jsast::expr_to_string_styled_for_target(
+                &bi_mask,
+                jsast::Style::Readable,
+                EcmaTarget::Es2018
+            ),
+            "BigInt(\"64\")"
+        );
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::BitAnd,
+                jsast::call(jsast::id("BigInt"), vec![jsast::num(200)]),
+                jsast::bigint(127)
+            )),
+            "72n"
+        );
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::BitOr,
+                jsast::call(jsast::id("BigInt"), vec![jsast::num(3)]),
+                jsast::bigint(4)
+            )),
+            "7n"
+        );
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::BitXor,
+                jsast::call(jsast::id("BigInt"), vec![jsast::num(5)]),
+                jsast::bigint(3)
+            )),
+            "6n"
+        );
+    }
+
+    #[test]
+    fn folds_redundant_int32_coercion_on_number_bigint_as_n() {
+        // `Number(BigInt.asIntN(32, f)) | 0` -> `Number(BigInt.asIntN(32, f))`.
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::BitOr,
+                num_bigint_as("asIntN", 32.0, jsast::id("f")),
+                jsast::num(0)
+            )),
+            "Number(BigInt.asIntN(32, f))"
+        );
+        // `Number(BigInt.asUintN(32, f)) >>> 0` -> `Number(BigInt.asUintN(32, f))`.
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::UShr,
+                num_bigint_as("asUintN", 32.0, jsast::id("f")),
+                jsast::num(0)
+            )),
+            "Number(BigInt.asUintN(32, f))"
+        );
+        // `Number(BigInt.asUintN(31, f)) | 0` is already in `[0, 2^31 - 1]` -> strips `| 0`.
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::BitOr,
+                num_bigint_as("asUintN", 31.0, jsast::id("f")),
+                jsast::num(0)
+            )),
+            "Number(BigInt.asUintN(31, f))"
+        );
+        // Soundness: signed 32-bit `asIntN(32, f) >>> 0` and unsigned 32-bit `asUintN(32, f) | 0`
+        // MUST keep their coercions!
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::UShr,
+                num_bigint_as("asIntN", 32.0, jsast::id("f")),
+                jsast::num(0)
+            )),
+            "Number(BigInt.asIntN(32, f)) >>> 0"
+        );
+        assert_eq!(
+            fold_str(jsast::binary(
+                BinOp::BitOr,
+                num_bigint_as("asUintN", 32.0, jsast::id("f")),
+                jsast::num(0)
+            )),
+            "Number(BigInt.asUintN(32, f)) | 0"
+        );
+    }
 }
