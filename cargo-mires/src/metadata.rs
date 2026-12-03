@@ -8,8 +8,8 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::cli::{
-    normalize_reexport_crate, BuildCliOptions, DiscoverChunks, MessageFormat, OutputFormat,
-    PanicFmt, PanicMode, Profile, RuntimeMode, TargetSelection,
+    normalize_cfg_spec, normalize_reexport_crate, BuildCliOptions, DiscoverChunks, MessageFormat,
+    OutputFormat, PanicFmt, PanicMode, Profile, RuntimeMode, TargetSelection,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 
@@ -113,6 +113,7 @@ pub struct MiresMetadata {
     pub islands: Option<Vec<String>>,
     pub shared_chunk: Option<String>,
     pub discover_chunks: Option<String>,
+    pub cfgs: Option<Vec<String>>,
     #[serde(default)]
     pub reexport: Vec<String>,
 }
@@ -481,6 +482,7 @@ pub fn merge_config(
     )?;
 
     let chunks = collect_chunks(cli, meta)?;
+    let cfgs = collect_cfgs(cli, meta)?;
     let reexport = collect_reexports(cli, meta)?;
     let has_chunking = !chunks.is_empty();
 
@@ -560,7 +562,7 @@ pub fn merge_config(
         chunks,
         shared_chunk,
         discover_chunks,
-        cfgs: cli.cfgs.clone(),
+        cfgs,
         reexport,
         message_format: cli.message_format.unwrap_or(MessageFormat::Human),
     })
@@ -713,6 +715,45 @@ fn upsert_chunk(chunks: &mut Vec<ChunkRequest>, req: ChunkRequest) {
     } else {
         chunks.push(req);
     }
+}
+
+fn collect_cfgs(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(meta_cfgs) = &meta.cfgs {
+        for raw in meta_cfgs {
+            let normalized = normalize_cfg_spec(raw).map_err(|_| {
+                MiresError::Config(format!(
+                    "invalid `[package.metadata.mires].cfgs` entry `{raw}` \
+                     (expected `<ident>` or `<ident>=\"<value>\"`)"
+                ))
+            })?;
+            if !out.contains(&normalized) {
+                out.push(normalized);
+            }
+        }
+    }
+    let mut cli_override_keys: BTreeSet<String> = BTreeSet::new();
+    let mut normalized_cli = Vec::with_capacity(cli.cfgs.len());
+    for raw in &cli.cfgs {
+        let normalized = normalize_cfg_spec(raw)?;
+        if let Some((key, _)) = normalized.split_once('=') {
+            cli_override_keys.insert(key.to_owned());
+        }
+        normalized_cli.push(normalized);
+    }
+    if !cli_override_keys.is_empty() {
+        out.retain(|existing| {
+            !existing
+                .split_once('=')
+                .is_some_and(|(key, _)| cli_override_keys.contains(key))
+        });
+    }
+    for spec in normalized_cli {
+        if !out.contains(&spec) {
+            out.push(spec);
+        }
+    }
+    Ok(out)
 }
 
 fn collect_reexports(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<String>> {
@@ -990,6 +1031,7 @@ mod tests {
             islands: None,
             shared_chunk: None,
             discover_chunks: Some("off".to_owned()),
+            cfgs: None,
             reexport: vec!["shared-models".to_owned(), "ui_kit".to_owned()],
         };
 
@@ -1633,5 +1675,64 @@ mod tests {
         assert!(!dep_files.iter().any(|p| p.starts_with("/registry")));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn metadata_cfgs_parse_merge_and_allow_cli_key_override() {
+        let raw = serde_json::json!({
+            "mires": {
+                "cfgs": [
+                    "topcoat_client",
+                    "getrandom_backend=\"unsupported\"",
+                    "mode=\"ssr\""
+                ]
+            }
+        });
+        let meta = parse_mires_metadata(&raw).unwrap();
+        assert_eq!(
+            meta.cfgs,
+            Some(vec![
+                "topcoat_client".to_owned(),
+                "getrandom_backend=\"unsupported\"".to_owned(),
+                "mode=\"ssr\"".to_owned(),
+            ])
+        );
+
+        let cli = BuildCliOptions {
+            cfgs: vec![
+                "mode=\"csr\"".to_owned(),
+                "extra_flag".to_owned(),
+                "topcoat_client".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let resolved =
+            merge_config(&cli, &meta, Path::new("/ws/app"), Path::new("/ws/target")).unwrap();
+        assert_eq!(
+            resolved.cfgs,
+            vec![
+                "topcoat_client".to_owned(),
+                "getrandom_backend=\"unsupported\"".to_owned(),
+                "mode=\"csr\"".to_owned(),
+                "extra_flag".to_owned(),
+            ]
+        );
+
+        // Invalid cfg entry in `[package.metadata.mires].cfgs` fails with a config error.
+        let bad = MiresMetadata {
+            cfgs: Some(vec!["not-valid-ident".to_owned()]),
+            ..Default::default()
+        };
+        let err = merge_config(
+            &BuildCliOptions::default(),
+            &bad,
+            Path::new("/ws/app"),
+            Path::new("/ws/target"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("[package.metadata.mires].cfgs"),
+            "{err}"
+        );
     }
 }

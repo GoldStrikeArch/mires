@@ -68,8 +68,8 @@ pub(crate) use facades::{collect_panic_location_context, item_caller_location_de
 use chunks::{resolve_effective_opts, validate_split_output, write_chunks};
 use dedup_items::dedup;
 use emit::{
-    build_deployment_manifest, finalize_deployment_manifest, print_units_with_opts, shim_import,
-    stub_missing_checked, PrintedUnit, Unit,
+    build_deployment_manifest, finalize_deployment_manifest, insert_weak_fallbacks,
+    print_units_with_opts, shim_import, stub_missing_checked, PrintedUnit, Unit,
 };
 use facades::{
     byte_string_facades, js_export_facades, refuse_hybrid_strings, track_caller_location_facades,
@@ -445,6 +445,8 @@ fn resolve(
     if split && !validate_split_output(dcx, &effective_opts, path) {
         return String::new();
     }
+
+    insert_weak_fallbacks(&mut table, &effective_opts);
 
     let analysis = analyze_reachable_graph(dcx, &mut table, conflicts, &effective_opts);
 

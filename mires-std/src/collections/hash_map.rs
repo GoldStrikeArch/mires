@@ -358,12 +358,20 @@ impl Hasher for DefaultHasher {
     }
 }
 
-struct SeedCounter(Cell<u32>);
+struct SeedState {
+    initialized: Cell<bool>,
+    lo: Cell<u32>,
+    hi: Cell<u32>,
+}
 
 // SAFETY: `mires` targets single-threaded JS (`singlethread = true`).
-unsafe impl Sync for SeedCounter {}
+unsafe impl Sync for SeedState {}
 
-static SEED_COUNTER: SeedCounter = SeedCounter(Cell::new(1));
+static SEED_STATE: SeedState = SeedState {
+    initialized: Cell::new(false),
+    lo: Cell::new(1),
+    hi: Cell::new(0x9e37_79b1),
+};
 
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
@@ -384,11 +392,26 @@ pub struct RandomState {
 
 impl RandomState {
     /// Constructs a new `RandomState` seeded with distinct keys.
+    ///
+    /// Lazily seeds the process-wide state once from the host WebCrypto CSPRNG
+    /// (`__rt.js_getrandom_bytes`) and falls back cleanly to a deterministic
+    /// counter when WebCrypto is unavailable, avoiding per-map CSPRNG overhead.
     #[must_use]
     pub fn new() -> RandomState {
-        let n = SEED_COUNTER.0.get();
-        SEED_COUNTER.0.set(n.wrapping_add(1));
-        let seed = u64::from(n) | (u64::from(n.wrapping_mul(0x9e37_79b1)) << 32);
+        if !SEED_STATE.initialized.get() {
+            SEED_STATE.initialized.set(true);
+            let mut entropy = [0u8; 8];
+            if crate::sys::fill_random_bytes(&mut entropy) {
+                let lo = u32::from_le_bytes([entropy[0], entropy[1], entropy[2], entropy[3]]);
+                let hi = u32::from_le_bytes([entropy[4], entropy[5], entropy[6], entropy[7]]);
+                SEED_STATE.lo.set(lo);
+                SEED_STATE.hi.set(hi);
+            }
+        }
+        let lo = SEED_STATE.lo.get();
+        SEED_STATE.lo.set(lo.wrapping_add(1));
+        let hi = SEED_STATE.hi.get();
+        let seed = u64::from(lo) | (u64::from(hi.wrapping_add(lo.wrapping_mul(0x9e37_79b1))) << 32);
         let k0 = splitmix64(seed);
         let k1 = splitmix64(k0);
         RandomState {

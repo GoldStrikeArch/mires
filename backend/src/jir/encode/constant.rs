@@ -1,10 +1,14 @@
 //! Constant-value and evaluated-memory decoding into JIR-S [`Constant`] and [`ConstTree`].
 
 use rustc_abi::Size;
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir;
-use rustc_middle::mir::interpret::{alloc_range, AllocId, Allocation, GlobalAlloc, Scalar};
-use rustc_middle::ty::{self, Ty};
+use rustc_middle::mir::interpret::{
+    alloc_range, AllocId, Allocation, ConstAllocation, GlobalAlloc, Scalar,
+};
+use rustc_middle::ty::print::with_no_trimmed_paths;
+use rustc_middle::ty::{self, Ty, TyCtxt};
 
 use rcgjs_object::jir::decline::EncodeDecline;
 use rcgjs_object::jir::semantic::{ConstTree, Constant, GlobalReference};
@@ -91,6 +95,15 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         let pointee = ty.builtin_deref(true).ok_or_else(|| {
                             EncodeDecline::PointerConstantNotReference { ty: type_name(ty) }
                         })?;
+                        if let Some(allocation) = nested_static_memory(tcx, def_id) {
+                            let allocation = allocation?;
+                            let allocation = allocation.inner();
+                            check_const_memory(allocation)?;
+                            return Ok(Constant::Memory(
+                                self.core
+                                    .const_memory_pointer(allocation, offset, pointee, None, 0)?,
+                            ));
+                        }
                         match self.core.static_pointer_const_tree(
                             provenance.alloc_id(),
                             def_id,
@@ -122,29 +135,33 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     .builtin_deref(true)
                     .is_some_and(|p| p.is_str()) =>
             {
-                let GlobalAlloc::Memory(allocation) = tcx.global_alloc(alloc_id) else {
+                let Some(allocation) = global_memory(tcx, alloc_id) else {
                     return Err(EncodeDecline::StringConstantNoMemory);
                 };
+                let allocation = allocation?;
                 let text = crate::const_raw::read_str(allocation.inner(), Size::ZERO, meta)
                     .map_err(|_| EncodeDecline::StringConstantInvalid)?;
                 Ok(Constant::String(self.core.types.str(text)))
             }
             mir::ConstValue::Slice { alloc_id, meta } => {
                 if let GlobalAlloc::Static(def_id) = tcx.global_alloc(alloc_id) {
-                    let pointee = crate::value::peel_transparent(tcx, ty)
-                        .builtin_deref(true)
-                        .unwrap_or_else(|| ty.peel_refs());
-                    let (peeled, offset) = crate::value::peel_transparent_at(tcx, pointee);
-                    if let ty::Slice(element) = peeled.kind() {
-                        return Ok(Constant::Memory(self.core.static_slice_const_tree(
-                            alloc_id, def_id, offset, *element, meta, ty,
-                        )?));
+                    if !is_nested_static(tcx, def_id) {
+                        let pointee = crate::value::peel_transparent(tcx, ty)
+                            .builtin_deref(true)
+                            .unwrap_or_else(|| ty.peel_refs());
+                        let (peeled, offset) = crate::value::peel_transparent_at(tcx, pointee);
+                        if let ty::Slice(element) = peeled.kind() {
+                            return Ok(Constant::Memory(self.core.static_slice_const_tree(
+                                alloc_id, def_id, offset, *element, meta, ty,
+                            )?));
+                        }
+                        return Err(EncodeDecline::WideGlobalPointerConstant { ty: type_name(ty) });
                     }
-                    return Err(EncodeDecline::WideGlobalPointerConstant { ty: type_name(ty) });
                 }
-                let GlobalAlloc::Memory(allocation) = tcx.global_alloc(alloc_id) else {
+                let Some(allocation) = global_memory(tcx, alloc_id) else {
                     return Err(EncodeDecline::SliceConstantNoMemory);
                 };
+                let allocation = allocation?;
                 let allocation = allocation.inner();
                 check_const_memory(allocation)?;
                 let pointee = crate::value::peel_transparent(tcx, ty)
@@ -175,9 +192,10 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 Err(EncodeDecline::SliceConstantNonSlicePointee { ty: type_name(ty) })
             }
             mir::ConstValue::Indirect { alloc_id, offset } => {
-                let GlobalAlloc::Memory(allocation) = tcx.global_alloc(alloc_id) else {
+                let Some(allocation) = global_memory(tcx, alloc_id) else {
                     return Err(EncodeDecline::IndirectConstantNoMemory);
                 };
+                let allocation = allocation?;
                 let allocation = allocation.inner();
                 check_const_memory(allocation)?;
                 Ok(Constant::Memory(
@@ -715,6 +733,16 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 }
                 self.const_vtable_pointer(concrete_ty, dyn_existential.principal(), ptr_offset)
             }
+            GlobalAlloc::Static(def_id) if is_nested_static(tcx, def_id) => {
+                let pointee = pointee.ok_or_else(|| {
+                    EncodeDecline::PointerConstantNotReference { ty: type_name(ty) }
+                })?;
+                let target =
+                    nested_static_memory(tcx, def_id).expect("checked is_nested_static")?;
+                let target = target.inner();
+                check_const_memory(target)?;
+                self.const_memory_pointer(target, ptr_offset, pointee, pointer.meta_len(), depth)
+            }
             GlobalAlloc::Static(def_id) if wide => {
                 let pointee = pointee.ok_or_else(|| {
                     EncodeDecline::PointerConstantNotReference { ty: type_name(ty) }
@@ -805,13 +833,27 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                             depth,
                         )?))
                     }
-                    GlobalAlloc::Static(def_id) => self.static_pointer_const_tree(
-                        alloc_id,
-                        def_id,
-                        ptr_offset,
-                        concrete_ty,
-                        ty,
-                    )?,
+                    GlobalAlloc::Static(def_id) => {
+                        if let Some(target) = nested_static_memory(tcx, def_id) {
+                            let target = target?;
+                            let target = target.inner();
+                            check_const_memory(target)?;
+                            ConstTree::Reference(Box::new(self.const_tree(
+                                target,
+                                ptr_offset,
+                                concrete_ty,
+                                depth,
+                            )?))
+                        } else {
+                            self.static_pointer_const_tree(
+                                alloc_id,
+                                def_id,
+                                ptr_offset,
+                                concrete_ty,
+                                ty,
+                            )?
+                        }
+                    }
                     _ => {
                         return Err(EncodeDecline::WideGlobalPointerConstant { ty: type_name(ty) });
                     }
@@ -837,6 +879,13 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         outer_ty: Ty<'tcx>,
     ) -> Result<ConstTree, EncodeDecline> {
         let tcx = self.tcx();
+        if !matches!(tcx.def_kind(def_id), DefKind::Static { nested: false, .. })
+            || tcx.is_foreign_item(def_id)
+        {
+            return Err(EncodeDecline::StaticSubPointerConstant {
+                ty: type_name(outer_ty),
+            });
+        }
         let Some(path) = crate::const_raw::resolve_static_path(
             tcx,
             &self.cgu.namer,
@@ -867,6 +916,13 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         outer_ty: Ty<'tcx>,
     ) -> Result<ConstTree, EncodeDecline> {
         let tcx = self.tcx();
+        if !matches!(tcx.def_kind(def_id), DefKind::Static { nested: false, .. })
+            || tcx.is_foreign_item(def_id)
+        {
+            return Err(EncodeDecline::StaticSubPointerConstant {
+                ty: type_name(outer_ty),
+            });
+        }
         let Some((path, start)) = crate::const_raw::resolve_static_slice(
             tcx,
             &self.cgu.namer,
@@ -909,6 +965,51 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             GlobalAlloc::Memory(_) => return Err(EncodeDecline::AnonymousPointerConstant),
             GlobalAlloc::VTable(..) => return Err(EncodeDecline::VtablePointerConstantYet),
         })
+    }
+}
+
+fn is_nested_static(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    matches!(tcx.def_kind(def_id), DefKind::Static { nested: true, .. })
+}
+
+/// If `def_id` is a compiler-synthesized nested static allocation
+/// (`DefKind::Static { nested: true, .. }`, such as the backing array of
+/// `static S: &[T] = &[...]`), returns its evaluated immutable allocation.
+///
+/// Nested statics have no HIR node, so `tcx.type_of(def_id)` panics (ICEs);
+/// decoding immutable nested statics as anonymous constant memory avoids the
+/// ICE and preserves the referenced value at the caller's known pointee type.
+fn nested_static_memory<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+) -> Option<Result<ConstAllocation<'tcx>, EncodeDecline>> {
+    let DefKind::Static {
+        nested: true,
+        mutability,
+        ..
+    } = tcx.def_kind(def_id)
+    else {
+        return None;
+    };
+    if mutability == rustc_hir::Mutability::Mut {
+        return Some(Err(EncodeDecline::MutableConstantMemory));
+    }
+    Some(
+        tcx.eval_static_initializer(def_id)
+            .map_err(|_| EncodeDecline::ConstantEvaluation {
+                ty: with_no_trimmed_paths!(tcx.def_path_str(def_id)),
+            }),
+    )
+}
+
+fn global_memory<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    alloc_id: AllocId,
+) -> Option<Result<ConstAllocation<'tcx>, EncodeDecline>> {
+    match tcx.global_alloc(alloc_id) {
+        GlobalAlloc::Memory(allocation) => Some(Ok(allocation)),
+        GlobalAlloc::Static(def_id) => nested_static_memory(tcx, def_id),
+        _ => None,
     }
 }
 

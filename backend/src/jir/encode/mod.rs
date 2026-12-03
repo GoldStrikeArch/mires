@@ -220,16 +220,26 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
 
     fn static_body(&mut self, def_id: DefId) -> Result<Body, EncodeDecline> {
         let tcx = self.tcx();
-        let path = self
-            .types
-            .str(&with_no_trimmed_paths!(tcx.def_path_str(def_id)));
+        let path_str = with_no_trimmed_paths!(tcx.def_path_str(def_id));
+        let path = self.types.str(&path_str);
         self.origins.set_item_path(path);
         let root = self.source_fact(tcx.def_span(def_id), None);
         self.origins.set_root(root);
+        // Compiler-synthesized nested statics (`DefKind::Static { nested: true, .. }`, e.g. the
+        // backing allocation of `static S: &[T] = &[...]`) have no HIR node, so `tcx.type_of`
+        // panics (ICEs). References to immutable nested statics are decoded directly as constant
+        // memory in `constant.rs`; decline the standalone synthetic item cleanly here.
+        if !matches!(
+            tcx.def_kind(def_id),
+            rustc_hir::def::DefKind::Static { nested: false, .. }
+        ) || tcx.is_foreign_item(def_id)
+        {
+            return Err(EncodeDecline::ConstantEvaluation { ty: path_str });
+        }
         let ty =
             tcx.normalize_erasing_regions(typing_env(), tcx.type_of(def_id).instantiate_identity());
         let type_id = self.type_id(ty)?;
-        let init = self.static_initializer(def_id)?;
+        let init = self.static_initializer(def_id, ty)?;
         Ok(Body {
             item: ItemId {
                 definition: definition_id(tcx, def_id),
@@ -253,10 +263,12 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
     /// The static's own allocation may be mutable (a `static mut`, interior mutability); that is
     /// the value it starts with, not memory the program cannot write, so only the size limit
     /// applies to it. Memory it points into is checked as any constant memory is.
-    fn static_initializer(&mut self, def_id: DefId) -> Result<ConstTree, EncodeDecline> {
+    fn static_initializer(
+        &mut self,
+        def_id: DefId,
+        ty: Ty<'tcx>,
+    ) -> Result<ConstTree, EncodeDecline> {
         let tcx = self.tcx();
-        let ty =
-            tcx.normalize_erasing_regions(typing_env(), tcx.type_of(def_id).instantiate_identity());
         let allocation = tcx
             .eval_static_initializer(def_id)
             .map_err(|_| EncodeDecline::ConstantEvaluation { ty: type_name(ty) })?;

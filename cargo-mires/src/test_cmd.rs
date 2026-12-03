@@ -99,7 +99,7 @@ pub struct ParsedTestRun {
 /// Execute `cargo mires test`.
 pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     let started = Instant::now();
-    let (profile, panic, panic_fmt) = resolve_test_settings(opts);
+    let (profile, panic, panic_fmt, meta_cfgs) = resolve_test_settings(opts);
     let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),
         profile,
@@ -109,7 +109,7 @@ pub fn run_test(opts: &TestCliOptions) -> Result<()> {
         verbose: opts.verbose,
     })?;
 
-    let binaries = compile_mires_tests(opts, &toolchain, profile, panic)?;
+    let binaries = compile_mires_tests(opts, &toolchain, profile, panic, &meta_cfgs)?;
 
     if opts.no_run {
         println!(
@@ -149,12 +149,9 @@ pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     Ok(())
 }
 
-fn resolve_test_settings(opts: &TestCliOptions) -> (Profile, PanicMode, PanicFmt) {
-    let meta = if opts.profile.is_none() || opts.panic.is_none() {
-        metadata::try_load_sysroot_metadata(opts.manifest_path.as_deref(), opts.package.as_deref())
-    } else {
-        None
-    };
+fn resolve_test_settings(opts: &TestCliOptions) -> (Profile, PanicMode, PanicFmt, Vec<String>) {
+    let meta =
+        metadata::try_load_sysroot_metadata(opts.manifest_path.as_deref(), opts.package.as_deref());
 
     let meta_profile = meta
         .as_ref()
@@ -164,6 +161,15 @@ fn resolve_test_settings(opts: &TestCliOptions) -> (Profile, PanicMode, PanicFmt
         .as_ref()
         .and_then(|m| m.panic.as_deref())
         .and_then(PanicMode::parse);
+    let meta_cfgs: Vec<String> = meta
+        .as_ref()
+        .and_then(|m| m.cfgs.as_deref())
+        .map(|list| {
+            list.iter()
+                .filter_map(|raw| crate::cli::normalize_cfg_spec(raw).ok())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let profile = if let Some(explicit) = opts.profile {
         explicit
@@ -181,7 +187,7 @@ fn resolve_test_settings(opts: &TestCliOptions) -> (Profile, PanicMode, PanicFmt
     // `#[should_panic(expected = "...")]` assertions work unless `--panic-fmt minimal`
     // is explicitly requested on the CLI.
     let panic_fmt = opts.panic_fmt.unwrap_or(PanicFmt::Full);
-    (profile, panic, panic_fmt)
+    (profile, panic, panic_fmt, meta_cfgs)
 }
 
 fn compute_test_build_fp(
@@ -189,18 +195,21 @@ fn compute_test_build_fp(
     panic: PanicMode,
     emit_args: &[String],
     link_args: &[&str],
+    cfgs: &[String],
     link_env_overrides: &[(String, String)],
 ) -> String {
     let sysroot = toolchain.sysroot_dir.to_string_lossy();
     let emit_joined = emit_args.join("\n");
     let link_joined = link_args.join("\n");
-    let mut parts: Vec<String> = Vec::with_capacity(7 + link_env_overrides.len());
+    let cfgs_joined = cfgs.join("\n");
+    let mut parts: Vec<String> = Vec::with_capacity(8 + link_env_overrides.len());
     parts.push(toolchain.dylib_sha256.clone());
     parts.push(toolchain.jsc_link_sha256.clone());
     parts.push(sysroot.into_owned());
     parts.push(panic.as_str().to_owned());
     parts.push(emit_joined);
     parts.push(link_joined);
+    parts.push(cfgs_joined);
     for (key, value) in link_env_overrides {
         parts.push(format!("{key}={value}"));
     }
@@ -214,6 +223,7 @@ fn compile_mires_tests(
     toolchain: &ToolchainInfo,
     profile: Profile,
     panic: PanicMode,
+    meta_cfgs: &[String],
 ) -> Result<Vec<CompiledTestBinary>> {
     let wrapper_exe = env::current_exe()
         .map_err(|err| io_err("failed to locate current `cargo-mires` executable", err))?;
@@ -226,23 +236,30 @@ fn compile_mires_tests(
         "js-source-map=off",
     ];
 
+    let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
+    let existing_rustflags = env::var(&rustflags_env).ok();
+    let global_rustflags = env::var("RUSTFLAGS").ok();
+    let effective = crate::build::effective_cfgs(
+        meta_cfgs,
+        existing_rustflags.as_deref(),
+        global_rustflags.as_deref(),
+    );
+
     let link_env_overrides = crate::build::collect_link_env_overrides();
     let build_fp = compute_test_build_fp(
         toolchain,
         panic,
         &emit_args,
         &link_args,
+        &effective,
         &link_env_overrides,
     );
 
-    let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
-    let mut target_rustflags = env::var(&rustflags_env).unwrap_or_default();
-    if !target_rustflags.is_empty() {
-        target_rustflags.push(' ');
-    }
-    target_rustflags.push_str(&format!(
-        "--cfg mires --check-cfg=cfg(mires) --cfg mires_build_fp=\"{build_fp}\""
-    ));
+    let target_rustflags = crate::build::build_target_rustflags(
+        existing_rustflags.as_deref(),
+        Some(&build_fp),
+        &effective,
+    );
 
     let dev_checks = !profile.is_release();
     let wrapper_config_json = WrapperConfig {
@@ -258,7 +275,7 @@ fn compile_mires_tests(
         debug_assertions: dev_checks,
         emit_args,
         link_args: link_args.iter().map(|s| (*s).to_owned()).collect(),
-        cfgs: Vec::new(),
+        cfgs: effective,
         jsc_link: toolchain.jsc_link_path.clone(),
         record_file: None,
         verbose: opts.verbose,
@@ -927,12 +944,14 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
             &emit_args,
             &link_args,
             &[],
+            &[],
         );
         let new_linker = compute_test_build_fp(
             &make_tc("dylib-1", "jsc-link-2"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,
+            &[],
             &[],
         );
         let new_dylib = compute_test_build_fp(
@@ -941,12 +960,14 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
             &emit_args,
             &link_args,
             &[],
+            &[],
         );
         let with_str_prov = compute_test_build_fp(
             &make_tc("dylib-1", "jsc-link-1"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,
+            &[],
             &[("JSC_STR_PROVENANCE".to_owned(), "fat".to_owned())],
         );
         let with_witness = compute_test_build_fp(
@@ -954,13 +975,24 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
             PanicMode::Unwind,
             &emit_args,
             &link_args,
+            &[],
             &[("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())],
+        );
+
+        let with_cfgs = compute_test_build_fp(
+            &make_tc("dylib-1", "jsc-link-1"),
+            PanicMode::Unwind,
+            &emit_args,
+            &link_args,
+            &["getrandom_backend=\"custom\"".to_owned()],
+            &[],
         );
 
         assert_ne!(base, new_linker);
         assert_ne!(base, new_dylib);
         assert_ne!(base, with_str_prov);
         assert_ne!(base, with_witness);
+        assert_ne!(base, with_cfgs);
         assert_ne!(with_str_prov, with_witness);
     }
 
@@ -971,8 +1003,9 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
             panic: Some(PanicMode::Unwind),
             ..Default::default()
         };
+        let (p, panic, fmt, _) = resolve_test_settings(&dev);
         assert_eq!(
-            resolve_test_settings(&dev),
+            (p, panic, fmt),
             (Profile::Dev, PanicMode::Unwind, PanicFmt::Full)
         );
 
@@ -982,8 +1015,9 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
             panic: Some(PanicMode::Unwind),
             ..Default::default()
         };
+        let (p, panic, fmt, _) = resolve_test_settings(&release);
         assert_eq!(
-            resolve_test_settings(&release),
+            (p, panic, fmt),
             (Profile::ReleaseSpeed, PanicMode::Unwind, PanicFmt::Full)
         );
 
@@ -994,8 +1028,9 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
             panic_fmt: Some(PanicFmt::Minimal),
             ..Default::default()
         };
+        let (p, panic, fmt, _) = resolve_test_settings(&explicit_minimal);
         assert_eq!(
-            resolve_test_settings(&explicit_minimal),
+            (p, panic, fmt),
             (Profile::ReleaseSize, PanicMode::Unwind, PanicFmt::Minimal)
         );
     }

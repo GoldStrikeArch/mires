@@ -1,0 +1,140 @@
+// Unit tests for runtime/shim.js CSPRNG primitive (`__rt.js_getrandom_bytes`).
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import vm from "node:vm";
+
+const source = await readFile(new URL("./shim.js", import.meta.url), "utf8");
+
+function makeRuntime(opts = {}) {
+  const cryptoObj = "crypto" in opts ? opts.crypto : globalThis.crypto;
+  const context = vm.createContext({
+    crypto: cryptoObj,
+    console,
+  });
+  vm.runInContext(source, context);
+  return context.__rt;
+}
+
+test("js_getrandom_bytes returns 0 immediately when len === 0 even for dangling pointers", () => {
+  const rt = makeRuntime({ crypto: undefined });
+  assert.equal(rt.js_getrandom_bytes(1, 0), 0);
+  assert.equal(rt.js_getrandom_bytes(null, 0), 0);
+  assert.equal(rt.js_getrandom_bytes(undefined, 0), 0);
+  assert.equal(rt.js_getrandom_bytes({ $b: Object.freeze([]), $o: 0 }, 0), 0);
+});
+
+test("js_getrandom_bytes returns CUSTOM_START + 1 (0x00020001) when WebCrypto is unavailable or throws", () => {
+  const rtNoCrypto = makeRuntime({ crypto: undefined });
+  const buf = new Uint8Array(8);
+  assert.equal(rtNoCrypto.js_getrandom_bytes({ $b: buf, $o: 0 }, 8), 0x00020001);
+
+  const rtNullCrypto = makeRuntime({ crypto: null });
+  assert.equal(rtNullCrypto.js_getrandom_bytes({ $b: buf, $o: 0 }, 8), 0x00020001);
+
+  const rtBrokenCrypto = makeRuntime({
+    crypto: {
+      getRandomValues() {
+        throw new Error("simulated WebCrypto failure");
+      },
+    },
+  });
+  assert.equal(rtBrokenCrypto.js_getrandom_bytes({ $b: buf, $o: 0 }, 8), 0x00020001);
+});
+
+test("js_getrandom_bytes fills slot pointers over Array, Uint8Array, DataView, Proxy, and struct fields", () => {
+  const rt = makeRuntime();
+
+  // Plain JS Array slot with non-zero offset
+  const arr = [0xaa, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0xbb, 0xbb];
+  assert.equal(rt.js_getrandom_bytes({ $b: arr, $o: 2 }, 8), 0);
+  assert.equal(arr[0], 0xaa);
+  assert.equal(arr[1], 0xaa);
+  assert.equal(arr[10], 0xbb);
+  assert.equal(arr[11], 0xbb);
+  assert.ok(arr.slice(2, 10).some((b) => b !== 0));
+
+  // Uint8Array slot with non-zero offset
+  const u8 = new Uint8Array(16);
+  u8[0] = 0x55;
+  u8[15] = 0x66;
+  assert.equal(rt.js_getrandom_bytes({ $b: u8, $o: 2 }, 12), 0);
+  assert.equal(u8[0], 0x55);
+  assert.equal(u8[15], 0x66);
+  assert.ok(u8.subarray(2, 14).some((b) => b !== 0));
+
+  // Bare Uint8Array and bare JS Array
+  const bareU8 = new Uint8Array(16);
+  assert.equal(rt.js_getrandom_bytes(bareU8, 16), 0);
+  assert.ok(bareU8.some((b) => b !== 0));
+
+  const bareArr = new Array(16).fill(0);
+  assert.equal(rt.js_getrandom_bytes(bareArr, 16), 0);
+  assert.ok(bareArr.some((b) => b !== 0));
+
+  // DataView slot
+  const dv = new DataView(new ArrayBuffer(12));
+  dv.setUint8(0, 0x77);
+  dv.setUint8(11, 0x88);
+  assert.equal(rt.js_getrandom_bytes({ $b: dv, $o: 1 }, 10), 0);
+  assert.equal(dv.getUint8(0), 0x77);
+  assert.equal(dv.getUint8(11), 0x88);
+  let nonZeroDv = false;
+  for (let i = 1; i <= 10; i++) {
+    if (dv.getUint8(i) !== 0) nonZeroDv = true;
+  }
+  assert.ok(nonZeroDv);
+
+  // Proxy view target
+  const backing = new Uint8Array(8);
+  let writes = 0;
+  const proxy = new Proxy(backing, {
+    set(target, prop, value) {
+      writes += 1;
+      target[prop] = value;
+      return true;
+    },
+  });
+  assert.equal(rt.js_getrandom_bytes({ $b: proxy, $o: 0 }, 8), 0);
+  assert.equal(writes, 8);
+  assert.ok(backing.some((b) => b !== 0));
+
+  // Single-byte struct field slot
+  const obj = { byte: -1 };
+  assert.equal(rt.js_getrandom_bytes({ $b: obj, $o: "byte" }, 1), 0);
+  assert.ok(obj.byte >= 0 && obj.byte <= 255);
+  assert.equal(rt.js_getrandom_bytes({ $b: obj, $o: "byte" }, 2), 0x00020001);
+});
+
+test("js_getrandom_bytes chunks requests larger than 65536 bytes for WebCrypto quota safety", () => {
+  const chunkSizes = [];
+  let counter = 1;
+  const mockCrypto = {
+    getRandomValues(view) {
+      assert.ok(view.byteLength <= 65536, `chunk exceeded 65536 bytes: ${view.byteLength}`);
+      chunkSizes.push(view.byteLength);
+      for (let i = 0; i < view.length; i++) {
+        view[i] = (counter++ & 0xff) || 1;
+      }
+      return view;
+    },
+  };
+  const rt = makeRuntime({ crypto: mockCrypto });
+
+  const len = 140000;
+  const dest = new Uint8Array(len + 4);
+  dest[0] = 0xfe;
+  dest[1] = 0xed;
+  dest[len + 2] = 0xbe;
+  dest[len + 3] = 0xef;
+
+  assert.equal(rt.js_getrandom_bytes({ $b: dest, $o: 2 }, len), 0);
+  assert.deepEqual(chunkSizes, [65536, 65536, 8928]);
+  assert.equal(dest[0], 0xfe);
+  assert.equal(dest[1], 0xed);
+  assert.equal(dest[len + 2], 0xbe);
+  assert.equal(dest[len + 3], 0xef);
+  for (let i = 2; i < len + 2; i++) {
+    assert.notEqual(dest[i], 0, `byte at index ${i} was not written`);
+  }
+});

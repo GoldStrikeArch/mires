@@ -360,11 +360,12 @@ fn rename_unit_items(
         .collect()
 }
 
-/// Returns `true` when `sym` looks like a `wasm-bindgen` FFI symbol (`__wbg_*`, `__wbindgen_*`,
-/// `wbg_*`, or containing `wasm_bindgen`).
+/// Returns `true` when `sym` looks like a `wasm-bindgen` / `js-sys` FFI symbol (`__wbg_*`,
+/// `__wbindgen_*`, `wbg_*`, or containing `wasm_bindgen`, including v0-mangled forms such as
+/// `_RNv..._6js_sys...___wbg_new_0_...`).
 pub(crate) fn is_wasm_bindgen_symbol(sym: &str) -> bool {
-    sym.starts_with("__wbg_")
-        || sym.starts_with("__wbindgen_")
+    sym.contains("__wbg_")
+        || sym.contains("__wbindgen_")
         || sym.starts_with("wbg_")
         || sym.contains("wasm_bindgen")
 }
@@ -374,8 +375,10 @@ fn format_wasm_bindgen_error(symbols: &BTreeSet<String>) -> String {
     format!(
         "mires: detected wasm-bindgen symbol(s) ({}). Mires compiles Rust directly to JS without \
          wasm-bindgen/js-sys/web-sys (even though Cargo targets wasm32). Disable wasm-bindgen \
-         crate features (e.g. `default-features = false`) or use `mires::web` / \
-         `mires::js_bindings!` instead.",
+         crate features (e.g. `default-features = false`, such as \
+         `chrono = {{ version = \"0.4\", default-features = false, features = [\"clock\", \"std\"] }}` \
+         or `getrandom = {{ version = \"0.2\", features = [\"custom\"] }}` without `\"js\"`) or \
+         use `mires::web` / `mires::js_bindings!` instead.",
         list.join(", ")
     )
 }
@@ -867,6 +870,73 @@ fn dts_path_for(program_path: &Path) -> PathBuf {
     match program_path.extension().and_then(|ext| ext.to_str()) {
         Some("mjs") => program_path.with_extension("d.mts"),
         _ => program_path.with_extension("d.ts"),
+    }
+}
+
+/// Weak fallback symbol name expected by `getrandom` 0.3 & 0.4 (`getrandom_backend="custom"`).
+const GETRANDOM_V03_CUSTOM: &str = "__getrandom_v03_custom";
+/// Weak fallback symbol name expected by `getrandom` 0.2 (`features = ["custom"]`).
+const GETRANDOM_V02_CUSTOM: &str = "__getrandom_custom";
+
+/// Installs weak fallback shims for well-known ecosystem foreign Rust hooks (`getrandom` 0.2 and
+/// 0.3/0.4) when referenced in the link graph and not already defined by any linked crate.
+///
+/// User-defined overrides (e.g. `getrandom::register_custom_getrandom!` or an explicit
+/// `#[no_mangle] pub unsafe extern "Rust" fn __getrandom_v03_custom`) always win cleanly because
+/// this check only inserts when `!table.contains_key(symbol)`. Installed items have internal
+/// linkage and no JIR body, so:
+/// - unused hooks are tree-shaken to zero bytes;
+/// - callers keep tagged `Result<(), getrandom::Error>` ABI (`EnumRepr::Tag`) at the foreign
+///   boundary across all optimization levels;
+/// - referencing `SHIM_NAMESPACE` (`__rt`) ensures external ESM runtime imports stay live when
+///   `js_getrandom_bytes` is the only runtime helper used.
+pub(super) fn insert_weak_fallbacks(table: &mut BTreeMap<JsName, LinkItem>, opts: &Opts) {
+    let compact = opts.minify.is_enabled();
+    let specs: [(&str, &str, &str); 2] = [
+        (
+            GETRANDOM_V03_CUSTOM,
+            "function __getrandom_v03_custom(a,b){const c=__rt.js_getrandom_bytes(a,b);return c===0?{TAG:\"Ok\",_0:void 0}:{TAG:\"Err\",_0:{_0:c}}}\n",
+            "\nfunction __getrandom_v03_custom(dest, len) {\n  const err = __rt.js_getrandom_bytes(dest, len);\n  return err === 0 ? { TAG: \"Ok\", _0: undefined } : { TAG: \"Err\", _0: { _0: err } };\n}\n",
+        ),
+        (
+            GETRANDOM_V02_CUSTOM,
+            "function __getrandom_custom(a,b){return __rt.js_getrandom_bytes(a,b)}\n",
+            "\nfunction __getrandom_custom(dest, len) {\n  return __rt.js_getrandom_bytes(dest, len);\n}\n",
+        ),
+    ];
+
+    for (symbol, compact_js, readable_js) in specs {
+        if table.contains_key(symbol) {
+            continue;
+        }
+        let referenced = table.values().any(|item| item.refs.contains(symbol));
+        if !referenced {
+            continue;
+        }
+        let name = JsName::new(symbol.to_owned());
+        table.insert(
+            name.clone(),
+            LinkItem {
+                name,
+                kind: ItemKind::Fn,
+                js: if compact {
+                    compact_js.to_owned()
+                } else {
+                    readable_js.to_owned()
+                },
+                refs: BTreeSet::from([JsName::new(SHIM_NAMESPACE.to_owned())]),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: format!("mires weak fallback for `{symbol}`"),
+                crate_name: "generated".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            },
+        );
     }
 }
 
@@ -1487,6 +1557,9 @@ assert.strictEqual(helper(), 42);
         assert!(is_wasm_bindgen_symbol(
             "wasm_bindgen$describe$h0123456789abcdef"
         ));
+        assert!(is_wasm_bindgen_symbol(
+            "_RNvNvMsjF_CskgCZ3XSziiZ_6js_sysNtB8_4Date5new_028___wbg_new_0_36d738a0c8cfac43"
+        ));
         assert!(!is_wasm_bindgen_symbol("alloc"));
         assert!(!is_wasm_bindgen_symbol("bstr_in"));
         assert!(!is_wasm_bindgen_symbol("my_helper"));
@@ -1498,8 +1571,162 @@ assert.strictEqual(helper(), 42);
             "{msg}"
         );
         assert!(msg.contains("default-features = false"), "{msg}");
+        assert!(msg.contains("chrono"), "{msg}");
+        assert!(msg.contains("features = [\"clock\", \"std\"]"), "{msg}");
+        assert!(msg.contains("getrandom"), "{msg}");
+        assert!(msg.contains("features = [\"custom\"]"), "{msg}");
         assert!(msg.contains("mires::web"), "{msg}");
         assert!(msg.contains("mires::js_bindings!"), "{msg}");
+    }
+
+    #[test]
+    fn getrandom_weak_fallbacks_resolve_respect_overrides_and_tree_shake() {
+        let dir = temp_dir("getrandom-fallbacks");
+        let inline_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::Inline,
+            ..Opts::default()
+        };
+
+        // 1. Referenced `__getrandom_v03_custom` + `__getrandom_custom` with no user definition
+        //    synthesize weak fallbacks and inline `__rt.js_getrandom_bytes`.
+        let mut caller = make_exported_fn(
+            "run_both".to_owned(),
+            "\
+function run_both() {
+  const a = [0, 0, 0, 0];
+  const r3 = __getrandom_v03_custom({ $b: a, $o: 0 }, 4);
+  const b = new Uint8Array(4);
+  const r2 = __getrandom_custom({ $b: b, $o: 0 }, 4);
+  return { r3, r2, a, b: Array.from(b) };
+}
+"
+            .to_owned(),
+        );
+        caller
+            .refs
+            .insert(JsName::new(GETRANDOM_V03_CUSTOM.to_owned()));
+        caller
+            .refs
+            .insert(JsName::new(GETRANDOM_V02_CUSTOM.to_owned()));
+
+        let out_path = dir.join("both.mjs");
+        let dcx = Sink::new();
+        let text = super::super::resolve(
+            &dcx,
+            &inline_opts,
+            &BTreeMap::new(),
+            vec![caller],
+            "both",
+            Some(&out_path),
+            None,
+        );
+        assert_eq!(dcx.errors(), 0);
+        assert!(text.contains("js_getrandom_bytes"), "{text}");
+        fs::write(&out_path, &text).expect("write both.mjs");
+
+        let runner = dir.join("check_both.mjs");
+        fs::write(
+            &runner,
+            "\
+import assert from 'node:assert/strict';
+import { run_both } from './both.mjs';
+const res = run_both();
+assert.equal(res.r3.TAG, 'Ok');
+assert.equal(res.r3._0, undefined);
+assert.equal(res.r2, 0);
+assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
+",
+        )
+        .expect("write runner");
+        let out = Command::new("node").arg(&runner).output().expect("node");
+        assert!(
+            out.status.success(),
+            "node fallback test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+
+        // 2. User-defined `__getrandom_custom` wins cleanly over weak fallback with zero errors.
+        let mut caller_v2 = make_exported_fn(
+            "call_v2".to_owned(),
+            "function call_v2() { const a = [0, 0]; const r = __getrandom_custom({ $b: a, $o: 0 }, 2); return [r, a[0], a[1]]; }\n".to_owned(),
+        );
+        caller_v2
+            .refs
+            .insert(JsName::new(GETRANDOM_V02_CUSTOM.to_owned()));
+        let user_override = make_exported_fn(
+            GETRANDOM_V02_CUSTOM.to_owned(),
+            "function __getrandom_custom(dest, len) { for (let i = 0; i < len; i++) dest.$b[dest.$o + i] = 42; return 0; }\n".to_owned(),
+        );
+        let dcx_ovr = Sink::new();
+        let text_ovr = super::super::resolve(
+            &dcx_ovr,
+            &inline_opts,
+            &BTreeMap::new(),
+            vec![caller_v2, user_override],
+            "ovr",
+            None,
+            None,
+        );
+        assert_eq!(dcx_ovr.errors(), 0);
+        assert!(text_ovr.contains("= 42"), "{text_ovr}");
+        assert!(
+            !text_ovr.contains("js_getrandom_bytes"),
+            "user override must not pull in js_getrandom_bytes:\n{text_ovr}"
+        );
+
+        // 3. Unused programs get zero fallback code and zero `js_getrandom_bytes`.
+        let plain = make_exported_fn(
+            "noop".to_owned(),
+            "function noop() { return 1; }\n".to_owned(),
+        );
+        let dcx_plain = Sink::new();
+        let text_plain = super::super::resolve(
+            &dcx_plain,
+            &inline_opts,
+            &BTreeMap::new(),
+            vec![plain],
+            "plain",
+            None,
+            None,
+        );
+        assert_eq!(dcx_plain.errors(), 0);
+        assert!(!text_plain.contains("js_getrandom_bytes"), "{text_plain}");
+        assert!(!text_plain.contains("__getrandom_"), "{text_plain}");
+
+        // 4. External ESM mode keeps `import * as __rt` alive when only the weak fallback uses it.
+        let mut caller_ext = make_exported_fn(
+            "call_v3".to_owned(),
+            "function call_v3() { return __getrandom_v03_custom({ $b: [0], $o: 0 }, 1); }\n"
+                .to_owned(),
+        );
+        caller_ext
+            .refs
+            .insert(JsName::new(GETRANDOM_V03_CUSTOM.to_owned()));
+        let ext_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::External,
+            shim_module: "./shim.mjs".to_owned(),
+            ..Opts::default()
+        };
+        let dcx_ext = Sink::new();
+        let text_ext = super::super::resolve(
+            &dcx_ext,
+            &ext_opts,
+            &BTreeMap::new(),
+            vec![caller_ext],
+            "ext",
+            None,
+            None,
+        );
+        assert_eq!(dcx_ext.errors(), 0);
+        assert!(
+            text_ext.contains("import * as __rt from \"./shim.mjs\""),
+            "external ESM must preserve __rt import for weak fallback:\n{text_ext}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

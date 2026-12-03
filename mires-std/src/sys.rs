@@ -23,6 +23,7 @@ unsafe extern "C-unwind" {
     fn js_panic_error(msg: &str) -> !;
     fn js_now_ms() -> f64;
     fn js_epoch_ms() -> f64;
+    fn js_getrandom_bytes(ptr: *mut u8, len: usize) -> u32;
     fn js_catch_unwind(f: extern "C-unwind" fn(*mut u8) -> i32, arg: *mut u8) -> JsCatchResult;
 }
 
@@ -60,6 +61,26 @@ pub(crate) fn now_ms() -> f64 {
 pub(crate) fn epoch_ms() -> f64 {
     // SAFETY: `__rt.js_epoch_ms` returns Unix epoch milliseconds as a JS number.
     unsafe { js_epoch_ms() }
+}
+
+/// Fills `len` bytes starting at `ptr` using the host WebCrypto CSPRNG.
+///
+/// Returns `0` on success or a non-zero error code if WebCrypto is unavailable.
+///
+/// # Safety
+///
+/// `ptr` must be valid for writing `len` bytes (or `len == 0`).
+#[inline]
+pub(crate) unsafe fn getrandom_bytes(ptr: *mut u8, len: usize) -> u32 {
+    // SAFETY: Caller guarantees `ptr` is valid for writing `len` bytes (or `len == 0`).
+    unsafe { js_getrandom_bytes(ptr, len) }
+}
+
+/// Safe slice wrapper around [`getrandom_bytes`], returning `true` on success.
+#[inline]
+pub(crate) fn fill_random_bytes(dest: &mut [u8]) -> bool {
+    // SAFETY: `dest` is a valid mutable byte slice of length `dest.len()`.
+    unsafe { getrandom_bytes(dest.as_mut_ptr(), dest.len()) == 0 }
 }
 
 mod rt_alloc {

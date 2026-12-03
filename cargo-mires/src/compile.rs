@@ -341,7 +341,8 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
     args.push("mires".to_owned());
     args.push("--check-cfg=cfg(mires)".to_owned());
 
-    for spec in &cfg.cfgs {
+    let effective_cfgs = build::effective_cfgs(&cfg.cfgs, None, None);
+    for spec in &effective_cfgs {
         args.push("--cfg".to_owned());
         args.push(spec.clone());
         if let Some(expr) = check_cfg_expr(spec) {
@@ -639,6 +640,26 @@ mod tests {
         assert!(rel_args.contains(&"-Cllvm-args=js-source-map=off".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-boundary-checks=off".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-minify=locals".to_owned()));
+        assert!(rel_args
+            .windows(2)
+            .any(|w| w == ["--cfg", "getrandom_backend=\"custom\""]));
+    }
+
+    #[test]
+    fn compile_injects_getrandom_backend_unless_user_opts_out() {
+        let opt_out_opts = CompileCliOptions {
+            input: PathBuf::from("src/app.rs"),
+            cfgs: vec!["getrandom_backend=\"unsupported\"".to_owned()],
+            ..Default::default()
+        };
+        let cfg = resolve_compile_config(&opt_out_opts).unwrap();
+        let args = build_rustc_args(&cfg, &sample_toolchain(false));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--cfg", "getrandom_backend=\"unsupported\""]));
+        assert!(!args
+            .windows(2)
+            .any(|w| w == ["--cfg", "getrandom_backend=\"custom\""]));
     }
 
     #[test]

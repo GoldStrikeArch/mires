@@ -182,8 +182,13 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
 
     let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
     let existing_rustflags = env::var(&rustflags_env).ok();
-    let target_rustflags =
-        build_target_rustflags(existing_rustflags.as_deref(), None, &ctx.config.cfgs);
+    let global_rustflags = env::var("RUSTFLAGS").ok();
+    let effective = effective_cfgs(
+        &ctx.config.cfgs,
+        existing_rustflags.as_deref(),
+        global_rustflags.as_deref(),
+    );
+    let target_rustflags = build_target_rustflags(existing_rustflags.as_deref(), None, &effective);
 
     let dev_checks = !ctx.config.profile.is_release();
     let wrapper_config_json = WrapperConfig {
@@ -199,7 +204,7 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
         debug_assertions: dev_checks,
         emit_args: Vec::new(),
         link_args: Vec::new(),
-        cfgs: ctx.config.cfgs.clone(),
+        cfgs: effective,
         jsc_link: PathBuf::new(),
         record_file: None,
         verbose: opts.verbose,
@@ -302,7 +307,136 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
     args
 }
 
-fn build_target_rustflags(
+/// Default `getrandom` backend cfg automatically injected unless the user explicitly configures
+/// `getrandom_backend` via `--cfg`, `[package.metadata.mires] cfgs`, `RUSTFLAGS`, or
+/// `CARGO_TARGET_*_RUSTFLAGS`.
+pub(crate) const DEFAULT_GETRANDOM_BACKEND_CFG: &str = "getrandom_backend=\"custom\"";
+
+const GETRANDOM_BACKEND_KEY: &str = "getrandom_backend";
+
+/// Extracts the identifier key from a `--cfg` specification (`"foo"` -> `"foo"`,
+/// `"foo=\"bar\""` -> `"foo"`).
+pub(crate) fn cfg_spec_key(spec: &str) -> &str {
+    let trimmed = spec.trim();
+    match trimmed.split_once('=') {
+        Some((key, _)) => key.trim(),
+        None => trimmed,
+    }
+}
+
+/// Splits a `RUSTFLAGS`-formatted string into shell-like tokens, honoring single/double quotes
+/// and backslash escapes.
+fn split_rustflags_tokens(flags: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in flags.chars() {
+        if escaped {
+            current.push(ch);
+            in_token = true;
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            in_token = true;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => current.push(ch),
+            }
+            in_token = true;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                in_token = true;
+            }
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Returns `true` when `flags` contains `--cfg <key>` / `--cfg <key>=...` or
+/// `--cfg=<key>` / `--cfg=<key>=...`. Ignores `--check-cfg`.
+pub(crate) fn rustflags_has_cfg(flags: &str, key: &str) -> bool {
+    let tokens = split_rustflags_tokens(flags);
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--cfg" {
+            if let Some(next) = tokens.get(i + 1) {
+                if cfg_spec_key(next) == key {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("--cfg=") {
+            if cfg_spec_key(rest) == key {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `cfgs` with [`DEFAULT_GETRANDOM_BACKEND_CFG`] appended unless `getrandom_backend`
+/// is already supplied in `cfgs`, `target_rustflags` (`CARGO_TARGET_*_RUSTFLAGS`), or
+/// `global_rustflags` (`RUSTFLAGS`).
+pub(crate) fn effective_cfgs(
+    cfgs: &[String],
+    target_rustflags: Option<&str>,
+    global_rustflags: Option<&str>,
+) -> Vec<String> {
+    let mut out = cfgs.to_vec();
+    let user_specified = out
+        .iter()
+        .any(|spec| cfg_spec_key(spec) == GETRANDOM_BACKEND_KEY)
+        || target_rustflags.is_some_and(|flags| rustflags_has_cfg(flags, GETRANDOM_BACKEND_KEY))
+        || global_rustflags.is_some_and(|flags| rustflags_has_cfg(flags, GETRANDOM_BACKEND_KEY));
+    if !user_specified {
+        out.push(DEFAULT_GETRANDOM_BACKEND_CFG.to_owned());
+    }
+    out
+}
+
+pub(crate) fn build_target_rustflags(
     existing: Option<&str>,
     build_fp: Option<&str>,
     cfgs: &[String],
@@ -401,17 +535,21 @@ fn run_cargo_rustc(
     let wrapper_exe = env::current_exe()
         .map_err(|err| io_err("failed to locate current `cargo-mires` executable", err))?;
 
-    let link_env_overrides = collect_link_env_overrides();
-    let build_fp = compute_build_fp(toolchain, ctx.config.panic, emit_args, &ctx.config.cfgs);
-    let link_fp = compute_link_fp(toolchain, link_args, &link_env_overrides);
-
     let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
     let existing_rustflags = env::var(&rustflags_env).ok();
-    let target_rustflags = build_target_rustflags(
-        existing_rustflags.as_deref(),
-        Some(&build_fp),
+    let global_rustflags = env::var("RUSTFLAGS").ok();
+    let effective = effective_cfgs(
         &ctx.config.cfgs,
+        existing_rustflags.as_deref(),
+        global_rustflags.as_deref(),
     );
+
+    let link_env_overrides = collect_link_env_overrides();
+    let build_fp = compute_build_fp(toolchain, ctx.config.panic, emit_args, &effective);
+    let link_fp = compute_link_fp(toolchain, link_args, &link_env_overrides);
+
+    let target_rustflags =
+        build_target_rustflags(existing_rustflags.as_deref(), Some(&build_fp), &effective);
 
     let dev_checks = !ctx.config.profile.is_release();
     let wrapper_config_json = WrapperConfig {
@@ -427,7 +565,7 @@ fn run_cargo_rustc(
         debug_assertions: dev_checks,
         emit_args: emit_args.to_vec(),
         link_args: link_args.to_vec(),
-        cfgs: ctx.config.cfgs.clone(),
+        cfgs: effective,
         jsc_link: toolchain.jsc_link_path.clone(),
         record_file: Some(record_file.to_path_buf()),
         verbose: opts.verbose,
@@ -1710,6 +1848,52 @@ export function add(a, b) { return a + b; }
         assert!(flags.contains("--cfg mires_build_fp=\"deadbeef\""));
         assert!(flags.contains("--cfg topcoat_client --check-cfg=cfg(topcoat_client)"));
         assert!(flags.contains("--cfg mode=\"csr\" --check-cfg=cfg(mode,values(any()))"));
+    }
+
+    #[test]
+    fn getrandom_backend_default_injection_and_opt_outs() {
+        // Default injects `getrandom_backend="custom"`.
+        let default_cfgs = effective_cfgs(&[], None, None);
+        assert_eq!(default_cfgs, vec![DEFAULT_GETRANDOM_BACKEND_CFG.to_owned()]);
+        let default_flags = build_target_rustflags(None, None, &default_cfgs);
+        assert!(default_flags.contains("--cfg getrandom_backend=\"custom\""));
+        assert!(default_flags.contains("--check-cfg=cfg(getrandom_backend,values(any()))"));
+
+        // Opt-out via CLI / metadata `--cfg getrandom_backend="unsupported"`.
+        let cli_opt_out = effective_cfgs(
+            &["getrandom_backend=\"unsupported\"".to_owned()],
+            None,
+            None,
+        );
+        assert_eq!(
+            cli_opt_out,
+            vec!["getrandom_backend=\"unsupported\"".to_owned()]
+        );
+        assert!(!cli_opt_out.contains(&DEFAULT_GETRANDOM_BACKEND_CFG.to_owned()));
+
+        // Opt-out via global `RUSTFLAGS` (various quote and `=` forms).
+        for rustflags in [
+            "--cfg getrandom_backend=\"unsupported\"",
+            "--cfg=getrandom_backend=\"wasm_js\"",
+            "--cfg 'getrandom_backend=\"unsupported\"'",
+            "-C opt-level=2 --cfg \"getrandom_backend=\\\"custom\\\"\"",
+        ] {
+            let cfgs = effective_cfgs(&["client".to_owned()], None, Some(rustflags));
+            assert_eq!(cfgs, vec!["client".to_owned()], "RUSTFLAGS={rustflags}");
+        }
+
+        // Opt-out via `CARGO_TARGET_*_RUSTFLAGS`.
+        let target_opt_out =
+            effective_cfgs(&[], Some("--cfg getrandom_backend=\"unsupported\""), None);
+        assert!(target_opt_out.is_empty());
+
+        // `--check-cfg=cfg(getrandom_backend,values(any()))` alone is NOT an opt-out.
+        let check_only = effective_cfgs(
+            &[],
+            None,
+            Some("--check-cfg=cfg(getrandom_backend,values(any()))"),
+        );
+        assert_eq!(check_only, vec![DEFAULT_GETRANDOM_BACKEND_CFG.to_owned()]);
     }
 
     #[test]

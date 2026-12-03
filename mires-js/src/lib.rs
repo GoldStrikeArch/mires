@@ -114,6 +114,7 @@ mod map_entries;
 mod marshal;
 mod module_ops;
 mod promise;
+mod random;
 
 pub use codec::*;
 pub use executor::*;
@@ -124,6 +125,7 @@ pub use map_entries::{JsBTreeMapEntries, JsBTreeSetEntries, JsMapEntries, JsSetE
 pub use marshal::*;
 pub use module_ops::*;
 pub use promise::*;
+pub use random::fill_random_bytes;
 pub use web::*;
 
 /// Internal runtime support items referenced by `#[js_export]`, `#[js_opaque]`, `#[js_interface]`,

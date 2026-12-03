@@ -28,6 +28,8 @@ extern crate alloc;
 
 mod error;
 pub mod prelude;
+#[forbid(unsafe_code)]
+pub mod random;
 
 pub use error::JsError;
 #[doc(hidden)]

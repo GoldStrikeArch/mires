@@ -11423,3 +11423,82 @@ globalThis.__rt.cls_unreg = (obj) => {
   const reg = globalThis.__rt._drop_fr();
   if (reg !== null) reg.unregister(obj);
 };
+
+// Wave 7A: CSPRNG primitive backed by WebCrypto (`globalThis.crypto.getRandomValues`).
+// Append below, do not reorder.
+//
+// Fills `len` bytes starting at `ptr` (a Mires `{ $b, $o }` pointer slot, a
+// synthetic numeric address, or a bare JS array / ArrayBufferView) in chunks of
+// at most 65,536 bytes to stay within WebCrypto's `QuotaExceededError` limit.
+// Returns `0` on success, or `0x00020001` (`getrandom::Error::CUSTOM_START + 1`,
+// valid for both `NonZeroI32` and `NonZeroU32`) when WebCrypto is unavailable or
+// fails.
+globalThis.__rt.js_getrandom_bytes = (ptr, len) => {
+  if (len === 0) return 0;
+  if (typeof len !== "number" || len < 0) return 131073;
+  const c = globalThis.crypto;
+  if (typeof c !== "object" || c === null || typeof c.getRandomValues !== "function") {
+    return 131073;
+  }
+  if (typeof ptr === "number" && globalThis.__rt._live_addrs !== null && ptr >= 4096) {
+    ptr = globalThis.__rt.resolve_addr(ptr, 1);
+  }
+  let buf;
+  let off = 0;
+  if (ptr !== null && typeof ptr === "object" && ptr.$b !== undefined) {
+    if (globalThis.__rt._bv !== null) {
+      if (
+        ptr.$s !== undefined ||
+        ptr.$es !== undefined ||
+        (typeof ptr.$b === "object" && ptr.$b !== null && ptr.$b[globalThis.__rt._view_sym] !== undefined)
+      ) {
+        ptr = globalThis.__rt._bv.slice(ptr, len, 1);
+      }
+    }
+    if (ptr.$s !== undefined) return 131073;
+    buf = ptr.$b;
+    off = ptr.$o;
+    if (globalThis.__rt._element_view_of !== null && typeof buf === "object" && buf !== null) {
+      const ev = globalThis.__rt._element_view_of.get(buf);
+      if (ev !== undefined) {
+        buf = ev.buf;
+        off += ev.off;
+      }
+    }
+  } else if (Array.isArray(ptr) || ArrayBuffer.isView(ptr)) {
+    buf = ptr;
+  } else {
+    return 131073;
+  }
+  if (buf === null || typeof buf !== "object") return 131073;
+  if (typeof off === "string") {
+    if (len !== 1) return 131073;
+  } else if (typeof off !== "number" || off < 0) {
+    return 131073;
+  }
+  const blk = globalThis.__rt._blk_get(buf);
+  if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
+  try {
+    const chunkSize = len < 65536 ? len : 65536;
+    const tmp = new Uint8Array(chunkSize);
+    const isByteView = ArrayBuffer.isView(buf) && buf.BYTES_PER_ELEMENT === 1;
+    const isDataView = ArrayBuffer.isView(buf) && typeof buf.setUint8 === "function";
+    for (let pos = 0; pos < len; pos += 65536) {
+      const n = len - pos < 65536 ? len - pos : 65536;
+      const view = n === tmp.length ? tmp : tmp.subarray(0, n);
+      c.getRandomValues(view);
+      if (isByteView) {
+        buf.set(view, off + pos);
+      } else if (isDataView) {
+        for (let i = 0; i < n; i++) buf.setUint8(off + pos + i, view[i]);
+      } else if (typeof off === "string") {
+        buf[off] = view[0];
+      } else {
+        for (let i = 0; i < n; i++) buf[off + pos + i] = view[i];
+      }
+    }
+  } catch (_) {
+    return 131073;
+  }
+  return 0;
+};
