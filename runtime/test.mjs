@@ -99,11 +99,18 @@ test("js_getrandom_bytes fills slot pointers over Array, Uint8Array, DataView, P
   assert.equal(writes, 8);
   assert.ok(backing.some((b) => b !== 0));
 
-  // Single-byte struct field slot
+  // Single-byte struct field slot (including "__proto__" without mutating prototype chain)
   const obj = { byte: -1 };
   assert.equal(rt.js_getrandom_bytes({ $b: obj, $o: "byte" }, 1), 0);
   assert.ok(obj.byte >= 0 && obj.byte <= 255);
   assert.equal(rt.js_getrandom_bytes({ $b: obj, $o: "byte" }, 2), 0x00020001);
+
+  const protoObj = {};
+  const origProto = Object.getPrototypeOf(protoObj);
+  assert.equal(rt.js_getrandom_bytes({ $b: protoObj, $o: "__proto__" }, 1), 0);
+  assert.equal(Object.getPrototypeOf(protoObj), origProto);
+  assert.equal(Object.prototype.hasOwnProperty.call(protoObj, "__proto__"), true);
+  assert.ok(protoObj.__proto__ >= 0 && protoObj.__proto__ <= 255);
 });
 
 test("js_getrandom_bytes chunks requests larger than 65536 bytes for WebCrypto quota safety", () => {

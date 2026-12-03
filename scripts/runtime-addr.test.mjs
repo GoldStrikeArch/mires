@@ -400,3 +400,146 @@ test('_addrs preserves distinctness across struct clones, prototypes, and frozen
   assert.equal(rt._addrs.delete(frozenArr), true)
   assert.equal(rt._addrs.has(frozenArr), false)
 })
+
+test('32-bit pointer wrapping agrees across offset, addr, ptr_eq, ptr_cmp, and ptr_is_null', () => {
+  for (const enableBv of [false, true]) {
+    const rt = runtime()
+    if (!enableBv) rt._bv = null
+
+    // Numeric & ZST wrapping arithmetic (`>>> 0` + exact 32-bit Math.imul).
+    assert.equal(rt.offset(0, -1, 1), 4294967295)
+    assert.equal(rt.offset(0xffffffff, 1, 1), 0)
+    assert.equal(rt.offset(0, -1, 4), 4294967292)
+    assert.equal(rt.offset(0xfffffffc, 1, 4), 0)
+    assert.equal(rt.offset(0, 0xffffffff, 16777216), 4278190080)
+    assert.equal(rt.offset(undefined, 0, 4), undefined)
+    assert.equal(rt.offset(undefined, 1, 0), undefined)
+    assert.equal(rt.offset(undefined, -1, 1), rt._zst_addr - 1)
+    assert.equal(rt.offset(undefined, -(rt._zst_addr + 1), 1), 4294967295)
+    assert.equal(rt.offset(undefined, 0xe0000000, 1), 0)
+
+    // `addr` wraps numeric, dangling, and buffer addresses modulo 2^32.
+    assert.equal(rt.addr(-1, 1), 4294967295)
+    assert.equal(rt.addr(4294967296, 1), 0)
+    const d4 = rt._dangling(4)
+    const dNeg = rt.offset(d4, -2, 4)
+    assert.equal(rt.addr(dNeg, 4), 4294967292)
+
+    const buf = new Uint8Array(16)
+    const base = rt.addr({ $b: buf, $o: 0 }, 1)
+    assert.equal(base, 4096)
+    const negWrap = { $b: buf, $o: -5000 }
+    const negNoWrap = { $b: buf, $o: -1 }
+    const negZero = { $b: buf, $o: -base }
+    const posWrap = { $b: buf, $o: 0xffffffff }
+    assert.equal(rt.addr(negWrap, 1), (base - 5000) >>> 0)
+    assert.equal(rt.addr(negNoWrap, 1), base - 1)
+    assert.equal(rt.addr(negZero, 1), 0)
+    assert.equal(rt.addr(posWrap, 1), base - 1)
+
+    // `ptr_eq` agrees with unsigned 32-bit addresses across numeric, null, ZST, and wrapped slots.
+    assert.equal(rt.ptr_eq(rt.offset(0, -1, 1), 4294967295), true)
+    assert.equal(rt.ptr_eq(-1, 4294967295), true)
+    assert.equal(rt.ptr_eq(4294967296, 0), true)
+    assert.equal(rt.ptr_eq(null, 0), true)
+    assert.equal(rt.ptr_eq(undefined, rt._zst_addr), true)
+    assert.equal(rt.ptr_eq(null, undefined), false)
+    assert.equal(rt.ptr_eq(negNoWrap, posWrap), true)
+    assert.equal(rt.ptr_eq(negZero, 0), true)
+    assert.equal(rt.ptr_eq(0, negZero), true)
+    assert.equal(rt.ptr_is_null(negZero, 1), true)
+    const u32 = new Uint32Array(4)
+    assert.equal(rt.ptr_eq({ $b: u32, $o: -1 }, { $b: u32, $o: 0x3fffffff }), true)
+    assert.equal(rt.ptr_eq({ $b: u32, $o: 0 }, { $b: u32, $o: 0x40000000 }), true)
+
+    // `ptr_cmp` agrees with unsigned 32-bit addresses even on same-buffer wraparound.
+    assert.equal(rt.ptr_cmp(0, 4294967295, 1), -1)
+    assert.equal(rt.ptr_cmp(4294967295, 0, 1), 1)
+    assert.equal(rt.ptr_cmp(-1, 0, 1), 1)
+    assert.equal(rt.ptr_cmp(-1, 4294967295, 1), 0)
+    assert.equal(rt.ptr_cmp({ $b: buf, $o: 0 }, negWrap, 1), -1)
+    assert.equal(rt.ptr_cmp(negWrap, { $b: buf, $o: 0 }, 1), 1)
+    assert.equal(rt.ptr_cmp({ $b: buf, $o: 0 }, negNoWrap, 1), 1)
+    assert.equal(rt.ptr_cmp(negNoWrap, { $b: buf, $o: 0 }, 1), -1)
+    assert.equal(rt.ptr_cmp(negZero, { $b: buf, $o: 0 }, 1), -1)
+    assert.equal(rt.ptr_cmp(negZero, 0, 1), 0)
+    assert.equal(rt.ptr_cmp(posWrap, { $b: buf, $o: 0 }, 1), -1)
+    assert.equal(rt.ptr_cmp(d4, dNeg, 4), -1)
+    assert.equal(rt.ptr_cmp(dNeg, d4, 4), 1)
+
+    // Prefix pointers with distinct `$ps` on the same buffer compare by exact byte address.
+    const arr = [1, 2, 3, 4]
+    assert.equal(rt.ptr_cmp({ $pr: { $b: arr, $o: 1 }, $ps: 8 }, { $pr: { $b: arr, $o: 2 }, $ps: 4 }, 1), 0)
+
+    // Top-of-space one-past-end wraps to 0 and orders below base.
+    const topRt = runtime()
+    if (!enableBv) topRt._bv = null
+    topRt._addrNext = 2 ** 32 - 16
+    const topBuf = new Uint8Array(16)
+    const topBase = topRt.addr({ $b: topBuf, $o: 0 }, 1)
+    assert.equal(topBase, 2 ** 32 - 16)
+    assert.equal(topRt.addr({ $b: topBuf, $o: 16 }, 1), 0)
+    assert.equal(topRt.ptr_cmp({ $b: topBuf, $o: 0 }, { $b: topBuf, $o: 16 }, 1), 1)
+    assert.equal(topRt.ptr_cmp({ $b: topBuf, $o: 16 }, { $b: topBuf, $o: 0 }, 1), -1)
+  }
+})
+
+test('_live_addrs uses WeakRef without 512-slot eviction and _addrGone reclaims >64 non-heap buffers/turn', async () => {
+  // 1. Live non-heap buffers beyond 512 stay resolvable and are not strongly retained.
+  const rt = runtime()
+  const kept = []
+  const addrs = []
+  for (let i = 0; i < 1200; i++) {
+    const arr = [i, i + 1]
+    kept.push(arr)
+    addrs.push(rt.addr({ $b: arr, $o: 1 }, 4))
+  }
+  assert.equal('nhRing' in rt._live_addrs, false)
+  for (const idx of [0, 1, 511, 512, 777, 1199]) {
+    const resolved = rt.resolve_addr(addrs[idx], 4)
+    assert.equal(resolved.$b, kept[idx], `live non-heap buffer #${idx} must not be evicted`)
+    assert.equal(resolved.$o, 1)
+    const entry = rt._live_addrs.byBase.get(addrs[idx] - 4)
+    assert.equal(typeof entry.ref.deref, 'function', 'non-heap entry must hold WeakRef, not strong buf')
+    assert.equal(entry.ref.deref(), kept[idx])
+    assert.equal(entry.buf, undefined)
+  }
+
+  // 2. Synchronous loop of 100,000 non-heap allocations registers 100% in FinalizationRegistry
+  //    and reclaims every synthetic address cleanly with zero leak, even without setTimeout.
+  let frCallback = null
+  const registeredHeld = []
+  class MockFR {
+    constructor(cb) { frCallback = cb }
+    register(_target, held) { registeredHeld.push(held) }
+  }
+  const ctx = vm.createContext({ FinalizationRegistry: MockFR, WeakRef })
+  vm.runInContext(source, ctx)
+  const mrt = ctx.__rt
+  mrt._need_live_addrs = false
+
+  for (let i = 0; i < 100_000; i++) {
+    mrt.addr({ $b: [i], $o: 0 }, 4)
+  }
+  // Also mint >4KiB non-heap buffers in the same turn.
+  for (let i = 0; i < 50; i++) {
+    mrt.addr({ $b: new Uint8Array(8192), $o: 0 }, 1)
+  }
+  assert.equal(registeredHeld.length, 100_050, 'all 100k small + 50 large non-heap mints must register')
+  const peakNext = mrt._addrNext
+
+  // Simulate GC finalizing all 100,050 buffers.
+  while (registeredHeld.length > 0) {
+    frCallback(registeredHeld.pop())
+  }
+  // Next 100,000 small non-heap mints reuse reclaimed granules with ZERO bump growth!
+  for (let i = 0; i < 100_000; i++) {
+    mrt.addr({ $b: [i], $o: 0 }, 4)
+  }
+  assert.equal(mrt._addrNext, peakNext, 'reclaimed granules must be reused without growing _addrNext')
+  assert.equal(registeredHeld.length, 100_000)
+
+  // Microtask turn reset works when setTimeout is unavailable.
+  await Promise.resolve()
+  assert.equal(mrt._addrNext, peakNext)
+})

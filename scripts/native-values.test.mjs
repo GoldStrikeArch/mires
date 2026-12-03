@@ -2556,3 +2556,414 @@ test("unscale_pod_scalar views 1-byte buffers without disturbing hashbrown split
   assert.equal(gBack.$o, 1);
   assert.equal(gBack.$b[gBack.$o]._0, 9n);
 });
+
+test("Wave 1A: slice_sort preserves recorded pointer identities and updates _boxes across all buffer types", () => {
+  // 1. Direct-element comparator recording `a as *const T` must never observe slots mutating under it.
+  for (const len of [2, 8, 16, 32]) {
+    const arr = Array.from({ length: len }, (_, i) => (len - i) * 3);
+    const ta = new Uint32Array(arr);
+    for (const buf of [arr, ta]) {
+      const recorded = [];
+      rt.slice_sort(
+        buf,
+        0,
+        len,
+        null,
+        (_, a, b) => {
+          recorded.push([a, a.$o, b, b.$o]);
+          return a.$b[a.$o] < b.$b[b.$o];
+        },
+        false,
+      );
+      assert.ok(recorded.length > 0);
+      for (const [ra, oa, rb, ob] of recorded) {
+        assert.equal(ra.$b, buf);
+        assert.equal(rb.$b, buf);
+        assert.equal(ra.$o, oa, `len=${len}: recorded a.$o mutated from ${oa} to ${ra.$o}`);
+        assert.equal(rb.$o, ob, `len=${len}: recorded b.$o mutated from ${ob} to ${rb.$o}`);
+      }
+      assert.deepEqual(
+        Array.from(buf),
+        Array.from({ length: len }, (_, i) => (i + 1) * 3),
+      );
+    }
+  }
+
+  // 2. Indirect-element `_boxes` re-indexing for NativeVec, Tier-A t_alloc_arr, and stack arrays (len=2 and len>2).
+  for (const len of [2, 6, 20]) {
+    // 2a. NativeVec (`nv_zeroed_arr_fn_tracked` + `$es` enrichment from `erase_indirect`)
+    let seq = 0;
+    const nv = rt.nv_zeroed_arr_fn_tracked(len, 8, 100, () => ({ k: len - seq, id: seq++ }));
+    // Enrich one slot with `$es` like `erase_indirect` does.
+    rt.erase_indirect({ $b: nv.buf, $o: 1 }, 16);
+    rt.slice_sort(nv.buf, 0, len, null, (_, a, b) => a.k < b.k, true);
+    for (let i = 0; i < len; i++) {
+      const slot = rt._boxes.get(nv.buf[i]);
+      assert.ok(slot !== undefined, `NativeVec len=${len} idx=${i} missing _boxes entry`);
+      assert.equal(slot.$b, nv.buf);
+      assert.equal(slot.$o, i);
+      assert.equal(rt.ptr_eq(nv.buf[i], { $b: nv.buf, $o: i }), true);
+    }
+
+    // 2b. Tier-A `t_alloc_z` (non-`_blocks` array with tracked `_boxes`)
+    let tSeq = 0;
+    const tierA = rt.t_alloc_z(len, true, () => ({ k: (len - tSeq) % 7, id: tSeq++ }), true);
+    assert.equal(rt._blk_get(tierA.$b), undefined);
+    rt.slice_sort(tierA.$b, 0, len, null, (_, a, b) => a.k < b.k, true);
+    for (let i = 0; i < len; i++) {
+      const slot = rt._boxes.get(tierA.$b[i]);
+      assert.equal(slot.$b, tierA.$b);
+      assert.equal(slot.$o, i);
+      assert.equal(rt.ptr_eq(tierA.$b[i], { $b: tierA.$b, $o: i }), true);
+    }
+
+    // 2c. Stack array `[Struct; N]` (plain JS array never in `_blocks`)
+    const stack = Array.from({ length: len }, (_, i) => ({ k: len - i, id: i }));
+    rt.erase_indirect({ $b: stack, $o: 0 }, 8);
+    rt.erase_indirect({ $b: stack, $o: len - 1 }, 8);
+    rt.slice_sort(stack, 0, len, null, (_, a, b) => a.k < b.k, true);
+    for (let i = 0; i < len; i++) {
+      const slot = rt._boxes.get(stack[i]);
+      assert.equal(slot.$b, stack);
+      assert.equal(slot.$o, i);
+      assert.equal(rt.ptr_eq(stack[i], { $b: stack, $o: i }), true);
+    }
+  }
+});
+
+test("Wave 1A: compare_bytes compares unsigned little-endian bytes for all TypedArrays", () => {
+  // 1. Float32Array & Float64Array: -0.0 vs +0.0 unequal; identical NaN bits equal; distinct NaN bits unequal.
+  const f32NegZ = new Float32Array([-0.0]);
+  const f32PosZ = new Float32Array([+0.0]);
+  assert.ok(rt.compare_bytes({ $b: f32NegZ, $o: 0, $s: 4 }, { $b: f32PosZ, $o: 0, $s: 4 }, 4) > 0);
+  assert.ok(rt.compare_bytes({ $b: f32PosZ, $o: 0, $s: 4 }, { $b: f32NegZ, $o: 0, $s: 4 }, 4) < 0);
+
+  const f32NaN1 = new Float32Array([NaN]);
+  const f32NaN2 = new Float32Array([NaN]);
+  assert.equal(rt.compare_bytes({ $b: f32NaN1, $o: 0, $s: 4 }, { $b: f32NaN2, $o: 0, $s: 4 }, 4), 0);
+
+  const f32NanBufA = new ArrayBuffer(4);
+  const f32NanBufB = new ArrayBuffer(4);
+  new DataView(f32NanBufA).setUint32(0, 0x7fc00001, true);
+  new DataView(f32NanBufB).setUint32(0, 0x7fc00002, true);
+  assert.ok(
+    rt.compare_bytes(
+      { $b: new Float32Array(f32NanBufA), $o: 0, $s: 4 },
+      { $b: new Float32Array(f32NanBufB), $o: 0, $s: 4 },
+      4,
+    ) < 0,
+  );
+
+  const f64NegZ = new Float64Array([-0.0]);
+  const f64PosZ = new Float64Array([+0.0]);
+  assert.ok(rt.compare_bytes({ $b: f64NegZ, $o: 0, $s: 8 }, { $b: f64PosZ, $o: 0, $s: 8 }, 8) > 0);
+  assert.ok(rt.compare_bytes({ $b: f64PosZ, $o: 0, $s: 8 }, { $b: f64NegZ, $o: 0, $s: 8 }, 8) < 0);
+  const f64NaN1 = new Float64Array([NaN]);
+  const f64NaN2 = new Float64Array([NaN]);
+  assert.equal(rt.compare_bytes({ $b: f64NaN1, $o: 0, $s: 8 }, { $b: f64NaN2, $o: 0, $s: 8 }, 8), 0);
+  const f64NanBufA = new ArrayBuffer(8);
+  const f64NanBufB = new ArrayBuffer(8);
+  new DataView(f64NanBufA).setBigUint64(0, 0x7ff8000000000000n, true);
+  new DataView(f64NanBufB).setBigUint64(0, 0xfff8000000000000n, true);
+  assert.ok(
+    rt.compare_bytes(
+      { $b: new Float64Array(f64NanBufA), $o: 0, $s: 8 },
+      { $b: new Float64Array(f64NanBufB), $o: 0, $s: 8 },
+      8,
+    ) < 0,
+  );
+
+  // 2. Signed Int8Array: -1 (0xFF) > 0 (0x00), both unscaled and scaled, and mixed with Uint8Array / Array.
+  const i8Neg = new Int8Array([-1, 0]);
+  const i8Zero = new Int8Array([0, 0]);
+  assert.ok(rt.compare_bytes({ $b: i8Neg, $o: 0 }, { $b: i8Zero, $o: 0 }, 2) > 0);
+  assert.ok(rt.compare_bytes({ $b: i8Zero, $o: 0 }, { $b: i8Neg, $o: 0 }, 2) < 0);
+  assert.ok(rt.compare_bytes({ $b: i8Neg, $o: 0, $s: 1 }, { $b: i8Zero, $o: 0, $s: 1 }, 2) > 0);
+  assert.equal(rt.compare_bytes({ $b: i8Neg, $o: 0 }, { $b: new Uint8Array([0xff, 0]), $o: 0 }, 2), 0);
+  assert.ok(rt.compare_bytes({ $b: i8Neg, $o: 0 }, { $b: [0, 0], $o: 0 }, 2) > 0);
+
+  // 3. Multi-byte integers: little-endian byte order (`0x0100` = [0x00, 0x01] < `0x0002` = [0x02, 0x00]).
+  const u16A = new Uint16Array([0x0100]);
+  const u16B = new Uint16Array([0x0002]);
+  assert.ok(rt.compare_bytes({ $b: u16A, $o: 0, $s: 2 }, { $b: u16B, $o: 0, $s: 2 }, 2) < 0);
+  assert.ok(rt.compare_bytes({ $b: u16B, $o: 0, $s: 2 }, { $b: u16A, $o: 0, $s: 2 }, 2) > 0);
+
+  const i16Neg = new Int16Array([-1]);
+  const i16Pos = new Int16Array([1]);
+  assert.ok(rt.compare_bytes({ $b: i16Neg, $o: 0, $s: 2 }, { $b: i16Pos, $o: 0, $s: 2 }, 2) > 0);
+
+  const u32A = new Uint32Array([0x01000000]);
+  const u32B = new Uint32Array([0x00000002]);
+  assert.ok(rt.compare_bytes({ $b: u32A, $o: 0, $s: 4 }, { $b: u32B, $o: 0, $s: 4 }, 4) < 0);
+
+  const i32Neg = new Int32Array([-1]);
+  const i32Zero = new Int32Array([0]);
+  assert.ok(rt.compare_bytes({ $b: i32Neg, $o: 0, $s: 4 }, { $b: i32Zero, $o: 0, $s: 4 }, 4) > 0);
+
+  const bi64Neg = new BigInt64Array([-1n]);
+  const bi64Zero = new BigInt64Array([0n]);
+  assert.ok(rt.compare_bytes({ $b: bi64Neg, $o: 0, $s: 8 }, { $b: bi64Zero, $o: 0, $s: 8 }, 8) > 0);
+  const bu64A = new BigUint64Array([0x0100n]);
+  const bu64B = new BigUint64Array([0x0002n]);
+  assert.ok(rt.compare_bytes({ $b: bu64A, $o: 0, $s: 8 }, { $b: bu64B, $o: 0, $s: 8 }, 8) < 0);
+
+  // 4. Non-zero subarray byteOffset, slow-path _element_view, and mixed TypedArray vs plain Array.
+  const backing = new Float64Array([1.0, -0.0, NaN, 2.0]);
+  const subA = backing.subarray(1, 3);
+  const subB = new Float64Array([+0.0, NaN]);
+  assert.ok(rt.compare_bytes({ $b: subA, $o: 0, $s: 8 }, { $b: subB, $o: 0, $s: 8 }, 16) > 0);
+  assert.equal(rt.compare_bytes({ $b: subA, $o: 8, $s: 8 }, { $b: subB, $o: 8, $s: 8 }, 8), 0);
+
+  const evA = rt._element_view(backing, 1, 2, 8);
+  assert.ok(rt.compare_bytes({ $b: evA, $o: 0, $s: 8 }, { $b: subB, $o: 0, $s: 8 }, 16) > 0);
+  assert.equal(rt.compare_bytes({ $b: evA, $o: 8, $s: 8 }, { $b: subB, $o: 8, $s: 8 }, 8), 0);
+  assert.ok(rt.compare_bytes({ $b: f64NegZ, $o: 0, $s: 8 }, { $b: [+0.0], $o: 0, $s: 8 }, 8) > 0);
+  assert.equal(rt.compare_bytes({ $b: f64NaN1, $o: 0, $s: 8 }, { $b: [NaN], $o: 0, $s: 8 }, 8), 0);
+  assert.ok(rt.compare_bytes({ $b: [-0.0], $o: 0, $s: 8 }, { $b: [+0.0], $o: 0, $s: 8 }, 8) > 0);
+  assert.equal(rt.compare_bytes({ $b: [NaN], $o: 0, $s: 8 }, { $b: [NaN], $o: 0, $s: 8 }, 8), 0);
+});
+
+test("Wave 1A: __proto__ and Object.prototype pollution hazards are guarded across shim helpers", () => {
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const ctx = vm.createContext({ console, Uint8Array, Int8Array, Uint32Array, DataView, ArrayBuffer });
+  vm.runInContext(shimSrc, ctx);
+  vm.runInContext(
+    `
+    Object.prototype.pollutedScalar = "EVIL";
+    Object.prototype.pollutedObj = { evil: 1 };
+    `,
+    ctx,
+  );
+  const prt = ctx.__rt;
+  const makeObj = () => vm.runInContext("({})", ctx);
+  const protoOf = (o) => vm.runInContext("Object.getPrototypeOf", ctx)(o);
+  const objProto = vm.runInContext("Object.prototype", ctx);
+  const hasOwn = (o, k) => vm.runInContext("Object.prototype.hasOwnProperty", ctx).call(o, k);
+
+  // 1. overwrite never copies enumerable Object.prototype properties and safely writes own __proto__.
+  const t1 = vm.runInContext("({ a: 1, oldKey: 2 })", ctx);
+  const v1 = vm.runInContext('({ a: 10, ["__proto__"]: 42 })', ctx);
+  prt.overwrite(t1, v1);
+  assert.equal(hasOwn(t1, "pollutedScalar"), false);
+  assert.equal(hasOwn(t1, "pollutedObj"), false);
+  assert.equal(hasOwn(t1, "oldKey"), false);
+  assert.equal(hasOwn(t1, "__proto__"), true);
+  assert.equal(t1.__proto__, 42);
+  assert.equal(protoOf(t1), objProto);
+
+  // 2. _put / _put_tracked never overwrite Object.prototype.pollutedObj.
+  const t2 = makeObj();
+  prt._put(t2, "pollutedObj", { clean: 9 });
+  assert.equal(objProto.pollutedObj.evil, 1);
+  assert.equal(hasOwn(t2, "pollutedObj"), true);
+  assert.equal(t2.pollutedObj.clean, 9);
+  const t3 = makeObj();
+  prt._put_tracked(t3, "pollutedObj", { clean: 11 });
+  assert.equal(objProto.pollutedObj.evil, 1);
+  assert.equal(t3.pollutedObj.clean, 11);
+
+  // 3. copy, copy_nonoverlapping, write_bytes, write_array, write_byte, write_byte_at, _field_view, _byte_store
+  for (const fn of ["copy", "copy_nonoverlapping"]) {
+    const dst = makeObj();
+    const src = vm.runInContext('({ ["__proto__"]: 77 })', ctx);
+    prt[fn]({ $b: dst, $o: "__proto__" }, { $b: src, $o: "__proto__" }, 1, undefined, true);
+    assert.equal(protoOf(dst), objProto);
+    assert.equal(hasOwn(dst, "__proto__"), true);
+    assert.equal(dst.__proto__, 77);
+  }
+  const cnoDst = makeObj();
+  prt.copy_nonoverlapping({ $b: cnoDst, $o: "__proto__" }, { $b: [{ v: 5 }], $o: 0 }, 8);
+  assert.equal(protoOf(cnoDst), objProto);
+  assert.equal(hasOwn(cnoDst, "__proto__"), true);
+  assert.equal(cnoDst.__proto__.v, 5);
+
+  const wbObj = makeObj();
+  prt.write_bytes({ $b: wbObj, $o: "__proto__" }, 0x33, 1);
+  assert.equal(protoOf(wbObj), objProto);
+  assert.equal(hasOwn(wbObj, "__proto__"), true);
+  assert.equal(wbObj.__proto__, 0x33);
+
+  const waObj = makeObj();
+  prt.write_array({ $b: waObj, $o: "__proto__" }, [1, 2, 3]);
+  assert.equal(protoOf(waObj), objProto);
+  assert.equal(hasOwn(waObj, "__proto__"), true);
+  assert.deepEqual(waObj.__proto__, [1, 2, 3]);
+
+  const wbyteObj = makeObj();
+  prt.write_byte({ $b: wbyteObj, $o: "__proto__" }, 99);
+  assert.equal(protoOf(wbyteObj), objProto);
+  assert.equal(hasOwn(wbyteObj, "__proto__"), true);
+  assert.equal(wbyteObj.__proto__, 99);
+
+  const fvObj = makeObj();
+  const fv = prt._field_view(fvObj, "__proto__");
+  assert.equal(fv[0], undefined);
+  fv[0] = 123;
+  assert.equal(protoOf(fvObj), objProto);
+  assert.equal(hasOwn(fvObj, "__proto__"), true);
+  assert.equal(fv[0], 123);
+
+  const bsObj = makeObj();
+  prt._byte_store(bsObj, "__proto__", 0, { kind: "u", bits: 32, size: 4 }, 0x78);
+  assert.equal(protoOf(bsObj), objProto);
+  assert.equal(hasOwn(bsObj, "__proto__"), true);
+  assert.equal(bsObj.__proto__, 0x78);
+
+  // 4. union_field guards "__proto__", "toString", and polluted Object.prototype keys.
+  const uObj = makeObj();
+  const uProto = prt.union_field(uObj, "__proto__", false);
+  assert.notEqual(uProto, objProto);
+  assert.equal(protoOf(uObj), objProto);
+  assert.equal(hasOwn(uObj, "__proto__"), true);
+  assert.equal(uObj.__proto__, uProto);
+  const uStr = prt.union_field(uObj, "toString", false);
+  assert.equal(typeof uStr, "object");
+  assert.equal(hasOwn(uObj, "toString"), true);
+  const uPol = prt.union_field(uObj, "pollutedObj", false);
+  assert.notEqual(uPol, objProto.pollutedObj);
+  assert.equal(hasOwn(uObj, "pollutedObj"), true);
+
+  // 5. _dag_init, _dag_clone, _dag_write_byte, _dag_write_elem, _dag_alias, _dag_alias_elem, pod_init_*
+  const dag = [0, ["s", ["__proto__"], [0, "x", 0, 1]]];
+  const dInit = prt._dag_init(dag, 1);
+  assert.equal(protoOf(dInit), objProto);
+  assert.equal(hasOwn(dInit, "__proto__"), true);
+  assert.equal(dInit.__proto__, undefined);
+
+  const dagVal = [0, ["s", [], [0, "__proto__", 0, 1]]];
+  const dVal = prt._dag_init(dagVal, 1);
+  assert.equal(protoOf(dVal), objProto);
+  assert.equal(hasOwn(dVal, "__proto__"), true);
+  assert.equal(dVal.__proto__, 0);
+  const dClone = prt._dag_clone(dagVal, 1, dVal);
+  assert.equal(protoOf(dClone), objProto);
+  assert.equal(hasOwn(dClone, "__proto__"), true);
+  assert.equal(dClone.__proto__, 0);
+
+  const dwbObj = makeObj();
+  prt._dag_write_byte(dagVal, 1, dwbObj, "__proto__", 0, 0x5a);
+  assert.equal(protoOf(dwbObj), objProto);
+  assert.equal(hasOwn(dwbObj, "__proto__"), true);
+  assert.equal(dwbObj.__proto__.__proto__, 0x5a);
+
+  const dweObj = makeObj();
+  prt._dag_write_elem(dagVal, 1, dweObj, "__proto__", 0, 0x6b);
+  assert.equal(protoOf(dweObj), objProto);
+  assert.equal(hasOwn(dweObj, "__proto__"), true);
+  assert.equal(dweObj.__proto__.__proto__, 0x6b);
+
+  const pirObj = makeObj();
+  const pirVal = prt.pod_init_ref({ $b: pirObj, $o: "__proto__" }, dagVal);
+  assert.equal(protoOf(pirObj), objProto);
+  assert.equal(hasOwn(pirObj, "__proto__"), true);
+  assert.equal(pirObj.__proto__, pirVal);
+});
+
+test("Wave 1A: _sinks recycles/shrinks handles and str_to_lowercase/str_to_uppercase work without native_str_wf", () => {
+  // 1. Sequential formatting recycles and shrinks _sinks to length 0.
+  for (let i = 0; i < 10_000; i++) {
+    const h = rt.sb_new();
+    rt.sb_push(h, "v=");
+    rt.sb_push_char(h, 65 + (i % 26));
+    assert.equal(rt.sb_take(h), "v=" + String.fromCharCode(65 + (i % 26)));
+  }
+  assert.equal(rt._sinks.length, 0);
+  assert.equal(rt._sinks_free.length, 0);
+
+  // 2. Nested LIFO, out-of-order take, reuse, double-take safety, and shrink-on-drain.
+  const h0 = rt.sb_new();
+  const h1 = rt.sb_new();
+  const h2 = rt.sb_new();
+  rt.sb_push(h0, "zero");
+  rt.sb_push(h1, "one");
+  rt.sb_push(h2, "two");
+  assert.equal(rt.sb_take(h0), "zero");
+  assert.equal(rt.sb_take(h0), ""); // idempotent double-take
+  const hReused = rt.sb_new();
+  assert.equal(hReused, h0, "freed slot 0 must be reused");
+  rt.sb_push(hReused, "reused");
+  assert.equal(rt.sb_take(h2), "two");
+  assert.equal(rt.sb_take(h1), "one");
+  assert.equal(rt.sb_take(hReused), "reused");
+  assert.equal(rt._sinks.length, 0);
+  assert.equal(rt._sinks_free.length, 0);
+
+  // 3. str_to_lowercase / str_to_uppercase work with ASCII, Unicode, surrogate pairs, lone surrogates, and minimalShim.
+  assert.equal(rt.str_to_lowercase("Hello WORLD 123"), "hello world 123");
+  assert.equal(rt.str_to_uppercase("Hello world 123"), "HELLO WORLD 123");
+  assert.equal(rt.str_to_lowercase("ΟΣ ΟΣΑ Σ"), "ος οσα σ");
+  assert.equal(rt.str_to_uppercase("tschüß"), "TSCHÜSS");
+  assert.equal(rt.str_to_lowercase("A\uD800B\uDC00C😀D"), "a\uFFFDb\uFFFDc😀d");
+  assert.equal(rt.str_to_uppercase("a\uD800b\uDC00c😀d"), "A\uFFFDB\uFFFDC😀D");
+
+  // Fallback path without String.prototype.toWellFormed (ES2018 engine).
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const es2018Ctx = vm.createContext({});
+  vm.runInContext("String.prototype.toWellFormed = undefined;", es2018Ctx);
+  vm.runInContext(shimSrc, es2018Ctx);
+  assert.equal(es2018Ctx.__rt.str_to_lowercase("A\uD800B\uDC00C😀D\uD83D"), "a\uFFFDb\uFFFDc😀d\uFFFD");
+  assert.equal(es2018Ctx.__rt.str_to_uppercase("a\uD800b\uDC00c😀d\uD83D"), "A\uFFFDB\uFFFDC😀D\uFFFD");
+
+  // minimalShim must succeed with no missing `native_str_wf` member.
+  const extracted = minimalShim(["__rt.str_to_lowercase(s); __rt.str_to_uppercase(s);"], shimSrc);
+  assert.ok(extracted.names.includes("_str_wf"));
+  assert.ok(extracted.names.includes("str_to_lowercase"));
+  assert.ok(extracted.names.includes("str_to_uppercase"));
+});
+
+test("Wave 1A: MIRES-021 large alloc_zeroed (160 MiB) succeeds cleanly across read/write/retype/realloc/dealloc", () => {
+  const N = 160 << 20; // 160 MiB (> 2^27 V8 boxed JS Array limit)
+  const p = rt.alloc_zeroed(N, 1);
+  assert.equal(p.$b instanceof Uint8Array, true);
+  assert.equal(p.$b.length, N);
+  assert.equal(p.$b[0], 0);
+  assert.equal(p.$b[N - 1], 0);
+
+  // Read/write/copy/write_bytes/compare_bytes/pod_view at tail of 160 MiB buffer.
+  p.$b[0] = 0x11;
+  p.$b[N - 1] = 0x22;
+  assert.equal(p.$b[0], 0x11);
+  assert.equal(p.$b[N - 1], 0x22);
+  rt.write_bytes({ $b: p.$b, $o: N - 4 }, 0x7a, 4);
+  assert.deepEqual(Array.from(p.$b.subarray(N - 4, N)), [0x7a, 0x7a, 0x7a, 0x7a]);
+  const cmpBuf = new Uint8Array([0x7a, 0x7a, 0x7a, 0x7a]);
+  assert.equal(rt.compare_bytes({ $b: p.$b, $o: N - 4 }, { $b: cmpBuf, $o: 0 }, 4), 0);
+  const pv = rt.pod_view(p, (b) => b + 1, (v) => v - 1);
+  assert.equal(pv.$b[N - 1], 0x7b);
+  pv.$b[N - 1] = 0x43;
+  assert.equal(p.$b[N - 1], 0x42);
+  rt.dealloc(p, N, 1);
+  assert.equal(p.$b[rt._freed], true);
+
+  // Zero-copy retyping on 160 MiB alloc_zeroed for u8, i8, and u32 without RangeError/OOM.
+  const pU8 = rt.alloc_zeroed(N, 1);
+  const uU8 = rt.unscale_scalar(pU8, 1, () => 0, "u8");
+  assert.equal(uU8.$b, pU8.$b);
+  assert.equal(uU8.$b[N - 1], 0);
+  rt.dealloc(uU8, N, 1);
+
+  const pI8 = rt.alloc_zeroed(N, 1);
+  const uI8 = rt.unscale_scalar(pI8, 1, () => 0, "i8");
+  assert.equal(uI8.$b instanceof Int8Array, true);
+  assert.equal(uI8.$b.length, N);
+  uI8.$b[N - 1] = -5;
+  assert.equal(uI8.$b[N - 1], -5);
+  rt.dealloc(uI8, N, 1);
+
+  const pU32 = rt.alloc_zeroed(N, 4);
+  const uU32 = rt.unscale_scalar(pU32, 4, () => 0, "u32");
+  assert.equal(uU32.$b instanceof Uint32Array, true);
+  assert.equal(uU32.$b.length, N / 4);
+  assert.equal(uU32.$b[N / 4 - 1], 0);
+  uU32.$b[N / 4 - 1] = 0xdeadbeef;
+  assert.equal(uU32.$b[N / 4 - 1], 0xdeadbeef);
+  rt.dealloc(uU32, N, 4);
+
+  // Exact MIRES-021 size (129 MiB) + realloc + dealloc.
+  const M = 129 << 20;
+  const p129 = rt.alloc_zeroed(M, 1);
+  assert.equal(p129.$b[M - 1], 0);
+  const pShrunk = rt.realloc(p129, M, 1, 64);
+  assert.equal(pShrunk.$b.length, 64);
+  rt.dealloc(pShrunk, 64, 1);
+});

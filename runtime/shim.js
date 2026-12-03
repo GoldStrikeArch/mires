@@ -96,6 +96,21 @@ globalThis.__rt.f2i_big = (x, bits, signed) => {
 // needed is a write through a reference to an aggregate.
 // ---------------------------------------------------------------------------
 
+// Safe property write on Rust objects: `"__proto__"` defines an own data
+// property rather than mutating the object's prototype chain.
+globalThis.__rt._set_prop = (obj, k, v) => {
+  if (k === "__proto__") {
+    Object.defineProperty(obj, "__proto__", {
+      value: v,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    obj[k] = v;
+  }
+};
+
 // `*target = value` where the pointee is an aggregate: every alias has to see
 // the new contents, so the object is overwritten in place rather than rebound.
 //
@@ -125,18 +140,14 @@ globalThis.__rt.overwrite = (target, value) => {
   }
   const hasOwn = Object.prototype.hasOwnProperty;
   for (const key in target) {
-    if (!hasOwn.call(value, key)) {
+    if (hasOwn.call(target, key) && !hasOwn.call(value, key)) {
       delete target[key];
     }
   }
   for (const key in value) {
+    if (!hasOwn.call(value, key)) continue;
     if (key === "__proto__") {
-      Object.defineProperty(target, key, {
-        value: value[key],
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      globalThis.__rt._set_prop(target, key, value[key]);
     } else {
       target[key] = value[key];
     }
@@ -508,7 +519,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       if (ok) {
         const align = _has_dangling && buf.length === 0 ? globalThis.__rt._dangling_of.get(buf) : undefined;
         if (align !== undefined) {
-          const res = align + byteOff;
+          const res = (align + byteOff) >>> 0;
           return mask !== undefined ? (res & mask) : res;
         }
         if (mask !== undefined) return byteOff & mask;
@@ -524,7 +535,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
     if (p.$ps !== undefined) size = p.$ps;
     p = p.$pr;
   }
-  if (typeof p === "number") return mask !== undefined ? (p & mask) : p;
+  if (typeof p === "number") return mask !== undefined ? (p & mask) : (p >>> 0);
   if (p === null) return 0;
   if (p === undefined) return mask !== undefined ? 0 : globalThis.__rt._zst_addr;
   if (typeof p === "object" && !("$b" in p)) {
@@ -546,7 +557,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
   let buf, off, fieldKey, inBytes, step, flatMul = 1, fDeref = false, fKey, fOff;
   if (globalThis.__rt._bv !== null) {
     const u = globalThis.__rt._bv.addr_unwrap(p, size);
-    if (typeof u === "number") return mask !== undefined ? (u & mask) : u;
+    if (typeof u === "number") return mask !== undefined ? (u & mask) : (u >>> 0);
     buf = u.buf;
     off = u.off;
     fieldKey = u.key;
@@ -737,7 +748,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
   const byteOff = inBytes ? off : off * step;
   const align = _has_dangling && key.length === 0 ? globalThis.__rt._dangling_of.get(key) : undefined;
   if (align !== undefined) {
-    const res = align + byteOff;
+    const res = (align + byteOff) >>> 0;
     return mask !== undefined ? (res & mask) : res;
   }
   if (mask !== undefined) return byteOff & mask;
@@ -765,7 +776,7 @@ globalThis.__rt.addr = (p, size) => {
   if (base === undefined) {
     base = globalThis.__rt._addr_mint(key, mintEs);
   }
-  return base + byteOff;
+  return (base + byteOff) >>> 0;
 };
 
 // addr_diff(a, b): exact `((addr(a, 1) >>> 0) - (addr(b, 1) >>> 0)) >>> 0` without
@@ -900,10 +911,19 @@ globalThis.__rt.resolve_addr = (() => {
       }
       return addr;
     }
-    const buf = entry.buf;
+    const buf = entry.ref !== undefined ? entry.ref.deref() : entry.buf;
     if (buf === undefined) {
       byBase.delete(entry.base);
       if (entry.span > 4096) live.large.delete(entry.base);
+      if (entry.unreg !== undefined) {
+        const u = entry.unreg;
+        entry.unreg = undefined;
+        if (u >= 0) globalThis.__rt._addrFree[u].push(entry.base);
+        else {
+          const sp = -u;
+          for (let off = 0; off < sp; off += 4096) globalThis.__rt._addrFree[12].push(entry.base + off);
+        }
+      }
       return addr;
     }
     const es = entry.es;
@@ -946,8 +966,8 @@ globalThis.__rt._addrHeap = new WeakMap();
 let _has_minted_addrs = false;
 globalThis.__rt._addrGone = typeof FinalizationRegistry === "function"
   ? new FinalizationRegistry((held) => {
-    if (_addr_reg_pending > 0) _addr_reg_pending -= 1;
     _addr_turn_regs = 0;
+    _addr_turn_id += 1;
     _addr_reset_queued = false;
     // `held` is either `base + k` (for <=4KiB granules) or `{ base, span }` (for >4KiB buffers).
     if (typeof held === "number") {
@@ -955,13 +975,15 @@ globalThis.__rt._addrGone = typeof FinalizationRegistry === "function"
       const base = held - k;
       if (globalThis.__rt._live_addrs !== null) {
         const cur = globalThis.__rt._live_addrs.byBase.get(base);
-        if (cur !== undefined && cur.block === undefined) globalThis.__rt._live_addrs.byBase.delete(base);
+        if (cur !== undefined && cur.block === undefined && (cur.ref === undefined || cur.ref.deref() === undefined)) {
+          globalThis.__rt._live_addrs.byBase.delete(base);
+        }
       }
       globalThis.__rt._addrFree[k].push(base);
     } else {
       if (globalThis.__rt._live_addrs !== null) {
         const cur = globalThis.__rt._live_addrs.byBase.get(held.base);
-        if (cur !== undefined && cur.block === undefined) {
+        if (cur !== undefined && cur.block === undefined && (cur.ref === undefined || cur.ref.deref() === undefined)) {
           globalThis.__rt._live_addrs.byBase.delete(held.base);
           globalThis.__rt._live_addrs.large.delete(held.base);
         }
@@ -972,8 +994,8 @@ globalThis.__rt._addrGone = typeof FinalizationRegistry === "function"
     }
   })
   : undefined;
-let _addr_reg_pending = 0;
 let _addr_turn_regs = 0;
+let _addr_turn_id = 0;
 let _addr_reset_queued = false;
 
 // _addr_mint(key, es): a base for `key`, whose elements are `es` bytes each:
@@ -1032,53 +1054,72 @@ globalThis.__rt._addr_mint = (key, es) => {
     }
   }
   globalThis.__rt._addrs.set(key, base);
-  if (globalThis.__rt._need_live_addrs) {
-    if (globalThis.__rt._live_addrs === null) {
-      globalThis.__rt._live_addrs = { byBase: new Map(), large: new Map(), nhRing: new Array(512), nhIdx: 0 };
-    }
-    const end = base + (bytes > 0 ? bytes : 1);
-    if (block !== undefined) {
-      const entry = { base, end, span, block, buf: key };
-      globalThis.__rt._live_addrs.byBase.set(base, entry);
-      if (span > 4096) globalThis.__rt._live_addrs.large.set(base, entry);
-    } else {
-      const live = globalThis.__rt._live_addrs;
-      const prev = live.nhRing[live.nhIdx];
-      if (prev !== undefined) {
-        if (live.byBase.get(prev.base) === prev) {
-          live.byBase.delete(prev.base);
-          if (prev.span > 4096) live.large.delete(prev.base);
-        }
-      }
-      const isObj = !Array.isArray(key) && !ArrayBuffer.isView(key);
-      const entry = { base, end, span, es: elemSize, isObj, buf: key };
-      live.nhRing[live.nhIdx] = entry;
-      live.nhIdx = (live.nhIdx + 1) & 511;
-      live.byBase.set(base, entry);
-      if (span > 4096) live.large.set(base, entry);
-    }
-  }
+  let registered = false;
   if (block !== undefined) {
     _has_minted_addrs = true;
     globalThis.__rt._addrHeap.set(key, span > 4096 ? -span : k);
   } else if (globalThis.__rt._addrGone !== undefined) {
-    // Cap per-turn and total pending FinalizationRegistry cells so tight
-    // synchronous loops cannot OOM V8/JSC with millions of undrained WeakCells
-    // or trip V8's allocation-site pretenuring (kPretenureMinimumCreated = 100)
-    // by pinning young keys across Scavenge in a single turn.
-    if (_addr_turn_regs < 64 && _addr_reg_pending < 524288) {
+    // Register non-heap buffers up to 262,144/turn (and all >4KiB spans) so
+    // ordinary and 100k-allocation turns reclaim 100% of synthetic addresses on
+    // GC while multi-million-iteration tight synchronous loops stay bounded in
+    // WeakCell memory until the turn yields.
+    if (span > 4096 || _addr_turn_regs < 262144) {
       _addr_turn_regs += 1;
-      _addr_reg_pending += 1;
       globalThis.__rt._addrGone.register(key, span > 4096 ? { base, span } : base + k);
-    } else if (!_addr_reset_queued) {
+      registered = true;
+    }
+    if (!_addr_reset_queued) {
       _addr_reset_queued = true;
+      const reset = () => {
+        _addr_turn_regs = 0;
+        _addr_turn_id += 1;
+        _addr_reset_queued = false;
+      };
       if (typeof setTimeout === "function") {
-        const t = setTimeout(() => {
-          _addr_turn_regs = 0;
-          _addr_reset_queued = false;
-        }, 0);
+        const t = setTimeout(reset, 0);
         if (t && typeof t.unref === "function") t.unref();
+      } else if (typeof Promise === "function") {
+        Promise.resolve().then(reset);
       }
+    }
+  }
+  if (globalThis.__rt._need_live_addrs) {
+    if (globalThis.__rt._live_addrs === null) {
+      globalThis.__rt._live_addrs = { byBase: new Map(), large: new Map(), nhPruneAt: 1024, lastPruneTurn: -1 };
+    }
+    const live = globalThis.__rt._live_addrs;
+    const end = base + (bytes > 0 ? bytes : 1);
+    if (block !== undefined) {
+      const entry = { base, end, span, block, buf: key };
+      live.byBase.set(base, entry);
+      if (span > 4096) live.large.set(base, entry);
+    } else {
+      if (typeof WeakRef === "function" && live.byBase.size >= live.nhPruneAt && live.lastPruneTurn !== _addr_turn_id) {
+        live.lastPruneTurn = _addr_turn_id;
+        for (const [b, e] of live.byBase) {
+          if (e.ref !== undefined && e.ref.deref() === undefined) {
+            live.byBase.delete(b);
+            if (e.span > 4096) live.large.delete(b);
+            if (e.unreg !== undefined) {
+              const u = e.unreg;
+              e.unreg = undefined;
+              if (u >= 0) free[u].push(b);
+              else {
+                const sp = -u;
+                for (let off = 0; off < sp; off += 4096) free[12].push(b + off);
+              }
+            }
+          }
+        }
+        live.nhPruneAt = live.byBase.size < 512 ? 1024 : live.byBase.size * 2;
+      }
+      const isObj = !Array.isArray(key) && !ArrayBuffer.isView(key);
+      const entry = typeof WeakRef === "function"
+        ? { base, end, span, es: elemSize, isObj, ref: new WeakRef(key) }
+        : { base, end, span, es: elemSize, isObj, buf: key };
+      if (!registered) entry.unreg = span > 4096 ? -span : k;
+      live.byBase.set(base, entry);
+      if (span > 4096) live.large.set(base, entry);
     }
   }
   return base;
@@ -1237,11 +1278,32 @@ globalThis.__rt.offset_from = (a, b) => {
 // the reference form of the source.
 globalThis.__rt.ptr_eq = (a, b) => {
   if (a === b) return true;
-  if (a == null || b == null) return false;
+  if (a === null) a = 0;
+  else if (a === undefined) a = globalThis.__rt._zst_addr;
+  if (b === null) b = 0;
+  else if (b === undefined) b = globalThis.__rt._zst_addr;
+  if (typeof a === "number") a = a >>> 0;
+  if (typeof b === "number") b = b >>> 0;
+  if (a === b) return true;
   if (typeof a === "object" && typeof b === "object" &&
       a.$b === b.$b && typeof a.$b === "object" && a.$b !== null &&
       a.$s === b.$s && a.$w === b.$w && a.$es === b.$es) {
-    if (a.$pr === undefined && b.$pr === undefined) return a.$o === b.$o;
+    if (a.$pr === undefined && b.$pr === undefined) {
+      if (a.$o === b.$o) return true;
+      if (typeof a.$o === "number" && typeof b.$o === "number" && a.$b[globalThis.__rt._view_sym] === undefined) {
+        if (a.$o >= 0 && b.$o >= 0 && a.$o <= a.$b.length && b.$o <= a.$b.length) return false;
+        let step;
+        if (a.$s !== undefined) step = 1;
+        else if (a.$es !== undefined) step = a.$es;
+        else if (ArrayBuffer.isView(a.$b) && a.$b.BYTES_PER_ELEMENT) step = a.$b.BYTES_PER_ELEMENT;
+        else {
+          const blk = globalThis.__rt._blk_get(a.$b);
+          step = blk !== undefined ? blk.es : 1;
+        }
+        return (Math.imul(a.$o, step) >>> 0) === (Math.imul(b.$o, step) >>> 0);
+      }
+      return false;
+    }
     if (a.$pr === b.$pr && a.$o === b.$o) return true;
   }
   if (typeof a === "number" && globalThis.__rt._live_addrs !== null && a >= 4096) {
@@ -1266,6 +1328,10 @@ globalThis.__rt.ptr_eq = (a, b) => {
     if (globalThis.__rt._scalar_view_of !== null && typeof pb === "object" && pb !== null) {
       const psv = globalThis.__rt._scalar_view_of.get(pb);
       if (psv !== undefined) { po = po * psv.size + psv.phase; ps = 1; pb = psv.buf; }
+    }
+    if (_has_boxed && typeof pb === "object" && pb !== null && globalThis.__rt._boxed.has(pb)) {
+      const held = pb[0];
+      if (held !== null && typeof held === "object") pb = held;
     }
     let base = typeof pb === "number" ? pb : globalThis.__rt._dangling_of.get(pb);
     if (base === undefined && pb !== null && typeof pb === "object") {
@@ -1562,16 +1628,16 @@ globalThis.__rt.ptr_eq = (a, b) => {
     break;
   }
   if (lb === rb && lKey === rKey && typeof lb !== "number") {
-    if (lInB && rInB) return lo === ro;
+    if (lInB && rInB) return (lo >>> 0) === (ro >>> 0);
     if (!lInB && !rInB) return lo * rFlat === ro * lFlat;
     if (lInB) {
       const outerEs = (lEs !== undefined && lEs > 0 ? lEs : 1) * lFlat;
       const rStep = rEs !== undefined && rEs > 0 ? rEs : outerEs / rFlat;
-      return lo === ro * rStep;
+      return (lo >>> 0) === ((ro * rStep) >>> 0);
     }
     const outerEs = (rEs !== undefined && rEs > 0 ? rEs : 1) * rFlat;
     const lStep = lEs !== undefined && lEs > 0 ? lEs : outerEs / lFlat;
-    return lo * lStep === ro;
+    return ((lo * lStep) >>> 0) === (ro >>> 0);
   }
   if (l.$f !== undefined && !lInB && l.$w === undefined && l.$b !== null && typeof l.$b === "object" &&
       rKey === undefined && !rInB && ro === 0 && globalThis.__rt._boxed.has(rb) &&
@@ -1627,14 +1693,32 @@ globalThis.__rt.ptr_cmp = (a, b, size) => {
   if (
     a !== null && b !== null && typeof a === "object" && typeof b === "object" &&
     a.$b !== undefined && a.$b === b.$b && typeof a.$b !== "number" &&
-    a.$s === b.$s && a.$es === b.$es &&
+    a.$s === b.$s && a.$es === b.$es && a.$w === b.$w &&
+    a.$f === undefined && b.$f === undefined &&
+    (a.$s !== undefined || a.$es !== undefined || aSize === bSize) &&
     (globalThis.__rt._bv === null || !globalThis.__rt._bv.is_bv(a.$b))
   ) {
     globalThis.__rt._named(a, "ptr_cmp");
-    return a.$o < b.$o ? -1 : a.$o > b.$o ? 1 : 0;
+    if (a.$o === b.$o) return 0;
+    if (typeof a.$o === "number" && typeof b.$o === "number" && a.$o >= 0 && b.$o >= 0) {
+      const step = a.$s !== undefined
+        ? 1
+        : a.$es !== undefined
+        ? a.$es
+        : (a.$w !== undefined && a.$w > 0 ? aSize / a.$w : aSize);
+      if (
+        step > 0 &&
+        globalThis.__rt._addrNext < 2147483648 &&
+        a.$o * step < 2147475456 &&
+        b.$o * step < 2147475456 &&
+        a.$b[globalThis.__rt._view_sym] === undefined
+      ) {
+        return a.$o < b.$o ? -1 : 1;
+      }
+    }
   }
-  const x = globalThis.__rt.addr(a, aSize);
-  const y = globalThis.__rt.addr(b, bSize);
+  const x = globalThis.__rt.addr(a, aSize) >>> 0;
+  const y = globalThis.__rt.addr(b, bSize) >>> 0;
   return x < y ? -1 : x > y ? 1 : 0;
 };
 
@@ -1649,8 +1733,8 @@ globalThis.__rt.fat_ptr_cmp = (a, b, size) => {
   const d = globalThis.__rt.ptr_cmp(a.$p, b.$p, size);
   if (d !== 0) return d;
   if (a.$m === b.$m) return 0;
-  const x = globalThis.__rt.addr(a.$m, 1);
-  const y = globalThis.__rt.addr(b.$m, 1);
+  const x = globalThis.__rt.addr(a.$m, 1) >>> 0;
+  const y = globalThis.__rt.addr(b.$m, 1) >>> 0;
   return x < y ? -1 : x > y ? 1 : 0;
 };
 
@@ -1667,8 +1751,9 @@ globalThis.__rt.fat_ptr_cmp = (a, b, size) => {
 // record literal is what lets `p.buf[p.off + 1]` fold out of it.
 globalThis.__rt.offset = (p, count, size) => {
   if (typeof p === "number") {
-    const next = p + count * size;
-    return p >= 4096 && globalThis.__rt._live_addrs !== null && next >= 4096
+    const u = p >>> 0;
+    const next = (u + Math.imul(count, size)) >>> 0;
+    return u >= 4096 && globalThis.__rt._live_addrs !== null && next >= 4096
       ? globalThis.__rt.resolve_addr(next, size)
       : next;
   }
@@ -1676,11 +1761,13 @@ globalThis.__rt.offset = (p, count, size) => {
   // `addr`): a zero-sized step leaves it as it is, any other one is arithmetic on
   // that address.
   if (p === undefined) {
-    return count === 0 || size === 0 ? p : globalThis.__rt._zst_addr + count * size;
+    return count === 0 || size === 0 ? p : (globalThis.__rt._zst_addr + Math.imul(count, size)) >>> 0;
   }
   if (p !== null && typeof p === "object" && typeof p.$b === "number" && p.$pr === undefined) {
-    const base = p.$s !== undefined ? p.$b + p.$o : p.$b + p.$o * (p.$es !== undefined ? p.$es : size);
-    return (base + count * (p.$s !== undefined ? 1 : size)) >>> 0;
+    const base = p.$s !== undefined
+      ? p.$b + p.$o
+      : p.$b + Math.imul(p.$o, p.$es !== undefined ? p.$es : size);
+    return (base + Math.imul(count, p.$s !== undefined ? 1 : size)) >>> 0;
   }
   if (p.$pr !== undefined) {
     if (count === 0) return p;
@@ -1902,16 +1989,17 @@ globalThis.__rt.copy = (dst, src, count, clone, plain) => {
   const down = (bv !== null ? bv.unwrap_buf(d.buf) : d.buf) === (bv !== null ? bv.unwrap_buf(s.buf) : s.buf) && d.off > s.off;
   if (typeof d.off === "string" || typeof s.off === "string") {
     if (s.n === 0) return;
+    const sv = typeof s.off === "string" && !Object.prototype.hasOwnProperty.call(s.buf, s.off) ? undefined : s.buf[s.off];
     if (effCl === undefined && (fromNs || globalThis.__rt._rebinds(dst, d.buf, s))) {
-      d.buf[d.off] = s.buf[s.off];
+      globalThis.__rt._set_prop(d.buf, d.off, sv);
       return;
     }
     const each = typeof effCl === "function" ? (fromNs ? (v) => (v === null || typeof v !== "object" ? v : effCl(v)) : effCl) : (v) => v;
     if (plain || globalThis.__rt._boxes === null) {
-      d.buf[d.off] = each(s.buf[s.off]);
+      globalThis.__rt._set_prop(d.buf, d.off, each(sv));
       return;
     }
-    globalThis.__rt._put(d.buf, d.off, each(s.buf[s.off]), globalThis.__rt._blk_get(d.buf) !== undefined);
+    globalThis.__rt._put(d.buf, d.off, each(sv), globalThis.__rt._blk_get(d.buf) !== undefined);
     return;
   }
   if (effCl === undefined && (fromNs || globalThis.__rt._rebinds(dst, d.buf, s))) {
@@ -1993,7 +2081,7 @@ globalThis.__rt._put = (buf, off, value, heap) => {
   if (off === "__proto__") {
     value = _put_proto(buf, value);
   } else {
-    const old = buf[off];
+    const old = typeof off === "string" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
     if (old !== null && typeof old === "object" && value !== null && typeof value === "object") {
       if (old !== value) globalThis.__rt.overwrite(old, value);
       value = old;
@@ -2046,7 +2134,7 @@ globalThis.__rt._put_tracked = (buf, off, value) => {
     return;
   }
   const isProto = off === "__proto__";
-  const old = isProto && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
+  const old = typeof off === "string" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
   if (old !== null && typeof old === "object" && value !== null && typeof value === "object") {
     if (old !== value) globalThis.__rt.overwrite(old, value);
     value = old;
@@ -2119,7 +2207,8 @@ globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain) => {
     typeof dst === "object" && typeof src === "object" &&
     dst.$s === undefined && src.$s === undefined &&
     typeof dst.$o === "string" && typeof src.$o === "number" &&
-    dst.$b !== null && typeof dst.$b === "object" && dst.$b[dst.$o] === undefined &&
+    dst.$b !== null && typeof dst.$b === "object" &&
+    (!Object.prototype.hasOwnProperty.call(dst.$b, dst.$o) || dst.$b[dst.$o] === undefined) &&
     src.$b !== null && typeof src.$b === "object" &&
     (Array.isArray(src.$b) || ArrayBuffer.isView(src.$b))
   ) {
@@ -2128,7 +2217,7 @@ globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain) => {
       (sBlk !== undefined && sBlk.es === count) ||
       (src.$o === 0 && src.$b.length === 1 && (globalThis.__rt._boxed.has(src.$b) || (src.$b[0] !== null && typeof src.$b[0] === "object")))
     ) {
-      dst.$b[dst.$o] = src.$b[src.$o];
+      globalThis.__rt._set_prop(dst.$b, dst.$o, src.$b[src.$o]);
       return;
     }
   }
@@ -2208,16 +2297,17 @@ globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain) => {
   }
   if (typeof d.off === "string" || typeof s.off === "string") {
     if (s.n === 0) return;
+    const sv = typeof s.off === "string" && !Object.prototype.hasOwnProperty.call(s.buf, s.off) ? undefined : s.buf[s.off];
     if (effCl === undefined && (fromNs || globalThis.__rt._rebinds(dst, d.buf, s))) {
-      d.buf[d.off] = s.buf[s.off];
+      globalThis.__rt._set_prop(d.buf, d.off, sv);
       return;
     }
     const each = typeof effCl === "function" ? (fromNs ? (v) => (v === null || typeof v !== "object" ? v : effCl(v)) : effCl) : (v) => v;
     if (plain || globalThis.__rt._boxes === null) {
-      d.buf[d.off] = each(s.buf[s.off]);
+      globalThis.__rt._set_prop(d.buf, d.off, each(sv));
       return;
     }
-    globalThis.__rt._put(d.buf, d.off, each(s.buf[s.off]), globalThis.__rt._blk_get(d.buf) !== undefined);
+    globalThis.__rt._put(d.buf, d.off, each(sv), globalThis.__rt._blk_get(d.buf) !== undefined);
     return;
   }
   if (effCl === undefined && (fromNs || globalThis.__rt._rebinds(dst, d.buf, s))) {
@@ -2298,7 +2388,7 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
   }
   const d = globalThis.__rt._run(dst, count, "write_bytes");
   if (typeof d.off === "string") {
-    if (d.n > 0) d.buf[d.off] = value;
+    if (d.n > 0) globalThis.__rt._set_prop(d.buf, d.off, value);
     return;
   }
   if (Array.isArray(d.buf) || ArrayBuffer.isView(d.buf)) {
@@ -2358,8 +2448,10 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
       const sc = a.$s;
       if (sc === undefined && b.$s === undefined) {
         if (ao + count <= ab.length && bo + count <= bb.length) {
+          const aU8 = ab instanceof Uint8Array;
+          const bU8 = bb instanceof Uint8Array;
           let aOk = false;
-          if (ab instanceof Uint8Array && ab[globalThis.__rt._retyped] !== true && ab[globalThis.__rt._freed] !== true) {
+          if ((aU8 || ab instanceof Int8Array) && ab[globalThis.__rt._retyped] !== true && ab[globalThis.__rt._freed] !== true) {
             const aBlk = globalThis.__rt._blk_get(ab);
             aOk = aBlk === undefined || (aBlk.es === 1 && (aBlk.typed === undefined || aBlk.typed === ab));
           } else if (Array.isArray(ab) && ab[globalThis.__rt._freed] !== true) {
@@ -2368,7 +2460,7 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
           }
           if (aOk) {
             let bOk = false;
-            if (bb instanceof Uint8Array && bb[globalThis.__rt._retyped] !== true && bb[globalThis.__rt._freed] !== true) {
+            if ((bU8 || bb instanceof Int8Array) && bb[globalThis.__rt._retyped] !== true && bb[globalThis.__rt._freed] !== true) {
               const bBlk = globalThis.__rt._blk_get(bb);
               bOk = bBlk === undefined || (bBlk.es === 1 && (bBlk.typed === undefined || bBlk.typed === bb));
             } else if (Array.isArray(bb) && bb[globalThis.__rt._freed] !== true) {
@@ -2376,27 +2468,45 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
               bOk = bBlk === undefined || (bBlk.es === 1 && bBlk.typed === undefined);
             }
             if (bOk) {
-              for (let i = 0; i < count; i++) {
-                const d = ab[ao + i] - bb[bo + i];
-                if (d !== 0) return d;
+              if (aU8 && bU8) {
+                for (let i = 0; i < count; i++) {
+                  const d = ab[ao + i] - bb[bo + i];
+                  if (d !== 0) return d;
+                }
+              } else {
+                for (let i = 0; i < count; i++) {
+                  const d = (ab[ao + i] & 255) - (bb[bo + i] & 255);
+                  if (d !== 0) return d;
+                }
               }
               return 0;
             }
           }
         }
       } else if (sc !== undefined && b.$s === sc
-          && ArrayBuffer.isView(ab) && ab.constructor === bb.constructor && ab.BYTES_PER_ELEMENT === sc
+          && ArrayBuffer.isView(ab) && !(ab instanceof DataView)
+          && ArrayBuffer.isView(bb) && !(bb instanceof DataView)
+          && ab.BYTES_PER_ELEMENT === sc && bb.BYTES_PER_ELEMENT === sc
           && ab[globalThis.__rt._retyped] !== true && ab[globalThis.__rt._freed] !== true
           && bb[globalThis.__rt._retyped] !== true && bb[globalThis.__rt._freed] !== true
-          && (ao % sc) === 0 && (bo % sc) === 0 && (count % sc) === 0) {
-        const ai = ao / sc, bi = bo / sc, n = count / sc;
-        if (ai + n <= ab.length && bi + n <= bb.length) {
-          for (let i = 0; i < n; i++) {
-            const l = ab[ai + i], r = bb[bi + i];
-            if (l !== r) return l < r ? -1 : 1;
+          && (ao % sc) === 0 && (bo % sc) === 0 && (count % sc) === 0
+          && ao + count <= ab.byteLength && bo + count <= bb.byteLength) {
+        const xa = new Uint8Array(ab.buffer, ab.byteOffset + ao, count);
+        const xb = new Uint8Array(bb.buffer, bb.byteOffset + bo, count);
+        if (globalThis.__rt._is_le || sc === 1) {
+          for (let i = 0; i < count; i++) {
+            const d = xa[i] - xb[i];
+            if (d !== 0) return d;
           }
           return 0;
         }
+        for (let off = 0; off < count; off += sc) {
+          for (let j = sc - 1; j >= 0; j--) {
+            const d = xa[off + j] - xb[off + j];
+            if (d !== 0) return d;
+          }
+        }
+        return 0;
       }
     }
   }
@@ -2407,8 +2517,87 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
   const y = globalThis.__rt._run(b, count, "compare_bytes");
   const scaled = a.$s !== undefined;
   const xStr = typeof x.off === "string", yStr = typeof y.off === "string";
+  if (!xStr && !yStr) {
+    const xView = ArrayBuffer.isView(x.buf) && !(x.buf instanceof DataView);
+    const yView = ArrayBuffer.isView(y.buf) && !(y.buf instanceof DataView);
+    if (xView && yView) {
+      const xEs = x.buf.BYTES_PER_ELEMENT;
+      const yEs = y.buf.BYTES_PER_ELEMENT;
+      if (
+        x.n * xEs === count &&
+        y.n * yEs === count &&
+        x.off >= 0 && y.off >= 0 &&
+        x.off * xEs + count <= x.buf.byteLength &&
+        y.off * yEs + count <= y.buf.byteLength
+      ) {
+        const xa = new Uint8Array(x.buf.buffer, x.buf.byteOffset + x.off * xEs, count);
+        const xb = new Uint8Array(y.buf.buffer, y.buf.byteOffset + y.off * yEs, count);
+        if (globalThis.__rt._is_le || (xEs === 1 && yEs === 1)) {
+          for (let i = 0; i < count; i++) {
+            const d = xa[i] - xb[i];
+            if (d !== 0) return d;
+          }
+          return 0;
+        }
+        for (let i = 0; i < count; i++) {
+          const xe = Math.floor(i / xEs) * xEs + (xEs - 1 - (i % xEs));
+          const ye = Math.floor(i / yEs) * yEs + (yEs - 1 - (i % yEs));
+          const d = xa[xe] - xb[ye];
+          if (d !== 0) return d;
+        }
+        return 0;
+      }
+    } else if (scaled && (xView || yView)) {
+      const vBuf = xView ? x.buf : y.buf;
+      const vOff = xView ? x.off : y.off;
+      const oBuf = xView ? y.buf : x.buf;
+      const oOff = xView ? y.off : x.off;
+      const es = vBuf.BYTES_PER_ELEMENT;
+      if (
+        x.n * es === count &&
+        vOff >= 0 &&
+        vOff * es + count <= vBuf.byteLength &&
+        Array.isArray(oBuf)
+      ) {
+        const vb = new Uint8Array(vBuf.buffer, vBuf.byteOffset + vOff * es, count);
+        const tmp = new vBuf.constructor(1);
+        const tb = new Uint8Array(tmp.buffer);
+        const le = globalThis.__rt._is_le || es === 1;
+        let ok = true;
+        for (let i = 0; i < x.n; i++) {
+          const ov = oBuf[oOff + i];
+          if (typeof ov !== "number" && typeof ov !== "bigint") {
+            ok = false;
+            break;
+          }
+          tmp[0] = ov;
+          const base = i * es;
+          if (le) {
+            for (let j = 0; j < es; j++) {
+              const d = xView ? vb[base + j] - tb[j] : tb[j] - vb[base + j];
+              if (d !== 0) return d;
+            }
+          } else {
+            for (let j = es - 1; j >= 0; j--) {
+              const d = xView ? vb[base + j] - tb[j] : tb[j] - vb[base + j];
+              if (d !== 0) return d;
+            }
+          }
+        }
+        if (ok) return 0;
+      }
+    }
+  }
   const cmpVal = (l, r) => {
-    if (l === r) return 0;
+    if (l === r) {
+      if (l === 0 && typeof l === "number") {
+        return (Object.is(l, -0) ? 1 : 0) - (Object.is(r, -0) ? 1 : 0);
+      }
+      return 0;
+    }
+    if (typeof l === "number" && typeof r === "number" && Number.isNaN(l) && Number.isNaN(r)) {
+      return 0;
+    }
     if (l === null || r === null || typeof l !== "object" || typeof r !== "object") {
       return l < r ? -1 : 1;
     }
@@ -2437,13 +2626,12 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
   for (let i = 0; i < x.n; i++) {
     const left = x.buf[xStr ? x.off : x.off + i];
     const right = y.buf[yStr ? y.off : y.off + i];
-    if (left !== right) {
-      if (scaled) {
-        const d = cmpVal(left, right);
-        if (d !== 0) return d;
-        continue;
-      }
-      return left - right;
+    if (scaled) {
+      const d = cmpVal(left, right);
+      if (d !== 0) return d;
+    } else if (left !== right) {
+      const d = (left & 255) - (right & 255);
+      if (d !== 0) return d;
     }
   }
   return 0;
@@ -2691,7 +2879,9 @@ globalThis.__rt.write_array = (p, values, indirect, plain) => {
     throw __rt.abort_error(new Error("rustc_codegen_js: cannot write through this pointer"));
   }
   if (p.$w === undefined) {
-    const old = p.$b[p.$o];
+    const old = typeof p.$o === "string" && !Object.prototype.hasOwnProperty.call(p.$b, p.$o)
+      ? undefined
+      : p.$b[p.$o];
     if (ArrayBuffer.isView(old)) {
       old.set(values);
       return;
@@ -2709,7 +2899,7 @@ globalThis.__rt.write_array = (p, values, indirect, plain) => {
       for (let i = 0; i < n; i++) old[i] = values[i];
       return;
     }
-    p.$b[p.$o] = values;
+    globalThis.__rt._set_prop(p.$b, p.$o, values);
     return;
   }
   if (p.$w === 0 || values === undefined) return;
@@ -3143,7 +3333,7 @@ globalThis.__rt._prefix_of = new WeakMap();
 let _has_prefix_views = false;
 
 globalThis.__rt._byte_load = (buf, elem, lane, parts, signed) => {
-  const v = buf[elem];
+  const v = typeof elem === "string" && !Object.prototype.hasOwnProperty.call(buf, elem) ? undefined : buf[elem];
   if (v === undefined) return undefined;
   let b;
   if (parts.kind === "f") {
@@ -3162,34 +3352,41 @@ let _fbuf = null;
 
 globalThis.__rt._byte_store = (buf, elem, lane, parts, byte) => {
   const b = byte & 255;
-  const cur = buf[elem];
+  const cur = typeof elem === "string" && !Object.prototype.hasOwnProperty.call(buf, elem) ? undefined : buf[elem];
+  let out;
   if (parts.kind === "f") {
     const dv = _fbuf_w || (_fbuf_w = new DataView(new ArrayBuffer(8)));
     if (parts.bits === 32) {
       dv.setFloat32(0, cur === undefined ? 0 : cur, true);
       dv.setUint8(lane, b);
-      buf[elem] = dv.getFloat32(0, true);
+      out = dv.getFloat32(0, true);
     } else {
       dv.setFloat64(0, cur === undefined ? 0 : cur, true);
       dv.setUint8(lane, b);
-      buf[elem] = dv.getFloat64(0, true);
+      out = dv.getFloat64(0, true);
     }
-    return;
-  }
-  if (parts.bits <= 32) {
+  } else if (parts.bits <= 32) {
     const shift = lane * 8;
     const raw = (((cur === undefined ? 0 : cur) >>> 0) & ~(255 << shift)) | (b << shift);
-    if (parts.bits === 16) {
-      buf[elem] = parts.kind === "i" ? (raw << 16) >> 16 : raw & 65535;
-    } else {
-      buf[elem] = parts.kind === "i" ? raw | 0 : raw >>> 0;
-    }
-    return;
+    out = parts.bits === 16
+      ? (parts.kind === "i" ? (raw << 16) >> 16 : raw & 65535)
+      : (parts.kind === "i" ? raw | 0 : raw >>> 0);
+  } else {
+    const shift = BigInt(lane * 8);
+    const curBig = cur === undefined ? BigInt("0") : BigInt.asUintN(parts.bits, cur);
+    const next = (curBig & ~(BigInt("255") << shift)) | (BigInt(b) << shift);
+    out = parts.kind === "i" ? BigInt.asIntN(parts.bits, next) : BigInt.asUintN(parts.bits, next);
   }
-  const shift = BigInt(lane * 8);
-  const curBig = cur === undefined ? BigInt("0") : BigInt.asUintN(parts.bits, cur);
-  const next = (curBig & ~(BigInt("255") << shift)) | (BigInt(b) << shift);
-  buf[elem] = parts.kind === "i" ? BigInt.asIntN(parts.bits, next) : BigInt.asUintN(parts.bits, next);
+  if (elem === "__proto__") {
+    Object.defineProperty(buf, "__proto__", {
+      value: out,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    buf[elem] = out;
+  }
 };
 let _fbuf_w = null;
 
@@ -3650,7 +3847,7 @@ globalThis.__rt._bv_write = (buf, off, sc, value) => {
     return;
   }
   if (block !== undefined && block.es === 1 && block.fresh) block.fresh = false;
-  buf[off] = value;
+  globalThis.__rt._set_prop(buf, off, value);
 };
 
 // Installs the lazy wide-byte-view dispatch table into `__rt._bv`. Included in
@@ -3889,10 +4086,14 @@ globalThis.__rt._bv_enable = (() => {
         const u = globalThis.__rt._unwrap_view(obj);
         const ba = bareAddr(u);
         if (ba !== undefined) return ba === num;
-        if (num >= 4096 && u.buf !== null && typeof u.buf === "object") {
-          const base = globalThis.__rt._addrs.get(u.buf);
+        if (u.buf !== null && typeof u.buf === "object") {
+          let ub = u.buf;
+          if (_has_boxed && globalThis.__rt._boxed.has(ub) && ub[0] !== null && typeof ub[0] === "object") {
+            ub = ub[0];
+          }
+          const base = globalThis.__rt._addrs.get(ub);
           if (base !== undefined) {
-            const blk = globalThis.__rt._blk_get(u.buf);
+            const blk = globalThis.__rt._blk_get(ub);
             const step = u.inBytes
               ? 1
               : (u.es !== undefined ? u.es : (u.evEs !== undefined ? u.evEs : (blk !== undefined ? blk.es : 1)));
@@ -3960,13 +4161,17 @@ globalThis.__rt._bv_enable = (() => {
       if (la !== undefined || ra !== undefined) {
         const bare = la !== undefined ? la : ra;
         const other = la !== undefined ? ru : lu;
-        if (bare >= 4096 && other.buf !== null && typeof other.buf === "object") {
-          const base = globalThis.__rt._addrs.get(other.buf);
+        if (other.buf !== null && typeof other.buf === "object") {
+          let ob = other.buf;
+          if (_has_boxed && globalThis.__rt._boxed.has(ob) && ob[0] !== null && typeof ob[0] === "object") {
+            ob = ob[0];
+          }
+          const base = globalThis.__rt._addrs.get(ob);
           if (base !== undefined) {
-            const blk = globalThis.__rt._blk_get(other.buf);
+            const blk = globalThis.__rt._blk_get(ob);
             const step = other.inBytes
               ? 1
-              : (other.es !== undefined ? other.es : (other.evEs !== undefined ? other.evEs : (blk !== undefined ? blk.es : (ArrayBuffer.isView(other.buf) && other.buf.BYTES_PER_ELEMENT ? other.buf.BYTES_PER_ELEMENT : 1))));
+              : (other.es !== undefined ? other.es : (other.evEs !== undefined ? other.evEs : (blk !== undefined ? blk.es : (ArrayBuffer.isView(ob) && ob.BYTES_PER_ELEMENT ? ob.BYTES_PER_ELEMENT : 1))));
             const flatMul = other.flatMul || 1;
             return ((base + (other.off * step) / flatMul) >>> 0) === bare;
           }
@@ -3988,20 +4193,20 @@ globalThis.__rt._bv_enable = (() => {
       }
       const lFlat = lu.flatMul || 1;
       const rFlat = ru.flatMul || 1;
-      if (lu.inBytes && ru.inBytes) return lu.off === ru.off;
+      if (lu.inBytes && ru.inBytes) return (lu.off >>> 0) === (ru.off >>> 0);
       if (!lu.inBytes && !ru.inBytes) return lu.off * rFlat === ru.off * lFlat;
       if (lu.inBytes) {
         const baseEs = lu.es !== undefined ? lu.es : lu.evEs;
         const rBase = ru.es !== undefined ? ru.es : ru.evEs;
         const rStep = rBase !== undefined ? rBase : (baseEs !== undefined ? (baseEs * lFlat) / rFlat : undefined);
-        if (rStep === undefined) return lu.off === ru.off;
-        return lu.off === ru.off * rStep;
+        if (rStep === undefined) return (lu.off >>> 0) === (ru.off >>> 0);
+        return (lu.off >>> 0) === ((ru.off * rStep) >>> 0);
       }
       const baseEs = ru.es !== undefined ? ru.es : ru.evEs;
       const lBase = lu.es !== undefined ? lu.es : lu.evEs;
       const lStep = lBase !== undefined ? lBase : (baseEs !== undefined ? (baseEs * rFlat) / lFlat : undefined);
-      if (lStep === undefined) return lu.off === ru.off;
-      return lu.off * lStep === ru.off;
+      if (lStep === undefined) return (lu.off >>> 0) === (ru.off >>> 0);
+      return ((lu.off * lStep) >>> 0) === (ru.off >>> 0);
     },
     prep_copy_pair(dst, src, count) {
       let sp = globalThis.__rt._prep_copy(src, undefined, undefined, count);
@@ -4283,13 +4488,13 @@ globalThis.__rt.write_byte = (p, value) => {
   if (p.$s === undefined && p.$b.length !== 0 && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
     const blk = globalThis.__rt._blk_get(p.$b);
     if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
-    p.$b[p.$o] = value;
+    globalThis.__rt._set_prop(p.$b, p.$o, value);
     return;
   }
   if (p.$s !== undefined && globalThis.__rt._fm_of !== null) {
     const hit = globalThis.__rt._resolve_fm(p, 1);
     if (hit !== undefined) {
-      hit.$b[hit.$o] = value;
+      globalThis.__rt._set_prop(hit.$b, hit.$o, value);
       return;
     }
   }
@@ -4310,7 +4515,7 @@ globalThis.__rt.write_byte_at = (buf, off, value) => {
   if (buf.length !== 0 && buf[globalThis.__rt._retyped] !== true && buf[globalThis.__rt._freed] !== true) {
     const blk = globalThis.__rt._blk_get(buf);
     if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
-    buf[off] = value;
+    globalThis.__rt._set_prop(buf, off, value);
     return;
   }
   globalThis.__rt._bv_write(buf, off, undefined, value);
@@ -4784,9 +4989,9 @@ globalThis.__rt._field_view = (obj, key) => {
   if (view !== undefined) return view;
   view = _tag_view(new Array(1));
   Object.defineProperty(view, 0, {
-    get: () => obj[key],
+    get: () => (typeof key === "string" && !Object.prototype.hasOwnProperty.call(obj, key) ? undefined : obj[key]),
     set: (v) => {
-      obj[key] = v;
+      globalThis.__rt._set_prop(obj, key, v);
     },
     enumerable: true,
     configurable: true,
@@ -4814,7 +5019,7 @@ globalThis.__rt.field_ptr = (parent, key, mode, offset) => {
   if (mode === 1) {
     const out = { $b: obj, $o: key, $f: 1 };
     if (obj !== null && typeof obj === "object") {
-      const val = obj[key];
+      const val = typeof key === "string" && !Object.prototype.hasOwnProperty.call(obj, key) ? undefined : obj[key];
       if (val !== null && typeof val === "object") {
         globalThis.__rt._boxes.set(val, out);
       }
@@ -5114,8 +5319,8 @@ globalThis.__rt._dag_init = (dag, nid) => {
   }
   const out = {};
   const zsts = n[1];
-  for (let i = 0; i < zsts.length; i++) out[zsts[i]] = undefined;
-  for (let i = 2; i < n.length; i++) out[n[i][1]] = globalThis.__rt._dag_init(dag, n[i][2]);
+  for (let i = 0; i < zsts.length; i++) globalThis.__rt._set_prop(out, zsts[i], undefined);
+  for (let i = 2; i < n.length; i++) globalThis.__rt._set_prop(out, n[i][1], globalThis.__rt._dag_init(dag, n[i][2]));
   return out;
 };
 
@@ -5136,10 +5341,11 @@ globalThis.__rt._dag_clone = (dag, nid, val) => {
   }
   const out = {};
   const zsts = n[1];
-  for (let i = 0; i < zsts.length; i++) out[zsts[i]] = undefined;
+  for (let i = 0; i < zsts.length; i++) globalThis.__rt._set_prop(out, zsts[i], undefined);
   for (let i = 2; i < n.length; i++) {
     const k = n[i][1];
-    out[k] = globalThis.__rt._dag_clone(dag, n[i][2], val[k]);
+    const fv = typeof k === "string" && !Object.prototype.hasOwnProperty.call(val, k) ? undefined : val[k];
+    globalThis.__rt._set_prop(out, k, globalThis.__rt._dag_clone(dag, n[i][2], fv));
   }
   return out;
 };
@@ -5186,21 +5392,21 @@ globalThis.__rt._dag_write_byte = (dag, nid, container, prop, off, byte) => {
     if (typeof n === "number") {
       const b = byte & 255;
       if (n === 2) {
-        const curVal = container[prop];
+        const curVal = typeof prop === "string" && !Object.prototype.hasOwnProperty.call(container, prop) ? undefined : container[prop];
         const cur = typeof curVal === "number"
           ? (curVal >>> 0)
           : (curVal === undefined ? 0 : globalThis.__rt.addr(curVal, 1) >>> 0);
         const shift = off * 8;
-        container[prop] = ((cur & ~(255 << shift)) | (b << shift)) >>> 0;
+        globalThis.__rt._set_prop(container, prop, ((cur & ~(255 << shift)) | (b << shift)) >>> 0);
       } else {
-        container[prop] = n === 1 && b > 127 ? b - 256 : b;
+        globalThis.__rt._set_prop(container, prop, n === 1 && b > 127 ? b - 256 : b);
       }
       return;
     }
-    let cur = container[prop];
+    let cur = typeof prop === "string" && !Object.prototype.hasOwnProperty.call(container, prop) ? undefined : container[prop];
     if (cur === undefined) {
       cur = globalThis.__rt._dag_init(dag, nid);
-      container[prop] = cur;
+      globalThis.__rt._set_prop(container, prop, cur);
     }
     if (n[0] === "a") {
       const idx = Math.floor(off / n[2]);
@@ -5291,7 +5497,7 @@ globalThis.__rt._dag_alias = (dag, nid, buf, baseOff) => {
   const out = tag === "t" ? new Array(n[1]) : {};
   if (tag === "s") {
     const zsts = n[1];
-    for (let i = 0; i < zsts.length; i++) out[zsts[i]] = undefined;
+    for (let i = 0; i < zsts.length; i++) globalThis.__rt._set_prop(out, zsts[i], undefined);
   }
   for (let i = 2; i < n.length; i++) {
     const f = n[i];
@@ -5326,16 +5532,19 @@ globalThis.__rt._dag_alias = (dag, nid, buf, baseOff) => {
 };
 
 globalThis.__rt.pod_init_ref = (p, dag) => {
-  const v = p.$b[p.$o];
+  const v = typeof p.$o === "string" && !Object.prototype.hasOwnProperty.call(p.$b, p.$o) ? undefined : p.$b[p.$o];
   if (v !== undefined) return v;
   const fresh = globalThis.__rt._dag_init(dag, dag.length - 1);
-  p.$b[p.$o] = fresh;
+  globalThis.__rt._set_prop(p.$b, p.$o, fresh);
   return fresh;
 };
 
 globalThis.__rt.pod_init_slot = (p, dag) => {
-  if (p !== null && typeof p === "object" && p.$b !== undefined && p.$b[p.$o] === undefined) {
-    p.$b[p.$o] = globalThis.__rt._dag_init(dag, dag.length - 1);
+  if (
+    p !== null && typeof p === "object" && p.$b !== undefined &&
+    (typeof p.$o === "string" ? !Object.prototype.hasOwnProperty.call(p.$b, p.$o) || p.$b[p.$o] === undefined : p.$b[p.$o] === undefined)
+  ) {
+    globalThis.__rt._set_prop(p.$b, p.$o, globalThis.__rt._dag_init(dag, dag.length - 1));
   }
   return p;
 };
@@ -5708,13 +5917,13 @@ globalThis.__rt._dag_write_elem = (dag, nid, container, prop, off, value) => {
   while (true) {
     const n = dag[nid];
     if (typeof n === "number") {
-      container[prop] = value;
+      globalThis.__rt._set_prop(container, prop, value);
       return;
     }
-    let cur = container[prop];
+    let cur = typeof prop === "string" && !Object.prototype.hasOwnProperty.call(container, prop) ? undefined : container[prop];
     if (cur === undefined) {
       cur = globalThis.__rt._dag_init(dag, nid);
-      container[prop] = cur;
+      globalThis.__rt._set_prop(container, prop, cur);
     }
     if (n[0] === "a") {
       const idx = Math.floor(off / n[2]);
@@ -5793,7 +6002,7 @@ globalThis.__rt._dag_alias_elem = (dag, nid, buf, baseOff) => {
   const out = tag === "t" ? new Array(n[1]) : {};
   if (tag === "s") {
     const zsts = n[1];
-    for (let i = 0; i < zsts.length; i++) out[zsts[i]] = undefined;
+    for (let i = 0; i < zsts.length; i++) globalThis.__rt._set_prop(out, zsts[i], undefined);
   }
   for (let i = 2; i < n.length; i++) {
     const f = n[i];
@@ -9268,7 +9477,15 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
   // - For non-TypedArray targets (or small < 64B blocks or 1-byte non-zero values like `bool`),
   //   materialize a JS Array and mark `raw[_retyped] = true` so byte reads/writes still fail closed.
   if (ArrayBuffer.isView(raw)) {
-    const Ctor = !same && block.zeroed && raw instanceof Uint8Array && block.bytes >= 64 && kind !== undefined && globalThis.__rt._is_le
+    if (same && block.zeroed && raw instanceof Uint8Array && kind === "u8") {
+      block.sk = "u8";
+      if (cl !== undefined) block.cl = cl;
+      block.fresh = false;
+      block.zeroed = false;
+      return fromBv ? { $b: raw, $o: byte_off } : p;
+    }
+    const Ctor = block.zeroed && raw instanceof Uint8Array && kind !== undefined &&
+        (same ? kind === "i8" : (block.bytes >= 64 && globalThis.__rt._is_le))
       ? globalThis.__rt._pod_ta_ctor(kind)
       : null;
     if (Ctor !== null) {
@@ -9529,10 +9746,10 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
 // Lazily initializes an indirect aggregate field of a `union` when switching
 // variants via a sub-field write (e.g. `node.links.free.next = ...` in `hashlink`).
 globalThis.__rt.union_field = (u, key, isArr) => {
-  let v = u[key];
+  let v = Object.prototype.hasOwnProperty.call(u, key) ? u[key] : undefined;
   if (v === undefined) {
     v = isArr ? [] : {};
-    u[key] = v;
+    globalThis.__rt._set_prop(u, key, v);
   }
   return v;
 };
@@ -10071,11 +10288,21 @@ globalThis.__rt.t_dealloc_maybe = (p) => {
 // The handle is an index rather than the builder itself, so the whole surface
 // is `usize`-shaped and an `extern "C"` declaration can name it.
 globalThis.__rt._sinks = [];
+globalThis.__rt._sinks_free = [];
 
 // sb_new() -> handle
 globalThis.__rt.sb_new = () => {
-  globalThis.__rt._sinks.push("");
-  return globalThis.__rt._sinks.length - 1;
+  const sinks = globalThis.__rt._sinks;
+  const free = globalThis.__rt._sinks_free;
+  while (free.length > 0) {
+    const h = free.pop();
+    if (h < sinks.length && sinks[h] === undefined) {
+      sinks[h] = "";
+      return h;
+    }
+  }
+  sinks.push("");
+  return sinks.length - 1;
 };
 
 // sb_push(h, s): appends a `&str`, which is already a JavaScript string.
@@ -10090,8 +10317,28 @@ globalThis.__rt.sb_push_char = (h, c) => {
 
 // sb_take(h) -> string: the finished string, and the handle is spent.
 globalThis.__rt.sb_take = (h) => {
-  const text = globalThis.__rt._sinks[h];
-  globalThis.__rt._sinks[h] = "";
+  const sinks = globalThis.__rt._sinks;
+  const text = sinks[h];
+  if (text === undefined) return "";
+  sinks[h] = undefined;
+  const free = globalThis.__rt._sinks_free;
+  if (h === sinks.length - 1) {
+    sinks.pop();
+    while (sinks.length > 0 && sinks[sinks.length - 1] === undefined) {
+      sinks.pop();
+    }
+    if (sinks.length === 0) {
+      free.length = 0;
+    } else if (free.length > sinks.length) {
+      let w = 0;
+      for (let i = 0; i < free.length; i++) {
+        if (free[i] < sinks.length) free[w++] = free[i];
+      }
+      free.length = w;
+    }
+  } else {
+    free.push(h);
+  }
   return text;
 };
 
@@ -10537,26 +10784,38 @@ globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) => {
       buf[off] = v1;
       buf[off + 1] = v0;
       const boxes = globalThis.__rt._boxes;
-      if (boxes !== null && isIndirect && globalThis.__rt._blk_get(buf) !== undefined) {
-        if (v1 !== null && typeof v1 === "object") boxes.set(v1, { $b: buf, $o: off });
-        if (v0 !== null && typeof v0 === "object") boxes.set(v0, { $b: buf, $o: off + 1 });
+      if (boxes !== null && isIndirect) {
+        if (v1 !== null && typeof v1 === "object") {
+          const p1 = boxes.get(v1);
+          boxes.set(
+            v1,
+            p1 !== undefined && p1.$b === buf && p1.$es !== undefined
+              ? { $b: buf, $o: off, $es: p1.$es }
+              : { $b: buf, $o: off },
+          );
+        }
+        if (v0 !== null && typeof v0 === "object") {
+          const p0 = boxes.get(v0);
+          boxes.set(
+            v0,
+            p0 !== undefined && p0.$b === buf && p0.$es !== undefined
+              ? { $b: buf, $o: off + 1, $es: p0.$es }
+              : { $b: buf, $o: off + 1 },
+          );
+        }
       }
     }
     return;
   }
   if (!isIndirect) {
-    const ra = { $b: buf, $o: 0 };
-    const rb = { $b: buf, $o: 0 };
     if (len <= 16) {
       const end = off + len;
       for (let i = off + 1; i < end; i++) {
-        ra.$o = i;
-        rb.$o = i - 1;
-        if (cmpFn(isLess, ra, rb)) {
+        const ri = { $b: buf, $o: i };
+        if (cmpFn(isLess, ri, { $b: buf, $o: i - 1 })) {
           let j = i - 2;
           while (j >= off) {
-            rb.$o = j;
-            if (!cmpFn(isLess, ra, rb)) break;
+            if (!cmpFn(isLess, ri, { $b: buf, $o: j })) break;
             j--;
           }
           const tmp = buf[i];
@@ -10566,33 +10825,29 @@ globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) => {
       }
       return;
     }
-    let a = new Int32Array(len);
-    for (let i = 0; i < len; i++) a[i] = off + i;
+    let a = new Array(len);
+    for (let i = 0; i < len; i++) a[i] = { $b: buf, $o: off + i };
     let changed = false;
     const RUN = 16;
     for (let start = 0; start < len; start += RUN) {
       const end = start + RUN < len ? start + RUN : len;
       for (let i = start + 1; i < end; i++) {
-        const oi = a[i];
-        ra.$o = oi;
+        const ri = a[i];
         let j = i - 1;
-        rb.$o = a[j];
-        if (cmpFn(isLess, ra, rb)) {
+        if (cmpFn(isLess, ri, a[j])) {
           changed = true;
           a[j + 1] = a[j];
           j--;
-          while (j >= start) {
-            rb.$o = a[j];
-            if (!cmpFn(isLess, ra, rb)) break;
+          while (j >= start && cmpFn(isLess, ri, a[j])) {
             a[j + 1] = a[j];
             j--;
           }
-          a[j + 1] = oi;
+          a[j + 1] = ri;
         }
       }
     }
     if (len > RUN) {
-      let b = new Int32Array(len);
+      let b = new Array(len);
       for (let w = RUN; w < len; w *= 2) {
         for (let lo = 0; lo < len; lo += 2 * w) {
           const mid = lo + w < len ? lo + w : len;
@@ -10600,16 +10855,10 @@ globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) => {
           let i = lo;
           let j = mid;
           let k = lo;
-          if (mid < hi) {
-            ra.$o = a[mid];
-            rb.$o = a[mid - 1];
-            if (cmpFn(isLess, ra, rb)) {
-              changed = true;
-              while (i < mid && j < hi) {
-                ra.$o = a[j];
-                rb.$o = a[i];
-                b[k++] = cmpFn(isLess, ra, rb) ? a[j++] : a[i++];
-              }
+          if (mid < hi && cmpFn(isLess, a[mid], a[mid - 1])) {
+            changed = true;
+            while (i < mid && j < hi) {
+              b[k++] = cmpFn(isLess, a[j], a[i]) ? a[j++] : a[i++];
             }
           }
           while (i < mid) b[k++] = a[i++];
@@ -10623,7 +10872,7 @@ globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) => {
     if (!changed) return;
     const isTyped = ArrayBuffer.isView(buf) && !(buf instanceof DataView);
     const tmp = isTyped ? new buf.constructor(len) : new Array(len);
-    for (let i = 0; i < len; i++) tmp[i] = buf[a[i]];
+    for (let i = 0; i < len; i++) tmp[i] = buf[a[i].$o];
     if (isTyped) {
       buf.set(tmp, off);
     } else {
@@ -10677,12 +10926,17 @@ globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) => {
   }
   if (!changed) return;
   const boxes = globalThis.__rt._boxes;
-  const track = boxes !== null && globalThis.__rt._blk_get(buf) !== undefined;
   for (let i = 0; i < len; i++) {
     const val = a[i];
     buf[off + i] = val;
-    if (track && val !== null && typeof val === "object") {
-      boxes.set(val, { $b: buf, $o: off + i });
+    if (boxes !== null && val !== null && typeof val === "object") {
+      const prev = boxes.get(val);
+      boxes.set(
+        val,
+        prev !== undefined && prev.$b === buf && prev.$es !== undefined
+          ? { $b: buf, $o: off + i, $es: prev.$es }
+          : { $b: buf, $o: off + i },
+      );
     }
   }
 };
@@ -10691,10 +10945,26 @@ globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) => {
 // `host_str_to_*` is called via `extern "C"` from `alloc/src/str.rs` (arguments and
 // returns already cross `bstr_out`/`bstr_in` under `js-str=bytes`); `str_to_*` /
 // `bstr_to_*` are used directly by native String lowering with an ASCII fast path.
+globalThis.__rt._str_wf = (s) => {
+  if (typeof s.toWellFormed === "function") return s.toWellFormed();
+  let out = null;
+  let from = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if ((c & 0xf800) !== 0xd800) continue;
+    if (c < 0xdc00 && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      i++;
+      continue;
+    }
+    out = (out === null ? "" : out) + s.slice(from, i) + String.fromCharCode(0xfffd);
+    from = i + 1;
+  }
+  return out === null ? s : out + s.slice(from);
+};
 globalThis.__rt.host_str_to_lowercase = (s) => s.toLowerCase();
 globalThis.__rt.host_str_to_uppercase = (s) => s.toUpperCase();
-globalThis.__rt.str_to_lowercase = (s) => globalThis.__rt.native_str_wf(s).toLowerCase();
-globalThis.__rt.str_to_uppercase = (s) => globalThis.__rt.native_str_wf(s).toUpperCase();
+globalThis.__rt.str_to_lowercase = (s) => globalThis.__rt._str_wf(s).toLowerCase();
+globalThis.__rt.str_to_uppercase = (s) => globalThis.__rt._str_wf(s).toUpperCase();
 globalThis.__rt.bstr_to_lowercase = (s) =>
   globalThis.__rt._bstr_is_ascii(s)
     ? s.toLowerCase()
@@ -11492,7 +11762,7 @@ globalThis.__rt.js_getrandom_bytes = (ptr, len) => {
       } else if (isDataView) {
         for (let i = 0; i < n; i++) buf.setUint8(off + pos + i, view[i]);
       } else if (typeof off === "string") {
-        buf[off] = view[0];
+        globalThis.__rt._set_prop(buf, off, view[0]);
       } else {
         for (let i = 0; i < n; i++) buf[off + pos + i] = view[i];
       }
