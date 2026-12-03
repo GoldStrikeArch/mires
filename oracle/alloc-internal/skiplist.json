@@ -1,0 +1,57 @@
+{
+  "suite": "alloc-internal",
+  "upstream_source": "$SYSROOT/lib/rustlib/src/rust/library/alloc/src/collections",
+  "edition": "2024",
+  "fast_tier_modules": [
+    "btree_map",
+    "btree_set",
+    "vec_deque",
+    "linked_list"
+  ],
+  "enabled_modules": [
+    "btree_map",
+    "btree_set",
+    "vec_deque",
+    "linked_list"
+  ],
+  "skipped_modules": {},
+  "release_skipped_modules": {},
+  "compile_skipped_tests": {
+    "btree_map::test_basic_small": "Asserts private BTreeMap::height() internal node height",
+    "btree_map::test_clear": "Asserts private BTreeMap::height() internal node height",
+    "btree_map::test_extract_if::empty": "Asserts private BTreeMap::height() internal node height",
+    "btree_map::test_insert_into_full_height_1": "Accesses private BTreeMap.root field directly",
+    "btree_map::test_levels": "Asserts private BTreeMap::height() / node::Root internal tree levels",
+    "btree_map::test_occupied_entry_key": "Asserts private BTreeMap::height() internal node height",
+    "btree_map::test_retain": "Asserts private BTreeMap::height() internal node height",
+    "btree_map::test_vacant_entry_key": "Asserts private BTreeMap::height() internal node height",
+    "btree_map::test_vacant_entry_no_insert": "Asserts private BTreeMap::height() internal node height",
+    "linked_list::test_cursor_pop_front_back": "Reads private CursorMut.index field directly",
+    "vec_deque::bench_push_back_100": "Benchmark mutating private VecDeque.head / VecDeque.len fields",
+    "vec_deque::bench_push_front_100": "Benchmark mutating private VecDeque.head / VecDeque.len fields",
+    "vec_deque::bench_pop_back_100": "Benchmark mutating private VecDeque.head / VecDeque.len fields",
+    "vec_deque::bench_pop_front_100": "Benchmark mutating private VecDeque.head / VecDeque.len fields",
+    "vec_deque::bench_new": "Benchmark only",
+    "vec_deque::bench_grow_1025": "Benchmark only",
+    "vec_deque::bench_iter_1000": "Benchmark only",
+    "vec_deque::bench_mut_iter_1000": "Benchmark only",
+    "vec_deque::extract_if_non_contiguous": "Calls private VecDeque::is_contiguous() method",
+    "vec_deque::make_contiguous_big_head": "Asserts private VecDeque.head field",
+    "vec_deque::make_contiguous_big_tail": "Asserts private VecDeque.head field",
+    "vec_deque::make_contiguous_head_to_end": "Asserts private VecDeque.head field",
+    "vec_deque::make_contiguous_small_free": "Asserts private VecDeque.head field",
+    "vec_deque::test_drain": "Mutates private VecDeque.head / WrappedIndex fields",
+    "vec_deque::test_insert": "Mutates private VecDeque.head / WrappedIndex fields",
+    "vec_deque::test_range": "Mutates private VecDeque.head / WrappedIndex fields",
+    "vec_deque::test_range_mut": "Mutates private VecDeque.head / WrappedIndex fields",
+    "vec_deque::test_remove": "Mutates private VecDeque.head / WrappedIndex fields",
+    "vec_deque::test_shrink_to": "Mutates private VecDeque.head / WrappedIndex fields",
+    "vec_deque::test_shrink_to_fit": "Mutates private VecDeque.head / WrappedIndex fields",
+    "vec_deque::test_split_off": "Mutates private VecDeque.head / WrappedIndex fields",
+    "vec_deque::test_swap_front_back_remove": "Mutates private VecDeque.head / WrappedIndex fields"
+  },
+  "skipped_tests": {
+    "linked_list::tests::test_send": "Calls std::thread::spawn (spawning threads is not supported on single-threaded JS targets)"
+  },
+  "release_skipped_tests": {}
+}

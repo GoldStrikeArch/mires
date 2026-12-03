@@ -28,11 +28,22 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
+const MIRES_ROOT = process.env.MIRES_ROOT
+  ? path.resolve(process.env.MIRES_ROOT)
+  : REPO_ROOT;
 const MANIFEST_PATH = path.join(__dirname, "upstream-crates", "manifest.json");
 const LOCK_PATH = path.join(__dirname, "crates", "Cargo.lock");
 const CRATES_MANIFEST_PATH = path.join(__dirname, "crates", "Cargo.toml");
 
-const VALID_PROFILES = ["dev", "release-balanced", "release-speed"];
+const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
+const PROFILE_ALIASES = {
+  "release-balanced": "release-speed",
+  release: "release-speed",
+};
+
+function normalizeProfile(raw) {
+  return PROFILE_ALIASES[raw] ?? raw;
+}
 
 // Dev-dependencies that are never usable on mires32-unwind or unavailable offline.
 const DEFAULT_DROPPED_DEV_DEPS = [
@@ -55,7 +66,7 @@ function parseArgs(argv) {
   let jobs = Math.max(1, Math.min(4, os.cpus().length));
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let cargoMires = path.join(
-    REPO_ROOT,
+    MIRES_ROOT,
     "target",
     "release",
     process.platform === "win32" ? "cargo-mires.exe" : "cargo-mires",
@@ -100,8 +111,8 @@ function parseArgs(argv) {
 Options:
   --tier <fast|full>         Suite tier (default: fast)
   --only <c1,c2,...>         Run only specific crate names from manifest.json
-  --profiles <p1,p2,...>     Profiles: ${VALID_PROFILES.join(", ")}
-                             (default: dev for fast, dev,release-balanced for full)
+  --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")} (legacy alias: release-balanced -> release-speed)
+                             (default: dev for fast, dev,release-size,release-speed for full)
   --witness <0|1>            Set RCGJS_WITNESS_CHECK (default: 1)
   --jobs <N>                 Max concurrent crate workers per profile (default: ${jobs})
   --out-dir <path>           Output directory (default: build/oracle)
@@ -124,13 +135,18 @@ Options:
     throw new Error(`Invalid --jobs '${jobs}'; expected a positive integer`);
   }
 
-  const selectedProfiles =
-    profiles ?? (tier === "full" ? ["dev", "release-balanced"] : ["dev"]);
-  for (const p of selectedProfiles) {
-    if (!VALID_PROFILES.includes(p)) {
+  const rawProfiles =
+    profiles ?? (tier === "full" ? [...CANONICAL_PROFILES] : ["dev"]);
+  const selectedProfiles = [];
+  for (const raw of rawProfiles) {
+    const p = normalizeProfile(raw);
+    if (!CANONICAL_PROFILES.includes(p)) {
       throw new Error(
-        `Unsupported profile '${p}'; expected one of: ${VALID_PROFILES.join(", ")}`,
+        `Unsupported profile '${raw}'; expected one of: ${CANONICAL_PROFILES.join(", ")} (or legacy alias 'release-balanced')`,
       );
+    }
+    if (!selectedProfiles.includes(p)) {
+      selectedProfiles.push(p);
     }
   }
 
@@ -492,12 +508,10 @@ function runCrateProfile({
       "--target-dir",
       targetDir,
       "--mires-root",
-      REPO_ROOT,
+      MIRES_ROOT,
     ];
-    if (profile === "release-balanced") {
-      args.push("--profile", "release-balanced");
-    } else if (profile === "release-speed") {
-      args.push("--profile", "release-speed");
+    if (profile === "release-size" || profile === "release-speed") {
+      args.push("--profile", profile);
     }
     if (crateCfg.noDefaultFeatures) {
       args.push("--no-default-features");
@@ -729,7 +743,7 @@ async function main() {
   for (const profile of opts.profiles) {
     const eligible = [];
     for (const p of prepared) {
-      if ((p.cfg.skipProfiles ?? []).includes(profile)) {
+      if ((p.cfg.skipProfiles ?? []).map(normalizeProfile).includes(profile)) {
         skippedProfiles.push({
           crate: p.cfg.name,
           version: p.cfg.version,

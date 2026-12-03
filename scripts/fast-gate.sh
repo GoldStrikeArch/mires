@@ -296,6 +296,7 @@ if [ "$touch_runtime" -eq 1 ]; then
 	step "Node runtime & shim unit tests"
 	node --test \
 		scripts/native-values.test.mjs \
+		scripts/host-future-driver.test.mjs \
 		scripts/minimal-shim.test.mjs \
 		scripts/runtime-*.test.mjs
 fi

@@ -261,6 +261,7 @@ pub struct TestCliOptions {
     pub targets: TestTargetFilter,
     pub no_run: bool,
     pub diff: bool,
+    pub compare_stdout: bool,
     pub verbose: bool,
     pub filters: Vec<String>,
     pub harness_args: Vec<String>,
@@ -1222,6 +1223,10 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
                 reject_value(flag, inline_value)?;
                 opts.diff = true;
             }
+            "--compare-stdout" => {
+                reject_value(flag, inline_value)?;
+                opts.compare_stdout = true;
+            }
             "-v" | "--verbose" => {
                 reject_value(flag, inline_value)?;
                 opts.verbose = true;
@@ -1785,6 +1790,7 @@ Options:
       --target-dir <DIR>      Override Cargo target directory
       --no-run                Compile test binaries to JS without executing them
       --diff                  Also run native `cargo test` and verify identical outcomes
+      --compare-stdout        Capture and diff per-test stdout against native `cargo test` (implies `--diff`)
   -v, --verbose               Print verbose compiler/wrapper logs
   -h, --help                  Print help
 "
@@ -2175,6 +2181,7 @@ mod tests {
             "tmp/t",
             "--no-run",
             "--diff",
+            "--compare-stdout",
             "-v",
             "my_filter",
             "--",
@@ -2203,12 +2210,19 @@ mod tests {
         assert_eq!(opts.target_dir, Some(PathBuf::from("tmp/t")));
         assert!(opts.no_run);
         assert!(opts.diff);
+        assert!(opts.compare_stdout);
         assert!(opts.verbose);
         assert_eq!(opts.filters, vec!["my_filter".to_owned()]);
         assert_eq!(
             opts.harness_args,
             vec!["--exact".to_owned(), "--ignored".to_owned()]
         );
+
+        let Command::Test(default_opts) = parse_args(["cargo-mires", "test"]).unwrap() else {
+            panic!("expected Test command");
+        };
+        assert!(!default_opts.compare_stdout);
+        assert!(parse_args(["cargo-mires", "test", "--compare-stdout=yes"]).is_err());
 
         assert_eq!(
             parse_args(["cargo-mires", "test", "--help"]).unwrap(),

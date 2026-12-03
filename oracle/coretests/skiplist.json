@@ -12,9 +12,13 @@
       "reason": "mires-std does not implement unstable float gamma intrinsics"
     }
   ],
+  "fast_tier_include_fmt_root": true,
+  "fast_tier_include_num_root": true,
   "fast_tier_modules": [
     "alloc",
+    "array",
     "ascii",
+    "atomic",
     "bool",
     "cell",
     "cmp",
@@ -32,10 +36,12 @@
   "enabled_top_level_modules": [
     "alloc",
     "any",
+    "array",
     "ascii",
     "ascii_char",
     "asserting",
     "async_iter",
+    "atomic",
     "bool",
     "bstr",
     "cell",
@@ -113,8 +119,6 @@
     }
   },
   "skipped_modules": {
-    "array": "Uses std::sync::ReentrantLock and std::panic::take_hook (not in mires-std)",
-    "atomic": "Requires multi-threaded atomic / OS synchronization primitives",
     "const_ptr": "Raw pointer provenance / const pointer casts beyond JS memory model",
     "error": "Depends on unstable error_generic_member_access / Provider API not enabled in mires-std",
     "fmt::float": "Requires f16/f128 / float formatting internals",
@@ -130,7 +134,23 @@
     "wtf8": "Internal-only module with 0 compiled tests on JS target"
   },
   "release_skipped_modules": {},
+  "compile_skipped_tests": {
+    "array::array_map_drops_unmapped_zst_elements_on_panic": "Uses std::sync::ReentrantLock (not in mires-std)",
+    "array::array_try_from_fn_drops_inserted_elements_on_err": "WAVE1B_PENDING: calls std::panic::take_hook/set_hook via catch_unwind_silent",
+    "array::array_try_from_fn_drops_inserted_elements_on_panic": "WAVE1B_PENDING: calls std::panic::take_hook/set_hook via catch_unwind_silent",
+    "atomic::ptr_add_data": "Compile-time refusal: AtomicPtr::fetch_ptr_add/sub and fetch_byte_add/sub (atomic xadd/xsub on *mut T) not supported by JS backend",
+    "atomic::ptr_add_null": "Compile-time refusal: AtomicPtr::fetch_byte_add/fetch_ptr_add (atomic xadd/xsub on *mut T) not supported by JS backend",
+    "atomic::ptr_bitops": "Compile-time refusal: AtomicPtr::fetch_and/or/xor (atomic bitwise ops on *mut T) not supported by JS backend",
+    "atomic::ptr_bitops_tagging": "Compile-time refusal: AtomicPtr::fetch_and/or/xor pointer tagging not supported by JS backend"
+  },
+  "release_compile_skipped_tests": {
+    "array::array_try_from": "WAVE1_PENDING: opt/sroa JIR-R deref type mismatch in release-size/release-speed profiles"
+  },
+  "compile_skipped_helpers": {
+    "array::catch_unwind_silent": "WAVE1B_PENDING: helper calling std::panic::take_hook/set_hook"
+  },
   "skipped_tests": {
+    "array::array_map_drops_unmapped_elements_on_panic": "WAVE1_PENDING: array::map unwind cleanup drops wrong number of unmapped elements on panic",
     "macros::cfg_select_no_duplication_on_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",
     "mem::align_of_32": "32-bit-only test (#[cfg(target_pointer_width = \"32\")]); omitted on 64-bit native host",
     "mem::align_of_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",

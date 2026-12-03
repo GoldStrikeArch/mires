@@ -9,19 +9,25 @@
 #
 # Usage:
 #   scripts/metamorphic-test.sh [--fast | --full] [--profiles <csv>] [-j <N>]
+#                               [--engine <node|bun|deno>] [--timeout <secs>]
+#                               [--rust-opt-level <0|1|2|3|s|z>]
 #                               [--skip-build] [--keep] [<fixture>...]
 #
 # Options:
-#   --fast              Run curated ~47 high-signal fixtures across all profiles (default when no fixtures given)
-#   --full              Run every fixture in examples/core-tests/ across all profiles
-#   --profiles <csv>    Comma-separated profiles to check (default: all 6)
-#                       Valid: dev,release-size,release-balanced,release-speed,
-#                              release-speed-mir-inline,llvm-wasm32
-#   -j, --jobs <N>      Run up to N fixture workers in parallel (default: 1)
-#   --skip-build        Reuse existing target/release compiler binaries
-#   --keep              Keep compiled .js/.wasm artifacts even for passing fixtures
-#   -h, --help          Show this help text
-#   <fixture>...        One or more fixture names, file names, or paths
+#   --fast                         Run curated high-signal fixtures across all profiles (default when no fixtures given)
+#   --full                         Run every fixture in examples/core-tests/ across all profiles
+#   --profiles <csv>               Comma-separated profiles to check (default: all 5)
+#                                  Valid: dev,release-size,release-speed,
+#                                         release-speed-mir-inline,llvm-wasm32
+#                                         (legacy alias: release-balanced -> release-speed)
+#   --engine <node|bun|deno>       JS engine for executing Mires bundles (default: node)
+#   --timeout <secs>               Per-execution timeout in seconds (default: 30, 0 disables)
+#   --rust-opt-level <0|1|2|3|s|z> Pass JSC_RUST_OPT_LEVEL to compile_core.sh
+#   -j, --jobs <N>                 Run up to N fixture workers in parallel (default: 1)
+#   --skip-build                   Reuse existing target/release compiler binaries
+#   --keep                         Keep compiled .js/.wasm artifacts even for passing fixtures
+#   -h, --help                     Show this help text
+#   <fixture>...                   One or more fixture names, file names, or paths
 
 set -uo pipefail
 
@@ -33,11 +39,12 @@ source "$script_dir/sysroot-cache.sh"
 # Always replay optimizer proof witnesses during metamorphic checks.
 : "${RCGJS_WITNESS_CHECK:=1}"
 export RCGJS_WITNESS_CHECK
+MIRES_RUN_TIMEOUT=${MIRES_RUN_TIMEOUT:-30}
+MIRES_JS_ENGINE=${MIRES_JS_ENGINE:-node}
 
 ALL_PROFILES=(
 	dev
 	release-size
-	release-balanced
 	release-speed
 	release-speed-mir-inline
 	llvm-wasm32
@@ -157,7 +164,7 @@ LLVM_WASM32_RUNTIME_GUARD_SKIP=(
 KNOWN_MIR_INLINE_SKIP=()
 
 usage() {
-	sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '3,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 item_in_list() {
@@ -172,12 +179,84 @@ item_in_list() {
 	return 1
 }
 
+normalize_profile() {
+	case "$1" in
+	release-balanced | release) printf '%s' 'release-speed' ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
+resolve_engine_bin() {
+	local eng=$1
+	if command -v "$eng" >/dev/null 2>&1; then
+		command -v "$eng"
+		return 0
+	fi
+	local candidate
+	for candidate in "/opt/homebrew/bin/$eng" "/usr/local/bin/$eng"; do
+		if [ -x "$candidate" ]; then
+			printf '%s' "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
+run_with_timeout() {
+	local secs=$1
+	shift
+	if [ "$secs" -le 0 ] 2>/dev/null; then
+		"$@"
+		return $?
+	fi
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$secs" "$@"
+		return $?
+	fi
+	if command -v gtimeout >/dev/null 2>&1; then
+		gtimeout "$secs" "$@"
+		return $?
+	fi
+	if command -v perl >/dev/null 2>&1; then
+		perl -e '
+			my $t = shift @ARGV;
+			my $pid = fork();
+			die "fork: $!" unless defined $pid;
+			if ($pid == 0) { exec @ARGV or die "exec: $!"; }
+			local $SIG{ALRM} = sub {
+				kill "TERM", $pid;
+				select(undef, undef, undef, 0.2);
+				kill "KILL", $pid;
+				waitpid($pid, 0);
+				exit 124;
+			};
+			alarm $t;
+			waitpid($pid, 0);
+			alarm 0;
+			exit($? == -1 ? 127 : ($? & 127 ? 128 + ($? & 127) : $? >> 8));
+		' "$secs" "$@"
+		return $?
+	fi
+	"$@"
+}
+
+run_js_bundle() {
+	local eng=$1 eng_bin=$2 bundle=$3 secs=$4
+	case "$eng" in
+	node | bun) run_with_timeout "$secs" "$eng_bin" "$bundle" ;;
+	deno) run_with_timeout "$secs" "$eng_bin" run --no-lock "$bundle" ;;
+	*)
+		echo "metamorphic-test.sh: unsupported JS engine: $eng" >&2
+		return 2
+		;;
+	esac
+}
+
 profile_extra_args() {
 	case "$1" in
 	dev) printf '%s' 'js-profile=dev' ;;
 	release-size) printf '%s' 'js-profile=release-size' ;;
-	release-balanced) printf '%s' 'js-profile=release-balanced' ;;
-	release-speed) printf '%s' 'js-profile=release-speed' ;;
+	release-balanced | release | release-speed) printf '%s' 'js-profile=release-speed' ;;
 	release-speed-mir-inline) printf '%s' 'js-profile=release-speed' ;;
 	*) return 1 ;;
 	esac
@@ -318,6 +397,10 @@ run_fixture_worker() {
 		expected_class=aborted
 	fi
 
+	local eng="${MIRES_JS_ENGINE:-node}"
+	local eng_bin="${MIRES_JS_ENGINE_BIN:-$eng}"
+	local secs="${MIRES_RUN_TIMEOUT:-30}"
+
 	local fixture_failed=0
 	local ran_count=0
 	local pass_count=0
@@ -367,11 +450,15 @@ run_fixture_worker() {
 				continue
 			fi
 
-			node "$script_dir/fuzz/shim.mjs" "$prof_dir/prog.wasm" \
+			run_with_timeout "$secs" node "$script_dir/fuzz/shim.mjs" "$prof_dir/prog.wasm" \
 				>"$prof_dir/stdout" 2>"$prof_dir/stderr"
 			local run_status=$?
 			local exit_class=ok
-			[ "$run_status" -ne 0 ] && exit_class=aborted
+			if [ "$run_status" -eq 124 ]; then
+				exit_class=timeout
+			elif [ "$run_status" -ne 0 ]; then
+				exit_class=aborted
+			fi
 			printf '%s' "$exit_class" >"$prof_dir/exit_class"
 			comparable_profiles+=("$prof")
 
@@ -410,6 +497,7 @@ run_fixture_worker() {
 
 		if [ -f "$expect_fail" ]; then
 			if JS_EXTRA_ARGS="$extra_args" JSC_RUST_MIR_INLINE="$mir_inline" \
+				JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}" \
 				"$script_dir/compile_core.sh" "$src" "$prof_dir/prog.js" \
 				${extern_args[@]+"${extern_args[@]}"} \
 				>"$prof_dir/compile.log" 2>&1; then
@@ -441,6 +529,7 @@ run_fixture_worker() {
 		fi
 
 		if ! JS_EXTRA_ARGS="$extra_args" JSC_RUST_MIR_INLINE="$mir_inline" \
+			JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}" \
 			"$script_dir/compile_core.sh" "$src" "$prof_dir/prog.js" \
 			${extern_args[@]+"${extern_args[@]}"} \
 			>"$prof_dir/compile.log" 2>&1; then
@@ -450,10 +539,15 @@ run_fixture_worker() {
 			continue
 		fi
 
-		cat "$shim" "$prof_dir/prog.js" "$entry" | node - >"$prof_dir/stdout" 2>"$prof_dir/stderr"
+		cat "$shim" "$prof_dir/prog.js" "$entry" >"$prof_dir/bundle.js"
+		run_js_bundle "$eng" "$eng_bin" "$prof_dir/bundle.js" "$secs" >"$prof_dir/stdout" 2>"$prof_dir/stderr"
 		local js_status=$?
 		local js_class=ok
-		[ "$js_status" -ne 0 ] && js_class=aborted
+		if [ "$js_status" -eq 124 ]; then
+			js_class=timeout
+		elif [ "$js_status" -ne 0 ]; then
+			js_class=aborted
+		fi
 		printf '%s' "$js_class" >"$prof_dir/exit_class"
 		comparable_profiles+=("$prof")
 
@@ -576,6 +670,30 @@ while [ "$#" -gt 0 ]; do
 		profiles_csv=$2
 		shift 2
 		;;
+	--engine)
+		if [ "$#" -lt 2 ]; then
+			echo "metamorphic-test.sh: --engine requires one of: node, bun, deno" >&2
+			exit 2
+		fi
+		MIRES_JS_ENGINE=$2
+		shift 2
+		;;
+	--timeout)
+		if [ "$#" -lt 2 ]; then
+			echo "metamorphic-test.sh: --timeout requires a non-negative integer (seconds)" >&2
+			exit 2
+		fi
+		MIRES_RUN_TIMEOUT=$2
+		shift 2
+		;;
+	--rust-opt-level)
+		if [ "$#" -lt 2 ]; then
+			echo "metamorphic-test.sh: --rust-opt-level requires a value (0|1|2|3|s|z)" >&2
+			exit 2
+		fi
+		JSC_RUST_OPT_LEVEL=$2
+		shift 2
+		;;
 	-j | --jobs)
 		if [ "$#" -lt 2 ]; then
 			echo "metamorphic-test.sh: $1 requires an integer argument" >&2
@@ -617,21 +735,50 @@ if ! [ "$jobs" -ge 1 ] 2>/dev/null; then
 	exit 2
 fi
 
+case "${JSC_RUST_OPT_LEVEL:-}" in
+"" | 0 | 1 | 2 | 3 | s | z) ;;
+*)
+	echo "metamorphic-test.sh: invalid JSC_RUST_OPT_LEVEL / --rust-opt-level: ${JSC_RUST_OPT_LEVEL}" >&2
+	exit 2
+	;;
+esac
+export JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}"
+
+if ! [ "$MIRES_RUN_TIMEOUT" -ge 0 ] 2>/dev/null; then
+	echo "metamorphic-test.sh: --timeout / MIRES_RUN_TIMEOUT must be a non-negative integer, got: $MIRES_RUN_TIMEOUT" >&2
+	exit 2
+fi
+export MIRES_RUN_TIMEOUT
+
+case "$MIRES_JS_ENGINE" in
+node | bun | deno) ;;
+*)
+	echo "metamorphic-test.sh: --engine must be node, bun, or deno, got: $MIRES_JS_ENGINE" >&2
+	exit 2
+	;;
+esac
+if ! MIRES_JS_ENGINE_BIN=$(resolve_engine_bin "$MIRES_JS_ENGINE"); then
+	echo "metamorphic-test.sh: JS engine '$MIRES_JS_ENGINE' not found in PATH" >&2
+	exit 1
+fi
+export MIRES_JS_ENGINE MIRES_JS_ENGINE_BIN
+
 if [ -z "$profiles_csv" ]; then
 	for p in "${ALL_PROFILES[@]}"; do
 		profiles_csv="${profiles_csv:+$profiles_csv,}$p"
 	done
 fi
 
-# Validate selected profiles and deduplicate in order.
+# Validate selected profiles (accepting legacy release-balanced alias) and deduplicate in order.
 raw_profiles=()
 IFS=, read -r -a raw_profiles <<<"$profiles_csv"
 selected_profiles=()
 for p in ${raw_profiles[@]+"${raw_profiles[@]}"}; do
 	[ -z "$p" ] && continue
+	p=$(normalize_profile "$p")
 	if ! item_in_list "$p" "${ALL_PROFILES[@]}"; then
 		echo "metamorphic-test.sh: unknown profile: $p" >&2
-		echo "metamorphic-test.sh: valid profiles: ${ALL_PROFILES[*]}" >&2
+		echo "metamorphic-test.sh: valid profiles: ${ALL_PROFILES[*]} (legacy alias: release-balanced)" >&2
 		exit 2
 	fi
 	if ! item_in_list "$p" ${selected_profiles[@]+"${selected_profiles[@]}"}; then
@@ -821,7 +968,7 @@ for p in "${selected_profiles[@]}"; do
 	fi
 done
 
-echo "==> metamorphic oracle: ${#fixtures[@]} fixture(s), profiles=[$normalized_profiles_csv], jobs=$jobs, panic=$jsc_panic_mode, witness=$RCGJS_WITNESS_CHECK"
+echo "==> metamorphic oracle: ${#fixtures[@]} fixture(s), profiles=[$normalized_profiles_csv], engine=$MIRES_JS_ENGINE, timeout=${MIRES_RUN_TIMEOUT}s, rust_opt=${JSC_RUST_OPT_LEVEL:-default}, jobs=$jobs, panic=$jsc_panic_mode, witness=$RCGJS_WITNESS_CHECK"
 
 # ---------------------------------------------------------------------------
 # Execute fixtures (sequential or parallel via xargs -P)

@@ -143,6 +143,39 @@ jobs:
           SKIP_BUILD=1 bash scripts/noop-landing-pads-test.sh
           python3 scripts/cleanup-transport-test.py
           bash scripts/cleanup-admission-test.sh
+          SKIP_BUILD=1 bash scripts/unwind-mode-test.sh
+
+  compiler-abort-es2018:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compiler-abort-es2018
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - run: npm ci --ignore-scripts
+      - name: Install pinned ES2018 Acorn parser
+        run: npm ci --prefix scripts/es2018-parser
+      - name: Build abort + ES2018 sysroot and run core-tests (.maxbytes / .no_bigint / .late_bigint)
+        run: |
+          SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-lane=jir js-opt=on js-ecma-target=2018' bash scripts/build_sysroot.sh
+          SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-lane=jir js-opt=on js-ecma-target=2018' bash scripts/test.sh --require-core
+      - name: Run ES2018 strict syntax & BigInt compatibility suite
+        run: SKIP_BUILD=1 bash scripts/es2018-test.sh
+      - name: Run unwind-mode fixtures under JSC_PANIC=abort
+        run: SKIP_BUILD=1 JSC_PANIC=abort bash scripts/unwind-mode-test.sh
 
   compiler-workspace-tests:
     needs: compiler-build
@@ -180,6 +213,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - uses: oven-sh/setup-bun@v2
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-metamorphic-fuzz
@@ -193,8 +227,10 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Cross-profile metamorphic oracle (fast)
         run: bash scripts/metamorphic-test.sh --fast --skip-build -j 4
-      - name: Differential fuzz smoke check
+      - name: Differential fuzz smoke check (Node)
         run: bash scripts/fuzz/run.sh --ci-smoke --no-shrink -j 4
+      - name: Bun (JSC) differential fuzz smoke check
+        run: bash scripts/fuzz/run.sh --fast-smoke --engine bun -j 4
       - name: Upload failure logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -265,4 +301,40 @@ jobs:
             --mires-root "$PWD"
       - run: bash scripts/ergonomics-e2e.sh
       - run: bash scripts/framework-sdk-e2e.sh
+      - run: bash scripts/wave5a-e2e.sh
+      - run: bash scripts/panic-fmt-e2e.sh
+      - run: bash scripts/web-codec-e2e.sh
       - run: cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml
+
+  compiler-e2e-dx:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compiler-e2e-dx
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - run: npm ci --ignore-scripts
+      - name: Ensure stable toolchain is installed for native host tests
+        run: |
+          if ! rustup toolchain list | grep -q '^stable'; then
+            rustup toolchain install stable --profile minimal
+          fi
+      - name: Run bindgen E2E suite
+        run: bash scripts/bindgen-e2e.sh
+      - name: Run DX architecture E2E suite
+        run: bash scripts/dx-architecture-e2e.sh
+      - name: Run React + Vite Fast Refresh E2E suite
+        run: bash scripts/react-vite-e2e.sh
