@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+#
+# Diff-aware fast local pre-push gate (~30-60s).
+#
+# Inspects files changed relative to origin/main (plus staged/unstaged/untracked
+# working tree edits, excluding presentation/) and runs ONLY the targeted checks
+# that catch CI failures before pushing without waiting 70 minutes for full CI.
+#
+# Usage:
+#   scripts/fast-gate.sh [options]
+#
+# Options:
+#   --base <ref>       Git ref to diff against (default: origin/main if present, else HEAD~1)
+#   --all              Run every fast bucket regardless of diff
+#   --no-fuzz          Skip the 9-seed fast differential fuzz smoke
+#   --no-oracle        Skip the fast crates oracle check when CLI/std changed
+#   -j, --jobs <N>     Parallel worker count for fuzz smoke (default: 4)
+#   --install-hooks    Set `git config core.hooksPath .githooks` and exit
+#   -h, --help         Show this help text
+
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd -- "$script_dir/.." && pwd)
+cd "$root"
+
+usage() {
+	cat <<'EOF'
+usage: scripts/fast-gate.sh [options]
+
+Options:
+  --base <ref>       Git ref to diff against (default: origin/main if present, else HEAD~1)
+  --all              Run every fast bucket regardless of diff
+  --no-fuzz          Skip the 9-seed (1/family) fast differential fuzz smoke
+  --no-oracle        Skip the fast crates oracle check when CLI/std changed
+  -j, --jobs <N>     Parallel worker count for fuzz smoke (default: 4)
+  --install-hooks    Set `git config core.hooksPath .githooks` and exit
+  -h, --help         Show this help text
+EOF
+}
+
+base_ref=""
+run_all=0
+run_fuzz=1
+run_oracle=1
+jobs=4
+install_hooks=0
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--base)
+		if [ "$#" -lt 2 ]; then
+			echo "fast-gate.sh: --base requires a git ref" >&2
+			exit 2
+		fi
+		base_ref=$2
+		shift 2
+		;;
+	--all)
+		run_all=1
+		shift
+		;;
+	--no-fuzz)
+		run_fuzz=0
+		shift
+		;;
+	--no-oracle)
+		run_oracle=0
+		shift
+		;;
+	-j | --jobs)
+		if [ "$#" -lt 2 ]; then
+			echo "fast-gate.sh: $1 requires an integer" >&2
+			exit 2
+		fi
+		jobs=$2
+		shift 2
+		;;
+	-j[0-9]*)
+		jobs=${1#-j}
+		shift
+		;;
+	--install-hooks)
+		install_hooks=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		echo "fast-gate.sh: unknown option: $1" >&2
+		usage >&2
+		exit 2
+		;;
+	esac
+done
+
+if [ "$install_hooks" -eq 1 ]; then
+	chmod +x "$root/.githooks/pre-commit"
+	git config core.hooksPath .githooks
+	echo "fast-gate: installed git hooks via core.hooksPath=.githooks"
+	exit 0
+fi
+
+if ! [ "$jobs" -ge 1 ] 2>/dev/null; then
+	echo "fast-gate.sh: --jobs must be a positive integer, got: $jobs" >&2
+	exit 2
+fi
+
+start_ts=$(date +%s)
+
+step() {
+	printf '\n==> [fast-gate] %s\n' "$1"
+}
+
+contains_item() {
+	local needle=$1 item
+	shift
+	for item in "$@"; do
+		if [ "$item" = "$needle" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+if [ -z "$base_ref" ]; then
+	if git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+		base_ref="origin/main"
+	elif git rev-parse --verify --quiet HEAD~1 >/dev/null 2>&1; then
+		base_ref="HEAD~1"
+	else
+		base_ref="HEAD"
+	fi
+fi
+
+changed_files=()
+while IFS= read -r line; do
+	[ -z "$line" ] && continue
+	case "$line" in
+	presentation/*) continue ;;
+	esac
+	if ! contains_item "$line" ${changed_files[@]+"${changed_files[@]}"}; then
+		changed_files+=("$line")
+	fi
+done < <(
+	{
+		if [ "$base_ref" != "HEAD" ]; then
+			git diff --name-only "$base_ref...HEAD" 2>/dev/null || true
+		fi
+		git diff --name-only 2>/dev/null || true
+		git diff --cached --name-only 2>/dev/null || true
+		git ls-files --others --exclude-standard 2>/dev/null || true
+	} | sort -u
+)
+
+touch_compiler=0
+touch_cli=0
+touch_runtime=0
+touch_mires_build=0
+touch_crates=()
+touch_scripts=()
+
+add_crate() {
+	if ! contains_item "$1" ${touch_crates[@]+"${touch_crates[@]}"}; then
+		touch_crates+=("$1")
+	fi
+}
+
+add_script() {
+	if ! contains_item "$1" ${touch_scripts[@]+"${touch_scripts[@]}"}; then
+		touch_scripts+=("$1")
+	fi
+}
+
+for f in ${changed_files[@]+"${changed_files[@]}"}; do
+	case "$f" in
+	backend/*)
+		touch_compiler=1
+		add_crate rustc_codegen_mires
+		;;
+	rcgjs-object/*)
+		touch_compiler=1
+		add_crate rcgjs-object
+		add_crate jsc-link
+		;;
+	jsc-link/*)
+		touch_compiler=1
+		add_crate jsc-link
+		;;
+	rcgjs-interp/* | structurizer/*)
+		touch_compiler=1
+		add_crate "${f%%/*}"
+		;;
+	stdlib/*)
+		touch_compiler=1
+		;;
+	runtime/*)
+		touch_compiler=1
+		touch_runtime=1
+		;;
+	cargo-mires/*)
+		touch_cli=1
+		add_crate cargo-mires
+		;;
+	mires-build/*)
+		touch_cli=1
+		touch_mires_build=1
+		add_crate mires-build
+		;;
+	mires-config/* | mires-marker-abi/* | mires-js/* | mires/* | mires-web/* | mires-react-macro/* | mires-react/* | mires-bindgen/* | js-extern-macro/* | js-macro/* | test-node/*)
+		touch_cli=1
+		add_crate "${f%%/*}"
+		;;
+	mires-std/* | mires-test/* | examples/* | oracle/*)
+		touch_cli=1
+		;;
+	Cargo.toml | Cargo.lock)
+		touch_compiler=1
+		touch_cli=1
+		touch_mires_build=1
+		;;
+	scripts/*.mjs)
+		touch_runtime=1
+		;;
+	esac
+
+	case "$f" in
+	*.sh | .githooks/*)
+		if [ -f "$f" ]; then
+			add_script "$f"
+		fi
+		;;
+	esac
+done
+
+if [ "$run_all" -eq 1 ]; then
+	touch_compiler=1
+	touch_cli=1
+	touch_runtime=1
+	touch_mires_build=1
+	for c in rcgjs-object jsc-link cargo-mires mires-build; do
+		add_crate "$c"
+	done
+fi
+
+if [ "$touch_cli" -eq 1 ]; then
+	add_crate cargo-mires
+	add_crate mires-build
+fi
+
+crates_label="none"
+if [ "${#touch_crates[@]}" -gt 0 ]; then
+	crates_label="${touch_crates[*]}"
+fi
+
+echo "==> [fast-gate] base=$base_ref changed=${#changed_files[@]} buckets=(compiler=$touch_compiler cli=$touch_cli runtime=$touch_runtime) crates=($crates_label)"
+
+# 1. Always: formatting + workspace clippy + shell syntax check on touched scripts.
+step "cargo fmt --all --check"
+cargo fmt --all --check
+
+step "cargo clippy --workspace --all-targets -- -D warnings"
+cargo clippy --workspace --all-targets -- -D warnings
+if [ "$touch_mires_build" -eq 1 ]; then
+	cargo clippy -p mires-build --all-features --all-targets -- -D warnings
+fi
+
+if [ "${#touch_scripts[@]}" -gt 0 ]; then
+	step "Shell script syntax check (${#touch_scripts[@]} file(s))"
+	for s in "${touch_scripts[@]}"; do
+		if [ "$s" = "scripts/install.sh" ]; then
+			sh -n "$s"
+		else
+			bash -n "$s"
+		fi
+	done
+	if command -v shellcheck >/dev/null 2>&1; then
+		shellcheck "${touch_scripts[@]}"
+	fi
+fi
+
+# 2. Targeted unit tests for every touched workspace crate.
+if [ "${#touch_crates[@]}" -gt 0 ]; then
+	test_args=(test --locked)
+	for c in "${touch_crates[@]}"; do
+		test_args+=(-p "$c")
+	done
+	step "cargo ${test_args[*]} (RCGJS_WITNESS_CHECK=1)"
+	RCGJS_WITNESS_CHECK=1 cargo "${test_args[@]}"
+fi
+
+# 3. Runtime / JS harness tests if runtime/shim.js or scripts/*.mjs changed.
+if [ "$touch_runtime" -eq 1 ]; then
+	step "Node runtime & shim unit tests"
+	node --test \
+		scripts/native-values.test.mjs \
+		scripts/minimal-shim.test.mjs \
+		scripts/runtime-*.test.mjs
+fi
+
+# 4. Compiler/linker/runtime fast integration smoke.
+if [ "$touch_compiler" -eq 1 ]; then
+	step "Incremental compiler build (scripts/build.sh --locked)"
+	bash scripts/build.sh --locked
+
+	step "Round-2 regression check (--mode both)"
+	python3 scripts/check-round2-open.py --mode both
+
+	step "Standalone contract check"
+	node scripts/standalone-check.mjs
+
+	if [ "$run_fuzz" -eq 1 ]; then
+		step "Fast 1-per-family differential fuzz smoke (9 seeds, dev + release-speed, --no-shrink)"
+		bash scripts/fuzz/run.sh --fast-smoke -j "$jobs"
+	fi
+fi
+
+# 5. CLI / std / build fast integration smoke.
+if [ "$touch_cli" -eq 1 ]; then
+	step "Release cargo-mires build"
+	if [ "$touch_compiler" -eq 0 ]; then
+		bash scripts/build.sh --locked
+	fi
+	cargo build --release --locked -p cargo-mires
+
+	step "Standalone consumer check"
+	if rustup toolchain list 2>/dev/null | grep -q '^stable'; then
+		cargo +stable check --manifest-path examples/standalone-consumer/Cargo.toml
+	else
+		cargo check --manifest-path examples/standalone-consumer/Cargo.toml
+	fi
+
+	if [ "$run_oracle" -eq 1 ]; then
+		step "Fast crates oracle check (dev profile)"
+		node oracle/run-oracle.mjs --tier fast --only crates --profiles dev
+	fi
+fi
+
+elapsed=$(($(date +%s) - start_ts))
+printf '\n==> [fast-gate] PASS in %ds\n' "$elapsed"

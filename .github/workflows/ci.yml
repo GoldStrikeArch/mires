@@ -34,8 +34,8 @@ jobs:
       - name: Lint shell scripts
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh
-          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh
+          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
+          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
 
   deny:
     runs-on: ubuntu-latest
@@ -65,9 +65,49 @@ jobs:
       - name: Test cargo-mires and mires-build
         run: cargo test --locked -p cargo-mires -p mires-build
 
-  compiler:
+  compiler-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compiler-build
+      - run: rustc --version --verbose
+      - name: Build compiler, linker, and CLI
+        run: |
+          bash scripts/build.sh --locked
+          cargo build --release --locked -p cargo-mires
+      - name: Build sysroots and seed SSA corpus
+        run: |
+          SKIP_BUILD=1 bash scripts/build_sysroot.sh
+          SKIP_BUILD=1 JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/build_sysroot.sh
+          mkdir -p build/corpus
+          for fixture in 60_virtual_struct_merge 77_pea_merge_materialize 81_bounds_range; do
+            JS_EXTRA_ARGS='js-lane=jir js-opt=on' \
+              bash scripts/compile_core.sh "examples/core-tests/$fixture.rs" \
+              "build/corpus/$fixture.js" >/dev/null
+          done
+      - name: Package compiler bundle
+        run: |
+          tar -cf compiler-bundle.tar \
+            target/release/librustc_codegen_mires.so \
+            target/release/jsc-link \
+            target/release/cargo-mires \
+            build/sysroots \
+            build/sysroot \
+            build/corpus
+      - name: Upload compiler bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+          path: compiler-bundle.tar
+          retention-days: 1
+
+  compiler-core-tests:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -76,29 +116,141 @@ jobs:
           cache: npm
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: compiler
-      - run: rustc --version --verbose
+          shared-key: compiler-core-tests
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
       - run: npm ci --ignore-scripts
-      - run: bash scripts/build.sh --locked
-      - run: cargo build --release --locked -p cargo-mires
-      - run: cargo test -p mires-build --all-features
-      - run: SKIP_BUILD=1 bash scripts/build_sysroot.sh
-      - run: SKIP_BUILD=1 JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/build_sysroot.sh
-      - run: SKIP_BUILD=1 JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/test.sh --require-core
-      - name: Run workspace tests with SSA corpus and witness replay
-        env:
-          RCGJS_SSA_FIXTURES_REQUIRED: "1"
-          RCGJS_WITNESS_CHECK: "1"
-        run: cargo test --workspace
+      - name: Run core-tests suite
+        run: SKIP_BUILD=1 JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/test.sh --require-core
       - name: Safe-Rust regression gates (known-gaps, round1-open, round2-open)
         run: |
           python3 scripts/check-known-gaps.py
           python3 scripts/check-round1-open.py
           python3 scripts/check-round2-open.py --mode both
+      - run: node scripts/standalone-check.mjs
+      - name: Cleanup & unwinding suites
+        run: |
+          SKIP_BUILD=1 bash scripts/cleanup-smoke.sh
+          SKIP_BUILD=1 bash scripts/noop-landing-pads-test.sh
+          python3 scripts/cleanup-transport-test.py
+          bash scripts/cleanup-admission-test.sh
+
+  compiler-workspace-tests:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compiler-workspace-tests
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - run: npm ci --ignore-scripts
+      - name: Test mires-build with all features
+        run: cargo test -p mires-build --all-features
+      - name: Run full workspace tests, witness replay, runtime tests, and chunk suite
+        run: SKIP_BUILD=1 bash scripts/check.sh
+
+  compiler-metamorphic-fuzz:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compiler-metamorphic-fuzz
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - run: npm ci --ignore-scripts
       - name: Cross-profile metamorphic oracle (fast)
         run: bash scripts/metamorphic-test.sh --fast --skip-build -j 4
       - name: Differential fuzz smoke check
-        run: bash scripts/fuzz/run.sh --ci-smoke -j 4
+        run: bash scripts/fuzz/run.sh --ci-smoke --no-shrink -j 4
+      - name: Upload failure logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-fuzz-failures-${{ github.run_id }}
+          path: |
+            build/metamorphic/
+            build/fuzz/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  compiler-oracles:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compiler-oracles
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - run: npm ci --ignore-scripts
+      - name: Run continuous differential oracle (fast tier)
+        run: node oracle/run-oracle.mjs --tier fast
+      - name: Run JS-Rust FFI, multi-chunk ESM & TypeScript differential suite (fast tier)
+        run: node oracle/run-js-ffi.mjs --tier fast --require-tsc
+      - name: Run unmodified upstream crates.io differential oracle (fast tier)
+        run: node oracle/run-upstream-crates.mjs --tier fast
+
+  compiler-e2e:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compiler-e2e
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - run: npm ci --ignore-scripts
       - name: Run cargo mires test differential check on example workspaces
         run: |
           target/release/cargo-mires mires test --diff \
@@ -107,18 +259,6 @@ jobs:
           target/release/cargo-mires mires test --diff \
             --manifest-path examples/npm-markdown/Cargo.toml \
             --mires-root "$PWD"
-      - name: Run continuous differential oracle (fast tier)
-        run: node oracle/run-oracle.mjs --tier fast
-      - name: Run JS-Rust FFI, multi-chunk ESM & TypeScript differential suite (fast tier)
-        run: node oracle/run-js-ffi.mjs --tier fast --require-tsc
-      - name: Run unmodified upstream crates.io differential oracle (fast tier)
-        run: node oracle/run-upstream-crates.mjs --tier fast
       - run: bash scripts/ergonomics-e2e.sh
       - run: bash scripts/framework-sdk-e2e.sh
-      - run: bash scripts/check.sh
-      - run: node scripts/standalone-check.mjs
-      - run: SKIP_BUILD=1 bash scripts/cleanup-smoke.sh
-      - run: SKIP_BUILD=1 bash scripts/noop-landing-pads-test.sh
-      - run: python3 scripts/cleanup-transport-test.py
-      - run: bash scripts/cleanup-admission-test.sh
       - run: cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml

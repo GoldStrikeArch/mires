@@ -47,18 +47,22 @@ usage() {
 usage: run.sh [<count>] [options]
 
 Options:
-  --seed <first>           First seed index (default: 0)
-  --family <a|b|c|d|e|f|g|h|i> Restrict generation to one family (default: seed % 9)
-  --profile <name>           Profile: dev | release-size | release-balanced | release-speed
-  --all-profiles             Compare LLVM wasm32 vs dev, release-size, release-balanced, release-speed
-  --mir-inline               Also compare release-speed with JSC_RUST_MIR_INLINE=on
-  --ci-smoke                 Preset: 27 seeds (3/family) across dev, release-balanced, release-speed
-  -j, --jobs <N>           Parallel worker count (default: 1)
-  --keep                   Keep build/fuzz/<seed>/ for passing seeds too
-  --include-large-enums    Also generate 10-variant enums in family b
-  --lane <baseline|jir>    Legacy backend lane flag
-  --opt <off|report|on>    Legacy optimizer mode flag
-  -h, --help               Show this help text
+  --seed <first>                  First seed index (default: 0)
+  --family <a|b|c|d|e|f|g|h|i>    Restrict generation to one family (default: seed % 9)
+  --profile <name>                Profile: dev | release-size | release-balanced | release-speed
+  --profiles <p1,p2,...>          Comma-separated profile list
+  --all-profiles                  Compare LLVM wasm32 vs dev, release-size, release-balanced, release-speed
+  --mir-inline                    Also compare release-speed with JSC_RUST_MIR_INLINE=on
+  --ci-smoke                      Preset: 27 seeds (3/family) across dev, release-balanced, release-speed
+  --fast-smoke                    Preset: 9 seeds (1/family) across dev, release-speed with --no-shrink
+  --no-shrink                     Skip line-by-line shrinking on mismatch (still prints diff & keeps repro)
+  --max-shrinks-per-family <N>    Shrink at most N failing seeds per family (0 = disable shrinking)
+  -j, --jobs <N>                  Parallel worker count (default: 1)
+  --keep                          Keep build/fuzz/<seed>/ for passing seeds too
+  --include-large-enums           Also generate 10-variant enums in family b
+  --lane <baseline|jir>           Legacy backend lane flag
+  --opt <off|report|on>           Legacy optimizer mode flag
+  -h, --help                      Show this help text
 EOF
 }
 
@@ -186,7 +190,27 @@ shrink_profile() {
 	rm -rf "$work"
 }
 
-# run_seed_worker <work_root> <channel> <profiles_csv> <base_args> <family_opt> <large_enums> <keep> <seed>
+# try_claim_shrink_slot <work_root> <family> <shrink_cap>
+# Returns 0 if this worker should shrink, 1 if shrinking is disabled or the family cap was reached.
+try_claim_shrink_slot() {
+	local work_root=$1 family=$2 shrink_cap=$3
+	if [ "$shrink_cap" = "unlimited" ]; then
+		return 0
+	fi
+	if [ "$shrink_cap" -le 0 ] 2>/dev/null; then
+		return 1
+	fi
+	local slot=1
+	while [ "$slot" -le "$shrink_cap" ]; do
+		if mkdir "$work_root/.shrinks/${family}.${slot}" 2>/dev/null; then
+			return 0
+		fi
+		slot=$((slot + 1))
+	done
+	return 1
+}
+
+# run_seed_worker <work_root> <channel> <profiles_csv> <base_args> <family_opt> <large_enums> <keep> <shrink_cap> <seed>
 run_seed_worker() {
 	local work_root=$1
 	local ch=$2
@@ -195,7 +219,8 @@ run_seed_worker() {
 	local family_opt=$5
 	local large_enums=$6
 	local keep=$7
-	local seed=$8
+	local shrink_cap=$8
+	local seed=$9
 
 	local shim="$root/runtime/shim.js"
 	local entry="$script_dir/entry.js"
@@ -309,7 +334,14 @@ run_seed_worker() {
 		if [ -f "$dir/$first_mismatch_prof/stdout.diff" ]; then
 			sed 's/^/      /' "$dir/$first_mismatch_prof/stdout.diff" | head -n 20
 		fi
-		shrink_profile "$ch" "$dir" "$first_mismatch_prof" "$first_mismatch_extra" "$first_mismatch_mir"
+		if try_claim_shrink_slot "$work_root" "$family" "$shrink_cap"; then
+			shrink_profile "$ch" "$dir" "$first_mismatch_prof" "$first_mismatch_extra" "$first_mismatch_mir"
+		elif [ "$shrink_cap" = "0" ]; then
+			printf '      shrinking disabled (--no-shrink); repro kept in %s/prog.rs\n' "$dir"
+		else
+			printf '      skipping shrink (family %s cap=%s reached); repro kept in %s/prog.rs\n' \
+				"$family" "$shrink_cap" "$dir"
+		fi
 		;;
 	esac
 }
@@ -332,9 +364,13 @@ keep=0
 lane=""
 opt=""
 profile=""
+profiles_opt=""
 all_profiles=0
 mir_inline_flag=0
 ci_smoke=0
+fast_smoke=0
+shrink_cap="unlimited"
+shrink_cap_explicit=0
 large_enums=0
 jobs=1
 
@@ -408,6 +444,14 @@ while [ "$#" -gt 0 ]; do
 		esac
 		shift 2
 		;;
+	--profiles)
+		if [ "$#" -lt 2 ]; then
+			echo "run.sh: --profiles requires a comma-separated list" >&2
+			exit 2
+		fi
+		profiles_opt=$2
+		shift 2
+		;;
 	--all-profiles)
 		all_profiles=1
 		shift
@@ -419,6 +463,28 @@ while [ "$#" -gt 0 ]; do
 	--ci-smoke)
 		ci_smoke=1
 		shift
+		;;
+	--fast-smoke)
+		fast_smoke=1
+		shift
+		;;
+	--no-shrink)
+		shrink_cap=0
+		shrink_cap_explicit=1
+		shift
+		;;
+	--max-shrinks-per-family)
+		if [ "$#" -lt 2 ]; then
+			echo "run.sh: --max-shrinks-per-family requires a non-negative integer" >&2
+			exit 2
+		fi
+		if ! [ "$2" -ge 0 ] 2>/dev/null; then
+			echo "run.sh: --max-shrinks-per-family must be a non-negative integer, got: $2" >&2
+			exit 2
+		fi
+		shrink_cap=$2
+		shrink_cap_explicit=1
+		shift 2
 		;;
 	-j | --jobs)
 		if [ "$#" -lt 2 ]; then
@@ -457,6 +523,14 @@ done
 if [ "$ci_smoke" -eq 1 ] && [ -z "$count" ]; then
 	count=27
 fi
+if [ "$fast_smoke" -eq 1 ]; then
+	if [ -z "$count" ]; then
+		count=9
+	fi
+	if [ "$shrink_cap_explicit" -eq 0 ]; then
+		shrink_cap=0
+	fi
+fi
 
 if [ -z "$count" ] || ! [ "$count" -ge 1 ] 2>/dev/null; then
 	usage >&2
@@ -484,10 +558,31 @@ fi
 
 # Resolve active profile list.
 selected_profiles=()
-if [ "$all_profiles" -eq 1 ]; then
+if [ -n "$profiles_opt" ]; then
+	raw_sel=()
+	IFS=, read -r -a raw_sel <<<"$profiles_opt"
+	for p in ${raw_sel[@]+"${raw_sel[@]}"}; do
+		[ -z "$p" ] && continue
+		case "$p" in
+		dev | release-size | release-balanced | release-speed | release-speed-mir-inline)
+			selected_profiles+=("$p")
+			;;
+		*)
+			echo "run.sh: unknown profile in --profiles: $p" >&2
+			exit 2
+			;;
+		esac
+	done
+	if [ "${#selected_profiles[@]}" -eq 0 ]; then
+		echo "run.sh: --profiles must list at least one profile" >&2
+		exit 2
+	fi
+elif [ "$all_profiles" -eq 1 ]; then
 	selected_profiles=(dev release-size release-balanced release-speed)
 elif [ "$ci_smoke" -eq 1 ]; then
 	selected_profiles=(dev release-balanced release-speed)
+elif [ "$fast_smoke" -eq 1 ]; then
+	selected_profiles=(dev release-speed)
 elif [ -n "$profile" ]; then
 	selected_profiles=("$profile")
 elif [ "$mir_inline_flag" -eq 1 ]; then
@@ -519,8 +614,8 @@ jsc_select_mode "$root" || exit 2
 
 work_root="$root/build/fuzz"
 mkdir -p "$work_root"
-rm -rf "$work_root/.results"
-mkdir -p "$work_root/.results"
+rm -rf "$work_root/.results" "$work_root/.shrinks"
+mkdir -p "$work_root/.results" "$work_root/.shrinks"
 
 channel=$(jsc_pinned_channel "$root")
 
@@ -569,7 +664,7 @@ if ! rustup "+$channel" target list --installed 2>/dev/null | grep -qx wasm32-un
 fi
 
 last=$((first_seed + count - 1))
-echo "==> fuzzing seeds $first_seed..$last ($count seeds), profiles=[$profiles_csv], jobs=$jobs, panic=$jsc_panic_mode, witness=$RCGJS_WITNESS_CHECK"
+echo "==> fuzzing seeds $first_seed..$last ($count seeds), profiles=[$profiles_csv], jobs=$jobs, panic=$jsc_panic_mode, witness=$RCGJS_WITNESS_CHECK, shrink_cap=$shrink_cap"
 
 # ---------------------------------------------------------------------------
 # Run seeds (sequential or parallel via xargs -P)
@@ -580,7 +675,7 @@ start_ts=$(date +%s)
 if [ "$jobs" -le 1 ]; then
 	seed=$first_seed
 	while [ "$seed" -le "$last" ]; do
-		run_seed_worker "$work_root" "$channel" "$profiles_csv" "$base_extra_args" "$family_opt" "$large_enums" "$keep" "$seed"
+		run_seed_worker "$work_root" "$channel" "$profiles_csv" "$base_extra_args" "$family_opt" "$large_enums" "$keep" "$shrink_cap" "$seed"
 		seed=$((seed + 1))
 	done
 else
@@ -593,7 +688,7 @@ else
 	printf '%s\0' "${seeds[@]}" |
 		xargs -0 -P "$jobs" -n 1 \
 			"$fuzz_dir/run.sh" --_worker \
-			"$work_root" "$channel" "$profiles_csv" "$base_extra_args" "$family_opt" "$large_enums" "$keep"
+			"$work_root" "$channel" "$profiles_csv" "$base_extra_args" "$family_opt" "$large_enums" "$keep" "$shrink_cap"
 fi
 
 # ---------------------------------------------------------------------------
@@ -629,7 +724,7 @@ while [ "$seed" -le "$last" ]; do
 	fi
 	seed=$((seed + 1))
 done
-rm -rf "$work_root/.results"
+rm -rf "$work_root/.results" "$work_root/.shrinks"
 
 echo
 echo "================================================================"

@@ -52,7 +52,7 @@ jobs:
       - name: Run multi-profile differential fuzzer
         env:
           FUZZ_SEEDS: ${{ inputs.seeds || '216' }}
-        run: bash scripts/fuzz/run.sh "$FUZZ_SEEDS" --all-profiles --mir-inline -j 4
+        run: bash scripts/fuzz/run.sh "$FUZZ_SEEDS" --all-profiles --mir-inline --max-shrinks-per-family 1 -j 4
 
       - name: Upload failure logs and shrunk repros
         if: failure()

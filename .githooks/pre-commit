@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+#
+# Fast pre-commit hook: checks rustfmt ONLY on staged `.rs` files (<1s).
+# Enable once per clone with:
+#   git config core.hooksPath .githooks
+# (or: bash scripts/fast-gate.sh --install-hooks)
+#
+# Set MIRES_SKIP_PRE_COMMIT=1 (or pass `git commit --no-verify`) to bypass.
+
+set -euo pipefail
+
+if [ "${MIRES_SKIP_PRE_COMMIT:-0}" = "1" ]; then
+	exit 0
+fi
+
+root=$(git rev-parse --show-toplevel)
+
+if ! command -v rustfmt >/dev/null 2>&1; then
+	echo "pre-commit: rustfmt not found in PATH; skipping formatting check" >&2
+	exit 0
+fi
+
+edition_for_file() {
+	local dir
+	dir=$(dirname "$1")
+	while [ "$dir" != "." ] && [ "$dir" != "/" ]; do
+		if [ -f "$root/$dir/Cargo.toml" ]; then
+			local ed
+			ed=$(sed -n 's/^edition[[:space:]]*=[[:space:]]*"\([0-9]*\)".*/\1/p' "$root/$dir/Cargo.toml" | head -n 1)
+			if [ -n "$ed" ]; then
+				printf '%s' "$ed"
+				return 0
+			fi
+		fi
+		dir=$(dirname "$dir")
+	done
+	printf '%s' '2021'
+}
+
+unformatted=()
+while IFS= read -r -d '' file; do
+	case "$file" in
+	presentation/*) continue ;;
+	esac
+	edition=$(edition_for_file "$file")
+	diff_out=""
+	if ! diff_out=$(git show ":$file" | rustfmt --edition "$edition" --check 2>&1); then
+		echo "pre-commit: rustfmt error on staged $file:" >&2
+		printf '%s\n' "$diff_out" >&2
+		unformatted+=("$file")
+	elif [ -n "$diff_out" ]; then
+		unformatted+=("$file")
+	fi
+done < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.rs')
+
+if [ "${#unformatted[@]}" -gt 0 ]; then
+	echo "pre-commit: staged Rust files are not formatted:" >&2
+	for f in "${unformatted[@]}"; do
+		echo "  $f" >&2
+	done
+	echo "Run: cargo fmt --all" >&2
+	exit 1
+fi
