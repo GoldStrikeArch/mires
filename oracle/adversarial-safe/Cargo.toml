@@ -1,0 +1,8 @@
+[workspace]
+
+[package]
+name = "mires-oracle-adversarial-safe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "100% #![forbid(unsafe_code)] Adversarial Safe-Rust Edge-Case & Soak Stress Suite for Mires"
