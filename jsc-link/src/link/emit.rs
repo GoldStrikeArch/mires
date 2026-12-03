@@ -1,7 +1,7 @@
 //! Program and chunk emission: unit printing, item & allocator-shim minification, inline runtime
 //! injection, artifact manifests, source maps, `.d.ts` sidecars, export clauses, and stubs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -256,28 +256,50 @@ pub(super) fn print_units_with_opts(
 
     let mut printed = Vec::with_capacity(units.len());
     for unit in units {
-        let renamed = rename_unit_items(&unit.items, opts, &renames);
-        let renamed_refs: Vec<&LinkItem> = renamed.iter().collect();
-        let (mut text, mut starts) = write_program(&prologue(&unit.label), &renamed_refs);
+        let mut renamed = rename_unit_items(&unit.items, opts, &renames);
+        let mut wide_bv_js = String::new();
         if wide_byte_views {
-            let direct = crate::plan::cost::runtime_members(&text);
-            if !direct.is_empty()
-                && !crate::plan::cost::helper_closure(&direct).contains("_bv_enable")
+            let mut item_direct = BTreeSet::new();
+            for item in &renamed {
+                item_direct.extend(crate::plan::cost::runtime_members(&item.js));
+            }
+            if !item_direct.is_empty()
+                && !crate::plan::cost::helper_closure(&item_direct).contains("_bv_enable")
             {
-                text.push_str("__rt._bv_enable;\n");
+                wide_bv_js.push_str("__rt._bv_enable;\n");
             }
         }
         // Synthesize ES6 wrapper classes for `#[js_export] impl ClassName` groups after all items
         // (preserving `starts` source-map offsets) and before the export clause.
-        text.push_str(&synthesize_classes(opts, unit, &renames));
+        let mut classes_js = synthesize_classes(opts, unit, &renames);
         // After the rename, so that the clause is written once, out of the names that survived it,
         // and never scanned as if it were an item's code.
-        text.push_str(&export_clause(dcx, opts, unit, &renames));
-        text.push_str(&chunk_registration(opts, unit, &renames));
+        let exports_js = export_clause(dcx, opts, unit, &renames);
+        let chunk_reg_js = chunk_registration(opts, unit, &renames);
 
-        if opts.runtime == RuntimeMode::Inline {
-            apply_inline_runtime(dcx, opts, &mut text, &mut starts);
+        let inline_prelude = if opts.runtime == RuntimeMode::Inline {
+            prepare_inline_runtime(
+                dcx,
+                opts,
+                &mut renamed,
+                &mut wide_bv_js,
+                &mut classes_js,
+                &[&exports_js, &chunk_reg_js],
+            )
         } else {
+            None
+        };
+
+        let renamed_refs: Vec<&LinkItem> = renamed.iter().collect();
+        let (mut text, mut starts) = write_program(&prologue(&unit.label), &renamed_refs);
+        text.push_str(&wide_bv_js);
+        text.push_str(&classes_js);
+        text.push_str(&exports_js);
+        text.push_str(&chunk_reg_js);
+
+        if let Some(prelude) = inline_prelude {
+            prepend_prelude(&prelude, &mut text, &mut starts);
+        } else if opts.runtime != RuntimeMode::Inline {
             check_non_inline_wasm_bindgen_members(dcx, &text);
         }
 
@@ -336,6 +358,7 @@ fn rename_unit_items(
             item.js = js;
             item.map = map;
         }
+        rewrite_esm_static_let_to_var(&mut item, opts);
         item
     };
     if renames.is_empty() || items.len() <= 1 {
@@ -358,6 +381,30 @@ fn rename_unit_items(
         .into_iter()
         .map(|slot| slot.expect("every unit item was renamed"))
         .collect()
+}
+
+/// In ESM `ReleaseSpeed` builds, rewrites a leading `let ` on `ItemKind::Static` bindings to
+/// `var ` to eliminate per-access TDZ checks (module-scoped in ESM; never applied in Script mode
+/// or to `const` bindings). Both `"let"` and `"var"` are 3 UTF-16 code units, so `item.map`
+/// columns remain unchanged.
+fn rewrite_esm_static_let_to_var(item: &mut LinkItem, opts: &Opts) {
+    if item.kind != ItemKind::Static || opts.modules != Modules::Esm || !opts.var_hoisted_locals() {
+        return;
+    }
+    let Some(tok) = crate::jslex::Lexer::new(&item.js).find(|tok| !tok.is_trivia()) else {
+        return;
+    };
+    if tok.kind != TokenKind::Ident || tok.text(&item.js) != "let" {
+        return;
+    }
+    if !item.js[tok.end..]
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        return;
+    }
+    item.js.replace_range(tok.start..tok.end, "var");
 }
 
 /// Returns `true` when `sym` looks like a `wasm-bindgen` / `js-sys` FFI symbol (`__wbg_*`,
@@ -398,11 +445,27 @@ fn check_non_inline_wasm_bindgen_members(dcx: &Sink, text: &str) {
     emit_wasm_bindgen_error(dcx, &wbg);
 }
 
-fn apply_inline_runtime(dcx: &Sink, opts: &Opts, text: &mut String, starts: &mut [u32]) {
-    let members = crate::plan::cost::runtime_members(text);
-    if members.is_empty() {
-        return;
+fn prepare_inline_runtime(
+    dcx: &Sink,
+    opts: &Opts,
+    renamed: &mut [LinkItem],
+    wide_bv_js: &mut String,
+    classes_js: &mut String,
+    extra_tails: &[&str],
+) -> Option<String> {
+    let mut members = BTreeSet::new();
+    for item in renamed.iter() {
+        members.extend(crate::plan::cost::runtime_members(&item.js));
     }
+    members.extend(crate::plan::cost::runtime_members(wide_bv_js));
+    members.extend(crate::plan::cost::runtime_members(classes_js));
+    for tail in extra_tails {
+        members.extend(crate::plan::cost::runtime_members(tail));
+    }
+    if members.is_empty() {
+        return None;
+    }
+
     let helpers = crate::plan::cost::helper_bytes();
     let (direct, external): (BTreeSet<_>, BTreeSet<_>) = members
         .into_iter()
@@ -422,27 +485,315 @@ fn apply_inline_runtime(dcx: &Sink, opts: &Opts, text: &mut String, starts: &mut
         }
     }
     if direct.is_empty() {
-        return;
+        return None;
     }
+
     let minify_runtime = opts.minify != crate::opts::MinifyMode::Off;
+    if minify_runtime {
+        let has_bare = renamed
+            .iter()
+            .any(|item| has_bare_rt_ref(&item.js, &direct))
+            || has_bare_rt_ref(wide_bv_js, &direct)
+            || has_bare_rt_ref(classes_js, &direct)
+            || extra_tails
+                .iter()
+                .any(|tail| has_bare_rt_ref(tail, &direct));
+        if !has_bare {
+            let mut program_idents: HashSet<String> = HashSet::new();
+            for item in renamed.iter() {
+                collect_idents_into(&item.js, &mut program_idents);
+            }
+            collect_idents_into(wide_bv_js, &mut program_idents);
+            collect_idents_into(classes_js, &mut program_idents);
+            for tail in extra_tails {
+                collect_idents_into(tail, &mut program_idents);
+            }
+            return match crate::runtime_emit::emit_inline_direct_prelude(&direct, &program_idents) {
+                Ok(prelude) if !prelude.source.is_empty() => {
+                    for item in renamed.iter_mut() {
+                        rewrite_rt_member_calls_in_item(item, &prelude.member_idents);
+                    }
+                    *wide_bv_js = rewrite_rt_member_calls_str(wide_bv_js, &prelude.member_idents);
+                    *classes_js = rewrite_rt_member_calls_str(classes_js, &prelude.member_idents);
+                    Some(prelude.source)
+                }
+                Ok(_) => None,
+                Err(err) => {
+                    dcx.err(format!("rustc_codegen_js: {err}"));
+                    None
+                }
+            };
+        }
+    }
+
     match crate::runtime_emit::emit_minimal_shim_with_minify(
         &direct,
         crate::runtime_emit::RuntimeFormat::InlinePrelude,
         minify_runtime,
     ) {
-        Ok(prelude) if !prelude.is_empty() => {
-            let prelude_lines = prelude.bytes().filter(|&b| b == b'\n').count() as u32;
-            for start in starts {
-                *start += prelude_lines;
-            }
-            let mut combined = String::with_capacity(prelude.len() + text.len());
-            combined.push_str(&prelude);
-            combined.push_str(text);
-            *text = combined;
+        Ok(prelude) if !prelude.is_empty() => Some(prelude),
+        Ok(_) => None,
+        Err(err) => {
+            dcx.err(format!("rustc_codegen_js: {err}"));
+            None
         }
-        Ok(_) => {}
-        Err(err) => dcx.err(format!("rustc_codegen_js: {err}")),
     }
+}
+
+fn prepend_prelude(prelude: &str, text: &mut String, starts: &mut [u32]) {
+    let prelude_lines = prelude.bytes().filter(|&b| b == b'\n').count() as u32;
+    for start in starts {
+        *start += prelude_lines;
+    }
+    let mut combined = String::with_capacity(prelude.len() + text.len());
+    combined.push_str(prelude);
+    combined.push_str(text);
+    *text = combined;
+}
+
+fn collect_idents_into(source: &str, out: &mut HashSet<String>) {
+    crate::jslex::for_each_non_trivia_token(source, |tok, text| {
+        if tok.kind == TokenKind::Ident && !out.contains(text) {
+            out.insert(text.to_owned());
+        }
+    });
+}
+
+fn is_mutation_punct(punct: &str) -> bool {
+    matches!(
+        punct,
+        "=" | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "**="
+            | "|="
+            | "&="
+            | "^="
+            | "<<="
+            | ">>="
+            | ">>>="
+            | "&&="
+            | "||="
+            | "??="
+            | "++"
+            | "--"
+    )
+}
+
+fn is_property_or_key_ident(source: &str, tokens: &[crate::jslex::Token], idx: usize) -> bool {
+    let prev = idx.checked_sub(1).map(|i| tokens[i]);
+    if prev.is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(source), "." | "?.")) {
+        return true;
+    }
+    let next = tokens.get(idx + 1);
+    prev.is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(source), "{" | ","))
+        && next.is_some_and(|n| n.kind == TokenKind::Punct && n.text(source) == ":")
+}
+
+/// Returns `true` if `source` contains any lexical `__rt` identifier that cannot be safely
+/// rewritten as a direct `__rt.<known_direct_member>` read (for example, bare `__rt`, `__rt[k]`,
+/// `__rt?.foo`, `__rt.unknown`, `__rt.foo = ...`, `delete __rt.foo`, or multi-line `__rt\n.foo`).
+fn has_bare_rt_ref(source: &str, direct: &BTreeSet<String>) -> bool {
+    if !source.contains("__rt") {
+        return false;
+    }
+    let mut tokens = Vec::with_capacity(source.len() / 6);
+    crate::jslex::for_each_non_trivia_token(source, |tok, _| tokens.push(tok));
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind != TokenKind::Ident || tok.text(source) != "__rt" {
+            continue;
+        }
+        if is_property_or_key_ident(source, &tokens, idx) {
+            // `globalThis.__rt` / `globalThis?.__rt` is scanned by `runtime_shim` as a runtime
+            // reference; fall back rather than omitting `const __rt` / leaving it unrewritten.
+            let is_global_this_rt = idx >= 2
+                && tokens[idx - 1].kind == TokenKind::Punct
+                && matches!(tokens[idx - 1].text(source), "." | "?.")
+                && tokens[idx - 2].kind == TokenKind::Ident
+                && tokens[idx - 2].text(source) == "globalThis"
+                && !is_property_or_key_ident(source, &tokens, idx - 2);
+            if is_global_this_rt {
+                return true;
+            }
+            continue;
+        }
+        let prev_mutates = idx.checked_sub(1).is_some_and(|i| {
+            let p = tokens[i];
+            (p.kind == TokenKind::Ident && p.text(source) == "delete")
+                || (p.kind == TokenKind::Punct && matches!(p.text(source), "++" | "--"))
+        });
+        if prev_mutates {
+            return true;
+        }
+        let Some(dot) = tokens.get(idx + 1) else {
+            return true;
+        };
+        let Some(member) = tokens.get(idx + 2) else {
+            return true;
+        };
+        if dot.kind != TokenKind::Punct
+            || dot.text(source) != "."
+            || member.kind != TokenKind::Ident
+            || !direct.contains(member.text(source))
+        {
+            return true;
+        }
+        if crate::jslex::contains_line_terminator(&source[tok.start..member.end]) {
+            return true;
+        }
+        let next_mutates = tokens
+            .get(idx + 3)
+            .is_some_and(|n| n.kind == TokenKind::Punct && is_mutation_punct(n.text(source)));
+        if next_mutates {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+struct ColReplacement {
+    line: u32,
+    start: u32,
+    end: u32,
+    replacement_len: u32,
+}
+
+fn collect_rt_member_spans<'a>(
+    source: &str,
+    member_idents: &'a BTreeMap<String, String>,
+) -> Vec<(usize, usize, &'a str)> {
+    if !source.contains("__rt") || member_idents.is_empty() {
+        return Vec::new();
+    }
+    let mut tokens = Vec::with_capacity(source.len() / 6);
+    crate::jslex::for_each_non_trivia_token(source, |tok, _| tokens.push(tok));
+
+    let mut spans = Vec::new();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok.kind == TokenKind::Ident
+            && tok.text(source) == "__rt"
+            && !is_property_or_key_ident(source, &tokens, idx)
+        {
+            if let (Some(dot), Some(member)) = (tokens.get(idx + 1), tokens.get(idx + 2)) {
+                if dot.kind == TokenKind::Punct
+                    && dot.text(source) == "."
+                    && member.kind == TokenKind::Ident
+                    && !crate::jslex::contains_line_terminator(&source[tok.start..member.end])
+                {
+                    if let Some(mangled) = member_idents.get(member.text(source)) {
+                        spans.push((tok.start, member.end, mangled.as_str()));
+                        idx += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+    spans
+}
+
+fn rewrite_rt_member_calls_str(source: &str, member_idents: &BTreeMap<String, String>) -> String {
+    let spans = collect_rt_member_spans(source, member_idents);
+    if spans.is_empty() {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (start, end, mangled) in spans {
+        out.push_str(&source[cursor..start]);
+        out.push_str(mangled);
+        cursor = end;
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
+fn rewrite_rt_member_calls_in_item(item: &mut LinkItem, member_idents: &BTreeMap<String, String>) {
+    let spans = collect_rt_member_spans(&item.js, member_idents);
+    if spans.is_empty() {
+        return;
+    }
+    let source = &item.js;
+    let mut out = String::with_capacity(source.len());
+    let mut output_cursor = 0usize;
+    let mut scan_cursor = 0usize;
+    let mut line = 0u32;
+    let mut col = 0u32;
+    let track_map = !item.map.segments.is_empty();
+    let mut replacements = if track_map {
+        Vec::with_capacity(spans.len())
+    } else {
+        Vec::new()
+    };
+
+    for (start_byte, end_byte, mangled) in spans {
+        if track_map {
+            advance_utf16_pos(&source[scan_cursor..start_byte], &mut line, &mut col);
+            let start_col = col;
+            advance_utf16_pos(&source[start_byte..end_byte], &mut line, &mut col);
+            scan_cursor = end_byte;
+            replacements.push(ColReplacement {
+                line,
+                start: start_col,
+                end: col,
+                replacement_len: mangled.encode_utf16().count() as u32,
+            });
+        }
+        out.push_str(&source[output_cursor..start_byte]);
+        out.push_str(mangled);
+        output_cursor = end_byte;
+    }
+    out.push_str(&source[output_cursor..]);
+    item.js = out;
+
+    if track_map {
+        for segment in &mut item.map.segments {
+            segment.col = adjust_column(segment.line, segment.col, &replacements);
+        }
+    }
+}
+
+fn advance_utf16_pos(text: &str, line: &mut u32, col: &mut u32) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            *line += 1;
+            *col = 0;
+        } else {
+            *col += ch.len_utf16() as u32;
+        }
+    }
+}
+
+fn adjust_column(line: u32, original: u32, replacements: &[ColReplacement]) -> u32 {
+    let first = replacements.partition_point(|r| r.line < line);
+    let mut delta = 0i64;
+    for replacement in &replacements[first..] {
+        if replacement.line != line {
+            break;
+        }
+        let start = i64::from(replacement.start);
+        let end = i64::from(replacement.end);
+        let replacement_len = i64::from(replacement.replacement_len);
+        let orig = i64::from(original);
+        if orig < start {
+            break;
+        }
+        if orig >= end {
+            delta += replacement_len - (end - start);
+            continue;
+        }
+        let within = (orig - start).min(replacement_len);
+        return u32::try_from(start + delta + within)
+            .expect("a generated column stays nonnegative");
+    }
+    u32::try_from(i64::from(original) + delta).expect("a generated column stays nonnegative")
 }
 
 pub(super) fn root_identity(item: &LinkItem) -> String {
@@ -1826,5 +2177,237 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         assert_eq!(dcx_stub.errors(), 1);
         assert_eq!(stubs.len(), 1);
         assert_eq!(stubs[0].name.as_str(), "core$dead_helper$h0123456789abcdef");
+    }
+
+    #[test]
+    fn minified_inline_runtime_direct_calls_fallback_and_source_map_alignment() {
+        let dir = temp_dir("inline-direct-emit");
+
+        // 1. Direct lexical calls rewrite `__rt.<member>` in items (including template `${...}`)
+        //    and `wide_byte_views`, omit `const __rt = { ... }`, keep strings/comments/regexes/
+        //    property accesses untouched, align source map columns, and run in Node.
+        let mut run_fn = make_exported_fn(
+            "run".to_owned(),
+            "function run(s) {\n\
+             const lit = \"__rt.bstr_in\";\n\
+             const re = /__rt.bstr_out/;\n\
+             const key = { __rt: 1 };\n\
+             const tpl = `__rt.bstr_in ${__rt.bstr_out(__rt.bstr_in(s))}`;\n\
+             return lit.length + Number(re.test(\"__rt.bstr_out\")) + key.__rt + tpl.length;\n\
+             }\n"
+            .to_owned(),
+        );
+        // Line 4 col 28 is `__rt.bstr_out`, col 42 is `__rt.bstr_in`.
+        run_fn.map = ItemMap {
+            sources: vec!["src/lib.rs".to_owned()],
+            names: vec!["bstr_out".to_owned(), "bstr_in".to_owned()],
+            segments: vec![
+                crate::item::MapSegment {
+                    line: 4,
+                    col: 28,
+                    source: 0,
+                    src_line: 10,
+                    src_col: 0,
+                    name: Some(0),
+                },
+                crate::item::MapSegment {
+                    line: 4,
+                    col: 42,
+                    source: 0,
+                    src_line: 10,
+                    src_col: 12,
+                    name: Some(1),
+                },
+            ],
+        };
+        let out_path = dir.join("direct.mjs");
+        let opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::Inline,
+            minify: crate::opts::MinifyMode::All,
+            source_map: true,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let printed = print_units_with_opts(
+            &dcx,
+            &opts,
+            &BTreeMap::from([("src/lib.rs".to_owned(), "fn run() {}\n".to_owned())]),
+            &[Unit {
+                label: "direct".to_owned(),
+                path: Some(out_path.clone()),
+                items: vec![&run_fn],
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            true,
+        );
+        assert_eq!(dcx.errors(), 0);
+        let text = &printed[0].text;
+        assert!(
+            !text.contains("const __rt="),
+            "expected direct inline prelude without `const __rt`:\n{text}"
+        );
+        assert!(text.contains("const lit = \"__rt.bstr_in\";"), "{text}");
+        assert!(text.contains("const re = /__rt.bstr_out/;"), "{text}");
+        assert!(text.contains("const key = { __rt: 1 };"), "{text}");
+        assert!(text.contains("key.__rt"), "{text}");
+        assert!(!text.contains("__rt._bv_enable"), "{text}");
+        assert!(!text.contains("${__rt.bstr_out"), "{text}");
+        fs::write(&out_path, text).expect("write direct.mjs");
+
+        // Verify source map JSON parses and was generated cleanly.
+        let map_text = fs::read_to_string(dir.join("direct.mjs.map")).expect("read map");
+        let map_json: serde_json::Value = serde_json::from_str(&map_text).expect("valid map json");
+        assert_eq!(map_json["version"], 3);
+
+        // 2. Bare `__rt` in verbatim JS falls back cleanly to `const __rt = { ... };`.
+        let bare_fn = make_exported_fn(
+            "bare".to_owned(),
+            "function bare(s) { const rt = __rt; const b = __rt.bstr_in(s); return rt.bstr_in(s) === b ? __rt.bstr_out(b) : ''; }\n"
+                .to_owned(),
+        );
+        let bare_path = dir.join("bare.mjs");
+        let dcx_b = Sink::new();
+        let printed_b = print_units_with_opts(
+            &dcx_b,
+            &Opts {
+                modules: Modules::Esm,
+                runtime: RuntimeMode::Inline,
+                minify: crate::opts::MinifyMode::All,
+                ..Opts::default()
+            },
+            &BTreeMap::new(),
+            &[Unit {
+                label: "bare".to_owned(),
+                path: Some(bare_path.clone()),
+                items: vec![&bare_fn],
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx_b.errors(), 0);
+        let bare_text = &printed_b[0].text;
+        assert!(
+            bare_text.contains("const __rt={"),
+            "bare `__rt` must fall back to namespace object:\n{bare_text}"
+        );
+        fs::write(&bare_path, bare_text).expect("write bare.mjs");
+
+        let runner = dir.join("check.mjs");
+        fs::write(
+            &runner,
+            "\
+import assert from 'node:assert';
+import { run } from './direct.mjs';
+import { bare } from './bare.mjs';
+assert.strictEqual(run('hi'), 12 + 1 + 1 + '__rt.bstr_in hi'.length);
+assert.strictEqual(bare('ok'), 'ok');
+",
+        )
+        .expect("write runner");
+        let out = Command::new("node").arg(&runner).output().expect("node");
+        assert!(
+            out.status.success(),
+            "node direct inline test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_speed_esm_rewrites_static_let_to_var_without_affecting_const_or_script() {
+        let make_static = |name: &str, js: &str| LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Static,
+            js: js.to_owned(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: ItemMap {
+                sources: vec!["src/lib.rs".to_owned()],
+                names: vec![name.to_owned()],
+                segments: vec![crate::item::MapSegment {
+                    line: 0,
+                    col: 4,
+                    source: 0,
+                    src_line: 1,
+                    src_col: 0,
+                    name: Some(0),
+                }],
+            },
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+        let s_let = make_static("$r1", "let $r1;\n");
+        let s_let_init = make_static("$__mires_i64_hi", "// hi\nlet $__mires_i64_hi = 0;\n");
+        let s_const = make_static("$c1", "const $c1 = 42;\n");
+
+        // ESM + ReleaseSpeed (optimized) rewrites `let ` -> `var ` for `ItemKind::Static`, keeps `const `.
+        let esm_speed = Opts {
+            modules: Modules::Esm,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            optimizer: crate::opts::OptimizerMode::On,
+            ..Opts::default()
+        };
+        let renamed_esm = rename_unit_items(
+            &[&s_let, &s_let_init, &s_const],
+            &esm_speed,
+            &BTreeMap::new(),
+        );
+        assert_eq!(renamed_esm[0].js, "var $r1;\n");
+        assert_eq!(renamed_esm[0].map.segments[0].col, 4);
+        assert_eq!(renamed_esm[1].js, "// hi\nvar $__mires_i64_hi = 0;\n");
+        assert_eq!(renamed_esm[2].js, "const $c1 = 42;\n");
+
+        // ESM + ReleaseSpeed with optimizer off keeps `let ` (matching `var_hoisted_locals`).
+        let esm_speed_unopt = Opts {
+            modules: Modules::Esm,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            optimizer: crate::opts::OptimizerMode::Off,
+            ..Opts::default()
+        };
+        let renamed_unopt = rename_unit_items(&[&s_let], &esm_speed_unopt, &BTreeMap::new());
+        assert_eq!(renamed_unopt[0].js, "let $r1;\n");
+
+        // Script + ReleaseSpeed must NEVER rewrite `let ` -> `var `.
+        let script_speed = Opts {
+            modules: Modules::Script,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            optimizer: crate::opts::OptimizerMode::On,
+            ..Opts::default()
+        };
+        let renamed_script = rename_unit_items(
+            &[&s_let, &s_let_init, &s_const],
+            &script_speed,
+            &BTreeMap::new(),
+        );
+        assert_eq!(renamed_script[0].js, "let $r1;\n");
+        assert_eq!(renamed_script[1].js, "// hi\nlet $__mires_i64_hi = 0;\n");
+
+        // ESM + ReleaseSize must NOT rewrite `let ` -> `var `.
+        let esm_size = Opts {
+            modules: Modules::Esm,
+            profile: Some(crate::opts::Profile::ReleaseSize),
+            optimizer: crate::opts::OptimizerMode::On,
+            ..Opts::default()
+        };
+        let renamed_size = rename_unit_items(
+            &[&s_let, &s_let_init, &s_const],
+            &esm_size,
+            &BTreeMap::new(),
+        );
+        assert_eq!(renamed_size[0].js, "let $r1;\n");
+        assert!(has_bare_rt_ref(
+            "function f(s) { return globalThis.__rt.bstr_in(s); }",
+            &BTreeSet::from(["bstr_in".to_owned()])
+        ));
     }
 }

@@ -9,7 +9,7 @@ use super::ast::{
     PREC_ASSIGN, PREC_CALL, PREC_COND, PREC_UNARY,
 };
 use super::build::{is_plain_ident, lower_logical_assignment};
-use crate::opts::{EcmaTarget, StrRepr};
+use crate::opts::{EcmaTarget, Opts, StrRepr};
 
 /// How much whitespace the printer spends.
 ///
@@ -28,6 +28,47 @@ use crate::opts::{EcmaTarget, StrRepr};
 pub enum Style {
     Readable,
     Compact,
+}
+
+/// Configuration for rendering JavaScript AST nodes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrintOptions {
+    pub style: Style,
+    pub target: EcmaTarget,
+    pub str_repr: StrRepr,
+    /// Emit `var` instead of `let` for direct top-level [`Stmt::Let`] and [`Stmt::Lets`]
+    /// statements inside top-level [`Stmt::FunctionDecl`] bodies.
+    ///
+    /// Nested blocks, loops, `if`, `switch`, `try`/`catch`, nested functions, arrow bodies, and
+    /// module/script top-level declarations always keep `let`.
+    pub var_hoisted_locals: bool,
+}
+
+impl Default for PrintOptions {
+    fn default() -> Self {
+        Self {
+            style: Style::Readable,
+            target: EcmaTarget::Latest,
+            str_repr: StrRepr::Bytes,
+            var_hoisted_locals: false,
+        }
+    }
+}
+
+impl PrintOptions {
+    /// Derives printer options from backend/linker [`Opts`].
+    pub fn from_opts(opts: &Opts) -> Self {
+        Self {
+            style: if opts.minify.is_enabled() {
+                Style::Compact
+            } else {
+                Style::Readable
+            },
+            target: opts.ecma_target,
+            str_repr: opts.str_repr,
+            var_hoisted_locals: opts.var_hoisted_locals(),
+        }
+    }
 }
 
 /// Renders a list of top level statements as a JavaScript program.
@@ -60,7 +101,20 @@ pub fn program_to_string_with_str_repr(
     target: EcmaTarget,
     str_repr: StrRepr,
 ) -> String {
-    let mut printer = Printer::new(style, target, str_repr);
+    program_to_string_with_options(
+        stmts,
+        PrintOptions {
+            style,
+            target,
+            str_repr,
+            var_hoisted_locals: false,
+        },
+    )
+}
+
+/// Renders a program using explicit [`PrintOptions`].
+pub fn program_to_string_with_options(stmts: &[Stmt], options: PrintOptions) -> String {
+    let mut printer = Printer::new(options);
     print_program(&mut printer, stmts);
     printer.out
 }
@@ -104,7 +158,17 @@ pub fn program_to_string_mapped_styled_for_target(
     style: Style,
     target: EcmaTarget,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(items, names, at, style, target, StrRepr::Bytes)
+    render_mapped(
+        items,
+        names,
+        at,
+        PrintOptions {
+            style,
+            target,
+            str_repr: StrRepr::Bytes,
+            var_hoisted_locals: false,
+        },
+    )
 }
 
 /// Renders a mapped program in the requested style, JavaScript syntax target, and string
@@ -115,7 +179,17 @@ pub fn program_to_string_mapped_with_str_repr(
     target: EcmaTarget,
     str_repr: StrRepr,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(stmts, BTreeMap::new(), None, style, target, str_repr)
+    render_mapped(
+        stmts,
+        BTreeMap::new(),
+        None,
+        PrintOptions {
+            style,
+            target,
+            str_repr,
+            var_hoisted_locals: false,
+        },
+    )
 }
 
 /// Renders a mapped program with explicit source-map names, starting location, style, syntax target,
@@ -128,7 +202,27 @@ pub fn program_to_string_mapped_for(
     target: EcmaTarget,
     str_repr: StrRepr,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(items, names, at, style, target, str_repr)
+    render_mapped(
+        items,
+        names,
+        at,
+        PrintOptions {
+            style,
+            target,
+            str_repr,
+            var_hoisted_locals: false,
+        },
+    )
+}
+
+/// Renders a mapped program with explicit [`PrintOptions`].
+pub fn program_to_string_mapped_with_options(
+    items: &[Stmt],
+    names: BTreeMap<String, String>,
+    at: Option<Loc>,
+    options: PrintOptions,
+) -> (String, Vec<Mapping>) {
+    render_mapped(items, names, at, options)
 }
 
 /// Renders a mapped program from statement references without cloning the statements.
@@ -139,7 +233,17 @@ pub fn program_refs_to_string_mapped_styled_for_target(
     style: Style,
     target: EcmaTarget,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(items, names, at, style, target, StrRepr::Bytes)
+    render_mapped(
+        items,
+        names,
+        at,
+        PrintOptions {
+            style,
+            target,
+            str_repr: StrRepr::Bytes,
+            var_hoisted_locals: false,
+        },
+    )
 }
 
 /// Renders a mapped program from statement references with explicit style, syntax target, and
@@ -152,18 +256,36 @@ pub fn program_refs_to_string_mapped_for(
     target: EcmaTarget,
     str_repr: StrRepr,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(items, names, at, style, target, str_repr)
+    render_mapped(
+        items,
+        names,
+        at,
+        PrintOptions {
+            style,
+            target,
+            str_repr,
+            var_hoisted_locals: false,
+        },
+    )
+}
+
+/// Renders a mapped program from statement references with explicit [`PrintOptions`].
+pub fn program_refs_to_string_mapped_with_options(
+    items: &[&Stmt],
+    names: BTreeMap<String, String>,
+    at: Option<Loc>,
+    options: PrintOptions,
+) -> (String, Vec<Mapping>) {
+    render_mapped(items, names, at, options)
 }
 
 fn render_mapped<S: Borrow<Stmt>>(
     items: &[S],
     names: BTreeMap<String, String>,
     at: Option<Loc>,
-    style: Style,
-    target: EcmaTarget,
-    str_repr: StrRepr,
+    options: PrintOptions,
 ) -> (String, Vec<Mapping>) {
-    let mut printer = Printer::new(style, target, str_repr);
+    let mut printer = Printer::new(options);
     printer.maps = Some(MapState {
         names,
         pending: at,
@@ -225,7 +347,20 @@ pub fn stmt_to_string_styled(stmt: &Stmt, style: Style) -> String {
 
 /// Renders a statement in the requested style and JavaScript syntax target.
 pub fn stmt_to_string_styled_for_target(stmt: &Stmt, style: Style, target: EcmaTarget) -> String {
-    let mut printer = Printer::new(style, target, StrRepr::Bytes);
+    stmt_to_string_with_options(
+        stmt,
+        PrintOptions {
+            style,
+            target,
+            str_repr: StrRepr::Bytes,
+            var_hoisted_locals: false,
+        },
+    )
+}
+
+/// Renders a single statement using explicit [`PrintOptions`].
+pub fn stmt_to_string_with_options(stmt: &Stmt, options: PrintOptions) -> String {
+    let mut printer = Printer::new(options);
     printer.stmt(stmt);
     printer.out
 }
@@ -242,7 +377,12 @@ pub fn expr_to_string_styled(expr: &Expr, style: Style) -> String {
 
 /// Renders an expression in the requested style and JavaScript syntax target.
 pub fn expr_to_string_styled_for_target(expr: &Expr, style: Style, target: EcmaTarget) -> String {
-    let mut printer = Printer::new(style, target, StrRepr::Bytes);
+    let mut printer = Printer::new(PrintOptions {
+        style,
+        target,
+        str_repr: StrRepr::Bytes,
+        var_hoisted_locals: false,
+    });
     printer.expr(expr, 0);
     printer.out
 }
@@ -276,17 +416,23 @@ struct Printer {
     style: Style,
     target: EcmaTarget,
     str_repr: StrRepr,
+    var_hoisted_locals: bool,
+    in_fn_top_level: bool,
+    fn_depth: usize,
 }
 
 impl Printer {
-    fn new(style: Style, target: EcmaTarget, str_repr: StrRepr) -> Self {
+    fn new(options: PrintOptions) -> Self {
         Printer {
             out: String::new(),
             indent: 0,
             maps: None,
-            style,
-            target,
-            str_repr,
+            style: options.style,
+            target: options.target,
+            str_repr: options.str_repr,
+            var_hoisted_locals: options.var_hoisted_locals,
+            in_fn_top_level: false,
+            fn_depth: 0,
         }
     }
 
@@ -627,6 +773,7 @@ impl Printer {
             (true, [only]) => self.out.push_str(only),
             _ => self.params(params),
         }
+        self.fn_depth += 1;
         match body {
             // An object literal body would read as a block, so it needs parens.
             ArrowBody::Expr(value) if matches!(**value, Expr::Object(_)) => {
@@ -645,6 +792,7 @@ impl Printer {
                 self.body(stmts);
             }
         }
+        self.fn_depth -= 1;
     }
 
     fn seq_expr(&mut self, items: &[Expr]) {
@@ -697,15 +845,24 @@ impl Printer {
 
     /// Writes ` { .. }` for a statement body, leaving the cursor after the closing brace.
     fn body(&mut self, stmts: &[Stmt]) {
+        self.body_with_top_level(stmts, false);
+    }
+
+    /// Writes ` { .. }` for a statement body, optionally marking direct statements as top-level
+    /// statements of a top-level function declaration.
+    fn body_with_top_level(&mut self, stmts: &[Stmt], fn_top_level: bool) {
         if stmts.is_empty() {
             self.out.push_str(if self.compact() { "{}" } else { " {}" });
             return;
         }
         self.out.push_str(if self.compact() { "{" } else { " {\n" });
         self.indent += 1;
+        let prev = self.in_fn_top_level;
         for stmt in stmts {
+            self.in_fn_top_level = fn_top_level;
             self.stmt(stmt);
         }
+        self.in_fn_top_level = prev;
         self.indent -= 1;
         self.drop_final_semi();
         self.write_indent();
@@ -757,17 +914,25 @@ impl Printer {
     /// Writes a statement assuming the indentation is already there. Always ends with a
     /// newline.
     fn stmt_bare(&mut self, stmt: &Stmt) {
+        // Consume `in_fn_top_level` before dispatching so nested constructs (blocks, branches,
+        // loops, switch cases, try/catch, labeled statements, nested functions, and arrows inside
+        // initializers) never inherit it.
+        let fn_top_level = std::mem::replace(&mut self.in_fn_top_level, false);
         match stmt {
             Stmt::ExprStmt(expr) => self.expr_stmt_bare(expr),
             Stmt::Let(name, init) => {
-                self.declaration("let", std::iter::once((name.as_str(), init.as_ref())));
+                let keyword = if fn_top_level { "var" } else { "let" };
+                self.declaration(keyword, std::iter::once((name.as_str(), init.as_ref())));
             }
-            Stmt::Lets(decls) => self.declaration(
-                "let",
-                decls
-                    .iter()
-                    .map(|(name, init)| (name.as_str(), init.as_ref())),
-            ),
+            Stmt::Lets(decls) => {
+                let keyword = if fn_top_level { "var" } else { "let" };
+                self.declaration(
+                    keyword,
+                    decls
+                        .iter()
+                        .map(|(name, init)| (name.as_str(), init.as_ref())),
+                );
+            }
             Stmt::Const(name, init) => {
                 self.declaration("const", std::iter::once((name.as_str(), Some(init))));
             }
@@ -926,7 +1091,10 @@ impl Printer {
         // stack name from the one at its opening parenthesis, so the named range covers
         // both and stops before the parameters, which have names of their own.
         self.name_mapping(name, start, paren + 1);
-        self.body(body);
+        let emit_var = self.var_hoisted_locals && self.fn_depth == 0;
+        self.fn_depth += 1;
+        self.body_with_top_level(body, emit_var);
+        self.fn_depth -= 1;
         self.newline();
     }
 

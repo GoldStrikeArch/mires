@@ -366,10 +366,7 @@ pub(super) fn js_export_facades(
     let helpers = pool.take_helpers();
     if !helpers.is_empty() {
         let minify_enabled = opts.minify.is_enabled();
-        let style = match minify_enabled {
-            true => jsast::Style::Compact,
-            false => jsast::Style::Readable,
-        };
+        let print_opts = jsast::PrintOptions::from_opts(opts);
         for (helper_name, mut decl) in helpers {
             if minify_enabled {
                 crate::minify::shorten_locals_for_measurement(&mut decl);
@@ -384,12 +381,7 @@ pub(super) fn js_export_facades(
             let helper_item = LinkItem {
                 name: js_name.clone(),
                 kind: ItemKind::Fn,
-                js: jsast::program_to_string_with_str_repr(
-                    std::slice::from_ref(&decl),
-                    style,
-                    opts.ecma_target,
-                    opts.str_repr,
-                ),
+                js: jsast::program_to_string_with_options(std::slice::from_ref(&decl), print_opts),
                 refs,
                 zombies: Vec::new(),
                 linkage: Linkage::internal(),
@@ -646,10 +638,7 @@ fn install_export_facades(
             .collect();
     }
     let minify_enabled = opts.minify.is_enabled();
-    let style = match minify_enabled {
-        true => jsast::Style::Compact,
-        false => jsast::Style::Readable,
-    };
+    let print_opts = jsast::PrintOptions::from_opts(opts);
     for (name, inner, mut decl) in facades {
         let Some(mut body) = table.remove(&name) else {
             continue;
@@ -668,12 +657,7 @@ fn install_export_facades(
         let facade = LinkItem {
             name: name.clone(),
             kind: ItemKind::Fn,
-            js: jsast::program_to_string_with_str_repr(
-                std::slice::from_ref(&decl),
-                style,
-                opts.ecma_target,
-                opts.str_repr,
-            ),
+            js: jsast::program_to_string_with_options(std::slice::from_ref(&decl), print_opts),
             refs,
             zombies: Vec::new(),
             linkage: body.linkage.clone(),

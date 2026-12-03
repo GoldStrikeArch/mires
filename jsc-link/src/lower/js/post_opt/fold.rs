@@ -398,27 +398,21 @@ fn fold_unary(op: UnOp, inner: &Expr) -> Option<Expr> {
     }
 }
 
-/// Folds `true ? a : b`, `false ? a : b`, `bool_expr ? 1 : 0`, and `!bool_expr ? 0 : 1`.
+/// Folds `true ? a : b`, `false ? a : b`, and `!bool_expr ? 0 : 1` (keeping Smi ternary `bool ? 1 : 0`
+/// rather than Oddball `bool | 0`).
 fn fold_cond(cond: &Expr, then_e: &Expr, else_e: &Expr) -> Option<Expr> {
     match cond {
         Expr::Bool(true) => Some(then_e.clone()),
         Expr::Bool(false) => Some(else_e.clone()),
-        _ if is_bool_expr(cond) && exact_i32(then_e) == Some(1) && exact_i32(else_e) == Some(0) => {
-            Some(Expr::Binary(
-                BinOp::BitOr,
-                Box::new(cond.clone()),
-                Box::new(Expr::Num(0.0)),
-            ))
-        }
         Expr::Unary(UnOp::Not, inner)
             if is_bool_expr(inner)
                 && exact_i32(then_e) == Some(0)
                 && exact_i32(else_e) == Some(1) =>
         {
-            Some(Expr::Binary(
-                BinOp::BitOr,
-                Box::new((**inner).clone()),
-                Box::new(Expr::Num(0.0)),
+            Some(jsast::cond(
+                (**inner).clone(),
+                Expr::Num(1.0),
+                Expr::Num(0.0),
             ))
         }
         _ => None,

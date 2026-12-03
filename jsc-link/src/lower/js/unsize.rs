@@ -416,12 +416,18 @@ impl JsCx<'_> {
             }
             (ReprClass::Char, ReprClass::Int(b)) => value::mask(b.repr, b.signed, b.bits, value),
             (ReprClass::Int(_), ReprClass::Char) => value,
-            (ReprClass::Float(bits), ReprClass::Int(b)) if bits == b.bits => {
-                bit_cast(float_array(bits), int_array(b), value)
-            }
-            (ReprClass::Int(a), ReprClass::Float(bits)) if a.bits == bits => {
-                bit_cast(int_array(a), float_array(bits), value)
-            }
+            (ReprClass::Float(bits), ReprClass::Int(b)) if bits == b.bits => bit_cast(
+                float_array(bits),
+                int_array(b),
+                value,
+                self.opts.is_optimized(),
+            ),
+            (ReprClass::Int(a), ReprClass::Float(bits)) if a.bits == bits => bit_cast(
+                int_array(a),
+                float_array(bits),
+                value,
+                self.opts.is_optimized(),
+            ),
             // Two pointers: the same question `CastKind::PtrToPtr` asks, and the same answer.
             // Crossing between a reference and a raw pointer (including pattern-wrapped raw
             // pointers like `NonNull<T>`) converts aggregate references with `ref_to_raw` /
@@ -1681,12 +1687,40 @@ fn int64_pair_tuple(
     (b0 == 64 && b1 == 64).then_some((s0, s1))
 }
 
-/// `new To(From.of(value).buffer)[0]`: the bits of `value`, read back as another type.
+/// Shared `__rt` scratch TypedArray view for ES2018-safe 32/64-bit float/int bit-casts.
+fn scratch_bit_cast_view(ctor: &str) -> Option<&'static str> {
+    match ctor {
+        "Float32Array" => Some("_bc_f32"),
+        "Uint32Array" => Some("_bc_u32"),
+        "Int32Array" => Some("_bc_i32"),
+        "Float64Array" => Some("_bc_f64"),
+        _ => None,
+    }
+}
+
+/// The bits of `value`, read back as another type.
 ///
-/// Uses `From.of(value)` rather than `new From([value])` so no intermediate JS `Array` literal is
-/// constructed: in V8, transitioning a `[value]` array literal to `PACKED_DOUBLE_ELEMENTS` on
-/// feedback-vector allocation canonicalizes `NaN` payloads on the 10th call (MIRES-023).
-fn bit_cast(from: &str, to: &str, value: Expr) -> Expr {
+/// Under `optimized`, pairs among `Float32Array` / `Uint32Array` / `Int32Array` / `Float64Array`
+/// reuse shared zero-allocation `__rt._bc_*` scratch views (writing directly to a `TypedArray`
+/// slot avoids V8's `PACKED_DOUBLE_ELEMENTS` array-literal `NaN` canonicalization, MIRES-023,
+/// and JS evaluates `value` completely before writing the slot and reading back the target view).
+///
+/// Unoptimized builds and `BigInt64Array`/`BigUint64Array` pairs keep `From.of(value)` so
+/// standalone unoptimized tests need no runtime shim and ES2018 stays intact.
+fn bit_cast(from: &str, to: &str, value: Expr, optimized: bool) -> Expr {
+    if optimized {
+        if let (Some(from_view), Some(to_view)) =
+            (scratch_bit_cast_view(from), scratch_bit_cast_view(to))
+        {
+            return jsast::seq(vec![
+                jsast::assign(
+                    jsast::index(jsast::member(jsast::id("__rt"), from_view), jsast::num(0)),
+                    value,
+                ),
+                jsast::index(jsast::member(jsast::id("__rt"), to_view), jsast::num(0)),
+            ]);
+        }
+    }
     let source = jsast::method_call(jsast::id(from), "of", vec![value]);
     let view = jsast::new(jsast::id(to), vec![jsast::member(source, "buffer")]);
     jsast::index(view, jsast::num(0))
@@ -3868,6 +3902,46 @@ mod type_id_tests {
         assert!(
             js_dyn.contains("u.dst !== undefined") && js_dyn.contains("u.src"),
             "dynamic union `.dst` read must fall back to `.src` when `.dst` is undefined:\n{js_dyn}"
+        );
+    }
+
+    #[test]
+    fn bit_cast_uses_scratch_views_when_optimized() {
+        assert_eq!(
+            jsast::expr_to_string(&super::bit_cast(
+                "Float32Array",
+                "Uint32Array",
+                jsast::id("x"),
+                true
+            )),
+            "__rt._bc_f32[0] = x, __rt._bc_u32[0]"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&super::bit_cast(
+                "Int32Array",
+                "Float32Array",
+                jsast::id("x"),
+                true
+            )),
+            "__rt._bc_i32[0] = x, __rt._bc_f32[0]"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&super::bit_cast(
+                "Float64Array",
+                "BigUint64Array",
+                jsast::id("x"),
+                true
+            )),
+            "new BigUint64Array(Float64Array.of(x).buffer)[0]"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&super::bit_cast(
+                "Float32Array",
+                "Uint32Array",
+                jsast::id("x"),
+                false
+            )),
+            "new Uint32Array(Float32Array.of(x).buffer)[0]"
         );
     }
 }

@@ -194,6 +194,10 @@ impl JsCx<'_> {
             ));
         } else if info.packed_arr {
             // Packed-array `NativeVec` maintains `v.buf.length === v.len` on both grow and shrink.
+            // Growing pushes elements rather than extending `.length` + `.fill(...)`, which would
+            // permanently transition V8's `PACKED_*` elements kind to `HOLEY_ELEMENTS`.
+            let (b_buf, b) = self.temp(jsast::member(v.clone(), "buf"));
+            let (b_i, i) = self.temp(ol.clone());
             let grow_body = vec![
                 jsast::if_(
                     jsast::binary(
@@ -206,15 +210,19 @@ impl JsCx<'_> {
                         vec![jsast::string("capacity overflow")],
                     ))],
                 ),
-                jsast::assign_stmt(
-                    jsast::member(jsast::member(v.clone(), "buf"), "length"),
-                    nl.clone(),
+                b_buf,
+                b_i,
+                jsast::while_(
+                    jsast::binary(jsast::BinOp::Lt, i.clone(), nl.clone()),
+                    vec![
+                        jsast::expr_stmt(jsast::method_call(b, "push", vec![val])),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            jsast::CompoundOp::Add,
+                            i,
+                            jsast::num(1),
+                        )),
+                    ],
                 ),
-                jsast::expr_stmt(jsast::method_call(
-                    jsast::member(v.clone(), "buf"),
-                    "fill",
-                    vec![val, ol.clone(), nl.clone()],
-                )),
             ];
             let shrink_body = vec![jsast::assign_stmt(
                 jsast::member(jsast::member(v.clone(), "buf"), "length"),
@@ -1541,12 +1549,14 @@ mod v6_2d_tests {
             "expected nv_reserve_arr + .fill for Vec<bool>:\n{js_bool_cap}"
         );
 
-        // 2. `Vec<bool>` packed-Array -> `v.buf.length = nl` + `.fill(val, ol, nl)` + shrink truncate!
+        // 2. `Vec<bool>` packed-Array -> packed `.push(val)` loop on grow + shrink truncate!
         let js_bool_packed = run_resize_lowering(TypeKind::Bool, false, true)
-            .expect("packed Vec<bool> must lower to bulk fill");
+            .expect("packed Vec<bool> must lower to packed push loop");
         assert!(
-            js_bool_packed.contains(".buf.length =") && js_bool_packed.contains(".fill("),
-            "expected packed length adjust + .fill for Vec<bool>:\n{js_bool_packed}"
+            js_bool_packed.contains(".push(")
+                && js_bool_packed.contains(".buf.length =")
+                && !js_bool_packed.contains(".fill("),
+            "expected packed push loop + shrink length adjust for Vec<bool>:\n{js_bool_packed}"
         );
 
         // 3. `Vec<Struct>` (indirect) MUST NOT be intercepted (preserves clone/drop semantics).

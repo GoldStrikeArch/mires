@@ -462,38 +462,48 @@ impl JsItem {
         target: EcmaTarget,
         str_repr: StrRepr,
     ) -> (String, Vec<Mapping>) {
-        let comments = comments && self.kind != ItemKind::Const;
-        let names: std::collections::BTreeMap<String, String> =
-            self.names.iter().cloned().collect();
         let style = match minify.is_enabled() {
             true => jsast::Style::Compact,
             false => jsast::Style::Readable,
         };
+        let print_opts = jsast::PrintOptions {
+            style,
+            target,
+            str_repr,
+            var_hoisted_locals: false,
+        };
+        self.to_js_mapped_with_options(comments, print_opts)
+    }
+
+    fn to_js_mapped_with_options(
+        &self,
+        comments: bool,
+        print_opts: jsast::PrintOptions,
+    ) -> (String, Vec<Mapping>) {
+        let comments = comments && self.kind != ItemKind::Const;
+        let names: std::collections::BTreeMap<String, String> =
+            self.names.iter().cloned().collect();
         if comments {
             let header = jsast::comment(self.debug_path.clone());
-            jsast::program_refs_to_string_mapped_for(
+            jsast::program_refs_to_string_mapped_with_options(
                 &[&header, &self.decl],
                 names,
                 self.loc.clone(),
-                style,
-                target,
-                str_repr,
+                print_opts,
             )
         } else {
-            jsast::program_to_string_mapped_for(
+            jsast::program_to_string_mapped_with_options(
                 std::slice::from_ref(&self.decl),
                 names,
                 self.loc.clone(),
-                style,
-                target,
-                str_repr,
+                print_opts,
             )
         }
     }
 
     /// The item's JavaScript and source map entries, rendered using `opts`.
     pub fn to_js_mapped(&self, comments: bool, opts: &Opts) -> (String, Vec<Mapping>) {
-        self.to_js_mapped_for(comments, opts.minify, opts.ecma_target, opts.str_repr)
+        self.to_js_mapped_with_options(comments, jsast::PrintOptions::from_opts(opts))
     }
 
     /// The item's JavaScript, rendered with readable defaults (`MinifyMode::Off`,

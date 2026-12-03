@@ -1773,3 +1773,380 @@ fn object_literal_proto_key_uses_computed_property_syntax() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn var_hoisted_locals_applies_only_to_direct_top_level_function_locals() {
+    let decl = function(
+        "f",
+        params(&["a"]),
+        vec![
+            comment("hoisted"),
+            lets(vec![("x".into(), None), ("y".into(), Some(num(1)))]),
+            let_(
+                "cb",
+                arrow_block(
+                    vec![],
+                    vec![let_("arrow_local", num(2)), ret(id("arrow_local"))],
+                ),
+            ),
+            const_("k", num(3)),
+            Stmt::Block(vec![let_("blk", num(4))]),
+            if_else(
+                id("a"),
+                vec![let_("then_v", num(5))],
+                vec![if_else(
+                    id("x"),
+                    vec![let_("elif_v", num(6))],
+                    vec![let_("else_v", num(7))],
+                )],
+            ),
+            while_(boolean(false), vec![let_("while_v", num(8))]),
+            loop_forever(
+                "L",
+                vec![
+                    lets(vec![
+                        ("loop_a".into(), Some(num(9))),
+                        ("loop_b".into(), None),
+                    ]),
+                    Stmt::Break(Some("L".into())),
+                ],
+            ),
+            switch(
+                id("a"),
+                vec![
+                    case(vec![num(0)], vec![let_("case_v", num(10))]),
+                    default_case(vec![let_("def_v", num(11))]),
+                ],
+            ),
+            Stmt::TryCatch {
+                body: vec![let_("try_v", num(12))],
+                binding: "err".into(),
+                handler: vec![let_("catch_v", num(13))],
+            },
+            function(
+                "nested",
+                vec![],
+                vec![
+                    let_("nested_single", num(14)),
+                    lets(vec![
+                        ("nested_a".into(), None),
+                        ("nested_b".into(), Some(num(15))),
+                    ]),
+                ],
+            ),
+            ret(id("y")),
+        ],
+    );
+
+    // Default APIs keep `let` everywhere, including in `Style::Compact`.
+    let default_readable = stmt_to_string(&decl);
+    assert!(!default_readable.contains("var "), "{default_readable}");
+    let default_compact = stmt_to_string_styled(&decl, Style::Compact);
+    assert!(!default_compact.contains("var "), "{default_compact}");
+
+    // With `var_hoisted_locals: true` (Readable & Compact), ONLY direct top-level `let`/`lets`
+    // in `f` become `var`; `const` and every nested scope keep `const`/`let`.
+    let readable_var = stmt_to_string_with_options(
+        &decl,
+        PrintOptions {
+            style: Style::Readable,
+            var_hoisted_locals: true,
+            ..PrintOptions::default()
+        },
+    );
+    assert!(readable_var.contains("  var x, y = 1;\n"), "{readable_var}");
+    assert!(
+        readable_var.contains("  var cb = () => {\n    let arrow_local = 2;\n"),
+        "{readable_var}"
+    );
+    assert!(readable_var.contains("  const k = 3;\n"), "{readable_var}");
+    for expected in [
+        "let blk = 4;",
+        "let then_v = 5;",
+        "let elif_v = 6;",
+        "let else_v = 7;",
+        "let while_v = 8;",
+        "let loop_a = 9, loop_b;",
+        "let case_v = 10;",
+        "let def_v = 11;",
+        "let try_v = 12;",
+        "let catch_v = 13;",
+        "let nested_single = 14;",
+        "let nested_a, nested_b = 15;",
+    ] {
+        assert!(
+            readable_var.contains(expected),
+            "expected `{expected}` to stay `let`:\n{readable_var}"
+        );
+    }
+
+    let compact_var = stmt_to_string_with_options(
+        &decl,
+        PrintOptions {
+            style: Style::Compact,
+            var_hoisted_locals: true,
+            ..PrintOptions::default()
+        },
+    );
+    assert!(
+        compact_var.starts_with(
+            "function f(a){var x,y=1;var cb=()=>{let arrow_local=2;return arrow_local};const k=3;"
+        ),
+        "{compact_var}"
+    );
+    assert_eq!(compact_var.matches("var ").count(), 2, "{compact_var}");
+    assert!(
+        compact_var.contains("function nested(){let nested_single=14;let nested_a,nested_b=15}"),
+        "{compact_var}"
+    );
+}
+
+#[test]
+fn var_hoisted_locals_preserves_program_level_lets_and_source_mappings() {
+    let program = vec![
+        let_("module_before", num(1)),
+        function(
+            "first",
+            vec![],
+            vec![
+                loc("a.rs", 10, 4),
+                lets(vec![("a$1".into(), None), ("b$2".into(), Some(num(2)))]),
+                loc("a.rs", 11, 4),
+                ret(id("b$2")),
+            ],
+        ),
+        lets(vec![("module_mid".into(), Some(num(3)))]),
+        function("second", vec![], vec![let_("c", num(4)), ret(id("c"))]),
+        let_("module_after", num(5)),
+    ];
+
+    let options = PrintOptions {
+        style: Style::Compact,
+        var_hoisted_locals: true,
+        ..PrintOptions::default()
+    };
+    let rendered = program_to_string_with_options(&program, options);
+    assert_eq!(
+        rendered,
+        "let module_before=1;\n\
+         function first(){var a$1,b$2=2;return b$2}\n\
+         let module_mid=3;\n\
+         function second(){var c=4;return c}\n\
+         let module_after=5;\n"
+    );
+
+    // Also verify source maps (both owned slice and reference slice helpers) point accurately at
+    // `var`-declared names.
+    let names = BTreeMap::from([
+        ("first".to_string(), "rust_first".to_string()),
+        ("a$1".to_string(), "alpha".to_string()),
+        ("b$2".to_string(), "beta".to_string()),
+    ]);
+    let fn_only = [program[1].clone()];
+    let (mapped_text, mappings) = program_to_string_mapped_with_options(
+        &fn_only,
+        names.clone(),
+        Some(Loc {
+            file: "a.rs".into(),
+            line: 9,
+            col: 0,
+        }),
+        PrintOptions {
+            style: Style::Readable,
+            var_hoisted_locals: true,
+            ..PrintOptions::default()
+        },
+    );
+    assert_eq!(
+        mapped_text,
+        "function first() {\n  var a$1, b$2 = 2;\n  return b$2;\n}\n"
+    );
+    let named: Vec<_> = mappings
+        .iter()
+        .filter_map(|m| Some((m.gen_line, m.gen_col, m.name.as_deref()?)))
+        .collect();
+    assert_eq!(
+        named,
+        vec![(0, 9, "rust_first"), (1, 6, "alpha"), (1, 11, "beta")]
+    );
+
+    let refs: Vec<&Stmt> = fn_only.iter().collect();
+    let (ref_text, ref_mappings) = program_refs_to_string_mapped_with_options(
+        &refs,
+        names,
+        Some(Loc {
+            file: "a.rs".into(),
+            line: 9,
+            col: 0,
+        }),
+        PrintOptions {
+            style: Style::Readable,
+            var_hoisted_locals: true,
+            ..PrintOptions::default()
+        },
+    );
+    assert_eq!(ref_text, mapped_text);
+    assert_eq!(ref_mappings, mappings);
+}
+
+#[test]
+fn print_options_from_opts_matches_profile_defaults() {
+    use crate::opts::{parse_args, Diagnostics};
+
+    struct Ignore;
+    impl Diagnostics for Ignore {
+        fn err(&self, message: &str) {
+            panic!("unexpected option error: {message}");
+        }
+        fn warn(&self, message: &str) {
+            panic!("unexpected option warning: {message}");
+        }
+    }
+
+    let parse = |line: &str| {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        parse_args(&args, &Ignore)
+    };
+
+    assert_eq!(
+        PrintOptions::from_opts(&parse("js-profile=release-speed")),
+        PrintOptions {
+            style: Style::Compact,
+            target: EcmaTarget::Latest,
+            str_repr: crate::opts::StrRepr::Bytes,
+            var_hoisted_locals: true,
+        }
+    );
+    assert_eq!(
+        PrintOptions::from_opts(&parse("js-profile=release-size")),
+        PrintOptions {
+            style: Style::Compact,
+            target: EcmaTarget::Es2018,
+            str_repr: crate::opts::StrRepr::Bytes,
+            var_hoisted_locals: false,
+        }
+    );
+    assert_eq!(
+        PrintOptions::from_opts(&parse("js-profile=dev")),
+        PrintOptions {
+            style: Style::Readable,
+            target: EcmaTarget::Latest,
+            str_repr: crate::opts::StrRepr::Bytes,
+            var_hoisted_locals: false,
+        }
+    );
+}
+
+#[test]
+fn var_hoisted_locals_evaluates_identically_in_node_sloppy_and_strict() {
+    let log = |expr: Expr| expr_stmt(method_call(id("console"), "log", vec![expr]));
+    let program = vec![
+        let_("outer", num(100)),
+        function(
+            "compute",
+            params(&["n"]),
+            vec![
+                lets(vec![
+                    ("acc".into(), Some(num(0))),
+                    ("i".into(), Some(num(0))),
+                    ("fns".into(), Some(array(vec![]))),
+                ]),
+                while_(
+                    binary(BinOp::Lt, id("i"), id("n")),
+                    vec![
+                        // Loop-scoped `let` must stay `let` so each closure captures its own copy.
+                        let_("captured", id("i")),
+                        expr_stmt(method_call(
+                            id("fns"),
+                            "push",
+                            vec![arrow(vec![], id("captured"))],
+                        )),
+                        assign_stmt(id("acc"), binary(BinOp::Add, id("acc"), id("i"))),
+                        assign_stmt(id("i"), binary(BinOp::Add, id("i"), num(1))),
+                    ],
+                ),
+                // Inner block shadowing an outer `var` keeps outer `acc` intact.
+                Stmt::Block(vec![
+                    let_("acc", num(999)),
+                    assign_stmt(id("acc"), binary(BinOp::Add, id("acc"), num(1))),
+                ]),
+                // Recursive call gets its own function frame.
+                if_(
+                    binary(BinOp::Gt, id("n"), num(0)),
+                    vec![assign_stmt(
+                        id("acc"),
+                        binary(
+                            BinOp::Add,
+                            id("acc"),
+                            call(id("compute"), vec![binary(BinOp::Sub, id("n"), num(1))]),
+                        ),
+                    )],
+                ),
+                let_("sum_closures", num(0)),
+                assign_stmt(id("i"), num(0)),
+                while_(
+                    binary(BinOp::Lt, id("i"), member(id("fns"), "length")),
+                    vec![
+                        assign_stmt(
+                            id("sum_closures"),
+                            binary(
+                                BinOp::Add,
+                                id("sum_closures"),
+                                call(index(id("fns"), id("i")), vec![]),
+                            ),
+                        ),
+                        assign_stmt(id("i"), binary(BinOp::Add, id("i"), num(1))),
+                    ],
+                ),
+                ret(binary(BinOp::Add, id("acc"), id("sum_closures"))),
+            ],
+        ),
+        log(binary(
+            BinOp::Add,
+            id("outer"),
+            call(id("compute"), vec![num(4)]),
+        )),
+    ];
+
+    let with_let = program_to_string_with_options(
+        &program,
+        PrintOptions {
+            style: Style::Compact,
+            var_hoisted_locals: false,
+            ..PrintOptions::default()
+        },
+    );
+    let with_var = program_to_string_with_options(
+        &program,
+        PrintOptions {
+            style: Style::Compact,
+            var_hoisted_locals: true,
+            ..PrintOptions::default()
+        },
+    );
+    assert!(with_var.contains("var acc=0,i=0,fns=[];"), "{with_var}");
+    assert!(with_var.contains("let captured=i;"), "{with_var}");
+    assert!(with_var.contains("{let acc=999;"), "{with_var}");
+    assert!(with_var.starts_with("let outer=100;\n"), "{with_var}");
+
+    for prefix in ["", "\"use strict\";\n"] {
+        let out_let = test_node::run(test_node::Node::Stdin(&format!("{prefix}{with_let}")))
+            .expect("node required");
+        let out_var = test_node::run(test_node::Node::Stdin(&format!("{prefix}{with_var}")))
+            .expect("node required");
+        assert!(
+            out_let.status.success(),
+            "let failed: {}",
+            String::from_utf8_lossy(&out_let.stderr)
+        );
+        assert!(
+            out_var.status.success(),
+            "var failed: {}",
+            String::from_utf8_lossy(&out_var.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_let.stdout),
+            String::from_utf8_lossy(&out_var.stdout)
+        );
+    }
+}

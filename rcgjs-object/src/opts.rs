@@ -170,17 +170,26 @@ impl StrRepr {
 }
 
 /// Writes `profile`'s settings into `opts`, before any explicit option is read.
-fn apply_profile(profile: Profile, opts: &mut Opts) {
+pub fn apply_profile(profile: Profile, opts: &mut Opts) {
     opts.profile = Some(profile);
     match profile {
         Profile::Dev => {
             opts.optimizer = OptimizerMode::Off;
+            opts.optimizer_passes = OptimizerPassMask::ALL;
             opts.minify = MinifyMode::Off;
             opts.ecma_target = EcmaTarget::Latest;
             opts.str_repr = StrRepr::Bytes;
         }
-        Profile::ReleaseSpeed | Profile::ReleaseSize => {
+        Profile::ReleaseSpeed => {
             opts.optimizer = OptimizerMode::On;
+            opts.optimizer_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
+            opts.ecma_target = EcmaTarget::Latest;
+            opts.minify = MinifyMode::All;
+            opts.str_repr = StrRepr::Bytes;
+        }
+        Profile::ReleaseSize => {
+            opts.optimizer = OptimizerMode::On;
+            opts.optimizer_passes = OptimizerPassMask::ALL;
             opts.ecma_target = EcmaTarget::Es2018;
             opts.minify = MinifyMode::All;
             opts.str_repr = StrRepr::Bytes;
@@ -258,6 +267,16 @@ impl OptimizerPassMask {
         self.0 & pass.bit() != 0
     }
 
+    /// Returns a copy of `self` with `pass` enabled.
+    pub const fn with(self, pass: OptimizerPass) -> Self {
+        Self(self.0 | pass.bit())
+    }
+
+    /// Returns a copy of `self` with `pass` disabled.
+    pub const fn without(self, pass: OptimizerPass) -> Self {
+        Self(self.0 & !pass.bit())
+    }
+
     pub fn ordered(self) -> impl Iterator<Item = OptimizerPass> {
         OptimizerPass::ORDERED
             .into_iter()
@@ -278,6 +297,30 @@ impl OptimizerPassMask {
             mask.0 |= pass.bit();
         }
         Some(mask)
+    }
+
+    /// Applies a `js-opt-passes=` value on top of `self`.
+    ///
+    /// Accepts absolute masks (`all`, `none`, or comma-separated pass names) as well as relative
+    /// delta lists whose entries each start with `+` or `-` (for example `+link-dedup` to
+    /// re-enable `link-dedup` on top of `js-profile=release-speed`).
+    pub fn apply_spec(self, value: &str) -> Option<Self> {
+        if value.is_empty() {
+            return None;
+        }
+        if value.starts_with('+') || value.starts_with('-') {
+            let mut mask = self;
+            for token in value.split(',') {
+                if let Some(name) = token.strip_prefix('+') {
+                    mask = mask.with(OptimizerPass::parse(name)?);
+                } else {
+                    let name = token.strip_prefix('-')?;
+                    mask = mask.without(OptimizerPass::parse(name)?);
+                }
+            }
+            return Some(mask);
+        }
+        Self::parse(value)
     }
 }
 
@@ -521,6 +564,15 @@ impl Opts {
     /// Whether whole-program optimization is enabled.
     pub const fn is_optimized(&self) -> bool {
         matches!(self.optimizer, OptimizerMode::On)
+    }
+
+    /// Whether hoisted top-level function locals should be emitted with `var` instead of `let`.
+    ///
+    /// Active under optimized [`Profile::ReleaseSpeed`] builds to avoid JS engine TDZ checks on
+    /// function-top hoisted locals while preserving `let` in `dev`, `release-size`, and
+    /// unprofiled builds.
+    pub const fn var_hoisted_locals(&self) -> bool {
+        self.is_optimized() && matches!(self.profile, Some(Profile::ReleaseSpeed))
     }
 
     /// Whether a rendered source file is inside the configured workspace.
@@ -778,14 +830,14 @@ fn parse_flag(arg: &str, opts: &mut Opts, dcx: &dyn Diagnostics) {
             Some(mode) => opts.optimizer = mode,
             None => bad_value(dcx, key, value, "off`, `on"),
         },
-        "js-opt-passes" => match value.and_then(OptimizerPassMask::parse) {
+        "js-opt-passes" => match value.and_then(|spec| opts.optimizer_passes.apply_spec(spec)) {
             Some(passes) => opts.optimizer_passes = passes,
             None => bad_value(
                 dcx,
                 key,
                 value,
-                "all`, `none`, or a comma list of `sroa`, `ast-dce`, `future-poller`, \
-                 `native-representations`, and `link-dedup`",
+                "all`, `none`, a comma list of `sroa`, `ast-dce`, `future-poller`, \
+                 `native-representations`, and `link-dedup`, or `+`/`-` deltas of them",
             ),
         },
         "js-opt-warnings" => set_on_off(dcx, key, value, &mut opts.optimization_warnings),
@@ -1180,7 +1232,9 @@ mod tests {
         let dev = opts_of("js-profile=dev");
         assert_eq!(dev.profile, Some(Profile::Dev));
         assert_eq!(dev.optimizer, OptimizerMode::Off);
+        assert_eq!(dev.optimizer_passes, OptimizerPassMask::ALL);
         assert!(!dev.is_optimized());
+        assert!(!dev.var_hoisted_locals());
         assert_eq!(dev.ecma_target, EcmaTarget::Latest);
         assert_eq!(dev.str_repr, StrRepr::Bytes);
         assert_eq!(dev.minify, MinifyMode::Off);
@@ -1195,15 +1249,42 @@ mod tests {
         assert_eq!(Profile::parse("release-size"), Some(Profile::ReleaseSize));
         assert_eq!(Profile::parse("report"), None);
 
-        for (name, expected_profile) in [
-            ("release", Profile::ReleaseSpeed),
-            ("release-speed", Profile::ReleaseSpeed),
-            ("release-balanced", Profile::ReleaseSpeed),
-            ("release-size", Profile::ReleaseSize),
+        let speed_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
+        for (name, expected_profile, expected_target, expected_passes, expected_var) in [
+            (
+                "release",
+                Profile::ReleaseSpeed,
+                EcmaTarget::Latest,
+                speed_passes,
+                true,
+            ),
+            (
+                "release-speed",
+                Profile::ReleaseSpeed,
+                EcmaTarget::Latest,
+                speed_passes,
+                true,
+            ),
+            (
+                "release-balanced",
+                Profile::ReleaseSpeed,
+                EcmaTarget::Latest,
+                speed_passes,
+                true,
+            ),
+            (
+                "release-size",
+                Profile::ReleaseSize,
+                EcmaTarget::Es2018,
+                OptimizerPassMask::ALL,
+                false,
+            ),
         ] {
             let opts = opts_of(&format!("js-profile={name}"));
             assert_eq!(opts.profile, Some(expected_profile), "{name}");
-            assert_eq!(opts.ecma_target, EcmaTarget::Es2018, "{name}");
+            assert_eq!(opts.ecma_target, expected_target, "{name}");
+            assert_eq!(opts.optimizer_passes, expected_passes, "{name}");
+            assert_eq!(opts.var_hoisted_locals(), expected_var, "{name}");
             assert_eq!(opts.str_repr, StrRepr::Bytes, "{name}");
             assert_eq!(opts.minify, MinifyMode::All, "{name}");
             assert!(opts.minify.is_enabled(), "{name}");
@@ -1326,13 +1407,112 @@ mod tests {
         assert!(opts.is_optimized());
         assert_eq!(opts.profile, Some(Profile::Dev));
 
-        // Profiles are overlaid in order: a later `dev` resets the fields it sets.
+        // Profiles are overlaid in order: a later `dev` or `release-size` resets every field it sets.
         let opts = opts_of("js-profile=release-speed js-profile=dev");
         assert_eq!(opts.profile, Some(Profile::Dev));
         assert_eq!(opts.optimizer, OptimizerMode::Off);
+        assert_eq!(opts.optimizer_passes, OptimizerPassMask::ALL);
         assert_eq!(opts.minify, MinifyMode::Off);
         assert_eq!(opts.ecma_target, EcmaTarget::Latest);
         assert_eq!(opts.str_repr, StrRepr::Bytes);
+
+        let opts = opts_of("js-profile=release-speed js-profile=release-size");
+        assert_eq!(opts.profile, Some(Profile::ReleaseSize));
+        assert_eq!(opts.ecma_target, EcmaTarget::Es2018);
+        assert_eq!(opts.optimizer_passes, OptimizerPassMask::ALL);
+        assert!(opts.applies(OptimizerPass::LinkDedup));
+    }
+
+    #[test]
+    fn release_speed_vs_release_size_ecma_target_and_link_dedup_overrides() {
+        // Default / unprofiled `Opts` keeps `Latest` and `LinkDedup` enabled when `js-opt=on`.
+        let unprofiled_opt = opts_of("js-opt=on");
+        assert_eq!(unprofiled_opt.profile, None);
+        assert_eq!(unprofiled_opt.ecma_target, EcmaTarget::Latest);
+        assert!(unprofiled_opt.applies(OptimizerPass::LinkDedup));
+        assert!(!unprofiled_opt.var_hoisted_locals());
+
+        // `ReleaseSpeed` defaults to `Latest` and disables `LinkDedup` while keeping all other
+        // optimizer passes enabled.
+        let speed = opts_of("js-profile=release-speed");
+        assert_eq!(speed.ecma_target, EcmaTarget::Latest);
+        assert!(!speed.applies(OptimizerPass::LinkDedup));
+        assert!(!speed.analyzes(OptimizerPass::LinkDedup));
+        for pass in [
+            OptimizerPass::Sroa,
+            OptimizerPass::AstDce,
+            OptimizerPass::FuturePoller,
+            OptimizerPass::NativeRepresentations,
+        ] {
+            assert!(speed.applies(pass), "{pass:?}");
+        }
+        assert!(speed.var_hoisted_locals());
+
+        // `ReleaseSize` keeps `Es2018` and `LinkDedup` enabled.
+        let size = opts_of("js-profile=release-size");
+        assert_eq!(size.ecma_target, EcmaTarget::Es2018);
+        for pass in OptimizerPass::ORDERED {
+            assert!(size.applies(pass), "{pass:?}");
+        }
+        assert!(!size.var_hoisted_locals());
+
+        // Explicit `js-ecma-target=2018` beats `release-speed` on either side.
+        for line in [
+            "js-profile=release-speed js-ecma-target=2018",
+            "js-ecma-target=2018 js-profile=release-speed",
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.ecma_target, EcmaTarget::Es2018, "{line}");
+            assert!(!opts.applies(OptimizerPass::LinkDedup), "{line}");
+        }
+
+        // Explicit `js-opt-passes=link-dedup` selects only `LinkDedup` on either side.
+        for line in [
+            "js-profile=release-speed js-opt-passes=link-dedup",
+            "js-opt-passes=link-dedup js-profile=release-speed",
+        ] {
+            let opts = opts_of(line);
+            assert!(opts.applies(OptimizerPass::LinkDedup), "{line}");
+            assert!(!opts.applies(OptimizerPass::Sroa), "{line}");
+        }
+
+        // Relative `+link-dedup` re-enables `LinkDedup` while preserving the rest of `release-speed`.
+        for line in [
+            "js-profile=release-speed js-opt-passes=+link-dedup",
+            "js-opt-passes=+link-dedup js-profile=release-speed",
+            "js-profile=release-speed js-opt-passes=all",
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.optimizer_passes, OptimizerPassMask::ALL, "{line}");
+            assert!(opts.applies(OptimizerPass::LinkDedup), "{line}");
+            assert!(opts.applies(OptimizerPass::Sroa), "{line}");
+        }
+
+        // Relative `-link-dedup` disables `LinkDedup` on top of `release-size`.
+        for line in [
+            "js-profile=release-size js-opt-passes=-link-dedup",
+            "js-opt-passes=-link-dedup js-profile=release-size",
+        ] {
+            let opts = opts_of(line);
+            assert!(!opts.applies(OptimizerPass::LinkDedup), "{line}");
+            assert!(opts.applies(OptimizerPass::Sroa), "{line}");
+        }
+
+        // Disabling the optimizer turns off `var_hoisted_locals` too.
+        assert!(!opts_of("js-profile=release-speed js-opt=off").var_hoisted_locals());
+
+        // Malformed delta specs report an error.
+        for bad in [
+            "js-opt-passes=",
+            "js-opt-passes=+",
+            "js-opt-passes=-",
+            "js-opt-passes=+bogus",
+            "js-opt-passes=+link-dedup,sroa",
+            "js-opt-passes=sroa,+link-dedup",
+        ] {
+            let (_, collected) = parse_line(bad);
+            assert_eq!(collected.errors.borrow().len(), 1, "{bad}");
+        }
     }
 
     #[test]

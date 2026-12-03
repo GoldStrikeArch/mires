@@ -153,7 +153,10 @@ run_program() {
 ecma_target=latest
 for arg in ${JS_EXTRA_ARGS:-}; do
 	case $arg in
-	js-profile=release-*) ecma_target=2018 ;;
+	js-profile=release-size) ecma_target=2018 ;;
+	js-profile=dev | js-profile=release | js-profile=release-speed | js-profile=release-balanced)
+		ecma_target=latest
+		;;
 	esac
 done
 for arg in ${JS_EXTRA_ARGS:-}; do

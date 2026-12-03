@@ -214,12 +214,10 @@ pub fn emit_assign_pair(
     stmts.push(jsast::assign_stmt(jsast::id(dst_hi), tmp_hi));
 }
 
-fn bool_to_i32(cx: &JsCx<'_>, cond: Expr) -> Expr {
-    if cx.opts.is_optimized() {
-        jsast::binary(JsBinOp::BitOr, cond, jsast::num(0.0))
-    } else {
-        jsast::cond(cond, jsast::num(1.0), jsast::num(0.0))
-    }
+fn bool_to_i32(cond: Expr) -> Expr {
+    // Always emit `cond ? 1 : 0` rather than `cond | 0`: bitwise-OR on a boolean records
+    // `NumberOrOddball` feedback in V8 instead of pure `SignedSmall` Smi feedback.
+    jsast::cond(cond, jsast::num(1.0), jsast::num(0.0))
 }
 
 /// Computes `(lo, hi)` for `Add`, emitting statements into `stmts` and returning the two `Expr`s.
@@ -249,14 +247,11 @@ pub fn add_pair(
     let sum_lo = jsast::i32_wrap(jsast::binary(JsBinOp::Add, al.clone(), bl));
     let (bind_lo, lo_var) = cx.temp(sum_lo);
     stmts.push(bind_lo);
-    let carry = bool_to_i32(
-        cx,
-        jsast::binary(
-            JsBinOp::Lt,
-            jsast::u32_wrap(lo_var.clone()),
-            jsast::u32_wrap(al),
-        ),
-    );
+    let carry = bool_to_i32(jsast::binary(
+        JsBinOp::Lt,
+        jsast::u32_wrap(lo_var.clone()),
+        jsast::u32_wrap(al),
+    ));
     let hi_sum = if const_i32(&bh) == Some(0) {
         jsast::binary(JsBinOp::Add, ah, carry)
     } else if const_i32(&ah) == Some(0) {
@@ -290,10 +285,11 @@ pub fn sub_pair(
     let al = materialize(cx, stmts, al);
     let bl = materialize(cx, stmts, bl);
     let lo = jsast::i32_wrap(jsast::binary(JsBinOp::Sub, al.clone(), bl.clone()));
-    let borrow = bool_to_i32(
-        cx,
-        jsast::binary(JsBinOp::Lt, jsast::u32_wrap(al), jsast::u32_wrap(bl)),
-    );
+    let borrow = bool_to_i32(jsast::binary(
+        JsBinOp::Lt,
+        jsast::u32_wrap(al),
+        jsast::u32_wrap(bl),
+    ));
     let hi_base = if const_i32(&bh) == Some(0) {
         ah
     } else {
@@ -311,10 +307,11 @@ pub fn neg_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, (al, ah): (Expr, Expr)
     }
     let lo = jsast::i32_wrap(jsast::neg(al));
     let lo_var = materialize(cx, stmts, lo);
-    let carry = bool_to_i32(
-        cx,
-        jsast::binary(JsBinOp::StrictEq, lo_var.clone(), jsast::num(0.0)),
-    );
+    let carry = bool_to_i32(jsast::binary(
+        JsBinOp::StrictEq,
+        lo_var.clone(),
+        jsast::num(0.0),
+    ));
     let hi = jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::bit_not(ah), carry));
     (lo_var, hi)
 }
@@ -1538,7 +1535,7 @@ pub fn cast_to_i64_pair(
     val: Expr,
 ) -> (Expr, Expr) {
     if from_is_bool {
-        let lo = bool_to_i32(cx, val);
+        let lo = bool_to_i32(val);
         return (lo, jsast::num(0.0));
     }
     if from_is_128 {
@@ -6387,6 +6384,19 @@ for (const a of sEdges) {{
             "loop i64 divrem Node test failed:\n{}\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn bool_to_i32_always_emits_smi_ternary() {
+        let cond = jsast::binary(
+            JsBinOp::Lt,
+            jsast::u32_wrap(jsast::id("a")),
+            jsast::u32_wrap(jsast::id("b")),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&bool_to_i32(cond)),
+            "a >>> 0 < b >>> 0 ? 1 : 0"
         );
     }
 }

@@ -420,9 +420,10 @@ fn cses_dominating_char_code_at_and_folds_bool_bit_identities() {
     );
     assert!(
         !printed.contains("Math.imul")
-            && !printed.contains("? 1 : 0")
+            && printed.contains("? 1 : 0")
+            && !printed.contains("| 0")
             && !printed.contains("!== false"),
-        "expected imul(x,1), bool?1:0, and !==false folded: {printed}"
+        "expected imul(x,1) and !==false folded while keeping Smi bool?1:0: {printed}"
     );
     assert!(
         printed.contains("x & 15"),

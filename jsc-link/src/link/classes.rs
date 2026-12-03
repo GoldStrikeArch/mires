@@ -1,10 +1,12 @@
 //! ES6 wrapper `class` synthesis for `#[js_export] impl ClassName` method groups.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 use rcgjs_object::dts::{parse_class_export, parse_default_export, ClassExportOp};
 
+use crate::item::LinkItem;
+use crate::jslex::{self, TokenKind};
 use crate::opts::{Modules, Opts};
 
 use super::emit::{export_name_of, Unit};
@@ -12,27 +14,184 @@ use super::emit::{export_name_of, Unit};
 #[derive(Default)]
 struct ClassSynth<'a> {
     drop_fn: Option<&'a str>,
-    ctor_fn: Option<&'a str>,
+    ctor_fn: Option<(&'a str, Option<usize>)>,
     getters: Vec<(&'a str, &'a str)>,
     setters: Vec<(&'a str, &'a str)>,
-    methods: Vec<(&'a str, &'a str)>,
-    consuming_methods: Vec<(&'a str, &'a str)>,
-    static_ctors: Vec<(&'a str, &'a str)>,
-    static_methods: Vec<(&'a str, &'a str)>,
+    methods: Vec<(&'a str, &'a str, Option<usize>)>,
+    consuming_methods: Vec<(&'a str, &'a str, Option<usize>)>,
+    static_ctors: Vec<(&'a str, &'a str, Option<usize>)>,
+    static_methods: Vec<(&'a str, &'a str, Option<usize>)>,
+}
+
+/// Extracts the exact parameter count of `function <item.name>(...)` at top level in `item.js`,
+/// returning `None` if no matching function declaration is found or if it has a top-level `...`
+/// rest parameter.
+fn extract_fn_param_count(item: &LinkItem) -> Option<usize> {
+    let source = &item.js;
+    let mut tokens = Vec::with_capacity(source.len() / 8);
+    jslex::for_each_non_trivia_token(source, |tok, _| tokens.push(tok));
+
+    let target_name = item.name.as_str();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        match tok.kind {
+            TokenKind::TemplateHead => brace_depth += 1,
+            TokenKind::TemplateTail => brace_depth = brace_depth.saturating_sub(1),
+            TokenKind::Punct => match tok.text(source) {
+                "{" => brace_depth += 1,
+                "}" => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            },
+            TokenKind::Ident if brace_depth == 0 && tok.text(source) == "function" => {
+                if let (Some(name_tok), Some(open_tok)) = (tokens.get(i + 1), tokens.get(i + 2)) {
+                    if name_tok.kind == TokenKind::Ident
+                        && name_tok.text(source) == target_name
+                        && open_tok.kind == TokenKind::Punct
+                        && open_tok.text(source) == "("
+                    {
+                        return count_fixed_params(source, &tokens[i + 3..]);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn count_fixed_params(source: &str, tokens: &[jslex::Token]) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut count = 0usize;
+    let mut has_param = false;
+
+    for &tok in tokens {
+        let at_top = paren == 0 && bracket == 0 && brace == 0;
+        match tok.kind {
+            TokenKind::TemplateHead => {
+                brace += 1;
+                has_param = true;
+            }
+            TokenKind::TemplateTail => {
+                brace = brace.checked_sub(1)?;
+                has_param = true;
+            }
+            TokenKind::Punct => match tok.text(source) {
+                ")" if at_top => {
+                    if has_param {
+                        count += 1;
+                    }
+                    return Some(count);
+                }
+                "..." if at_top => return None,
+                "," if at_top => {
+                    if !has_param {
+                        return None;
+                    }
+                    count += 1;
+                    has_param = false;
+                }
+                "(" => {
+                    paren += 1;
+                    has_param = true;
+                }
+                ")" => {
+                    paren = paren.checked_sub(1)?;
+                    has_param = true;
+                }
+                "[" => {
+                    bracket += 1;
+                    has_param = true;
+                }
+                "]" => {
+                    bracket = bracket.checked_sub(1)?;
+                    has_param = true;
+                }
+                "{" => {
+                    brace += 1;
+                    has_param = true;
+                }
+                "}" => {
+                    brace = brace.checked_sub(1)?;
+                    has_param = true;
+                }
+                _ => has_param = true,
+            },
+            _ => has_param = true,
+        }
+    }
+    None
+}
+
+fn format_fixed_params(count: usize, compact: bool) -> String {
+    let sep = if compact { "," } else { ", " };
+    let mut out = String::new();
+    for idx in 0..count {
+        if idx > 0 {
+            out.push_str(sep);
+        }
+        let _ = write!(out, "a{idx}");
+    }
+    out
+}
+
+fn pick_ctor_token(
+    unit: &Unit<'_>,
+    renames: &BTreeMap<String, String>,
+    classes: &BTreeMap<&str, ClassSynth<'_>>,
+) -> String {
+    let mut used: HashSet<&str> = HashSet::new();
+    for item in &unit.items {
+        used.insert(item.name.as_str());
+        jslex::for_each_non_trivia_token(&item.js, |tok, text| {
+            if tok.kind == TokenKind::Ident {
+                used.insert(text);
+            }
+        });
+    }
+    for renamed in renames.values() {
+        used.insert(renamed.as_str());
+    }
+    for &class_name in classes.keys() {
+        used.insert(class_name);
+    }
+    if !used.contains("__mires_ct") {
+        return "__mires_ct".to_owned();
+    }
+    let mut suffix = 0usize;
+    loop {
+        let candidate = format!("__mires_ct_{suffix}");
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 /// Structured emitter that renders an ES2018-compatible ES6 wrapper `class` in either compact
 /// (minified) or readable formatting from a single template.
-struct ClassEmitter {
+struct ClassEmitter<'a> {
     out: String,
     compact: bool,
+    ct_token: &'a str,
 }
 
-impl ClassEmitter {
-    fn new(compact: bool) -> Self {
+impl<'a> ClassEmitter<'a> {
+    fn new(compact: bool, ct_token: &'a str) -> Self {
+        let mut out = String::new();
+        if compact {
+            let _ = writeln!(out, "const {ct_token}=Symbol();");
+        } else {
+            let _ = writeln!(out, "\nconst {ct_token} = Symbol();");
+        }
         Self {
-            out: String::new(),
+            out,
             compact,
+            ct_token,
         }
     }
 
@@ -54,6 +213,7 @@ impl ClassEmitter {
 
     fn emit_class(&mut self, class_name: &str, cls: ClassSynth<'_>, export_global: bool) {
         let s = self.sp();
+        let ct = self.ct_token;
         if self.compact {
             let _ = write!(self.out, "class {class_name}{{");
         } else {
@@ -62,22 +222,49 @@ impl ClassEmitter {
 
         self.member(
             "static _fromPtr(p)",
-            &format!(
-                "const o{s}={s}Object.create({class_name}.prototype);{s}o._ptr{s}={s}p;{s}return o;"
-            ),
+            &format!("return new {class_name}({ct},{s}p);"),
         );
 
         match cls.ctor_fn {
-            Some(ctor) => {
+            Some((ctor, Some(0))) => {
+                self.member(
+                    &format!("constructor(a0,{s}a1)"),
+                    &format!(
+                        "if{s}(a0{s}==={s}{ct}){s}{{{s}this._ptr{s}={s}a1;{s}return;{s}}}{s}this._ptr{s}={s}{ctor}();"
+                    ),
+                );
+            }
+            Some((ctor, Some(1))) => {
+                self.member(
+                    &format!("constructor(a0,{s}a1)"),
+                    &format!(
+                        "if{s}(a0{s}==={s}{ct}){s}{{{s}this._ptr{s}={s}a1;{s}return;{s}}}{s}this._ptr{s}={s}{ctor}(a0);"
+                    ),
+                );
+            }
+            Some((ctor, Some(arity))) => {
+                let params = format_fixed_params(arity, self.compact);
+                self.member(
+                    &format!("constructor({params})"),
+                    &format!(
+                        "if{s}(a0{s}==={s}{ct}){s}{{{s}this._ptr{s}={s}a1;{s}return;{s}}}{s}this._ptr{s}={s}{ctor}({params});"
+                    ),
+                );
+            }
+            Some((ctor, None)) => {
                 self.member(
                     "constructor(...a)",
-                    &format!("this._ptr{s}={s}{ctor}(...a);"),
+                    &format!(
+                        "if{s}(a[0]{s}==={s}{ct}){s}{{{s}this._ptr{s}={s}a[1];{s}return;{s}}}{s}this._ptr{s}={s}{ctor}(...a);"
+                    ),
                 );
             }
             None => {
                 self.member(
-                    "constructor()",
-                    &format!("throw new Error(\"{class_name} cannot be constructed directly\");"),
+                    &format!("constructor(t,{s}p)"),
+                    &format!(
+                        "if{s}(t{s}!=={s}{ct}){s}throw new Error(\"{class_name} cannot be constructed directly\");{s}this._ptr{s}={s}p;"
+                    ),
                 );
             }
         }
@@ -100,31 +287,89 @@ impl ClassEmitter {
                 &format!("{brand_guard}{s}{freed_guard}{s}{target}(this._ptr,{s}v);"),
             );
         }
-        for (method, target) in cls.methods {
-            self.member(
-                &format!("{method}(...a)"),
-                &format!("{brand_guard}{s}{freed_guard}{s}return {target}(this._ptr,{s}...a);"),
-            );
-        }
-        for (method, target) in cls.consuming_methods {
-            self.member(
-                &format!("{method}(...a)"),
-                &format!(
-                    "{brand_guard}{s}{freed_guard}{s}const p{s}={s}this._ptr;{s}this._ptr{s}={s}null;{s}return {target}(p,{s}...a);"
+        for (method, target, arity) in cls.methods {
+            match arity {
+                Some(0) => self.member(
+                    &format!("{method}()"),
+                    &format!("{brand_guard}{s}{freed_guard}{s}return {target}(this._ptr);"),
                 ),
-            );
+                Some(n) => {
+                    let params = format_fixed_params(n, self.compact);
+                    self.member(
+                        &format!("{method}({params})"),
+                        &format!(
+                            "{brand_guard}{s}{freed_guard}{s}return {target}(this._ptr,{s}{params});"
+                        ),
+                    );
+                }
+                None => self.member(
+                    &format!("{method}(...a)"),
+                    &format!("{brand_guard}{s}{freed_guard}{s}return {target}(this._ptr,{s}...a);"),
+                ),
+            }
         }
-        for (method, target) in cls.static_ctors {
-            self.member(
-                &format!("static {method}(...a)"),
-                &format!("return {class_name}._fromPtr({target}(...a));"),
-            );
+        for (method, target, arity) in cls.consuming_methods {
+            match arity {
+                Some(0) => self.member(
+                    &format!("{method}()"),
+                    &format!(
+                        "{brand_guard}{s}{freed_guard}{s}const p{s}={s}this._ptr;{s}this._ptr{s}={s}null;{s}return {target}(p);"
+                    ),
+                ),
+                Some(n) => {
+                    let params = format_fixed_params(n, self.compact);
+                    self.member(
+                        &format!("{method}({params})"),
+                        &format!(
+                            "{brand_guard}{s}{freed_guard}{s}const p{s}={s}this._ptr;{s}this._ptr{s}={s}null;{s}return {target}(p,{s}{params});"
+                        ),
+                    );
+                }
+                None => self.member(
+                    &format!("{method}(...a)"),
+                    &format!(
+                        "{brand_guard}{s}{freed_guard}{s}const p{s}={s}this._ptr;{s}this._ptr{s}={s}null;{s}return {target}(p,{s}...a);"
+                    ),
+                ),
+            }
         }
-        for (method, target) in cls.static_methods {
-            self.member(
-                &format!("static {method}(...a)"),
-                &format!("return {target}(...a);"),
-            );
+        for (method, target, arity) in cls.static_ctors {
+            match arity {
+                Some(0) => self.member(
+                    &format!("static {method}()"),
+                    &format!("return {class_name}._fromPtr({target}());"),
+                ),
+                Some(n) => {
+                    let params = format_fixed_params(n, self.compact);
+                    self.member(
+                        &format!("static {method}({params})"),
+                        &format!("return {class_name}._fromPtr({target}({params}));"),
+                    );
+                }
+                None => self.member(
+                    &format!("static {method}(...a)"),
+                    &format!("return {class_name}._fromPtr({target}(...a));"),
+                ),
+            }
+        }
+        for (method, target, arity) in cls.static_methods {
+            match arity {
+                Some(0) => self.member(
+                    &format!("static {method}()"),
+                    &format!("return {target}();"),
+                ),
+                Some(n) => {
+                    let params = format_fixed_params(n, self.compact);
+                    self.member(
+                        &format!("static {method}({params})"),
+                        &format!("return {target}({params});"),
+                    );
+                }
+                None => self.member(
+                    &format!("static {method}(...a)"),
+                    &format!("return {target}(...a);"),
+                ),
+            }
         }
         if let Some(drop_fn) = cls.drop_fn {
             self.member(
@@ -174,22 +419,37 @@ pub(super) fn synthesize_classes(
         let entry = classes.entry(class_name).or_default();
         match op {
             ClassExportOp::Drop => entry.drop_fn = Some(fn_ident),
-            ClassExportOp::Ctor => entry.ctor_fn = Some(fn_ident),
+            ClassExportOp::Ctor => {
+                entry.ctor_fn = Some((fn_ident, extract_fn_param_count(item)));
+            }
             ClassExportOp::Getter(prop) => entry.getters.push((prop, fn_ident)),
             ClassExportOp::Setter(prop) => entry.setters.push((prop, fn_ident)),
-            ClassExportOp::Method(method) => entry.methods.push((method, fn_ident)),
-            ClassExportOp::ConsumingMethod(method) => {
-                entry.consuming_methods.push((method, fn_ident));
+            ClassExportOp::Method(method) => {
+                let arity = extract_fn_param_count(item).and_then(|n| n.checked_sub(1));
+                entry.methods.push((method, fn_ident, arity));
             }
-            ClassExportOp::StaticCtor(method) => entry.static_ctors.push((method, fn_ident)),
-            ClassExportOp::StaticMethod(method) => entry.static_methods.push((method, fn_ident)),
+            ClassExportOp::ConsumingMethod(method) => {
+                let arity = extract_fn_param_count(item).and_then(|n| n.checked_sub(1));
+                entry.consuming_methods.push((method, fn_ident, arity));
+            }
+            ClassExportOp::StaticCtor(method) => {
+                entry
+                    .static_ctors
+                    .push((method, fn_ident, extract_fn_param_count(item)));
+            }
+            ClassExportOp::StaticMethod(method) => {
+                entry
+                    .static_methods
+                    .push((method, fn_ident, extract_fn_param_count(item)));
+            }
         }
     }
     if classes.is_empty() {
         return String::new();
     }
 
-    let mut emitter = ClassEmitter::new(opts.minify.is_enabled());
+    let ct_token = pick_ctor_token(unit, renames, &classes);
+    let mut emitter = ClassEmitter::new(opts.minify.is_enabled(), &ct_token);
     let export_global = opts.modules != Modules::Esm;
     for (class_name, cls) in classes {
         emitter.emit_class(class_name, cls, export_global);
@@ -387,6 +647,22 @@ mod tests {
         );
         assert!(inline_text.contains("get count()"), "{inline_text}");
         assert!(inline_text.contains("set count(v)"), "{inline_text}");
+        assert!(
+            inline_text.contains("const __mires_ct = Symbol();\n"),
+            "expected unit-private constructor token:\n{inline_text}"
+        );
+        assert!(
+            !inline_text.contains("Object.create("),
+            "_fromPtr must construct through class constructor, not Object.create:\n{inline_text}"
+        );
+        assert!(
+            !inline_text.contains("...a"),
+            "all fixed-arity methods/ctors must avoid rest/spread:\n{inline_text}"
+        );
+        assert!(inline_text.contains("add(a0) {"), "{inline_text}");
+        assert!(inline_text.contains("intoValue() {"), "{inline_text}");
+        assert!(inline_text.contains("static fromZero() {"), "{inline_text}");
+        assert!(inline_text.contains("static pi() {"), "{inline_text}");
         fs::write(&inline_path, inline_text).expect("write inline.mjs");
 
         // 2. Inline runtime mode (minified): compact instanceof guards and zero cls_reg/cls_unreg.
@@ -431,6 +707,12 @@ mod tests {
         );
         assert!(min_text.contains("get count(){"), "{min_text}");
         assert!(min_text.contains("set count(v){"), "{min_text}");
+        assert!(
+            min_text.contains("const __mires_ct=Symbol();\n"),
+            "{min_text}"
+        );
+        assert!(!min_text.contains("Object.create("), "{min_text}");
+        assert!(!min_text.contains("...a"), "{min_text}");
         fs::write(&min_path, min_text).expect("write inline.min.mjs");
 
         // 3. External runtime mode: synthesized classes do not force cls_reg/cls_unreg runtime deps.
@@ -473,8 +755,13 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
   const { default: App, Counter, MathBox, get_drops } = await import(modPath);
 
   assert.strictEqual(MathBox.pi(), 3);
+  assert.throws(() => new MathBox(), /MathBox cannot be constructed directly/);
+  const mb = MathBox._fromPtr(77);
+  assert.ok(mb instanceof MathBox);
+  assert.deepStrictEqual(Object.getOwnPropertyNames(mb), ['_ptr']);
 
   const c = new Counter(10);
+  assert.deepStrictEqual(Object.getOwnPropertyNames(c), ['_ptr']);
   assert.strictEqual(c.count, 10);
   c.count = 42;
   assert.strictEqual(c.count, 42);
@@ -488,6 +775,8 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
 
   // Consuming method marks freed before transferring ownership.
   const c2 = Counter.fromZero();
+  assert.ok(c2 instanceof Counter);
+  assert.deepStrictEqual(Object.getOwnPropertyNames(c2), ['_ptr']);
   assert.strictEqual(c2.count, 0);
   c2.count = 7;
   assert.strictEqual(c2.intoValue(), 7);
@@ -521,6 +810,168 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
             String::from_utf8_lossy(&out.stderr),
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_fn_param_count_handles_fixed_default_destructuring_and_rest_params() {
+        let mk = |name: &str, js: &str| make_exported_fn(name.to_owned(), js.to_owned());
+        assert_eq!(extract_fn_param_count(&mk("f", "function f() {}")), Some(0));
+        assert_eq!(
+            extract_fn_param_count(&mk("f", "// comment\nfunction f(a) { return a; }")),
+            Some(1)
+        );
+        assert_eq!(
+            extract_fn_param_count(&mk(
+                "f",
+                "function f(a, b = foo(1, 2), { c, d } = { c: 1, d: 2 }, [e, ...r],) {}"
+            )),
+            Some(4)
+        );
+        assert_eq!(
+            extract_fn_param_count(&mk("f", "function f(...args) {}")),
+            None
+        );
+        assert_eq!(
+            extract_fn_param_count(&mk("f", "function f(a, ...rest) {}")),
+            None
+        );
+        assert_eq!(
+            extract_fn_param_count(&mk("f", "const f = (a, b) => a + b;")),
+            None
+        );
+    }
+
+    #[test]
+    fn fixed_arity_ctors_rest_fallback_and_ct_token_collision_avoidance_run_in_node() {
+        let dir = temp_dir("fixed-arity-ct-token");
+
+        let zero_ctor = encode_class_export("Zero", ClassExportOp::Ctor);
+        let zero_get = encode_class_export("Zero", ClassExportOp::Method("val"));
+        let tri_ctor = encode_class_export("Triple", ClassExportOp::Ctor);
+        let tri_sum = encode_class_export("Triple", ClassExportOp::Method("sumWith"));
+        let tri_make = encode_class_export("Triple", ClassExportOp::StaticCtor("fromPair"));
+        let var_ctor = encode_class_export("Variadic", ClassExportOp::Ctor);
+        let var_call = encode_class_export("Variadic", ClassExportOp::Method("join"));
+
+        // Deliberately define `__mires_ct` in the unit so the synthesized token must pick `__mires_ct_0`.
+        let collision_item = make_exported_fn(
+            "__mires_ct".to_owned(),
+            "function __mires_ct() { return 'user'; }\n".to_owned(),
+        );
+        let owned = vec![
+            collision_item,
+            make_exported_fn(
+                zero_ctor.clone(),
+                format!("function {zero_ctor}() {{ return 42; }}\n"),
+            ),
+            make_exported_fn(
+                zero_get.clone(),
+                format!("function {zero_get}(p) {{ return p; }}\n"),
+            ),
+            make_exported_fn(
+                tri_ctor.clone(),
+                format!("function {tri_ctor}(a, b, c) {{ return a + b * 10 + c * 100; }}\n"),
+            ),
+            make_exported_fn(
+                tri_sum.clone(),
+                format!("function {tri_sum}(p, x, y) {{ return p + x + y; }}\n"),
+            ),
+            make_exported_fn(
+                tri_make.clone(),
+                format!("function {tri_make}(x, y) {{ return x + y; }}\n"),
+            ),
+            make_exported_fn(
+                var_ctor.clone(),
+                format!("function {var_ctor}(...xs) {{ return xs.length; }}\n"),
+            ),
+            make_exported_fn(
+                var_call.clone(),
+                format!("function {var_call}(p, ...xs) {{ return p + xs.reduce((a, b) => a + b, 0); }}\n"),
+            ),
+        ];
+        let items: Vec<&LinkItem> = owned.iter().collect();
+
+        let mod_path = dir.join("classes.mjs");
+        let opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::None,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let printed = print_units_with_opts(
+            &dcx,
+            &opts,
+            &BTreeMap::new(),
+            &[Unit {
+                label: "classes".to_owned(),
+                path: Some(mod_path.clone()),
+                items,
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx.errors(), 0);
+        let text = &printed[0].text;
+        assert!(
+            text.contains("const __mires_ct_0 = Symbol();\n"),
+            "expected collision-free token `__mires_ct_0`:\n{text}"
+        );
+        assert!(
+            text.contains("constructor(a0, a1) { if (a0 === __mires_ct_0)"),
+            "expected 0-arg ctor with token check:\n{text}"
+        );
+        assert!(
+            text.contains("constructor(a0, a1, a2) { if (a0 === __mires_ct_0)"),
+            "expected 3-arg ctor with exact fixed params:\n{text}"
+        );
+        assert!(text.contains("sumWith(a0, a1) {"), "{text}");
+        assert!(text.contains("static fromPair(a0, a1) {"), "{text}");
+        assert!(
+            text.contains("constructor(...a) { if (a[0] === __mires_ct_0)"),
+            "expected variadic fallback ctor:\n{text}"
+        );
+        assert!(text.contains("join(...a) {"), "{text}");
+
+        fs::write(&mod_path, text).expect("write classes.mjs");
+        let runner = dir.join("run.mjs");
+        fs::write(
+            &runner,
+            "\
+import assert from 'node:assert';
+import { Zero, Triple, Variadic, __mires_ct } from './classes.mjs';
+
+assert.strictEqual(__mires_ct(), 'user');
+
+const z1 = new Zero();
+const z2 = Zero._fromPtr(99);
+assert.strictEqual(z1.val(), 42);
+assert.strictEqual(z2.val(), 99);
+assert.ok(z2 instanceof Zero);
+assert.deepStrictEqual(Object.getOwnPropertyNames(z1), ['_ptr']);
+assert.deepStrictEqual(Object.getOwnPropertyNames(z2), ['_ptr']);
+
+const t1 = new Triple(1, 2, 3);
+const t2 = Triple.fromPair(10, 20);
+assert.strictEqual(t1.sumWith(4, 5), 330);
+assert.strictEqual(t2.sumWith(1, 2), 33);
+assert.ok(t2 instanceof Triple);
+
+const v1 = new Variadic(1, 2, 3, 4);
+const v2 = Variadic._fromPtr(10);
+assert.strictEqual(v1.join(5, 6), 15);
+assert.strictEqual(v2.join(1, 2, 3), 16);
+",
+        )
+        .expect("write runner");
+        let out = Command::new("node").arg(&runner).output().expect("node");
+        assert!(
+            out.status.success(),
+            "node fixed-arity/ct-token test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

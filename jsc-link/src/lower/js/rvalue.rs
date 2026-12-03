@@ -2208,13 +2208,7 @@ impl<'a> JsCx<'a> {
         if value::is_bool(table, from_ty) {
             return Ok(match to_repr {
                 IntRepr::BigInt => jsast::cond(value, jsast::bigint(1), jsast::bigint(0)),
-                IntRepr::Number => {
-                    if self.opts.is_optimized() {
-                        jsast::binary(jsast::BinOp::BitOr, value, jsast::num(0))
-                    } else {
-                        jsast::cond(value, jsast::num(1), jsast::num(0))
-                    }
-                }
+                IntRepr::Number => jsast::cond(value, jsast::num(1), jsast::num(0)),
             });
         }
         Ok(match (table.int_repr(from_ty), to_repr) {
@@ -2598,15 +2592,39 @@ impl<'a> JsCx<'a> {
             return jsast::undefined();
         }
         if !self.table.needs_clone(element_ty) {
-            if self.opts.is_optimized() && (8..=0x7fff_ffff).contains(&count) {
-                if let Some((ctor, is_float)) = typed_array_ctor(self.table, element_ty) {
-                    let alloc = jsast::new(jsast::id(ctor), vec![jsast::num(count as f64)]);
-                    let crosses_union = self.table.crosses_transparent_union(element_ty);
-                    return if is_typed_array_zero_elem(&element, is_float, crosses_union) {
-                        alloc
+            if self.opts.is_optimized() {
+                if (8..=0x7fff_ffff).contains(&count) {
+                    if let Some((ctor, is_float)) = typed_array_ctor(self.table, element_ty) {
+                        let alloc = jsast::new(jsast::id(ctor), vec![jsast::num(count as f64)]);
+                        let crosses_union = self.table.crosses_transparent_union(element_ty);
+                        return if is_typed_array_zero_elem(&element, is_float, crosses_union) {
+                            alloc
+                        } else {
+                            jsast::method_call(alloc, "fill", vec![element])
+                        };
+                    }
+                }
+                if count == 0 {
+                    return if jsast::is_droppable(&element) {
+                        jsast::array(Vec::new())
                     } else {
-                        jsast::method_call(alloc, "fill", vec![element])
+                        jsast::seq(vec![element, jsast::array(Vec::new())])
                     };
+                }
+                if count == 1 {
+                    return jsast::array(vec![element]);
+                }
+                if count <= 16 {
+                    if is_cheap_repeat_atom(&element) {
+                        return jsast::array(vec![element; count as usize]);
+                    }
+                    let (bind, tmp) = self.temp(element);
+                    return Lowered::Value(vec![bind], jsast::array(vec![tmp; count as usize]))
+                        .into_expr()
+                        .expect("temp binding is an assignment");
+                }
+                if count <= 256 {
+                    return jsast::rt_call("arr_repeat", vec![jsast::num(count as f64), element]);
                 }
             }
             return jsast::method_call(
@@ -2618,24 +2636,50 @@ impl<'a> JsCx<'a> {
         let (setup, mut elements) = OperandEvaluation::repeat(true, is_constant)
             .capture(vec![element], |value| self.temp(value));
         let element = elements.pop().expect("one repeat operand");
-        let element = if is_constant {
-            element
+        let repeated = if self.opts.is_optimized() {
+            if count == 0 {
+                jsast::array(Vec::new())
+            } else {
+                let cloned = if is_constant {
+                    element
+                } else {
+                    value::clone_expr_with(
+                        self.table,
+                        self.interns,
+                        element_ty,
+                        element,
+                        self.nested_clone,
+                    )
+                };
+                if count <= 4 {
+                    jsast::array(vec![cloned; count as usize])
+                } else {
+                    jsast::rt_call(
+                        "arr_repeat_fn",
+                        vec![jsast::num(count as f64), jsast::arrow(vec![], cloned)],
+                    )
+                }
+            }
         } else {
-            value::clone_expr_with(
-                self.table,
-                self.interns,
-                element_ty,
-                element,
-                self.nested_clone,
+            let cloned = if is_constant {
+                element
+            } else {
+                value::clone_expr_with(
+                    self.table,
+                    self.interns,
+                    element_ty,
+                    element,
+                    self.nested_clone,
+                )
+            };
+            jsast::call(
+                jsast::member(jsast::id("Array"), "from"),
+                vec![
+                    jsast::object_of(vec![("length", jsast::num(count as f64))]),
+                    jsast::arrow(vec![], cloned),
+                ],
             )
         };
-        let repeated = jsast::call(
-            jsast::member(jsast::id("Array"), "from"),
-            vec![
-                jsast::object_of(vec![("length", jsast::num(count as f64))]),
-                jsast::arrow(vec![], element),
-            ],
-        );
         Lowered::Value(setup, repeated)
             .into_expr()
             .expect("operand captures are assignments")
@@ -3319,8 +3363,44 @@ fn extract_syntactic_byte_splat(expr: &Expr, width: u64) -> Option<Expr> {
                 None
             }
         }
+        // `($t = x, [$t, $t, ...])` from non-atomic packed repeat.
+        Expr::Seq(items) if items.len() == 2 => {
+            let Expr::Assign(lhs, rhs) = &items[0] else {
+                return None;
+            };
+            let Expr::Ident(tmp) = lhs.as_ref() else {
+                return None;
+            };
+            let Expr::Array(elems) = &items[1] else {
+                return None;
+            };
+            if elems.len() == width as usize
+                && elems
+                    .iter()
+                    .all(|e| matches!(e, Expr::Ident(id) if id == tmp))
+            {
+                Some((**rhs).clone())
+            } else {
+                None
+            }
+        }
         _ => None,
     }
+}
+
+/// Whether `expr` is a pure, cheap atomic expression safe to repeat directly in a packed
+/// JavaScript array literal `[v, v, ...]` without introducing a temp or code bloat.
+fn is_cheap_repeat_atom(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::BigInt(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined
+            | Expr::Ident(_)
+    ) || matches!(expr, Expr::Str(s) if s.len() <= 16)
 }
 
 /// Returns `(ctor_name, is_float)` when `element_ty` (unwrapping transparent wrappers and
@@ -3606,6 +3686,7 @@ mod tests {
         let t_mu_f64 = TypeId(5);
         let t_arr_u8_8 = TypeId(6);
         let t_arr_mu_u8_8 = TypeId(7);
+        let t_pair = TypeId(8);
 
         let mut table = TypeTable::new();
         table.insert(scalar_desc(
@@ -3639,6 +3720,10 @@ mod tests {
             8,
             None,
         ));
+        let mut pair_desc = scalar_desc(8, TypeKind::Tuple(vec![t_u8, t_u8]), 2, None);
+        pair_desc.js.is_indirect = true;
+        pair_desc.js.needs_clone = true;
+        table.insert(pair_desc);
 
         let func = Func {
             item: ItemId {
@@ -3722,11 +3807,87 @@ mod tests {
             "new Float64Array(8).fill(-0)"
         );
 
-        // `[false; 8]` stays plain JS Array.
+        // `[false; 8]` stays plain JS Array and emits a packed literal (no `HOLEY_ELEMENTS`).
         let bool_repeat = cx.repeat(t_bool, Expr::Bool(false), 8, true);
         assert_eq!(
             jsast::expr_to_string(&bool_repeat),
-            "new Array(8).fill(false)"
+            "[false, false, false, false, false, false, false, false]"
+        );
+
+        // `count == 0` emits `[]` (preserving non-droppable side effects).
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(t_bool, Expr::Bool(true), 0, true)),
+            "[]"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(
+                t_bool,
+                jsast::call(jsast::id("mk"), vec![]),
+                0,
+                false
+            )),
+            "mk(), []"
+        );
+
+        // Non-atomic `count <= 16` binds once to a temp then emits a packed literal.
+        let non_atomic = cx.repeat(t_bool, jsast::call(jsast::id("mk"), vec![]), 3, false);
+        assert_eq!(
+            jsast::expr_to_string(&non_atomic),
+            "$t0 = mk(), [$t0, $t0, $t0]"
+        );
+
+        // Non-TA `16 < count <= 256` uses `__rt.arr_repeat`; `count > 256` falls back to `new Array`.
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(t_bool, Expr::Bool(false), 32, true)),
+            "__rt.arr_repeat(32, false)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(t_bool, Expr::Bool(false), 300, true)),
+            "new Array(300).fill(false)"
+        );
+
+        // `bool as u8` under optimized mode emits ternary `cond ? 1 : 0` (no oddball `| 0`).
+        let bool_cast = cx
+            .int_to_int(t_bool, t_u8, jsast::id("flag"), false)
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&bool_cast), "flag ? 1 : 0");
+
+        // `needs_clone` repeat: `count == 0` -> `[]`, `count <= 4` -> inline literal, `count > 4` -> `__rt.arr_repeat_fn`.
+        let pair_lit = jsast::array(vec![jsast::num(1), jsast::num(2)]);
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(t_pair, pair_lit.clone(), 0, true)),
+            "[]"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(t_pair, pair_lit.clone(), 3, true)),
+            "[[1, 2], [1, 2], [1, 2]]"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(t_pair, pair_lit, 6, true)),
+            "__rt.arr_repeat_fn(6, () => [1, 2])"
+        );
+        let non_const_clone_small = jsast::expr_to_string(&cx.repeat(
+            t_pair,
+            jsast::call(jsast::id("mk"), vec![]),
+            3,
+            false,
+        ));
+        assert!(
+            non_const_clone_small.contains("mk()")
+                && !non_const_clone_small.contains("Array.from")
+                && !non_const_clone_small.contains("=>"),
+            "small needs_clone repeat must unroll without closure/Array.from: {non_const_clone_small}"
+        );
+        let non_const_clone_big = jsast::expr_to_string(&cx.repeat(
+            t_pair,
+            jsast::call(jsast::id("mk"), vec![]),
+            6,
+            false,
+        ));
+        assert!(
+            non_const_clone_big.contains("mk()")
+                && non_const_clone_big.contains("__rt.arr_repeat_fn(6, () =>"),
+            "large needs_clone repeat must use __rt.arr_repeat_fn: {non_const_clone_big}"
         );
 
         // Aggregate `[b, b, b, b, b, b, b, b]` -> `new Uint8Array(8).fill(b)`.

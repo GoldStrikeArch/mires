@@ -11184,10 +11184,39 @@ globalThis.__rt._nv_ea = (align) => {
   }
   return buf;
 };
+globalThis.__rt.arr_repeat = (n, v) => {
+  const a = [];
+  for (let i = 0; i < n; i++) a.push(v);
+  return a;
+};
+globalThis.__rt.arr_repeat_fn = (n, f) => {
+  const a = [];
+  for (let i = 0; i < n; i++) a.push(f());
+  return a;
+};
+globalThis.__rt._mk_arr = (n) => {
+  if (n > 4096) return new Array(n);
+  const a = [];
+  for (let i = 0; i < n; i++) a.push(undefined);
+  return a;
+};
+globalThis.__rt._grow_arr = (a, next) => {
+  if (next - a.length > 4096) {
+    a.length = next;
+    return;
+  }
+  for (let i = a.length; i < next; i++) a.push(undefined);
+};
+globalThis.__rt._bc_buf = new ArrayBuffer(8);
+globalThis.__rt._bc_f32 = new Float32Array(globalThis.__rt._bc_buf);
+globalThis.__rt._bc_u32 = new Uint32Array(globalThis.__rt._bc_buf);
+globalThis.__rt._bc_i32 = new Int32Array(globalThis.__rt._bc_buf);
+globalThis.__rt._bc_f64 = new Float64Array(globalThis.__rt._bc_buf);
+globalThis.__rt._pod_dv = new DataView(new ArrayBuffer(64));
 globalThis.__rt.nv_with_cap_arr = (cap, align, maxElems) => {
   if (cap === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
   if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
-  return { buf: new Array(cap), len: 0 };
+  return { buf: globalThis.__rt._mk_arr(cap), len: 0 };
 };
 globalThis.__rt.nv_zeroed_arr = (n, align, maxElems, val) => {
   if (n === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
@@ -11280,7 +11309,7 @@ globalThis.__rt.nv_from_raw_arr = (ptr, len, cap, align) => {
   ) {
     return { buf: ptr.$b, len: len };
   }
-  const nb = new Array(cap);
+  const nb = globalThis.__rt._mk_arr(cap);
   if (len > 0) {
     const src = ptr.$b;
     const off = ptr.$o | 0;
@@ -11299,16 +11328,16 @@ globalThis.__rt.nv_grow_one_arr = (v, minCap, maxElems) => {
   const old = v.buf.length, req = old + 1;
   if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
   const next = globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems);
-  if (old === 0) v.buf = new Array(next);
-  else v.buf.length = next;
+  if (old === 0) v.buf = globalThis.__rt._mk_arr(next);
+  else globalThis.__rt._grow_arr(v.buf, next);
 };
 globalThis.__rt.nv_reserve_arr = (v, used, add, minCap, exact, maxElems) => {
   const old = v.buf.length, req = used + add;
   if (req <= old) return;
   if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
   const next = globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems);
-  if (old === 0) v.buf = new Array(next);
-  else v.buf.length = next;
+  if (old === 0) v.buf = globalThis.__rt._mk_arr(next);
+  else globalThis.__rt._grow_arr(v.buf, next);
 };
 globalThis.__rt.nv_try_reserve_ta = (v, used, add, minCap, exact, k, maxElems) => {
   const old = v.buf.length, req = used + add;
@@ -11325,8 +11354,8 @@ globalThis.__rt.nv_try_reserve_arr = (v, used, add, minCap, exact, maxElems) => 
   if (req <= old) return true;
   if (req > maxElems) return false;
   const next = globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems);
-  if (old === 0) v.buf = new Array(next);
-  else v.buf.length = next;
+  if (old === 0) v.buf = globalThis.__rt._mk_arr(next);
+  else globalThis.__rt._grow_arr(v.buf, next);
   return true;
 };
 globalThis.__rt.nv_shrink_ta = (v, target, k) => {

@@ -1090,6 +1090,62 @@ impl<'a, 'b> CodecGen<'a, 'b> {
     }
 }
 
+/// Returns the exact byte size of `node` when `emit_pack` is guaranteed to overwrite every byte
+/// in `0..size` (zero padding gaps and zero partially-written niche variants), or `None` if any
+/// byte may remain unwritten. Used to guard reuse of the shared `__rt._pod_dv` scratch buffer.
+fn pod_node_dense_size(node: &PodNode) -> Option<u64> {
+    match node {
+        PodNode::Zst => Some(0),
+        PodNode::Scalar(scalar) => Some(match *scalar {
+            PodScalar::Int { bits, .. }
+            | PodScalar::Float { bits }
+            | PodScalar::NumberEnum { bits, .. } => u64::from(bits / 8),
+            PodScalar::Bool => 1,
+            PodScalar::Char | PodScalar::ThinPtr { .. } => 4,
+        }),
+        PodNode::FieldlessEnum { tag_bytes, .. } => Some(u64::from(*tag_bytes)),
+        PodNode::Array {
+            elem,
+            elem_size,
+            length,
+        } => {
+            if *length == 0 {
+                Some(0)
+            } else if pod_node_dense_size(elem) == Some(*elem_size) {
+                elem_size.checked_mul(*length)
+            } else {
+                None
+            }
+        }
+        PodNode::Tuple { fields, .. } | PodNode::Struct { fields, .. } => {
+            let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(fields.len());
+            for field in fields {
+                let fsize = pod_node_dense_size(&field.node)?;
+                let end = field.offset.checked_add(fsize)?;
+                ranges.push((field.offset, end));
+            }
+            ranges.sort_unstable();
+            let mut cursor = 0u64;
+            for (start, end) in ranges {
+                if start != cursor {
+                    return None;
+                }
+                cursor = end;
+            }
+            Some(cursor)
+        }
+        PodNode::NicheEnum {
+            niche_bits,
+            niche_offset,
+            payload,
+            ..
+        } => {
+            let psize = pod_node_dense_size(payload)?;
+            (*niche_offset == 0 && u64::from(*niche_bits / 8) == psize).then_some(psize)
+        }
+    }
+}
+
 /// Builds a standalone arrow function `($p) => { ... }` that converts a value of `from_ty` to
 /// `to_ty` through a little-endian `DataView`, returning `None` if either layout is non-POD or
 /// their byte sizes differ.
@@ -1124,16 +1180,19 @@ pub(crate) fn pod_transmute_arrow(
     )?;
     let mut gen = CodecGen::new(cx);
     let mut body = Vec::new();
-    body.push(jsast::const_(
-        POD_DV,
-        jsast::new(
-            jsast::id("DataView"),
-            vec![jsast::new(
-                jsast::id("ArrayBuffer"),
-                vec![jsast::num(size as f64)],
-            )],
-        ),
-    ));
+    let dv_init =
+        if cx.opts.is_optimized() && size <= 64 && pod_node_dense_size(&from_node) == Some(size) {
+            jsast::member(jsast::id("__rt"), "_pod_dv")
+        } else {
+            jsast::new(
+                jsast::id("DataView"),
+                vec![jsast::new(
+                    jsast::id("ArrayBuffer"),
+                    vec![jsast::num(size as f64)],
+                )],
+            )
+        };
+    body.push(jsast::const_(POD_DV, dv_init));
     gen.emit_pack(&mut body, &OffExpr::Const(0), &from_node, jsast::id(POD_IN));
     let out = gen.emit_unpack(&mut body, &OffExpr::Const(0), &to_node);
     body.push(jsast::ret(out));
@@ -1237,12 +1296,57 @@ fn emit_raw_eq_node(cx: &JsCx<'_>, node: &PodNode, lhs: Expr, rhs: Expr, depth: 
         PodNode::Scalar(PodScalar::Float { bits }) => {
             if *bits == 32 {
                 let to_bits = |v: Expr| {
-                    let src = jsast::method_call(jsast::id("Float32Array"), "of", vec![v]);
-                    let view =
-                        jsast::new(jsast::id("Uint32Array"), vec![jsast::member(src, "buffer")]);
-                    jsast::index(view, jsast::num(0))
+                    if cx.opts.is_optimized() {
+                        jsast::seq(vec![
+                            jsast::assign(
+                                jsast::index(
+                                    jsast::member(jsast::id("__rt"), "_bc_f32"),
+                                    jsast::num(0),
+                                ),
+                                v,
+                            ),
+                            jsast::index(
+                                jsast::member(jsast::id("__rt"), "_bc_u32"),
+                                jsast::num(0),
+                            ),
+                        ])
+                    } else {
+                        let src = jsast::method_call(jsast::id("Float32Array"), "of", vec![v]);
+                        let view = jsast::new(
+                            jsast::id("Uint32Array"),
+                            vec![jsast::member(src, "buffer")],
+                        );
+                        jsast::index(view, jsast::num(0))
+                    }
                 };
                 jsast::binary(BinOp::StrictEq, to_bits(lhs), to_bits(rhs))
+            } else if cx.opts.is_optimized() {
+                // Compare both 32-bit halves via shared ES2018-safe `__rt._bc_f64`/`__rt._bc_i32`
+                // scratch views, extracting `lhs`'s integer lanes BEFORE writing `rhs`.
+                let l_param = format!("$fl{depth}");
+                let r_param = format!("$fr{depth}");
+                let lo_name = format!("$lo{depth}");
+                let hi_name = format!("$hi{depth}");
+                let f64_slot =
+                    || jsast::index(jsast::member(jsast::id("__rt"), "_bc_f64"), jsast::num(0));
+                let i32_slot = |idx: f64| {
+                    jsast::index(jsast::member(jsast::id("__rt"), "_bc_i32"), jsast::num(idx))
+                };
+                let body = vec![
+                    jsast::assign_stmt(f64_slot(), jsast::id(l_param.clone())),
+                    jsast::const_(lo_name.clone(), i32_slot(0.0)),
+                    jsast::const_(hi_name.clone(), i32_slot(1.0)),
+                    jsast::assign_stmt(f64_slot(), jsast::id(r_param.clone())),
+                    jsast::ret(jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::StrictEq, jsast::id(lo_name), i32_slot(0.0)),
+                        jsast::binary(BinOp::StrictEq, jsast::id(hi_name), i32_slot(1.0)),
+                    )),
+                ];
+                jsast::call(
+                    jsast::arrow_block(vec![l_param, r_param], body),
+                    vec![lhs, rhs],
+                )
             } else {
                 // Compare both 32-bit halves via ES2018-safe Uint32Array (no BigUint64Array needed).
                 let l = format!("$fl{depth}");
@@ -2649,5 +2753,225 @@ mod tests {
             classify_pod_elem_dag(&interns.types, &interns, outer_hetero_ty, u32_ty, false)
                 .expect("OuterHetero allowed when require_array_like=false");
         assert_eq!(h_count, 3);
+    }
+
+    #[test]
+    fn optimized_pod_transmute_and_float_raw_eq_use_shared_scratch_views() {
+        use crate::lower::js::ItemSummary;
+        use crate::lower::plan::Plan;
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
+        use rcgjs_object::jir::repr::{Func, RBlock, RBlockId, RTerm};
+        use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+        use rcgjs_object::jir::ItemClass;
+        use rcgjs_object::object::BlobRef;
+        use rcgjs_object::opts::{OptimizerMode, Opts};
+
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let u16_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let arr_u8_16 = TypeId(4);
+        let arr_u16_8 = TypeId(5);
+        let arr_u8_80 = TypeId(6);
+        let arr_u16_40 = TypeId(7);
+        let padded_ty = TypeId(8);
+        let arr_u8_8 = TypeId(9);
+
+        interns.intern_type(mk_int(1, false, 8));
+        interns.intern_type(mk_int(2, false, 16));
+        interns.intern_type(mk_int(3, false, 32));
+        interns.intern_type(mk_base(
+            4,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 16,
+            },
+            16,
+        ));
+        interns.intern_type(mk_base(
+            5,
+            TypeKind::Array {
+                element: u16_ty,
+                length: 8,
+            },
+            16,
+        ));
+        interns.intern_type(mk_base(
+            6,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 80,
+            },
+            80,
+        ));
+        interns.intern_type(mk_base(
+            7,
+            TypeKind::Array {
+                element: u16_ty,
+                length: 40,
+            },
+            80,
+        ));
+        let k_a = interns.intern_str("a");
+        let k_b = interns.intern_str("b");
+        let s_pad = interns.intern_str("Padded");
+        interns.intern_type(mk_base(
+            8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 50,
+                },
+                args: vec![],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_pad,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_a),
+                            ty: u8_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_b),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            8,
+        ));
+        interns.intern_type(mk_base(
+            9,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 8,
+            },
+            8,
+        ));
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 77,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: u8_ty,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            params: Vec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let plan = Plan::default();
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: "f".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let opt_opts = Opts {
+            optimizer: OptimizerMode::On,
+            ..Opts::default()
+        };
+        let cx_opt = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opt_opts,
+            &summary,
+            None,
+        );
+
+        // Dense <= 64B transmute reuses `__rt._pod_dv`.
+        let dense_js = jsast::expr_to_string(
+            &pod_transmute_arrow(&cx_opt, arr_u8_16, arr_u16_8, false).expect("dense transmute"),
+        );
+        assert!(
+            dense_js.contains("const $dv = __rt._pod_dv;")
+                && !dense_js.contains("new ArrayBuffer("),
+            "dense <= 64B transmute must reuse __rt._pod_dv:\n{dense_js}"
+        );
+
+        // > 64B transmute keeps fresh `ArrayBuffer`.
+        let big_js = jsast::expr_to_string(
+            &pod_transmute_arrow(&cx_opt, arr_u8_80, arr_u16_40, false).expect("big transmute"),
+        );
+        assert!(
+            big_js.contains("new DataView(new ArrayBuffer(80))"),
+            "> 64B transmute must allocate fresh ArrayBuffer:\n{big_js}"
+        );
+
+        // Padded struct keeps fresh zero-initialized `ArrayBuffer`.
+        let pad_js = jsast::expr_to_string(
+            &pod_transmute_arrow(&cx_opt, padded_ty, arr_u8_8, false).expect("padded transmute"),
+        );
+        assert!(
+            pad_js.contains("new DataView(new ArrayBuffer(8))"),
+            "padded transmute must not expose stale scratch bytes:\n{pad_js}"
+        );
+
+        // Float `raw_eq` uses `__rt._bc_f32`/`__rt._bc_u32` and `__rt._bc_f64`/`__rt._bc_i32`.
+        let eq_f32 = jsast::expr_to_string(&emit_pod_raw_eq(
+            &cx_opt,
+            &PodNode::Scalar(PodScalar::Float { bits: 32 }),
+            jsast::id("a"),
+            jsast::id("b"),
+        ));
+        assert_eq!(
+            eq_f32,
+            "(__rt._bc_f32[0] = a, __rt._bc_u32[0]) === (__rt._bc_f32[0] = b, __rt._bc_u32[0])"
+        );
+        let eq_f64 = jsast::expr_to_string(&emit_pod_raw_eq(
+            &cx_opt,
+            &PodNode::Scalar(PodScalar::Float { bits: 64 }),
+            jsast::id("a"),
+            jsast::id("b"),
+        ));
+        assert!(
+            eq_f64.contains("__rt._bc_f64[0] = $fl0")
+                && eq_f64.contains("const $lo0 = __rt._bc_i32[0]")
+                && eq_f64.contains("const $hi0 = __rt._bc_i32[1]")
+                && eq_f64.contains("__rt._bc_f64[0] = $fr0")
+                && !eq_f64.contains("Float64Array.of"),
+            "optimized f64 raw_eq must use shared _bc_f64/_bc_i32 scratch views:\n{eq_f64}"
+        );
     }
 }

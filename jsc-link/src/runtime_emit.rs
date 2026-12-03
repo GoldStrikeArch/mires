@@ -30,6 +30,18 @@ pub enum RuntimeFormat {
     InlinePrelude,
 }
 
+/// Minified inline runtime prelude with direct lexical helper bindings (no `const __rt = { ... }`
+/// namespace object).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectInlinePrelude {
+    /// Minified, mangled JavaScript prelude defining every reachable runtime helper directly at
+    /// module/script top level.
+    pub source: String,
+    /// Map from each requested direct runtime helper name (e.g. `"bstr_bytes_const"`) to its final
+    /// lexical identifier in [`Self::source`] (e.g. `"$_a"`).
+    pub member_idents: BTreeMap<String, String>,
+}
+
 struct EmittedShim {
     names: Vec<String>,
     source: String,
@@ -65,6 +77,16 @@ pub fn emit_minimal_shim_with_minify(
 ) -> Result<String, String> {
     emit_minimal_shim_from(runtime_shim::shim(), direct, format, minify)
         .map(|emitted| emitted.source)
+}
+
+/// Emits a minified inline prelude with direct lexical runtime bindings (omitting
+/// `const __rt = { ... };`) and returns the mapping from each direct helper name to its final
+/// collision-free identifier avoiding every name in `forbidden_idents`.
+pub fn emit_inline_direct_prelude(
+    direct: &BTreeSet<String>,
+    forbidden_idents: &HashSet<String>,
+) -> Result<DirectInlinePrelude, String> {
+    emit_inline_direct_prelude_from(runtime_shim::shim(), direct, forbidden_idents)
 }
 
 /// Emits every member of the bundled `runtime/shim.js` as either an ES module (`module == true`)
@@ -366,19 +388,19 @@ fn lexical_join(base: &Path, relative: &Path) -> PathBuf {
     normalized
 }
 
-fn emit_minimal_shim_from(
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RenderKind {
+    Script,
+    EsmModule,
+    InlineNamespace,
+    InlineDirect,
+}
+
+fn resolve_minimal_subset(
     index: &ShimIndex,
     direct: &BTreeSet<String>,
-    format: RuntimeFormat,
-    minify: bool,
-) -> Result<EmittedShim, String> {
-    if format == RuntimeFormat::InlinePrelude && direct.is_empty() {
-        return Ok(EmittedShim {
-            names: Vec::new(),
-            source: String::new(),
-        });
-    }
-
+    prune_dead_branches: bool,
+) -> Result<(Vec<String>, BTreeSet<String>, BTreeMap<String, String>), String> {
     let mut needed = index.closure(direct);
     let missing: Vec<&str> = needed
         .iter()
@@ -392,7 +414,6 @@ fn emit_minimal_shim_from(
         ));
     }
 
-    let prune_dead_branches = minify && format != RuntimeFormat::Script;
     let mut pruned_stmts: BTreeMap<String, String> = BTreeMap::new();
     if prune_dead_branches {
         for _ in 0..4 {
@@ -416,12 +437,35 @@ fn emit_minimal_shim_from(
         .filter(|name| needed.contains(*name))
         .cloned()
         .collect();
+    Ok((names, needed, pruned_stmts))
+}
+
+fn emit_minimal_shim_from(
+    index: &ShimIndex,
+    direct: &BTreeSet<String>,
+    format: RuntimeFormat,
+    minify: bool,
+) -> Result<EmittedShim, String> {
+    if format == RuntimeFormat::InlinePrelude && direct.is_empty() {
+        return Ok(EmittedShim {
+            names: Vec::new(),
+            source: String::new(),
+        });
+    }
+
+    let prune_dead_branches = minify && format != RuntimeFormat::Script;
+    let (names, needed, pruned_stmts) = resolve_minimal_subset(index, direct, prune_dead_branches)?;
+    let kind = match format {
+        RuntimeFormat::Script => RenderKind::Script,
+        RuntimeFormat::EsmModule => RenderKind::EsmModule,
+        RuntimeFormat::InlinePrelude => RenderKind::InlineNamespace,
+    };
     let raw_source = render_shim(
         index,
         &names,
         &needed,
         direct,
-        format,
+        kind,
         if prune_dead_branches {
             Some(&pruned_stmts)
         } else {
@@ -441,20 +485,62 @@ fn emit_minimal_shim_from(
     Ok(EmittedShim { names, source })
 }
 
+fn emit_inline_direct_prelude_from(
+    index: &ShimIndex,
+    direct: &BTreeSet<String>,
+    forbidden_idents: &HashSet<String>,
+) -> Result<DirectInlinePrelude, String> {
+    if direct.is_empty() {
+        return Ok(DirectInlinePrelude {
+            source: String::new(),
+            member_idents: BTreeMap::new(),
+        });
+    }
+
+    let (names, needed, pruned_stmts) = resolve_minimal_subset(index, direct, true)?;
+    let raw_source = render_shim(
+        index,
+        &names,
+        &needed,
+        direct,
+        RenderKind::InlineDirect,
+        Some(&pruned_stmts),
+    );
+    let mangled = mangle_shim_js_with_options(
+        &raw_source,
+        MangleScope::InlinePrelude,
+        Some(forbidden_idents),
+        Some(direct),
+    );
+    let mut member_idents = BTreeMap::new();
+    for name in direct {
+        let rt_ident = format!("$rt_{name}");
+        let final_ident = mangled.renames.get(&rt_ident).cloned().unwrap_or(rt_ident);
+        member_idents.insert(name.clone(), final_ident);
+    }
+    let source = minify_shim_js(&mangled.source);
+    Ok(DirectInlinePrelude {
+        source,
+        member_idents,
+    })
+}
+
 fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool) -> EmittedShim {
     let names = index.order.clone();
     let needed: BTreeSet<String> = names.iter().cloned().collect();
-    let format = if module {
-        RuntimeFormat::EsmModule
+    let kind = if module {
+        RenderKind::EsmModule
     } else {
-        RuntimeFormat::Script
+        RenderKind::Script
     };
-    let raw_source = render_shim(index, &names, &needed, &needed, format, None);
+    let raw_source = render_shim(index, &names, &needed, &needed, kind, None);
     let source = if minify {
-        let mangled = match format {
-            RuntimeFormat::EsmModule => mangle_shim_js(&raw_source, MangleScope::Module),
-            RuntimeFormat::InlinePrelude => mangle_shim_js(&raw_source, MangleScope::InlinePrelude),
-            RuntimeFormat::Script => raw_source,
+        let mangled = match kind {
+            RenderKind::EsmModule => mangle_shim_js(&raw_source, MangleScope::Module),
+            RenderKind::InlineNamespace | RenderKind::InlineDirect => {
+                mangle_shim_js(&raw_source, MangleScope::InlinePrelude)
+            }
+            RenderKind::Script => raw_source,
         };
         minify_shim_js(&mangled)
     } else {
@@ -1121,15 +1207,21 @@ fn conjunct_is_side_effect_free(source: &str, conj: &[jslex::Token]) -> bool {
     true
 }
 
+enum PreparedMember {
+    Direct(String),
+    Assignment { name: String, rhs: String },
+    Verbatim(String),
+}
+
 fn render_shim(
     index: &ShimIndex,
     names: &[String],
     needed: &BTreeSet<String>,
     direct: &BTreeSet<String>,
-    format: RuntimeFormat,
+    kind: RenderKind,
     pruned_stmts: Option<&BTreeMap<String, String>>,
 ) -> String {
-    if format == RuntimeFormat::Script {
+    if kind == RenderKind::Script {
         let mut lines = Vec::with_capacity(names.len() + 3);
         lines
             .push("// The subset of runtime/shim.js this program reaches. Generated; do not edit.");
@@ -1142,31 +1234,39 @@ fn render_shim(
     }
 
     let flags = ShimElisionFlags::from_needed(needed);
-    let mut statements = Vec::with_capacity(names.len());
+    let mut prepared = Vec::with_capacity(names.len());
     for name in names {
-        let transformed = match name.as_str() {
-            "_boxes" if flags.elide_boxes => "const $rt__boxes = null;".to_owned(),
-            "_bv" if flags.null_flags.contains("_bv") => "const $rt__bv = null;".to_owned(),
+        let entry = match name.as_str() {
+            "_boxes" if flags.elide_boxes => {
+                PreparedMember::Direct("const $rt__boxes = null;".to_owned())
+            }
+            "_bv" if flags.null_flags.contains("_bv") => {
+                PreparedMember::Direct("const $rt__bv = null;".to_owned())
+            }
             "_element_view_of" if flags.null_flags.contains("_element_view_of") => {
-                "const $rt__element_view_of = null;".to_owned()
+                PreparedMember::Direct("const $rt__element_view_of = null;".to_owned())
             }
             "_flatten_view_of" if flags.null_flags.contains("_flatten_view_of") => {
-                "const $rt__flatten_view_of = null;".to_owned()
+                PreparedMember::Direct("const $rt__flatten_view_of = null;".to_owned())
             }
-            "tail_ref" if flags.elide_tail_ref_boxes => {
-                "let $rt_tail_ref = (p) => { const slot = p.$p; if (slot === null || typeof slot !== \"object\") return { $p: slot, $m: p.$m }; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m }; };"
-                    .to_owned()
+            "tail_ref" if flags.elide_tail_ref_boxes => PreparedMember::Direct(
+                "function $rt_tail_ref(p) { const slot = p.$p; if (slot === null || typeof slot !== \"object\") return { $p: slot, $m: p.$m }; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m }; }"
+                    .to_owned(),
+            ),
+            "tail_slice" if flags.elide_rc => PreparedMember::Direct(
+                "function $rt_tail_slice(record, key, len) { return { $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len }; }"
+                    .to_owned(),
+            ),
+            "tail_slice_raw" if flags.elide_rc => PreparedMember::Direct(
+                "function $rt_tail_slice_raw(p, key) { const s = p.$p, r = s !== null && typeof s === \"object\" ? s.$b[s.$o] : s; return { $b: r !== null && typeof r === \"object\" ? r[key] : r, $o: 0, $l: p.$m }; }"
+                    .to_owned(),
+            ),
+            "_blocks" if flags.elide_blocks => {
+                PreparedMember::Direct("const $rt__blocks = null;".to_owned())
             }
-            "tail_slice" if flags.elide_rc => {
-                "let $rt_tail_slice = (record, key, len) => ({ $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len });"
-                    .to_owned()
+            "_blk_get" if flags.elide_blocks => {
+                PreparedMember::Direct("function $rt__blk_get() { return undefined; }".to_owned())
             }
-            "tail_slice_raw" if flags.elide_rc => {
-                "let $rt_tail_slice_raw = (p, key) => { const s = p.$p, r = s !== null && typeof s === \"object\" ? s.$b[s.$o] : s; return { $b: r !== null && typeof r === \"object\" ? r[key] : r, $o: 0, $l: p.$m }; };"
-                    .to_owned()
-            }
-            "_blocks" if flags.elide_blocks => "const $rt__blocks = null;".to_owned(),
-            "_blk_get" if flags.elide_blocks => "let $rt__blk_get = () => undefined;".to_owned(),
             _ => {
                 let stmt = if let Some(map) = pruned_stmts {
                     map.get(name)
@@ -1175,32 +1275,69 @@ fn render_shim(
                 } else {
                     prepare_member_stmt(index, name, &flags, false)
                 };
-                let stmt = rewrite_leading_assignment(&stmt);
-                rewrite_rt_refs(&stmt)
+                if let Some((decl_name, rhs)) = split_leading_assignment(&stmt) {
+                    PreparedMember::Assignment {
+                        name: decl_name.to_owned(),
+                        rhs: rewrite_rt_refs(rhs),
+                    }
+                } else {
+                    PreparedMember::Verbatim(rewrite_rt_refs(&stmt))
+                }
             }
         };
-        statements.push(transformed);
+        prepared.push(entry);
+    }
+
+    let mut reassigned: HashSet<String> = HashSet::new();
+    for entry in &prepared {
+        match entry {
+            PreparedMember::Direct(src) | PreparedMember::Verbatim(src) => {
+                collect_reassigned_rt_bindings(src, &mut reassigned);
+            }
+            PreparedMember::Assignment { rhs, .. } => {
+                collect_reassigned_rt_bindings(rhs, &mut reassigned);
+            }
+        }
+    }
+
+    let mut statements = Vec::with_capacity(prepared.len());
+    for entry in prepared {
+        let rendered = match entry {
+            PreparedMember::Direct(src) | PreparedMember::Verbatim(src) => src,
+            PreparedMember::Assignment { name, rhs } => {
+                if reassigned.contains(&name) {
+                    format!("var $rt_{name} ={rhs}")
+                } else if let Some(func_decl) = try_arrow_to_function(&name, &rhs) {
+                    func_decl
+                } else {
+                    format!("const $rt_{name} ={rhs}")
+                }
+            }
+        };
+        statements.push(rendered);
     }
 
     let raw_body = statements.join("\n");
     let (body, has_err_helper) = dedup_err_prefix(&raw_body);
 
     let mut output = Vec::new();
-    if format == RuntimeFormat::EsmModule {
+    if kind == RenderKind::EsmModule {
         output.push(
             "// The subset of runtime/shim.js this program reaches. Generated; do not edit."
                 .to_owned(),
         );
     }
     if has_err_helper {
-        output.push("const $rt_err = (m) => new Error(\"rustc_codegen_js: \" + m);".to_owned());
+        output.push(
+            "function $rt_err(m) { return new Error(\"rustc_codegen_js: \" + m); }".to_owned(),
+        );
     }
     if !body.is_empty() {
         output.push(body);
     }
 
-    match format {
-        RuntimeFormat::EsmModule => {
+    match kind {
+        RenderKind::EsmModule => {
             if names.is_empty() {
                 output.push("export {};".to_owned());
             } else {
@@ -1212,7 +1349,7 @@ fn render_shim(
             }
             output.push(String::new());
         }
-        RuntimeFormat::InlinePrelude => {
+        RenderKind::InlineNamespace => {
             let bindings: Vec<String> = names
                 .iter()
                 .filter(|name| direct.contains(*name))
@@ -1221,28 +1358,261 @@ fn render_shim(
             output.push(format!("const __rt = {{ {} }};", bindings.join(", ")));
             output.push(String::new());
         }
-        RuntimeFormat::Script => unreachable!(),
+        RenderKind::InlineDirect => {
+            output.push(String::new());
+        }
+        RenderKind::Script => unreachable!(),
     }
 
     output.join("\n")
 }
 
-/// Replaces a leading `globalThis.__rt.<ident>\s*=` with `let $rt_<ident> =`.
-fn rewrite_leading_assignment(stmt: &str) -> String {
-    let Some(rest) = stmt.strip_prefix("globalThis.__rt.") else {
-        return stmt.to_owned();
-    };
+/// Splits a leading `globalThis.__rt.<ident>\s*=<rhs>` into `(<ident>, <rhs>)`.
+fn split_leading_assignment(stmt: &str) -> Option<(&str, &str)> {
+    let rest = stmt.strip_prefix("globalThis.__rt.")?;
     let id_len = ident_prefix_len(rest);
     if id_len == 0 {
-        return stmt.to_owned();
+        return None;
     }
     let name = &rest[..id_len];
     let after_name = &rest[id_len..];
     let trimmed = after_name.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let Some(rhs) = trimmed.strip_prefix('=') else {
-        return stmt.to_owned();
+    let rhs = trimmed.strip_prefix('=')?;
+    Some((name, rhs))
+}
+
+fn is_assign_or_update_punct(punct: &str) -> bool {
+    matches!(
+        punct,
+        "=" | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "**="
+            | "|="
+            | "&="
+            | "^="
+            | "<<="
+            | ">>="
+            | ">>>="
+            | "&&="
+            | "||="
+            | "??="
+            | "++"
+            | "--"
+    )
+}
+
+/// Records every `<name>` whose `$rt_<name>` binding is reassigned or updated (`=`, compound
+/// assignment, prefix/postfix `++`/`--`) anywhere in `source`.
+fn collect_reassigned_rt_bindings(source: &str, reassigned: &mut HashSet<String>) {
+    if !source.contains("$rt_") {
+        return;
+    }
+    let tokens = scan_non_trivia_tokens(source);
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind != TokenKind::Ident {
+            continue;
+        }
+        let Some(member) = tok.text(source).strip_prefix("$rt_") else {
+            continue;
+        };
+        if member.is_empty() {
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|i| tokens[i]);
+        if prev.is_some_and(|p| {
+            (p.kind == TokenKind::Punct && matches!(p.text(source), "." | "?."))
+                || (p.kind == TokenKind::Ident
+                    && matches!(p.text(source), "let" | "const" | "var" | "function"))
+        }) {
+            continue;
+        }
+        let prev_is_update = prev
+            .is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(source), "++" | "--"));
+        let next_is_assign = tokens.get(idx + 1).is_some_and(|n| {
+            n.kind == TokenKind::Punct && is_assign_or_update_punct(n.text(source))
+        });
+        if prev_is_update || next_is_assign {
+            reassigned.insert(member.to_owned());
+        }
+    }
+}
+
+/// Converts a top-level arrow function RHS (`(params) => { ... }`, `param => { ... }`,
+/// `(params) => expr`, or `param => expr`) into a hoisted `function $rt_<name>(<params>) { ... }`
+/// declaration, preserving any trailing helper statements in the same member group.
+///
+/// Returns `None` if the RHS is not a plain top-level arrow function (e.g. an IIFE, `async` arrow,
+/// or value expression) or if the arrow references `this`, `arguments`, `super`, or `new.target`.
+fn try_arrow_to_function(name: &str, rhs: &str) -> Option<String> {
+    let tokens = scan_non_trivia_tokens(rhs);
+    if tokens.len() < 3 {
+        return None;
+    }
+
+    let (params, arrow_idx) = if tokens[0].kind == TokenKind::Punct && tokens[0].text(rhs) == "(" {
+        let close_paren = find_matching_delim(rhs, &tokens, 0, "(", ")")?;
+        let arrow = close_paren + 1;
+        if arrow + 1 >= tokens.len()
+            || tokens[arrow].kind != TokenKind::Punct
+            || tokens[arrow].text(rhs) != "=>"
+        {
+            return None;
+        }
+        (
+            rhs[tokens[0].start..tokens[close_paren].end].to_owned(),
+            arrow,
+        )
+    } else if tokens[0].kind == TokenKind::Ident
+        && tokens[1].kind == TokenKind::Punct
+        && tokens[1].text(rhs) == "=>"
+    {
+        (format!("({})", tokens[0].text(rhs)), 1)
+    } else {
+        return None;
     };
-    format!("let $rt_{name} ={rhs}")
+
+    let body_start = arrow_idx + 1;
+    if tokens[body_start].kind == TokenKind::Punct && tokens[body_start].text(rhs) == "{" {
+        let close_brace = find_matching_delim(rhs, &tokens, body_start, "{", "}")?;
+        let trailing = if close_brace + 1 == tokens.len() {
+            &rhs[tokens[close_brace].end..]
+        } else if tokens[close_brace + 1].kind == TokenKind::Punct
+            && tokens[close_brace + 1].text(rhs) == ";"
+        {
+            &rhs[tokens[close_brace + 1].end..]
+        } else {
+            return None;
+        };
+        if contains_lexical_arrow_only_ident(rhs, &tokens[..=close_brace]) {
+            return None;
+        }
+        let body = &rhs[tokens[body_start].start..tokens[close_brace].end];
+        return Some(format!("function $rt_{name}{params} {body}{trailing}"));
+    }
+
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut semi_idx = None;
+    for (idx, tok) in tokens.iter().enumerate().skip(body_start) {
+        match tok.kind {
+            TokenKind::TemplateHead => brace += 1,
+            TokenKind::TemplateTail => {
+                if brace == 0 {
+                    return None;
+                }
+                brace -= 1;
+            }
+            TokenKind::Punct => match tok.text(rhs) {
+                "(" => paren += 1,
+                ")" => {
+                    if paren == 0 {
+                        return None;
+                    }
+                    paren -= 1;
+                }
+                "[" => bracket += 1,
+                "]" => {
+                    if bracket == 0 {
+                        return None;
+                    }
+                    bracket -= 1;
+                }
+                "{" => brace += 1,
+                "}" => {
+                    if brace == 0 {
+                        return None;
+                    }
+                    brace -= 1;
+                }
+                ";" if paren == 0 && bracket == 0 && brace == 0 => {
+                    semi_idx = Some(idx);
+                    break;
+                }
+                "," if paren == 0 && bracket == 0 && brace == 0 => return None,
+                _ => {}
+            },
+            TokenKind::Ident if paren == 0 && bracket == 0 && brace == 0 => {
+                let prev_is_dot = idx > body_start
+                    && tokens[idx - 1].kind == TokenKind::Punct
+                    && matches!(tokens[idx - 1].text(rhs), "." | "?.");
+                if !prev_is_dot
+                    && matches!(
+                        tok.text(rhs),
+                        "const"
+                            | "let"
+                            | "var"
+                            | "function"
+                            | "class"
+                            | "do"
+                            | "with"
+                            | "debugger"
+                            | "if"
+                            | "for"
+                            | "while"
+                            | "switch"
+                            | "try"
+                            | "return"
+                            | "throw"
+                    )
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if paren != 0 || bracket != 0 || brace != 0 {
+        return None;
+    }
+
+    let (expr_end_idx, trailing) = match semi_idx {
+        Some(semi) if semi > body_start => (semi - 1, &rhs[tokens[semi].end..]),
+        Some(_) => return None,
+        None => (tokens.len() - 1, ""),
+    };
+    if contains_lexical_arrow_only_ident(rhs, &tokens[..=expr_end_idx]) {
+        return None;
+    }
+    let expr = &rhs[tokens[body_start].start..tokens[expr_end_idx].end];
+    Some(format!(
+        "function $rt_{name}{params} {{ return {expr}; }}{trailing}"
+    ))
+}
+
+fn contains_lexical_arrow_only_ident(source: &str, tokens: &[jslex::Token]) -> bool {
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind != TokenKind::Ident {
+            continue;
+        }
+        let word = tok.text(source);
+        if word == "target"
+            && idx >= 2
+            && tokens[idx - 1].kind == TokenKind::Punct
+            && tokens[idx - 1].text(source) == "."
+            && tokens[idx - 2].kind == TokenKind::Ident
+            && tokens[idx - 2].text(source) == "new"
+        {
+            return true;
+        }
+        if !matches!(word, "this" | "arguments" | "super") {
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|i| tokens[i]);
+        let prev_is_dot = prev
+            .is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(source), "." | "?."));
+        let next = tokens.get(idx + 1);
+        let is_obj_key = prev
+            .is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(source), "{" | ","))
+            && next.is_some_and(|n| n.kind == TokenKind::Punct && n.text(source) == ":");
+        if !prev_is_dot && !is_obj_key {
+            return true;
+        }
+    }
+    false
 }
 
 /// Rewrites `(globalThis.)?__rt.<ident>` references outside string literals, static template text,
@@ -1475,17 +1845,35 @@ struct MangleTok {
     enclosing_delim: Option<DelimKind>,
 }
 
+struct MangledShim {
+    source: String,
+    renames: HashMap<String, String>,
+}
+
 /// Mangles internal top-level runtime helper bindings (`$rt_*` and `_*`) in a lexical runtime
 /// shim while preserving every exported name in `export { ... as <name> }`, every `__rt` property
 /// key in `const __rt = { <name>: ... }`, and every string, template literal, regex, and property
 /// access.
 fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
+    mangle_shim_js_with_options(source, scope, None, None).source
+}
+
+fn mangle_shim_js_with_options(
+    source: &str,
+    scope: MangleScope,
+    extra_forbidden: Option<&HashSet<String>>,
+    direct_boost: Option<&BTreeSet<String>>,
+) -> MangledShim {
     let tokens = collect_mangle_tokens(source);
     if tokens.is_empty() {
-        return source.to_owned();
+        return MangledShim {
+            source: source.to_owned(),
+            renames: HashMap::new(),
+        };
     }
 
-    let mut all_idents: HashSet<&str> = HashSet::with_capacity(tokens.len() / 3);
+    let mut all_idents: HashSet<&str> =
+        HashSet::with_capacity(tokens.len() / 3 + extra_forbidden.map_or(0, HashSet::len));
     let mut declared_top: BTreeSet<&str> = BTreeSet::new();
 
     for (idx, tok) in tokens.iter().enumerate() {
@@ -1509,8 +1897,15 @@ fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
         }
     }
 
+    if let Some(forb) = extra_forbidden {
+        all_idents.extend(forb.iter().map(String::as_str));
+    }
+
     if declared_top.is_empty() {
-        return source.to_owned();
+        return MangledShim {
+            source: source.to_owned(),
+            renames: HashMap::new(),
+        };
     }
 
     // Count reference frequencies and exclude any candidate ever used as an object shorthand key.
@@ -1566,9 +1961,25 @@ fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
         counts.remove(bad);
     }
 
+    // Direct members are referenced from the compiled program even when `const __rt = { ... }` is
+    // omitted, so boost their frequency ranking so hot direct members keep 3-char `$_a` names.
+    if let Some(direct) = direct_boost {
+        for (&word, count) in &mut counts {
+            if word
+                .strip_prefix("$rt_")
+                .is_some_and(|member| direct.contains(member))
+            {
+                *count += 2;
+            }
+        }
+    }
+
     let alias_undefined = scope == MangleScope::Module && safe_undefined_positions.len() >= 4;
     if counts.is_empty() && !alias_undefined {
-        return source.to_owned();
+        return MangledShim {
+            source: source.to_owned(),
+            renames: HashMap::new(),
+        };
     }
 
     let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
@@ -1588,13 +1999,17 @@ fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
     let mut rename_map: HashMap<&str, String> = HashMap::with_capacity(ranked.len());
     for (orig, _count) in ranked {
         let short = name_gen.next_name();
-        if short.len() < orig.len() {
+        let must_rename = extra_forbidden.is_some_and(|forb| forb.contains(orig));
+        if short.len() < orig.len() || must_rename {
             rename_map.insert(orig, short);
         }
     }
 
     if rename_map.is_empty() && undef_alias.is_none() {
-        return source.to_owned();
+        return MangledShim {
+            source: source.to_owned(),
+            renames: HashMap::new(),
+        };
     }
 
     let undef_set: HashSet<usize> = if undef_alias.is_some() {
@@ -1645,7 +2060,14 @@ fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
         }
     }
     out.push_str(&source[cursor..]);
-    out
+    let renames = rename_map
+        .into_iter()
+        .map(|(orig, mangled)| (orig.to_owned(), mangled))
+        .collect();
+    MangledShim {
+        source: out,
+        renames,
+    }
 }
 
 struct ShortNameGen<'a> {
@@ -2160,10 +2582,13 @@ mod tests {
         assert!(out.contains("const $rt__element_view_of = null;"), "{out}");
         assert!(!out.contains("$rt__flatten_view"), "{out}");
         assert!(out.contains("const $rt__blocks = null;"), "{out}");
-        assert!(out.contains("let $rt__blk_get = () => undefined;"), "{out}");
+        assert!(
+            out.contains("function $rt__blk_get() { return undefined; }"),
+            "{out}"
+        );
         assert!(
             out.contains(
-                "let $rt_tail_slice = (record, key, len) => ({ $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len });"
+                "function $rt_tail_slice(record, key, len) { return { $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len }; }"
             ),
             "{out}"
         );
@@ -2171,7 +2596,7 @@ mod tests {
         assert!(!out.contains("$rt__boxes.set("), "{out}");
         // Repeated `new Error("rustc_codegen_js: ...)` sites factored into `$rt_err`.
         assert!(
-            out.contains("const $rt_err = (m) => new Error(\"rustc_codegen_js: \" + m);"),
+            out.contains("function $rt_err(m) { return new Error(\"rustc_codegen_js: \" + m); }"),
             "{out}"
         );
         assert!(out.contains("$rt_err("), "{out}");
@@ -2206,7 +2631,7 @@ mod tests {
         assert!(!out.contains("const $rt__bv = null;"));
         assert!(!out.contains("const $rt__element_view_of = null;"));
         assert!(!out.contains("const $rt__blocks = null;"));
-        assert!(!out.contains("let $rt__blk_get = () => undefined;"));
+        assert!(!out.contains("function $rt__blk_get() { return undefined; }"));
         assert!(out.contains("$rt__boxes.set("));
     }
 
@@ -2225,8 +2650,8 @@ mod tests {
         assert!(!out.contains("export "));
         assert!(!out.contains("globalThis.__rt."));
         // Transitive dependencies exist lexically as `$rt_*`...
-        assert!(out.contains("let $rt__abort_errors ="), "{out}");
-        assert!(out.contains("let $rt_is_abort ="), "{out}");
+        assert!(out.contains("function $rt__abort_errors()"), "{out}");
+        assert!(out.contains("function $rt_is_abort(error)"), "{out}");
         assert!(out.contains("$rt_is_abort(e)"), "{out}");
         // ...while `const __rt` binds ONLY the directly requested members.
         let last_line = out.lines().last().expect("const __rt line");
@@ -2975,6 +3400,184 @@ export { demo as demo, a as a, b as b, };
             status.success(),
             "v6 track 2c inline prelude failed in node"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_shim_emits_function_var_const_without_let_rt_bindings() {
+        // Reassigned bindings (`_bv`, `_addrNext`, `_live_addrs`, `_bsub_prop`) become `var`,
+        // constant tables/values (`_boxes`, `_typed_array`) become `const`, and non-reassigned
+        // arrows (`bstr_bytes_const`, `sfp`, `is_abort`, `_put`) become hoisted `function`s.
+        let out = emit_minimal_shim(
+            &set(&[
+                "box",
+                "_bv_enable",
+                "resolve_addr",
+                "bstr_bytes",
+                "bstr_bytes_const",
+                "sfp",
+                "is_abort",
+                "_put",
+                "host_future_async",
+                "_typed_array",
+            ]),
+            RuntimeFormat::EsmModule,
+        )
+        .expect("emit esm");
+
+        assert!(
+            !out.contains("let $rt_"),
+            "no emitted `$rt_*` member should remain a TDZ `let` binding:\n{out}"
+        );
+        assert!(out.contains("var $rt__bv = null;"), "{out}");
+        assert!(out.contains("var $rt__addrNext = 4096;"), "{out}");
+        assert!(out.contains("var $rt__live_addrs = null;"), "{out}");
+        assert!(out.contains("var $rt__bsub_prop = null;"), "{out}");
+        assert!(out.contains("const $rt__boxes = new WeakMap();"), "{out}");
+        assert!(out.contains("const $rt__typed_array ="), "{out}");
+        assert!(out.contains("const $rt_host_future_async = async"), "{out}");
+        assert!(out.contains("function $rt_bstr_bytes_const(s) {"), "{out}");
+        assert!(
+            out.contains("function $rt_sfp(p, len) { return p &&"),
+            "{out}"
+        );
+        assert!(
+            out.contains("function $rt_is_abort(error) { return $rt__abort_errors().has(error); }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("function $rt__put(buf, off, value, heap) {"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn try_arrow_to_function_and_reassignment_edge_cases() {
+        // Single-ident param (block + expr), default/nested-arrow params, destructuring, multiline
+        // expression body (no `return\n` ASI bug), and trailing statements.
+        assert_eq!(
+            try_arrow_to_function("id", " x => x + 1;").as_deref(),
+            Some("function $rt_id(x) { return x + 1; }")
+        );
+        assert_eq!(
+            try_arrow_to_function("blk", " x => { return x * 2; };\nconst _h = 1;").as_deref(),
+            Some("function $rt_blk(x) { return x * 2; }\nconst _h = 1;")
+        );
+        assert_eq!(
+            try_arrow_to_function("nest", " (a = (b) => b + 1, { c }) =>\n  (d) => a(c) + d;")
+                .as_deref(),
+            Some("function $rt_nest(a = (b) => b + 1, { c }) { return (d) => a(c) + d; }")
+        );
+        assert_eq!(
+            try_arrow_to_function("cmt", " (/* => */ x) => /* } */ ({ a: x });").as_deref(),
+            Some("function $rt_cmt(/* => */ x) { return ({ a: x }); }")
+        );
+        // Reject IIFE, async arrow, and lexical `this`/`arguments`/`super`/`new.target`.
+        assert!(try_arrow_to_function("iife", " ((x) => x)(1);").is_none());
+        assert!(try_arrow_to_function("asfn", " async (x) => x;").is_none());
+        assert!(try_arrow_to_function("uses_this", " (x) => this.y + x;").is_none());
+        assert!(try_arrow_to_function("uses_args", " () => arguments.length;").is_none());
+        assert!(try_arrow_to_function("uses_super", " () => super.foo();").is_none());
+        assert!(try_arrow_to_function("uses_nt", " () => new.target;").is_none());
+        // `this` in string/comment/property access is safe.
+        assert!(try_arrow_to_function("str_this", " (o) => o.this + \"arguments\";").is_some());
+
+        // Reassignment detection distinguishes assignments/updates from comparisons/properties.
+        let mut reassigned = HashSet::new();
+        collect_reassigned_rt_bindings(
+            r#"
+            const $rt_init = 0;
+            if ($rt_eq == 1 || $rt_eq === 2 || $rt_neq != 3 || $rt_neq !== 4) {}
+            const f = ($rt_arrow) => $rt_arrow;
+            $rt_prop.x = 1;
+            obj.$rt_not_me = 2;
+            $rt_a = 1;
+            $rt_b += 2;
+            $rt_c++;
+            --$rt_d;
+            $rt_e ??= 3;
+            "#,
+            &mut reassigned,
+        );
+        for hit in ["a", "b", "c", "d", "e"] {
+            assert!(reassigned.contains(hit), "expected `{hit}` reassigned");
+        }
+        for miss in ["init", "eq", "neq", "arrow", "prop", "not_me"] {
+            assert!(!reassigned.contains(miss), "unexpected `{miss}` reassigned");
+        }
+    }
+
+    #[test]
+    fn emit_inline_direct_prelude_omits_rt_object_avoids_forbidden_and_runs_in_node() {
+        let dir = temp_dir("inline-direct");
+        let direct = set(&[
+            "bstr_bytes_const",
+            "bstr_in",
+            "bstr_out",
+            "alloc",
+            "dealloc",
+        ]);
+        let forbidden: HashSet<String> = ["$_a", "$_b", "$_c", "_bconst_empty"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let prelude =
+            emit_inline_direct_prelude(&direct, &forbidden).expect("emit direct inline prelude");
+
+        assert!(
+            !prelude.source.contains("const __rt="),
+            "direct prelude must omit `const __rt = {{ ... }}`:\n{}",
+            prelude.source
+        );
+        assert!(
+            !prelude.source.contains("let $rt_"),
+            "direct prelude must not leave unmangled `let $rt_`:\n{}",
+            prelude.source
+        );
+        assert_eq!(prelude.member_idents.len(), direct.len());
+        for (member, ident) in &prelude.member_idents {
+            assert!(
+                !forbidden.contains(ident),
+                "direct ident for `{member}` collided with forbidden set: `{ident}`"
+            );
+            assert!(
+                ident.starts_with("$_"),
+                "expected mangled `$_*` ident for `{member}`, got `{ident}`"
+            );
+        }
+        assert!(
+            !prelude.source.contains("_bconst_empty"),
+            "forbidden helper name `_bconst_empty` must be mangled away:\n{}",
+            prelude.source
+        );
+
+        let bstr_in = &prelude.member_idents["bstr_in"];
+        let bstr_out = &prelude.member_idents["bstr_out"];
+        let bstr_bytes_const = &prelude.member_idents["bstr_bytes_const"];
+        let alloc = &prelude.member_idents["alloc"];
+        let dealloc = &prelude.member_idents["dealloc"];
+        let check_path = dir.join("check_direct.mjs");
+        fs::write(
+            &check_path,
+            format!(
+                "{}\n\
+                 const $_a = 'user_a', $_b = 'user_b', $_c = 'user_c', _bconst_empty = 99;\n\
+                 const bs = {bstr_in}('hello direct 🚀');\n\
+                 if ({bstr_out}(bs) !== 'hello direct 🚀') throw new Error('roundtrip');\n\
+                 const c = {bstr_bytes_const}('abc');\n\
+                 if (c.$l !== 3 || c.$b[0] !== 97) throw new Error('bstr_bytes_const');\n\
+                 const p = {alloc}(16, 4);\n\
+                 {dealloc}(p, 16, 4);\n\
+                 if ($_a !== 'user_a' || _bconst_empty !== 99) throw new Error('collision');\n",
+                prelude.source,
+            ),
+        )
+        .expect("write check_direct.mjs");
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node");
+        assert!(status.success(), "direct inline prelude failed in node");
         let _ = fs::remove_dir_all(&dir);
     }
 }

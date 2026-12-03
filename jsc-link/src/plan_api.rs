@@ -6,9 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use rcgjs_object::manifest::{Manifest, Mode, MANIFEST_VERSION};
-use rcgjs_object::opts::{
-    EcmaTarget, MinifyMode, Modules, OptimizerMode, Opts, Profile, RuntimeMode, StrRepr,
-};
+use rcgjs_object::opts::{MinifyMode, Modules, OptimizerMode, Opts, Profile, RuntimeMode};
 
 use crate::item::{read_object, ItemKind};
 
@@ -514,21 +512,7 @@ fn apply_link_profile_and_overrides(
     minify_override: Option<MinifyMode>,
 ) {
     if let Some(profile) = profile {
-        opts.profile = Some(profile);
-        match profile {
-            Profile::Dev => {
-                opts.optimizer = OptimizerMode::Off;
-                opts.minify = MinifyMode::Off;
-                opts.ecma_target = EcmaTarget::Latest;
-                opts.str_repr = StrRepr::Bytes;
-            }
-            Profile::ReleaseSpeed | Profile::ReleaseSize => {
-                opts.optimizer = OptimizerMode::On;
-                opts.minify = MinifyMode::All;
-                opts.ecma_target = EcmaTarget::Es2018;
-                opts.str_repr = StrRepr::Bytes;
-            }
-        }
+        rcgjs_object::opts::apply_profile(profile, opts);
     }
     if let Some(opt) = opt_override {
         opts.optimizer = opt;

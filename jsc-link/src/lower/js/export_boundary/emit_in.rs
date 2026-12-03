@@ -504,33 +504,29 @@ impl MarshalEmitter<'_, '_> {
         let p_id = jsast::id(p_name.clone());
         stmts.push(jsast::let_(p_name, jsast::num(elem_align as f64)));
 
-        let b_name = self.fresh("b");
-        let b_id = jsast::id(b_name.clone());
         let mut init_stmts = Vec::new();
-        let buf_init = if elem_needs {
-            let e_name = self.fresh("e");
-            let converted = self.js_to_rust(jsast::id(e_name.clone()), elem_ty);
-            let mapped =
-                jsast::method_call(a_id, "map", vec![jsast::arrow(vec![e_name], converted)]);
-            if self.cx.heap.typed_heap_enabled {
+        let b_id = if elem_needs {
+            let ta_ctor = if self.cx.heap.typed_heap_enabled {
+                ta_kind.map(|k| TA_CTORS[k as usize])
+            } else {
+                None
+            };
+            self.emit_mapped_vec_buf(&mut init_stmts, a_id, n_id.clone(), elem_ty, ta_ctor)
+        } else {
+            let b_name = self.fresh("b");
+            let b_id = jsast::id(b_name.clone());
+            let buf_init = if self.cx.heap.typed_heap_enabled {
                 if let Some(k) = ta_kind {
-                    jsast::new(jsast::id(TA_CTORS[k as usize]), vec![mapped])
+                    jsast::new(jsast::id(TA_CTORS[k as usize]), vec![a_id])
                 } else {
-                    mapped
+                    jsast::method_call(a_id, "slice", Vec::new())
                 }
             } else {
-                mapped
-            }
-        } else if self.cx.heap.typed_heap_enabled {
-            if let Some(k) = ta_kind {
-                jsast::new(jsast::id(TA_CTORS[k as usize]), vec![a_id])
-            } else {
-                jsast::method_call(a_id, "slice", Vec::new())
-            }
-        } else {
-            jsast::method_call(jsast::id("Array"), "from", vec![a_id])
+                jsast::method_call(jsast::id("Array"), "from", vec![a_id])
+            };
+            init_stmts.push(jsast::const_(b_name, buf_init));
+            b_id
         };
-        init_stmts.push(jsast::const_(b_name, buf_init));
         if tracked {
             init_stmts.push(jsast::expr_stmt(jsast::rt_call(
                 "nv_box_track_arr",
@@ -804,7 +800,14 @@ impl MarshalEmitter<'_, '_> {
                 ])));
                 return jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr]);
             }
-            let buf = self.build_checked_vec_buf(a_id, &info, u8_flag.as_deref(), true);
+            let buf = self.emit_checked_vec_buf(
+                &mut stmts,
+                a_id,
+                n_id.clone(),
+                &info,
+                u8_flag.as_deref(),
+                true,
+            );
             stmts.push(jsast::ret(jsast::object_of(vec![
                 ("buf", buf),
                 ("len", n_id),
@@ -825,14 +828,22 @@ impl MarshalEmitter<'_, '_> {
         let p_name = self.fresh("p");
         let p_id = jsast::id(p_name.clone());
         stmts.push(jsast::let_(p_name, jsast::num(elem_align as f64)));
-        let buf_init = self.build_checked_vec_buf(
+        let mut init_stmts = Vec::new();
+        let b_id = self.emit_checked_vec_buf(
+            &mut init_stmts,
             a_id,
+            n_id.clone(),
             &info,
             u8_flag.as_deref(),
             self.cx.heap.typed_heap_enabled,
         );
-        let init_stmts =
-            self.emit_raw_vec_buf_register(buf_init, p_id.clone(), n_id.clone(), elem_size);
+        self.append_raw_vec_buf_register(
+            &mut init_stmts,
+            b_id,
+            p_id.clone(),
+            n_id.clone(),
+            elem_size,
+        );
         stmts.push(jsast::if_(
             jsast::binary(BinOp::Gt, n_id.clone(), jsast::num(0)),
             init_stmts,
@@ -841,78 +852,128 @@ impl MarshalEmitter<'_, '_> {
         jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr])
     }
 
-    fn build_checked_vec_buf(
+    /// Emits a tight `while` loop converting elements `0..n_id` from `a_id` into either a
+    /// pre-sized `TypedArray` (`new TA(n)`) or a `PACKED` JS array literal (`[]` + `.push(...)`),
+    /// avoiding closure allocation and intermediate `.map(...)` arrays.
+    fn emit_mapped_vec_buf(
         &mut self,
+        stmts: &mut Vec<Stmt>,
         a_id: Expr,
+        n_id: Expr,
+        elem_ty: TypeId,
+        ta_ctor: Option<&'static str>,
+    ) -> Expr {
+        let b_name = self.fresh("b");
+        let b_id = jsast::id(b_name.clone());
+        let i_name = self.fresh("i");
+        let i_id = jsast::id(i_name.clone());
+        let e_name = self.fresh("e");
+        let e_id = jsast::id(e_name.clone());
+        let converted = self.js_to_rust(e_id, elem_ty);
+        let elem_bind = jsast::const_(e_name, jsast::index(a_id, i_id.clone()));
+        let inc = jsast::expr_stmt(jsast::compound_assign(
+            jsast::CompoundOp::Add,
+            i_id.clone(),
+            jsast::num(1),
+        ));
+        if let Some(ctor) = ta_ctor {
+            stmts.push(jsast::const_(
+                b_name,
+                jsast::new(jsast::id(ctor), vec![n_id.clone()]),
+            ));
+            stmts.push(jsast::let_(i_name, jsast::num(0)));
+            stmts.push(jsast::while_(
+                jsast::binary(BinOp::Lt, i_id.clone(), n_id),
+                vec![
+                    elem_bind,
+                    jsast::assign_stmt(jsast::index(b_id.clone(), i_id), converted),
+                    inc,
+                ],
+            ));
+        } else {
+            stmts.push(jsast::const_(b_name, jsast::array(Vec::new())));
+            stmts.push(jsast::let_(i_name, jsast::num(0)));
+            stmts.push(jsast::while_(
+                jsast::binary(BinOp::Lt, i_id, n_id),
+                vec![
+                    elem_bind,
+                    jsast::expr_stmt(jsast::method_call(b_id.clone(), "push", vec![converted])),
+                    inc,
+                ],
+            ));
+        }
+        b_id
+    }
+
+    fn emit_checked_vec_buf(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        a_id: Expr,
+        n_id: Expr,
         info: &NativeVecElem,
         u8_flag: Option<&str>,
         allow_typed_array: bool,
     ) -> Expr {
-        let mut buf = if let Some(u8_name) = u8_flag {
-            let e_name = self.fresh("e");
-            let converted = self.js_to_rust(jsast::id(e_name.clone()), info.elem_ty);
-            let mapped = jsast::method_call(
-                a_id.clone(),
-                "map",
-                vec![jsast::arrow(vec![e_name], converted)],
-            );
-            let from_u8 = if allow_typed_array && info.ta_kind.is_some() {
-                jsast::new(jsast::id("Uint8Array"), vec![a_id])
-            } else {
-                jsast::method_call(jsast::id("Array"), "from", vec![a_id])
-            };
-            let from_arr = if allow_typed_array {
-                match info.ta_kind {
-                    Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![mapped]),
-                    None => mapped,
-                }
-            } else {
-                mapped
-            };
-            jsast::cond(jsast::id(u8_name.to_owned()), from_u8, from_arr)
-        } else if info.elem_needs {
-            let e_name = self.fresh("e");
-            let converted = self.js_to_rust(jsast::id(e_name.clone()), info.elem_ty);
-            let mapped =
-                jsast::method_call(a_id, "map", vec![jsast::arrow(vec![e_name], converted)]);
-            if allow_typed_array {
-                match info.ta_kind {
-                    Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![mapped]),
-                    None => mapped,
-                }
-            } else {
-                mapped
-            }
-        } else if allow_typed_array {
-            match info.ta_kind {
-                Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![a_id]),
-                None => jsast::method_call(a_id, "slice", Vec::new()),
-            }
+        let ta_ctor = if allow_typed_array {
+            info.ta_kind.map(|k| TA_CTORS[k as usize])
         } else {
-            jsast::method_call(jsast::id("Array"), "from", vec![a_id])
+            None
+        };
+        let b_id = if let Some(u8_name) = u8_flag {
+            let b_name = self.fresh("b");
+            let b_id = jsast::id(b_name.clone());
+            let from_u8 = if ta_ctor.is_some() {
+                jsast::new(jsast::id("Uint8Array"), vec![a_id.clone()])
+            } else {
+                jsast::method_call(jsast::id("Array"), "from", vec![a_id.clone()])
+            };
+            let mut else_stmts = Vec::new();
+            let tmp_id =
+                self.emit_mapped_vec_buf(&mut else_stmts, a_id, n_id, info.elem_ty, ta_ctor);
+            else_stmts.push(jsast::assign_stmt(b_id.clone(), tmp_id));
+            stmts.push(jsast::let_(b_name, jsast::undefined()));
+            stmts.push(jsast::if_else(
+                jsast::id(u8_name.to_owned()),
+                vec![jsast::assign_stmt(b_id.clone(), from_u8)],
+                else_stmts,
+            ));
+            b_id
+        } else if info.elem_needs {
+            self.emit_mapped_vec_buf(stmts, a_id, n_id, info.elem_ty, ta_ctor)
+        } else {
+            let b_name = self.fresh("b");
+            let b_id = jsast::id(b_name.clone());
+            let buf_init = match ta_ctor {
+                Some(ctor) => jsast::new(jsast::id(ctor), vec![a_id]),
+                None if allow_typed_array => jsast::method_call(a_id, "slice", Vec::new()),
+                None => jsast::method_call(jsast::id("Array"), "from", vec![a_id]),
+            };
+            stmts.push(jsast::const_(b_name, buf_init));
+            b_id
         };
         if info.tracked {
-            buf = jsast::rt_call("nv_box_track_arr", vec![buf]);
+            stmts.push(jsast::expr_stmt(jsast::rt_call(
+                "nv_box_track_arr",
+                vec![b_id.clone()],
+            )));
         }
-        buf
+        b_id
     }
 
-    fn emit_raw_vec_buf_register(
+    fn append_raw_vec_buf_register(
         &mut self,
-        buf_init: Expr,
+        init_stmts: &mut Vec<Stmt>,
+        b_id: Expr,
         p_id: Expr,
         n_id: Expr,
         elem_size: u64,
-    ) -> Vec<Stmt> {
-        let b_name = self.fresh("b");
-        let b_id = jsast::id(b_name.clone());
-        let mut init_stmts = vec![jsast::const_(b_name, buf_init)];
+    ) {
         if self.cx.heap.typed_heap_enabled {
             init_stmts.push(jsast::assign_stmt(
                 p_id,
                 rcgjs_object::ptr::slot(b_id, jsast::num(0)),
             ));
-            return init_stmts;
+            return;
         }
         let total_bytes = if elem_size == 1 {
             n_id
@@ -946,7 +1007,6 @@ impl MarshalEmitter<'_, '_> {
             jsast::member(m_id, "fresh"),
             jsast::boolean(false),
         ));
-        init_stmts
     }
 
     fn native_vec_elem_info(&self, elem_ty: TypeId) -> NativeVecElem {
@@ -988,48 +1048,25 @@ impl MarshalEmitter<'_, '_> {
     }
 
     fn native_vec_js_to_rust(&mut self, expr: Expr, info: NativeVecElem) -> Expr {
-        if info.elem_needs && !info.is_zst {
+        if !info.is_zst && info.elem_needs {
             let a_name = self.fresh("a");
             let a_id = jsast::id(a_name.clone());
             let n_name = self.fresh("n");
             let n_id = jsast::id(n_name.clone());
-            let out_name = self.fresh("out");
-            let out_id = jsast::id(out_name.clone());
-            let i_name = self.fresh("i");
-            let i_id = jsast::id(i_name.clone());
-            let converted = self.js_to_rust(jsast::index(a_id.clone(), i_id.clone()), info.elem_ty);
-            let buf = if info.tracked {
-                jsast::rt_call("nv_box_track_arr", vec![out_id.clone()])
-            } else {
-                out_id.clone()
-            };
-            let stmts = vec![
-                jsast::const_(n_name, jsast::member(a_id, "length")),
-                jsast::if_(
-                    jsast::binary(BinOp::StrictEq, n_id.clone(), jsast::num(0)),
-                    vec![jsast::ret(jsast::object_of(vec![
-                        ("buf", Self::native_vec_empty_buf(info.ta_kind)),
-                        ("len", jsast::num(0)),
-                    ]))],
-                ),
-                jsast::const_(
-                    out_name,
-                    Self::native_vec_alloc_buf(info.ta_kind, n_id.clone()),
-                ),
-                jsast::let_(i_name, jsast::num(0)),
-                jsast::while_(
-                    jsast::binary(BinOp::Lt, i_id.clone(), n_id.clone()),
-                    vec![
-                        jsast::assign_stmt(jsast::index(out_id, i_id.clone()), converted),
-                        jsast::expr_stmt(jsast::compound_assign(
-                            jsast::CompoundOp::Add,
-                            i_id,
-                            jsast::num(1),
-                        )),
-                    ],
-                ),
-                jsast::ret(jsast::object_of(vec![("buf", buf), ("len", n_id)])),
-            ];
+            let mut stmts = vec![jsast::const_(n_name, jsast::member(a_id.clone(), "length"))];
+            let ta_ctor = info.ta_kind.map(|k| TA_CTORS[k as usize]);
+            let b_id =
+                self.emit_mapped_vec_buf(&mut stmts, a_id, n_id.clone(), info.elem_ty, ta_ctor);
+            if info.tracked {
+                stmts.push(jsast::expr_stmt(jsast::rt_call(
+                    "nv_box_track_arr",
+                    vec![b_id.clone()],
+                )));
+            }
+            stmts.push(jsast::ret(jsast::object_of(vec![
+                ("buf", b_id),
+                ("len", n_id),
+            ])));
             return jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr]);
         }
         self.bind_once(expr, "a", |_this, a| {
@@ -1040,14 +1077,9 @@ impl MarshalEmitter<'_, '_> {
                 ]);
             }
             let len = jsast::member(a.clone(), "length");
-            let mapped = if info.ta_kind.is_some() {
-                a
-            } else {
-                jsast::method_call(a, "slice", Vec::new())
-            };
             let mut buf = match info.ta_kind {
-                Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![mapped]),
-                None => mapped,
+                Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![a]),
+                None => jsast::method_call(a, "slice", Vec::new()),
             };
             if info.tracked {
                 buf = jsast::rt_call("nv_box_track_arr", vec![buf]);
