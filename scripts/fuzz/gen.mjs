@@ -2,7 +2,7 @@
 //
 // The wasm32-LLVM-vs-JS differential fuzzer's program generator.
 //
-//   node scripts/fuzz/gen.mjs <seed> [--family a|b|c|d|e|f|g|h|i] [--include-large-enums] > prog.rs
+//   node scripts/fuzz/gen.mjs <seed> [--family a|b|c|d|e|f|g|h|i|j] [--include-large-enums] > prog.rs
 //
 // Emits one self-contained `#![no_std]` `#![no_main]` crate in the shape of an
 // `examples/core-tests/` fixture: the same `extern "C"` print helpers, the same panic handler that
@@ -20,8 +20,8 @@
 // `minNum`/`maxNum` signed-zero tie-breaking. Panics are emitted on purpose in exactly one place:
 // the family `c` finale, where the program must abort on both sides after printing the same lines.
 //
-// THE NINE SEED FAMILIES
-// ----------------------
+// THE TEN SEED FAMILIES
+// ---------------------
 //   a  expanded arithmetic: ALL 12 integer widths (i8..i128, u8..u128, isize, usize) + f32 & f64
 //      (including -0.0, INFINITY, NEG_INFINITY, NAN, subnormals, to_bits/from_bits), wrapping /
 //      checked / saturating / overflowing ops, shifts, rotates, bit ops, casts, comparisons.
@@ -60,17 +60,25 @@
 //      byte views, selective fat-slice `&str` pointer/offset provenance (`fat_str = true`), deep
 //      recursive `Box<T>` trees (depth 18..26) with `Drop` counting & `BTreeSet` set ops, and
 //      uninhabited `Result<Impossible, E>` across generic boundaries.
+//   j  pass-triggering optimizer stress (`extern crate alloc`): dedicated non-escaping `Vec<FlatSoa>`
+//      (2..8 scalar fields) for `soa_vec`, `NullNiche`/`SentinelNiche`/`IntTag` + negative
+//      `#[repr(i32)]` + in-place `Drop` enum overwrites for `enum_repr`, multi-hop `&mut` +
+//      mutually recursive `$rN` spill-register calls for `abi_flat`, constant-trip unrolling /
+//      hot-cold BCE / `u32_demote` / `memchr->indexOf` / `NativeVec::copyWithin` for `loop_opt`,
+//      `f64` sign-bit + IEEE `min/max` + slice SROA + Copy-struct swap + dense ASCII LUT +
+//      chained `==` -> switch + `i64` div/rem fusion + recursive local coalescing for `post_opt`,
+//      and selective `&str` pointer/offset provenance across subslices & `BTreeMap` for `fat_str`.
 //
-// The family is chosen from `seed % 9` unless `--family` names one, so a run of N seeds covers all
-// nine. Output is a pure function of (seed, family, flags): the same seed always produces the same
+// The family is chosen from `seed % 10` unless `--family` names one, so a run of N seeds covers all
+// ten. Output is a pure function of (seed, family, flags): the same seed always produces the same
 // file, which makes any reported mismatch reproducible from its seed alone.
 
-const FAMILIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']
+const FAMILIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']
 
 const argv = process.argv.slice(2)
 const seed = Number(argv[0])
 if (!Number.isInteger(seed) || seed < 0) {
-  console.error('usage: gen.mjs <seed> [--family a|b|c|d|e|f|g|h|i] [--include-large-enums]')
+  console.error('usage: gen.mjs <seed> [--family a|b|c|d|e|f|g|h|i|j] [--include-large-enums]')
   process.exit(2)
 }
 
@@ -831,6 +839,52 @@ struct Item {
     score: f64,
 }
 
+/// Non-escaping flat scalar record kept strictly inside \`Vec<SoaRecord>\` and slices
+/// (never boxed, \`Rc\`'d, or coerced to \`dyn\`) so \`soa_vec\` selects it.
+#[derive(Clone, Copy)]
+struct SoaRecord {
+    id: i32,
+    weight: u32,
+    score: f64,
+    active: bool,
+}
+
+#[inline(never)]
+fn soa_record_update_and_sum(recs: &mut [SoaRecord], bias: i32) -> (i32, u32, f64) {
+    let mut id_acc = 0i32;
+    let mut w_acc = 0u32;
+    let mut s_acc = 0.0f64;
+    let mut i = 0usize;
+    while i < recs.len() {
+        let rec = &mut recs[i];
+        if rec.active {
+            rec.id = rec.id.wrapping_add(bias);
+            rec.weight = rec.weight.wrapping_add(3);
+            rec.score += 0.5f64;
+        } else {
+            rec.id = rec.id.wrapping_sub(1);
+        }
+        rec.active = !rec.active;
+        id_acc = id_acc.wrapping_add(rec.id);
+        w_acc = w_acc.wrapping_add(rec.weight);
+        s_acc += rec.score;
+        i += 1;
+    }
+    (id_acc, w_acc, s_acc)
+}
+
+#[inline(never)]
+fn soa_record_slice_read(recs: &[SoaRecord]) -> i32 {
+    let mut acc = 0i32;
+    let mut i = 0usize;
+    while i < recs.len() {
+        let step = if recs[i].active { recs[i].id } else { recs[i].weight as i32 };
+        acc = acc.wrapping_mul(7).wrapping_add(step);
+        i += 1;
+    }
+    acc
+}
+
 trait Eval {
     fn eval(&self) -> i32;
 }
@@ -872,7 +926,7 @@ impl Eval for Item {
       lines.push(`    ${v}_b.dedup();`)
       lines.push(`    print_u32(${v}_b.iter().map(|&b| b as u32).sum::<u32>());`)
     },
-    // 1: Vec<f64> & Vec<Item> (stresses typed arrays and SoA product lanes)
+    // 1: Vec<f64> & Vec<SoaRecord> (stresses typed arrays and non-escaping SoA product lanes)
     () => {
       const s = name()
       lines.push(`    let mut ${s}_f: Vec<f64> = Vec::with_capacity(8);`)
@@ -882,24 +936,29 @@ impl Eval for Item {
       lines.push(`    let mut ${s}_fsum = 0.0f64;`)
       lines.push(`    for &x in &${s}_f { ${s}_fsum += x; }`)
       lines.push(`    print_f64(${s}_fsum);`)
-      lines.push(`    let mut ${s}_items: Vec<Item> = Vec::new();`)
-      for (let i = 0; i < int(4, 7); i += 1) {
-        lines.push(`    ${s}_items.push(Item { id: ${int(-30, 30)}, weight: ${int(1, 50)}u32, score: ${int(-20, 20)} as f64 * 0.5f64 });`)
+      lines.push(`    let mut ${s}_recs: Vec<SoaRecord> = Vec::with_capacity(8);`)
+      const nRecs = int(6, 10)
+      for (let i = 0; i < nRecs; i += 1) {
+        lines.push(`    ${s}_recs.push(SoaRecord { id: ${int(-30, 30)}, weight: ${int(1, 50)}u32, score: ${int(-20, 20)} as f64 * 0.5f64, active: ${chance(0.5) ? 'true' : 'false'} });`)
       }
-      lines.push(`    ${s}_items.retain(|it| it.weight > 5);`)
-      lines.push(`    if let Some(last) = ${s}_items.pop() {`)
+      lines.push(`    let (${s}_id_acc, ${s}_w_acc, ${s}_s_acc) = soa_record_update_and_sum(&mut ${s}_recs, ${int(-11, 11)}i32);`)
+      lines.push(`    print_i32(${s}_id_acc);`)
+      lines.push(`    print_u32(${s}_w_acc);`)
+      lines.push(`    print_f64(${s}_s_acc);`)
+      lines.push(`    print_i32(soa_record_slice_read(&${s}_recs[1..]));`)
+      lines.push(`    if let Some(last) = ${s}_recs.pop() {`)
       lines.push(`        print_i32(last.id);`)
       lines.push(`        print_u32(last.weight);`)
       lines.push(`        print_f64(last.score);`)
+      lines.push(`        print_bool(last.active);`)
       lines.push(`    }`)
-      lines.push(`    let mut ${s}_id_acc = 0i32;`)
-      lines.push(`    let mut ${s}_w_acc = 0u32;`)
-      lines.push(`    for it in &${s}_items {`)
-      lines.push(`        ${s}_id_acc = ${s}_id_acc.wrapping_add(it.id);`)
-      lines.push(`        ${s}_w_acc = ${s}_w_acc.wrapping_add(it.weight);`)
+      lines.push(`    let mut ${s}_ro_acc = 0i32;`)
+      lines.push(`    let mut ${s}_idx = 0usize;`)
+      lines.push(`    while ${s}_idx < ${s}_recs.len() {`)
+      lines.push(`        ${s}_ro_acc = ${s}_ro_acc.wrapping_add(${s}_recs[${s}_idx].id).wrapping_add(${s}_recs[${s}_idx].weight as i32);`)
+      lines.push(`        ${s}_idx += 1;`)
       lines.push(`    }`)
-      lines.push(`    print_i32(${s}_id_acc);`)
-      lines.push(`    print_u32(${s}_w_acc);`)
+      lines.push(`    print_i32(${s}_ro_acc);`)
     },
     // 2: String + format!
     () => {
@@ -3246,6 +3305,648 @@ fn invoke_sink<S: FallibleSink<Err = i32>>(sink: S, code: i32) -> Result<S::Ok, 
   }
 }
 
+// ---------------------------------------------------------------------------- family j
+
+function familyJ() {
+  const soaFieldPool = [
+    { name: 'f0', ty: 'i32', init: () => `${int(-200, 200)}i32`, read: (r) => `${r}.f0`, mutate: (r) => `${r}.f0 = ${r}.f0.wrapping_add(delta);` },
+    { name: 'f1', ty: 'u32', init: () => `${int(1, 500)}u32`, read: (r) => `${r}.f1 as i32`, mutate: (r) => `${r}.f1 = ${r}.f1.wrapping_add(3);` },
+    { name: 'f2', ty: 'f64', init: () => `${int(-40, 40)} as f64 * 0.25f64`, read: (r) => `${r}.f2 as i32`, mutate: (r) => `${r}.f2 += 0.5f64;` },
+    { name: 'f3', ty: 'bool', init: () => (chance(0.5) ? 'true' : 'false'), read: (r) => `if ${r}.f3 { 1i32 } else { 0i32 }`, mutate: (r) => `${r}.f3 = !${r}.f3;` },
+    { name: 'f4', ty: 'i16', init: () => `${int(-120, 120)}i16`, read: (r) => `${r}.f4 as i32`, mutate: (r) => `${r}.f4 = ${r}.f4.wrapping_add(2);` },
+    { name: 'f5', ty: 'u16', init: () => `${int(1, 300)}u16`, read: (r) => `${r}.f5 as i32`, mutate: (r) => `${r}.f5 = ${r}.f5.wrapping_add(5);` },
+    { name: 'f6', ty: 'f32', init: () => `${int(-20, 20)} as f32 * 0.5f32`, read: (r) => `${r}.f6 as i32`, mutate: (r) => `${r}.f6 += 0.25f32;` },
+    { name: 'f7', ty: 'u8', init: () => `${int(1, 200)}u8`, read: (r) => `${r}.f7 as i32`, mutate: (r) => `${r}.f7 = ${r}.f7.wrapping_add(1);` },
+  ]
+  const soaFieldCount = int(2, 8)
+  const soaFields = soaFieldPool.slice(0, soaFieldCount)
+  const unrollTrip = int(2, 10)
+
+  const flatSoaDef = `#[derive(Clone, Copy)]
+struct FlatSoa {
+${soaFields.map((f) => `    ${f.name}: ${f.ty},`).join('\n')}
+}`
+
+  const items = `
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::hint::black_box;
+
+// --- 1. soa_vec (strictly non-escaping Vec<FlatSoa> + slices) ---
+${flatSoaDef}
+
+#[inline(never)]
+fn j_soa_mutate(recs: &mut [FlatSoa], delta: i32) {
+    let mut i = 0usize;
+    while i < recs.len() {
+        let r = &mut recs[i];
+${soaFields.map((f) => `        ${f.mutate('r')}`).join('\n')}
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn j_soa_checksum(recs: &[FlatSoa]) -> i32 {
+    let mut acc = 0i32;
+    let mut i = 0usize;
+    while i < recs.len() {
+        let r = &recs[i];
+${soaFields.map((f) => `        acc = acc.wrapping_mul(13).wrapping_add(${f.read('r')});`).join('\n')}
+        i += 1;
+    }
+    acc
+}
+
+// --- 2. enum_repr (NullNiche, SentinelNiche, IntTag, negative #[repr(i32)], Drop overwrites) ---
+#[derive(Clone, Copy)]
+struct JSmallPair {
+    a: i32,
+    b: u32,
+}
+
+#[derive(Clone, Copy)]
+enum JMaybePair {
+    Empty,
+    Present(JSmallPair),
+}
+
+#[derive(Clone, Copy)]
+enum JNestedOpt {
+    Absent,
+    Inner(Option<i32>),
+}
+
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq)]
+enum JSignedCode {
+    NegBig = -1000,
+    NegTwo = -2,
+    NegOne = -1,
+    Zero = 0,
+    PosOne = 1,
+    PosFortyTwo = 42,
+}
+
+#[derive(Clone, Copy)]
+enum JWideImm {
+    W0,
+    W1(i32),
+    W2(u32, i32),
+    W3,
+    W4(bool),
+    W5(i32, u32),
+}
+
+struct JDropToken {
+    id: i32,
+}
+
+impl Drop for JDropToken {
+    fn drop(&mut self) {
+        print_i32(self.id);
+    }
+}
+
+enum JDropEnum {
+    Idle,
+    Single(JDropToken),
+    Tagged(JDropToken, i32),
+    Dual { left: JDropToken, right: JDropToken },
+}
+
+#[inline(never)]
+fn j_eval_maybe_pair(m: JMaybePair) -> i32 {
+    match m {
+        JMaybePair::Empty => -1,
+        JMaybePair::Present(p) => p.a.wrapping_add(p.b as i32),
+    }
+}
+
+#[inline(never)]
+fn j_eval_nested_opt(n: JNestedOpt) -> i32 {
+    match n {
+        JNestedOpt::Absent => -999,
+        JNestedOpt::Inner(None) => -1,
+        JNestedOpt::Inner(Some(v)) => v.wrapping_mul(3),
+    }
+}
+
+#[inline(never)]
+fn j_eval_signed_code(c: JSignedCode) -> i32 {
+    let raw = c as i32;
+    match c {
+        JSignedCode::NegBig => raw.wrapping_sub(7),
+        JSignedCode::NegTwo => raw.wrapping_mul(5),
+        JSignedCode::NegOne => raw.wrapping_add(11),
+        JSignedCode::Zero => 100,
+        JSignedCode::PosOne => raw.wrapping_add(200),
+        JSignedCode::PosFortyTwo => raw.wrapping_mul(2),
+    }
+}
+
+#[inline(never)]
+fn j_eval_wide_imm(w: JWideImm) -> i32 {
+    match w {
+        JWideImm::W0 => 1,
+        JWideImm::W1(a) => a.wrapping_add(2),
+        JWideImm::W2(a, b) => (a as i32).wrapping_add(b),
+        JWideImm::W3 => 3,
+        JWideImm::W4(b) => if b { 4 } else { -4 },
+        JWideImm::W5(a, b) => a.wrapping_sub(b as i32),
+    }
+}
+
+#[inline(never)]
+fn j_overwrite_drop_enum(slot: &mut JDropEnum, step: i32) -> i32 {
+    let prev = match slot {
+        JDropEnum::Idle => 0,
+        JDropEnum::Single(t) => t.id,
+        JDropEnum::Tagged(t, k) => t.id.wrapping_add(*k),
+        JDropEnum::Dual { left, right } => left.id.wrapping_add(right.id),
+    };
+    *slot = match step & 3 {
+        0 => JDropEnum::Single(JDropToken { id: 100 + step }),
+        1 => JDropEnum::Tagged(JDropToken { id: 200 + step }, step.wrapping_mul(7)),
+        2 => JDropEnum::Dual {
+            left: JDropToken { id: 300 + step },
+            right: JDropToken { id: 400 + step },
+        },
+        _ => JDropEnum::Idle,
+    };
+    prev
+}
+
+// --- 3. abi_flat (multi-hop &mut + mutual recursion spill registers $rN + mixed return) ---
+#[derive(Clone, Copy)]
+struct JFlatAcc {
+    a: i32,
+    b: u32,
+    c: i32,
+}
+
+#[inline(never)]
+fn j_flat_hop2(p: &mut JFlatAcc, q: &mut JFlatAcc, k: i32) -> (i32, u32) {
+    let tmp = p.a.wrapping_add(q.c).wrapping_add(k);
+    p.a = p.a.wrapping_add(k);
+    p.b = p.b.wrapping_add(q.b ^ 0x55);
+    q.c = q.c.wrapping_sub(tmp);
+    (tmp, p.b.wrapping_add(q.b))
+}
+
+#[inline(never)]
+fn j_flat_hop1(x: &mut JFlatAcc, y: &mut JFlatAcc, k: i32) -> JFlatAcc {
+    let (s, u) = j_flat_hop2(x, y, k.wrapping_add(3));
+    let (s2, u2) = j_flat_hop2(y, x, s ^ k);
+    x.c = x.c.wrapping_add(s2);
+    JFlatAcc {
+        a: s.wrapping_add(s2),
+        b: u.wrapping_add(u2),
+        c: x.c.wrapping_add(y.a),
+    }
+}
+
+#[inline(never)]
+fn j_flat_rec_a(acc: &mut JFlatAcc, other: &mut JFlatAcc, depth: u32) -> JFlatAcc {
+    if depth == 0 {
+        acc.a = acc.a.wrapping_add(1);
+        return JFlatAcc {
+            a: acc.a.wrapping_add(other.a),
+            b: acc.b ^ other.b,
+            c: acc.c.wrapping_add(other.c),
+        };
+    }
+    acc.a = acc.a.wrapping_add(depth as i32);
+    let mid = j_flat_rec_b(other, acc, depth - 1);
+    acc.b = acc.b.wrapping_add(mid.b);
+    acc.c = acc.c.wrapping_add(mid.a);
+    JFlatAcc {
+        a: mid.a.wrapping_add(acc.a),
+        b: acc.b,
+        c: mid.c.wrapping_sub(acc.c),
+    }
+}
+
+#[inline(never)]
+fn j_flat_rec_b(lhs: &mut JFlatAcc, rhs: &mut JFlatAcc, depth: u32) -> JFlatAcc {
+    if depth == 0 {
+        rhs.b = rhs.b.wrapping_add(7);
+        return JFlatAcc {
+            a: lhs.a.wrapping_sub(rhs.a),
+            b: lhs.b.wrapping_add(rhs.b),
+            c: lhs.c ^ rhs.c,
+        };
+    }
+    lhs.c = lhs.c.wrapping_add((depth as i32).wrapping_mul(3));
+    let sub = j_flat_rec_a(rhs, lhs, depth - 1);
+    lhs.a = lhs.a.wrapping_add(sub.c);
+    JFlatAcc {
+        a: sub.a.wrapping_add(lhs.a),
+        b: sub.b ^ lhs.b,
+        c: sub.c.wrapping_add(rhs.c),
+    }
+}
+
+// --- 4. loop_opt (unroll 2..10, hot/cold BCE, u32_demote, memchr->indexOf, copyWithin) ---
+#[inline(never)]
+fn j_unroll_fixed(arr: &mut [u32; ${unrollTrip}], k: u32) -> u32 {
+    let mut acc = k;
+    let mut i = 0usize;
+    while i < ${unrollTrip} {
+        let v = arr[i].wrapping_mul(3).wrapping_add(k ^ (i as u32));
+        acc = acc.wrapping_add(v);
+        i += 1;
+    }
+    arr[0] = arr[0].wrapping_add(acc);
+    acc
+}
+
+#[inline(never)]
+fn j_bce_hot_cold(a: &[i32], b: &[i32], n: usize) -> i32 {
+    let mut acc = 0i32;
+    let mut i = 0usize;
+    while i < n {
+        acc = acc.wrapping_add(a[i].wrapping_mul(b[i + 1]));
+        i += 1;
+    }
+    acc
+}
+
+#[inline(never)]
+fn j_bce_cold_fallback(a: &[i32], b: &[i32], n: usize, limit: usize) -> i32 {
+    let mut acc = 0i32;
+    let mut i = 0usize;
+    while i < n {
+        if i >= limit {
+            break;
+        }
+        acc = acc.wrapping_add(a[i].wrapping_add(b[i + 1]));
+        i += 1;
+    }
+    acc
+}
+
+#[inline(never)]
+fn j_u32_demote_stress(table: &mut [u32; 8], init_x: u32, init_y: u32) -> (u32, bool, u32) {
+    let mut x = init_x;
+    let mut y = init_y;
+    let mut cmp_hits = 0u32;
+    let mut i = 0u32;
+    while i < 16 {
+        let idx = (x & 7) as usize;
+        let t = table[idx];
+        x = x.wrapping_add(y).rotate_left(7) ^ t;
+        y = y.wrapping_mul(0x9e37_79b1u32).wrapping_add(x);
+        if x > y {
+            cmp_hits = cmp_hits.wrapping_add(1);
+        }
+        if y >= 0x8000_0000u32 {
+            table[(y & 7) as usize] = x ^ y;
+        }
+        i += 1;
+    }
+    let high_bit_gt = x > 0x7fff_ffffu32;
+    (x.wrapping_add(y), high_bit_gt, cmp_hits)
+}
+
+#[inline(never)]
+fn j_scan_byte_vec(needle: u8, pad: u8) -> usize {
+    let mut hay: Vec<u8> = Vec::with_capacity(12);
+    hay.push(pad);
+    hay.push(b'b');
+    hay.push(b'c');
+    hay.push(b'\\n');
+    hay.push(b'd');
+    hay.push(b'e');
+    hay.push(b'x');
+    hay.push(b'\\n');
+    hay.push(b'z');
+    let mut i = 0usize;
+    while i < hay.len() {
+        if hay[i] == needle {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline(never)]
+fn j_scan_str_newline(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'\\n' {
+            break;
+        }
+        i += 1;
+    }
+    let mut acc = i;
+    if i < n {
+        acc = acc.wrapping_add(100);
+    }
+    acc.wrapping_add(s.find('\\n').unwrap_or(n))
+}
+
+#[inline(never)]
+fn j_vec_trim_head(mut v: Vec<u8>, h: usize) -> Vec<u8> {
+    if h < v.len() {
+        v = v[h..].to_vec();
+    }
+    v
+}
+
+// --- 5. post_opt (f64 sign/min/max, slice SROA, swap elision, ASCII LUT, switch, i64 divrem, coalesce) ---
+#[inline(never)]
+fn j_f64_sign_and_minmax(x: f64, y: f64) -> (bool, bool, f64, f64) {
+    let sn = x.is_sign_negative();
+    let sp = x.is_sign_positive();
+    let lo = x.min(y);
+    let hi = x.max(y);
+    (sn, sp, lo, hi)
+}
+
+#[inline(never)]
+fn j_slice_sroa_step(data: &[i32], lo: usize, hi: usize) -> i32 {
+    let sub = &data[lo..hi];
+    let first = sub[0];
+    let last = sub[sub.len() - 1];
+    first.wrapping_mul(3).wrapping_add(last)
+}
+
+#[derive(Clone, Copy)]
+struct JSwapElem {
+    x: i32,
+    y: i32,
+    z: u32,
+}
+
+#[inline(never)]
+fn j_swap_copy_structs(arr: &mut [JSwapElem; 6], a: usize, b: usize) {
+    arr.swap(a, b);
+    arr.swap(b, (a + 1) % 6);
+}
+
+#[inline(never)]
+fn j_is_ascii_delim(b: u8) -> bool {
+    b == b' '
+        || b == b'\\t'
+        || b == b'\\n'
+        || b == b'\\r'
+        || b == b','
+        || b == b';'
+        || b == b':'
+        || b == b'='
+        || b == b'('
+        || b == b')'
+        || b == b'['
+        || b == b']'
+}
+
+#[inline(never)]
+fn j_chained_str_eq(s: &str) -> i32 {
+    if s == "alpha" {
+        11
+    } else if s == "beta" {
+        22
+    } else if s == "gamma" {
+        33
+    } else if s == "delta" {
+        44
+    } else if s == "epsilon" {
+        55
+    } else if s == "zeta" {
+        66
+    } else {
+        -1
+    }
+}
+
+#[inline(never)]
+fn j_chained_int_eq(x: i32) -> i32 {
+    if x == 10 {
+        1
+    } else if x == 20 {
+        2
+    } else if x == 30 {
+        3
+    } else if x == 40 {
+        4
+    } else if x == 50 {
+        5
+    } else if x == 60 {
+        6
+    } else {
+        0
+    }
+}
+
+#[inline(never)]
+fn j_i64_divrem(a: i64, b: i64) -> (i64, i64) {
+    let q = a / b;
+    let r = a % b;
+    (q, r)
+}
+
+#[inline(never)]
+fn j_u64_divrem(a: u64, b: u64) -> (u64, u64) {
+    let q = a / b;
+    let r = a % b;
+    (q, r)
+}
+
+#[inline(never)]
+fn j_rec_coalesce(depth: u32, x: i32) -> i32 {
+    let t0 = x.wrapping_add(1);
+    let t1 = t0.wrapping_mul(3);
+    let t2 = t1 ^ 0x5a5a;
+    let t3 = t2.wrapping_sub(7);
+    let t4 = t3.wrapping_add(depth as i32);
+    let t5 = t4.rotate_left(3);
+    if depth == 0 {
+        return t5;
+    }
+    let sub = j_rec_coalesce(depth - 1, t5);
+    let u0 = sub.wrapping_add(x);
+    let u1 = u0.wrapping_mul(5);
+    let u2 = u1 ^ t5;
+    let u3 = u2.wrapping_add(13);
+    let u4 = u3.wrapping_sub(depth as i32);
+    let u5 = u4.rotate_right(2);
+    u5
+}
+
+// --- 6. fat_str (region-scoped selective &str pointer/offset provenance across subslices & BTreeMap) ---
+#[inline(never)]
+fn j_str_rel_offset(whole: &str, sub: &str) -> usize {
+    (sub.as_ptr() as usize).wrapping_sub(whole.as_ptr() as usize)
+}
+
+#[inline(never)]
+fn j_fat_str_section() {
+    let j_whole: &str = black_box("aa:bb:aa:cc:bb:aa");
+    let mut j_smap: BTreeMap<&str, i32> = BTreeMap::new();
+    let mut j_off_acc = 0usize;
+    for (idx, part) in j_whole.split(':').enumerate() {
+        let rel = j_str_rel_offset(j_whole, part);
+        j_off_acc = j_off_acc.wrapping_mul(31).wrapping_add(rel).wrapping_add(idx);
+        *j_smap.entry(part).or_insert(0) += (rel as i32) + 1;
+    }
+    print_usize(j_off_acc);
+    for (&k, &v) in &j_smap {
+        print_str(k);
+        print_i32(v);
+    }
+}
+`
+
+  const lines = []
+  const soaCount = int(6, 10)
+  lines.push(`    // 1. soa_vec`)
+  lines.push(`    let mut j_soa: Vec<FlatSoa> = Vec::with_capacity(${soaCount + 4});`)
+  for (let i = 0; i < soaCount; i += 1) {
+    lines.push(`    j_soa.push(FlatSoa { ${soaFields.map((f) => `${f.name}: ${f.init()}`).join(', ')} });`)
+  }
+  lines.push(`    j_soa.reserve(8);`)
+  lines.push(`    j_soa_mutate(&mut j_soa, ${int(-15, 15)}i32);`)
+  lines.push(`    print_i32(j_soa_checksum(&j_soa));`)
+  lines.push(`    print_i32(j_soa_checksum(&j_soa[1..j_soa.len() - 1]));`)
+  lines.push(`    if let Some(popped) = j_soa.pop() {`)
+  lines.push(`        print_i32(${soaFields[0].read('popped')});`)
+  lines.push(`        print_i32(${soaFields[1].read('popped')});`)
+  lines.push(`    }`)
+  lines.push(`    print_usize(j_soa.len());`)
+
+  lines.push(`    // 2. enum_repr`)
+  lines.push(`    let j_opt1: Option<i32> = black_box(Some(${int(-100, 100)}i32));`)
+  lines.push(`    let j_opt2: Option<i32> = black_box(None);`)
+  lines.push(`    print_i32(j_opt1.unwrap_or(-7));`)
+  lines.push(`    print_i32(j_opt2.unwrap_or(-7));`)
+  lines.push(`    print_i32(j_eval_maybe_pair(black_box(JMaybePair::Empty)));`)
+  lines.push(`    print_i32(j_eval_maybe_pair(black_box(JMaybePair::Present(JSmallPair { a: ${int(-50, 50)}, b: ${int(1, 50)}u32 }))));`)
+  lines.push(`    let j_oo_a: Option<Option<i32>> = black_box(None);`)
+  lines.push(`    let j_oo_b: Option<Option<i32>> = black_box(Some(None));`)
+  lines.push(`    let j_oo_c: Option<Option<i32>> = black_box(Some(Some(${int(-80, 80)}i32)));`)
+  lines.push(`    for oo in [j_oo_a, j_oo_b, j_oo_c] {`)
+  lines.push(`        match oo {`)
+  lines.push(`            None => print_i32(-100),`)
+  lines.push(`            Some(None) => print_i32(-10),`)
+  lines.push(`            Some(Some(v)) => print_i32(v),`)
+  lines.push(`        }`)
+  lines.push(`    }`)
+  lines.push(`    print_i32(j_eval_nested_opt(black_box(JNestedOpt::Absent)));`)
+  lines.push(`    print_i32(j_eval_nested_opt(black_box(JNestedOpt::Inner(None))));`)
+  lines.push(`    print_i32(j_eval_nested_opt(black_box(JNestedOpt::Inner(Some(${int(-40, 40)}i32)))));`)
+  lines.push(`    for code in black_box([JSignedCode::NegBig, JSignedCode::NegTwo, JSignedCode::NegOne, JSignedCode::Zero, JSignedCode::PosOne, JSignedCode::PosFortyTwo]) {`)
+  lines.push(`        print_i32(j_eval_signed_code(code));`)
+  lines.push(`    }`)
+  lines.push(`    for w in black_box([JWideImm::W0, JWideImm::W1(${int(-30, 30)}), JWideImm::W2(${int(1, 40)}u32, ${int(-30, 30)}), JWideImm::W3, JWideImm::W4(true), JWideImm::W5(${int(-20, 20)}, ${int(1, 20)}u32)]) {`)
+  lines.push(`        print_i32(j_eval_wide_imm(w));`)
+  lines.push(`    }`)
+  lines.push(`    {`)
+  lines.push(`        let mut j_de = JDropEnum::Idle;`)
+  lines.push(`        for step in 0..8i32 {`)
+  lines.push(`            print_i32(j_overwrite_drop_enum(&mut j_de, step));`)
+  lines.push(`        }`)
+  lines.push(`    }`)
+
+  lines.push(`    // 3. abi_flat`)
+  lines.push(`    let mut j_fa = black_box(JFlatAcc { a: ${int(-50, 50)}, b: ${int(1, 100)}u32, c: ${int(-50, 50)} });`)
+  lines.push(`    let mut j_fb = black_box(JFlatAcc { a: ${int(-50, 50)}, b: ${int(1, 100)}u32, c: ${int(-50, 50)} });`)
+  lines.push(`    let j_hop_out = j_flat_hop1(&mut j_fa, &mut j_fb, ${int(-20, 20)}i32);`)
+  lines.push(`    print_i32(j_hop_out.a);`)
+  lines.push(`    print_u32(j_hop_out.b);`)
+  lines.push(`    print_i32(j_hop_out.c);`)
+  lines.push(`    let j_rec_out = j_flat_rec_a(&mut j_fa, &mut j_fb, ${int(3, 5)}u32);`)
+  lines.push(`    print_i32(j_rec_out.a);`)
+  lines.push(`    print_u32(j_rec_out.b);`)
+  lines.push(`    print_i32(j_rec_out.c);`)
+  lines.push(`    print_i32(j_fa.a.wrapping_add(j_fb.c));`)
+
+  lines.push(`    // 4. loop_opt`)
+  const unrollInit = Array.from({ length: unrollTrip }, () => `${int(1, 5000)}u32`).join(', ')
+  lines.push(`    let mut j_uarr = black_box([${unrollInit}]);`)
+  lines.push(`    print_u32(j_unroll_fixed(&mut j_uarr, ${int(1, 999)}u32));`)
+  lines.push(`    print_u32(j_uarr[0].wrapping_add(j_uarr[${unrollTrip - 1}]));`)
+  const bceLen = int(12, 16)
+  const bceA = Array.from({ length: bceLen }, () => `${int(-40, 40)}i32`).join(', ')
+  const bceB = Array.from({ length: bceLen + 1 }, () => `${int(-40, 40)}i32`).join(', ')
+  lines.push(`    let j_bce_a = black_box(vec![${bceA}]);`)
+  lines.push(`    let j_bce_b = black_box(vec![${bceB}]);`)
+  lines.push(`    print_i32(j_bce_hot_cold(&j_bce_a, &j_bce_b, ${bceLen}));`)
+  lines.push(`    print_i32(j_bce_hot_cold(&j_bce_a, &j_bce_b, 0));`)
+  lines.push(`    print_i32(j_bce_hot_cold(&j_bce_a, &j_bce_b, 1));`)
+  lines.push(`    // n > len forces pre-loop hot guard to fail and execute cold checked fallback safely`)
+  lines.push(`    print_i32(j_bce_cold_fallback(&j_bce_a, &j_bce_b, ${bceLen + 5}, ${bceLen - 2}));`)
+  const demoteInit = [
+    '0x7fff_ffffu32',
+    '0x8000_0000u32',
+    '0xffff_ffffu32',
+    `${int(1, 10000)}u32`,
+    '0x8000_0001u32',
+    '0x0000_0000u32',
+    '0x7fff_fffeu32',
+    `${int(100, 90000)}u32`,
+  ]
+  lines.push(`    let mut j_u32_tbl = black_box([${demoteInit.join(', ')}]);`)
+  lines.push(`    let (j_du_v, j_du_gt, j_du_hits) = j_u32_demote_stress(&mut j_u32_tbl, black_box(0x7fff_fffeu32), black_box(0x8000_0001u32));`)
+  lines.push(`    print_u32(j_du_v);`)
+  lines.push(`    print_bool(j_du_gt);`)
+  lines.push(`    print_u32(j_du_hits);`)
+  lines.push(`    print_usize(j_scan_byte_vec(black_box(b'x'), black_box(b'a')));`)
+  lines.push(`    print_usize(j_scan_byte_vec(black_box(b'Q'), black_box(b'a')));`)
+  lines.push(`    let j_lines = black_box("abc\\ndex\\nz");`)
+  lines.push(`    print_usize(j_scan_str_newline(j_lines));`)
+  lines.push(`    print_usize(j_scan_str_newline(&j_lines[4..]));`)
+  lines.push(`    let j_trimmed = j_vec_trim_head(black_box(vec![10u8, 20, 30, 40, 50, 60, 70, 80]), black_box(${int(2, 5)}));`)
+  lines.push(`    print_usize(j_trimmed.len());`)
+  lines.push(`    print_u32(j_trimmed.iter().copied().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)));`)
+
+  lines.push(`    // 5. post_opt`)
+  lines.push(`    for &(fx, fy) in black_box(&[(-0.0f64, 1.5f64), (0.0f64, -2.5f64), (-3.25f64, 4.75f64), (f64::INFINITY, -1.0f64), (f64::NEG_INFINITY, 1.0f64)]) {`)
+  lines.push(`        let (sn, sp, lo, hi) = j_f64_sign_and_minmax(fx, fy);`)
+  lines.push(`        print_bool(sn);`)
+  lines.push(`        print_bool(sp);`)
+  lines.push(`        print_f64(lo);`)
+  lines.push(`        print_f64(hi);`)
+  lines.push(`    }`)
+  lines.push(`    print_i32(j_slice_sroa_step(&j_bce_a, 2, ${bceLen - 2}));`)
+  lines.push(`    let mut j_swaps = black_box([`)
+  for (let i = 0; i < 6; i += 1) {
+    lines.push(`        JSwapElem { x: ${int(-50, 50)}, y: ${int(-50, 50)}, z: ${int(1, 50)}u32 },`)
+  }
+  lines.push(`    ]);`)
+  lines.push(`    j_swap_copy_structs(&mut j_swaps, ${int(0, 2)}, ${int(3, 5)});`)
+  lines.push(`    print_i32(j_swaps.iter().fold(0i32, |a, e| a.wrapping_mul(7).wrapping_add(e.x).wrapping_add(e.y).wrapping_add(e.z as i32)));`)
+  lines.push(`    let mut j_delim_cnt = 0u32;`)
+  lines.push(`    for b in 0u8..=255u8 {`)
+  lines.push(`        if j_is_ascii_delim(black_box(b)) {`)
+  lines.push(`            j_delim_cnt = j_delim_cnt.wrapping_add(b as u32).wrapping_add(1);`)
+  lines.push(`        }`)
+  lines.push(`    }`)
+  lines.push(`    print_u32(j_delim_cnt);`)
+  lines.push(`    for tok in black_box(["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "other"]) {`)
+  lines.push(`        print_i32(j_chained_str_eq(tok));`)
+  lines.push(`    }`)
+  lines.push(`    for v in black_box([10i32, 20, 30, 40, 50, 60, 70]) {`)
+  lines.push(`        print_i32(j_chained_int_eq(v));`)
+  lines.push(`    }`)
+  const divSign = chance(0.5) ? '-' : ''
+  lines.push(`    let (j_iq, j_ir) = j_i64_divrem(black_box(${divSign}9_007_199_254_740_997i64), black_box(${int(3, 97)}i64));`)
+  lines.push(`    print_i64(j_iq);`)
+  lines.push(`    print_i64(j_ir);`)
+  lines.push(`    let (j_uq, j_ur) = j_u64_divrem(black_box(18_014_398_509_481_991u64), black_box(${int(7, 131)}u64));`)
+  lines.push(`    print_u64(j_uq);`)
+  lines.push(`    print_u64(j_ur);`)
+  lines.push(`    print_i32(j_rec_coalesce(black_box(${int(4, 6)}u32), black_box(${int(-50, 50)}i32)));`)
+
+  lines.push(`    // 6. fat_str`)
+  lines.push(`    j_fat_str_section();`)
+
+  return { body: lines.join('\n'), items, abort: false, usesAlloc: true }
+}
+
 // ---------------------------------------------------------------------------- assembly
 
 const generators = {
@@ -3258,6 +3959,7 @@ const generators = {
   g: familyG,
   h: familyH,
   i: familyI,
+  j: familyJ,
 }
 
 const generated = generators[family]()
