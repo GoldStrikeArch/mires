@@ -370,13 +370,7 @@ impl<'a> SemanticInterpreter<'a> {
                 });
                 result?
             }
-            Callee::Nop => {
-                self.trace.push(Event::Builtin {
-                    name: "nop".to_owned(),
-                    args,
-                });
-                Value::Unit
-            }
+            Callee::Nop => Value::Unit,
             Callee::Runtime { .. } => return Err(Trap::Unsupported("runtime member call")),
             Callee::Foreign { .. } => return Err(Trap::Unsupported("foreign call")),
             Callee::Indirect { .. } => return Err(Trap::Unsupported("indirect call")),

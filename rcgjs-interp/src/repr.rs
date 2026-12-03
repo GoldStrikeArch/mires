@@ -420,12 +420,16 @@ impl<'a> ReprInterpreter<'a> {
                 // When a thin pointer (`*const T` / `&T`) is taken directly from a slice place
                 // (e.g. `slice.as_ptr()` lowered as `RawView(source, [Deref]) : *const T`),
                 // decay `Value::Slice { buf, off, .. }` to its element pointer `buf[off]`.
+                // Preserve `Value::Slice` when the projection ends in `Proj::Subslice` (e.g.
+                // `&mut [T; K]` from `[_, rest @ ..]` on an array), because the subslice still
+                // represents a contiguous view of length `K` rather than element `buf[off]`.
                 match addr {
                     Value::Slice { buf, off, .. }
-                        if op
-                            .result
-                            .and_then(|v| self.func.ty(v))
-                            .is_some_and(|ty| is_thin_ptr_ty(ty, self.table)) =>
+                        if !matches!(path.last(), Some(Proj::Subslice { .. }))
+                            && op
+                                .result
+                                .and_then(|v| self.func.ty(v))
+                                .is_some_and(|ty| is_thin_ptr_ty(ty, self.table)) =>
                     {
                         Value::Ptr(buf.child(super::value::Step::Index(off)))
                     }
@@ -539,13 +543,7 @@ impl<'a> ReprInterpreter<'a> {
                         });
                         result?
                     }
-                    Callee::Nop => {
-                        self.trace.push(Event::Builtin {
-                            name: "nop".to_owned(),
-                            args,
-                        });
-                        Value::Unit
-                    }
+                    Callee::Nop => Value::Unit,
                     Callee::Runtime { .. } => return Err(Trap::Unsupported("runtime member call")),
                     Callee::Foreign { .. } => return Err(Trap::Unsupported("foreign call")),
                     Callee::Intrinsic { .. } => {
@@ -678,6 +676,40 @@ impl<'a> ReprInterpreter<'a> {
         Ok(Some((DirectItemRef { item, link_name }, func, arg_vals)))
     }
 
+    fn push_caller_frame(
+        &mut self,
+        callers: &mut Vec<Caller<'a>>,
+        (callee_ref, callee_func, arg_vals): ResolvedCall<'a>,
+        block: RBlockId,
+        next_op: usize,
+        result: Option<ValueId>,
+    ) -> Result<Vec<Value>, Trap> {
+        if callers.len() == 128 {
+            return Err(Trap::Unsupported("direct-call depth limit"));
+        }
+        callers.push(Caller {
+            func: self.func,
+            values: std::mem::replace(
+                &mut self.values,
+                IndexVec::from_elem(None, callee_func.values.len()),
+            ),
+            cells: std::mem::replace(
+                &mut self.cells,
+                IndexVec::from_elem(None, callee_func.cells.len()),
+            ),
+            block,
+            next_op,
+            result,
+            callee: callee_ref,
+            args: arg_vals.clone(),
+            normal_edge: None,
+            unwind_edge: None,
+            pending_unwind: self.pending_unwind.take(),
+        });
+        self.func = callee_func;
+        Ok(arg_vals)
+    }
+
     /// Runs the function to its return, executing `RTerm::Invoke` unwinding and cleanup paths.
     pub fn run(&mut self, args: Vec<Value>) -> Result<Value, Trap> {
         if args.len() != self.func.params.len() {
@@ -714,32 +746,14 @@ impl<'a> ReprInterpreter<'a> {
 
                 let unwind_trap: Trap = if let Some(op) = current.plain_ops.get(next_op) {
                     self.budget.step()?;
-                    if let Some((callee_ref, callee_func, arg_vals)) =
-                        self.resolve_direct_call(op)?
-                    {
-                        if callers.len() == 128 {
-                            return Err(Trap::Unsupported("direct-call depth limit"));
-                        }
-                        callers.push(Caller {
-                            func: self.func,
-                            values: std::mem::replace(
-                                &mut self.values,
-                                IndexVec::from_elem(None, callee_func.values.len()),
-                            ),
-                            cells: std::mem::replace(
-                                &mut self.cells,
-                                IndexVec::from_elem(None, callee_func.cells.len()),
-                            ),
+                    if let Some(resolved) = self.resolve_direct_call(op)? {
+                        let arg_vals = self.push_caller_frame(
+                            &mut callers,
+                            resolved,
                             block,
-                            next_op: next_op + 1,
-                            result: op.result,
-                            callee: callee_ref,
-                            args: arg_vals.clone(),
-                            normal_edge: None,
-                            unwind_edge: None,
-                            pending_unwind: self.pending_unwind.take(),
-                        });
-                        self.func = callee_func;
+                            next_op + 1,
+                            op.result,
+                        )?;
                         block = RBlockId(0);
                         next_op = 0;
                         incoming = Some(arg_vals);
