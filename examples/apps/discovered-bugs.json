@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "discovered_at_commit": "2e834f7600f86eea30ee9f6869345cd415da9a8b",
+  "phase": "4C (Multi-Crate Composed Stress Applications)",
+  "bugs": [
+    {
+      "id": "MIRES-4C-001",
+      "title": "Inliner probe super-linear compile-time and memory blowup (>15m, ~4 GB RAM) on sqlparser large functions in release profiles",
+      "severity": "critical",
+      "category": "compile-time-hang-oom",
+      "app": "sql-notebook",
+      "affected_profiles": [
+        "release-size",
+        "release-speed"
+      ],
+      "unaffected_profiles": [
+        "dev",
+        "cargo mires test --diff --compare-stdout"
+      ],
+      "crates_involved": [
+        "sqlparser 0.64.0"
+      ],
+      "repro_command": "RCGJS_WITNESS_CHECK=1 ./target/release/cargo-mires build --manifest-path examples/apps/sql-notebook/Cargo.toml --profile release-size --out-dir /tmp/repro-sn --target-dir /tmp/repro-sn-target",
+      "repro_command_speed": "RCGJS_WITNESS_CHECK=1 ./target/release/cargo-mires build --manifest-path examples/apps/sql-notebook/Cargo.toml --profile release-speed --out-dir /tmp/repro-sn-speed --target-dir /tmp/repro-sn-target",
+      "observed_behavior": "jsc-link stalls on a single straggler worker thread at ~98% CPU with 3.8-4.0 GB physical footprint (>15m in release-size, >7m in release-speed without completing). macOS `sample` shows 100% of main thread blocked in `InlineCx::run_singleton_wave` waiting on one worker thread running `CallerWorker::process_caller` -> `CallerWorker::try_inline_site` -> `CallerWorker::measure_with_pool` -> `plan::cost::measure_inline_item` -> `plan::cost::lower_for_probe` -> `opt::pipeline::run` -> `opt::partial_escape::run` -> `copy_elide::elide_non_scalarizable_copies` -> `compute_fresh_owned` -> `is_exclusively_consumed_at` -> `can_reach_without` (and `lower::js::byte_view::ByteViewAnalyzer::run` / `fn_opt::misc::eliminate_dead_local_writes`).",
+      "suspected_root_cause": [
+        "jsc-link/src/opt/inline.rs:373-379: `caller_limit` returns `entry_bytes.saturating_mul(2)` with NO upper cap in `release-size` (`!self.speed`), so giant `sqlparser` parser functions (tens of KB, hundreds of single-call-site helpers) admit hundreds of inline probes.",
+        "jsc-link/src/opt/inline.rs:2033-2035: in `release-speed`, `cap_exempt` bypasses `SPEED_CALLER_CAP` for `is_speed_tiny_exempt` and `is_sole && callee_bytes <= 512`, still invoking full `measure_inline_item` -> `lower_for_probe` on the entire giant caller for every candidate site.",
+        "jsc-link/src/opt/partial_escape/copy_elide.rs:63-90: `can_reach_without` allocates `vec![false; n]` + `VecDeque` and runs a full O(V+E) CFG BFS per value/use inside `compute_fresh_owned`, multiplying with per-site full-function `lower_for_probe`."
+      ]
+    },
+    {
+      "id": "MIRES-4C-002",
+      "title": "JS-AST invariant witness failure (`Proof(Witness)`): spill scratch globals `$r1..$r6` read after intervening clobbering call in `core::hash::Hasher::write_str` and `similar::UniqueItem::hash`",
+      "severity": "critical",
+      "category": "soundness-witness-failure",
+      "app": "collab-markdown",
+      "affected_profiles": [
+        "release-size",
+        "release-speed"
+      ],
+      "unaffected_profiles": [
+        "dev",
+        "cargo mires test --diff --compare-stdout"
+      ],
+      "crates_involved": [
+        "similar 3.2.1",
+        "mires-std (SipHasher / core::hash::Hasher)"
+      ],
+      "repro_command": "RCGJS_WITNESS_CHECK=1 ./target/release/cargo-mires build --manifest-path examples/apps/collab-markdown/Cargo.toml --profile release-size --out-dir /tmp/repro-cm --target-dir /tmp/repro-cm-target",
+      "observed_behavior": "Fails link with `error: internal error: JS-AST invariant verification failed for core$hash$Hasher$write_str$h06e4b7c4db0ed218 after post-link passes: unsafe scratch global $r1..$r6: spill register read after an intervening clobbering call` (and identical errors on `core$hash$impls$impl_2_hash$hedec544ed7809f91`, `similar$algorithms$utils$impl_8_hash$hd3c6e1ab9cc201e4`, and `similar$algorithms$utils$impl_8_hash$he47f595b8dbf1780`), returning `Decline::Proof(ProofDecline::Witness)`. Reproduces identically in both `release-size` and `release-speed`, and still reproduces with `RCGJS_DISABLE_PASSES=post_opt`, `RCGJS_DISABLE_PASSES=bstr_opt`, and `RCGJS_DISABLE_PASSES=fn_opt`, isolating the defect prior to post-link AST passes.",
+      "suspected_root_cause": [
+        "jsc-link/src/lower/js/verify_ast.rs:818-822 (`AstVerifyError::CrossCallScratchGlobal`) invoked from jsc-link/src/link/lane/driver.rs:3636-3643.",
+        "Multi-return spill globals (`$r1..$r11`, used by `std::collections::hash_map::SipHasher::compress` / `Hasher::write_str`) are left live across an intervening clobbering call during optimized JIR-to-JS lowering."
+      ]
+    },
+    {
+      "id": "MIRES-4C-003",
+      "title": "Runtime miscompilation of `slice::swap` / `MaybeUninit::uninit()` into `__rt.box(void 0)` and split uninit boxes in `similar::algorithms::compact::swap_adjacent_insert_delete`",
+      "severity": "critical",
+      "category": "runtime-miscompilation",
+      "app": "collab-markdown",
+      "affected_profiles": [
+        "release-size (without RCGJS_WITNESS_CHECK)",
+        "release-speed (without RCGJS_WITNESS_CHECK)"
+      ],
+      "unaffected_profiles": [
+        "dev",
+        "cargo mires test --diff --compare-stdout"
+      ],
+      "crates_involved": [
+        "similar 3.2.1"
+      ],
+      "repro_command": "env -u RCGJS_WITNESS_CHECK ./target/release/cargo-mires build --manifest-path examples/apps/collab-markdown/Cargo.toml --profile release-size --debug-names --out-dir /tmp/repro-cm-rt --target-dir /tmp/repro-cm-rt-target && node examples/apps/collab-markdown/harness.mjs /tmp/repro-cm-rt/collab_markdown.mjs",
+      "observed_behavior": "Crashes at runtime on BOTH Node.js v26.8.1 (`TypeError: Invalid value used as weak map key at WeakMap.set -> __rt.box`) AND Bun 1.4.5 (`TypeError: WeakMap keys must be objects or non-registered symbols at __rt.box`) inside `similar$algorithms$compact$swap_adjacent_insert_delete$h1c257c8e1c1f600a` (called from `similar::algorithms::compact::shift_diff_ops_up` during `TextDiff::from_lines`). Both `release-size` and `release-speed` crash identically; `dev` and `cargo mires test --diff` pass with exact digest `a2b596c52416ba0e`.",
+      "emitted_js_snippet": "A=__rt.box(void 0);__rt.copy_nonoverlapping(A,o,1,c=>Object.assign({},c));__rt.copy(o,p,1,c=>Object.assign({},c));B=__rt.box(void 0);__rt.copy_nonoverlapping(p,B,1,c=>Object.assign({},c));",
+      "suspected_root_cause": [
+        "In optimized release lowering of `core::slice::swap` (`ptr::swap_nonoverlapping_one` using `MaybeUninit<DiffOp>::uninit()`), an uninitialized aggregate local is materialized via `__rt.box(void 0)`, which throws `TypeError` because `runtime/shim.js`'s `__rt.box` registers the value as a `WeakMap` key (primitives/`undefined` are illegal `WeakMap` keys).",
+        "Furthermore, the single `MaybeUninit` temporary is split into two distinct boxes (`A` and `B`), writing `o` into `A` and then copying uninitialized `B` into `p`, which would corrupt the swapped slice element even if `__rt.box` accepted `undefined`."
+      ]
+    }
+  ]
+}

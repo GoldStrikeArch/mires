@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "collab-markdown"
+version = "0.1.0"
+edition = "2021"
+description = "Collaborative Markdown, Rope, Diff & Taffy Layout Studio compiled to JS via mires"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "../../../mires" }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+ropey = { version = "1.6", default-features = false, features = ["unicode_lines"] }
+similar = { version = "3.2", features = ["inline"] }
+taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = true
