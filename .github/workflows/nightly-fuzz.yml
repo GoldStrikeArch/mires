@@ -49,10 +49,17 @@ jobs:
       - name: Run full cross-profile metamorphic suite
         run: bash scripts/metamorphic-test.sh --full --skip-build -j 4
 
-      - name: Run multi-profile differential fuzzer
+      - name: Run fixed regression anchor (27 seeds from seed 0)
+        run: bash scripts/fuzz/run.sh 27 --seed 0 --all-profiles --mir-inline --include-large-enums --max-shrinks-per-family 1 -j 4
+
+      - name: Run rotating multi-profile differential fuzzer
         env:
           FUZZ_SEEDS: ${{ inputs.seeds || '216' }}
-        run: bash scripts/fuzz/run.sh "$FUZZ_SEEDS" --all-profiles --mir-inline --max-shrinks-per-family 1 -j 4
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          start_seed=$(( (RUN_NUMBER % 500) * 216 ))
+          echo "Rotating fuzz seed window: --seed $start_seed (count=$FUZZ_SEEDS, run_number=$RUN_NUMBER)"
+          bash scripts/fuzz/run.sh "$FUZZ_SEEDS" --seed "$start_seed" --all-profiles --mir-inline --include-large-enums --max-shrinks-per-family 1 -j 4
 
       - name: Upload failure logs and shrunk repros
         if: failure()

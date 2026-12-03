@@ -2,10 +2,12 @@
 // Continuous Differential Oracle runner for Mires (Rust -> JS).
 //
 // Runs `cargo mires test --diff` across:
-//   1. `rustc-ui`   — curated rustc/tests/ui-style run-pass suite
-//   2. `coretests`  — real upstream library/coretests modules from rust-src
-//   3. `alloctests` — real upstream library/alloctests modules from rust-src
-//   4. `crates`     — 58 popular pure-Rust crates.io suites (pinned Cargo.lock)
+//   1. `rustc-ui`       — curated rustc/tests/ui-style run-pass suite
+//   2. `coretests`      — real upstream library/coretests modules from rust-src
+//   3. `alloctests`     — real upstream library/alloctests modules from rust-src
+//   4. `alloc-internal` — real upstream library/alloc/src/collections/*/tests.rs from rust-src
+//   5. `std-tests`      — real upstream library/std hash/io/tests suites from rust-src
+//   6. `crates`         — 58 popular pure-Rust crates.io suites (pinned Cargo.lock)
 //
 // Writes:
 //   - build/oracle/receipt.json
@@ -22,9 +24,27 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
+const MIRES_ROOT = process.env.MIRES_ROOT
+  ? path.resolve(process.env.MIRES_ROOT)
+  : REPO_ROOT;
 
-const ALL_SUITES = ["rustc-ui", "coretests", "alloctests", "crates"];
-const VALID_PROFILES = ["dev", "release-balanced", "release-speed"];
+const ALL_SUITES = [
+  "rustc-ui",
+  "coretests",
+  "alloctests",
+  "alloc-internal",
+  "std-tests",
+  "crates",
+];
+const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
+const PROFILE_ALIASES = {
+  "release-balanced": "release-speed",
+  release: "release-speed",
+};
+
+function normalizeProfile(raw) {
+  return PROFILE_ALIASES[raw] ?? raw;
+}
 const FAST_CRATES = [
   "aho_corasick",
   "base64",
@@ -111,7 +131,7 @@ function parseArgs(argv) {
   let profiles = null;
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let cargoMires = path.join(
-    REPO_ROOT,
+    MIRES_ROOT,
     "target",
     "release",
     process.platform === "win32" ? "cargo-mires.exe" : "cargo-mires",
@@ -144,7 +164,7 @@ function parseArgs(argv) {
 Options:
   --tier <fast|full>         Oracle tier (default: fast)
   --only <s1,s2,...>         Subset of suites: ${ALL_SUITES.join(",")}
-  --profiles <p1,p2,...>     Profiles: ${VALID_PROFILES.join(", ")}
+  --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")} (legacy alias: release-balanced -> release-speed)
   --out-dir <path>           Output directory (default: build/oracle)
   --cargo-mires <path>       Path to cargo-mires binary
   -v, --verbose              Stream full cargo-mires output
@@ -164,13 +184,18 @@ Options:
       throw new Error(`Unknown suite '${s}'; valid suites: ${ALL_SUITES.join(", ")}`);
     }
   }
-  const selectedProfiles =
-    profiles ?? (tier === "full" ? ["dev", "release-balanced", "release-speed"] : ["dev"]);
-  for (const p of selectedProfiles) {
-    if (!VALID_PROFILES.includes(p)) {
+  const rawProfiles =
+    profiles ?? (tier === "full" ? [...CANONICAL_PROFILES] : ["dev"]);
+  const selectedProfiles = [];
+  for (const raw of rawProfiles) {
+    const p = normalizeProfile(raw);
+    if (!CANONICAL_PROFILES.includes(p)) {
       throw new Error(
-        `Unsupported profile '${p}'; expected one of: ${VALID_PROFILES.join(", ")}`,
+        `Unsupported profile '${raw}'; expected one of: ${CANONICAL_PROFILES.join(", ")} (or legacy alias 'release-balanced')`,
       );
+    }
+    if (!selectedProfiles.includes(p)) {
+      selectedProfiles.push(p);
     }
   }
 
@@ -211,16 +236,538 @@ function getGitSha() {
   return res.status === 0 ? res.stdout.trim() : "unknown";
 }
 
-function symlinkUpstreamEntries(srcDir, dstSrcDir) {
+function symlinkUpstreamEntries(srcDir, dstSrcDir, skipNames = ["lib.rs"]) {
   fs.mkdirSync(dstSrcDir, { recursive: true });
+  const skipSet = new Set(skipNames);
   for (const entry of fs.readdirSync(srcDir)) {
-    if (entry === "lib.rs") continue;
+    if (skipSet.has(entry)) continue;
     const dst = path.join(dstSrcDir, entry);
     if (fs.existsSync(dst) || fs.lstatSync(dst, { throwIfNoEntry: false })) {
       fs.rmSync(dst, { recursive: true, force: true });
     }
     fs.symlinkSync(path.join(srcDir, entry), dst);
   }
+}
+
+/**
+ * Gate specific `fn <name>` or `mod <name>` items in an ephemeral copy of an
+ * upstream `$SYSROOT` source file by inserting `#[cfg(any())]` before their
+ * attribute block. Never touches `$SYSROOT`; every gated item is tracked in
+ * the suite's `skiplist.json` (`compile_skipped_tests`).
+ */
+function gateCompileSkippedItems(src, itemNames) {
+  if (!itemNames || itemNames.length === 0) return src;
+  const targetSet = new Set(itemNames);
+  const lines = src.split("\n");
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(
+      /^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(?:async\s+)?(?:fn|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b/,
+    );
+    if (m && targetSet.has(m[2])) {
+      let insertIdx = out.length;
+      let bracketDepth = 0;
+      while (insertIdx > 0) {
+        const prev = out[insertIdx - 1].trim();
+        if (bracketDepth > 0) {
+          for (const ch of prev) {
+            if (ch === "]") bracketDepth++;
+            else if (ch === "[") bracketDepth--;
+          }
+          insertIdx--;
+          continue;
+        }
+        if (prev.startsWith("#[") || prev.startsWith("///")) {
+          insertIdx--;
+        } else if (prev.endsWith("]")) {
+          for (const ch of prev) {
+            if (ch === "]") bracketDepth++;
+            else if (ch === "[") bracketDepth--;
+          }
+          insertIdx--;
+        } else {
+          break;
+        }
+      }
+      out.splice(insertIdx, 0, `${m[1]}#[cfg(any())]`);
+    }
+    out.push(lines[i]);
+  }
+  return out.join("\n");
+}
+
+/**
+ * Strip a top-level item (`fn <name>` etc.) and its immediately preceding
+ * attributes/doc comments from an upstream module source string.
+ */
+function stripTopLevelFn(src, fnName) {
+  return replaceTopLevelBlock(
+    src,
+    new RegExp(
+      `^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:const\\s+)?(?:unsafe\\s+)?(?:async\\s+)?fn\\s+${fnName}\\b`,
+    ),
+    null,
+  );
+}
+
+/**
+ * Replace or strip a brace-delimited top-level Rust block (fn/impl/mod) whose
+ * header line matches `headerRegex`, along with any immediately attached
+ * attributes/doc comments. Only applied to ephemeral generated harnesses in
+ * `target/oracle-work/`; upstream `$SYSROOT` files are never modified.
+ */
+function replaceTopLevelBlock(src, headerRegex, replacement) {
+  const lines = src.split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (headerRegex.test(lines[i])) {
+      while (out.length > 0) {
+        const prev = out[out.length - 1].trim();
+        if (prev.startsWith("#[") || prev.startsWith("///")) {
+          out.pop();
+        } else {
+          break;
+        }
+      }
+      let depth = 0;
+      let sawBrace = false;
+      while (i < lines.length) {
+        for (const ch of lines[i]) {
+          if (ch === "{") {
+            depth++;
+            sawBrace = true;
+          } else if (ch === "}") {
+            depth--;
+          }
+        }
+        i++;
+        if (sawBrace && depth <= 0) break;
+      }
+      if (replacement !== null && replacement !== undefined) {
+        out.push(replacement);
+      }
+      continue;
+    }
+    out.push(lines[i]);
+    i++;
+  }
+  return out.join("\n");
+}
+
+/**
+ * Materialize minimal, deterministic, `#![forbid(unsafe_code)]` `rand` and
+ * `rand_xorshift` dev-dependency stubs under `target/oracle-work/` so upstream
+ * stdlib tests (`coretests`, `alloctests`, `alloc-internal`, `std-tests`) run
+ * identically under native rustc and Mires with zero network access.
+ */
+function ensureOracleRandStubs(workDir) {
+  const randDir = path.join(workDir, "oracle-rand-stub");
+  const xorshiftDir = path.join(workDir, "oracle-rand-xorshift-stub");
+
+  fs.mkdirSync(path.join(randDir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(randDir, "Cargo.toml"),
+    `[package]
+name = "rand"
+version = "0.9.0"
+edition = "2021"
+`,
+  );
+  fs.writeFileSync(
+    path.join(randDir, "src", "lib.rs"),
+    `#![forbid(unsafe_code)]
+#![allow(dead_code, unused)]
+
+use core::marker::PhantomData;
+use core::ops::{Range, RangeInclusive};
+
+pub trait RngCore {
+    fn next_u32(&mut self) -> u32;
+    fn next_u64(&mut self) -> u64 {
+        let lo = u64::from(self.next_u32());
+        let hi = u64::from(self.next_u32());
+        (hi << 32) | lo
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        let mut i = 0;
+        while i < dest.len() {
+            let v = self.next_u64().to_le_bytes();
+            let take = (dest.len() - i).min(8);
+            dest[i..i + take].copy_from_slice(&v[..take]);
+            i += take;
+        }
+    }
+}
+
+pub trait SeedableRng: Sized {
+    type Seed: Default + AsMut<[u8]>;
+    fn from_seed(seed: Self::Seed) -> Self;
+    fn seed_from_u64(mut state: u64) -> Self {
+        let mut seed = Self::Seed::default();
+        let bytes = seed.as_mut();
+        let mut i = 0;
+        while i < bytes.len() {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let chunk = z.to_le_bytes();
+            let take = (bytes.len() - i).min(8);
+            bytes[i..i + take].copy_from_slice(&chunk[..take]);
+            i += take;
+        }
+        Self::from_seed(seed)
+    }
+}
+
+pub mod distr {
+    use super::*;
+
+    pub trait Distribution<T> {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> T;
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct StandardUniform;
+
+    impl Distribution<bool> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> bool {
+            (rng.next_u32() & 1) != 0
+        }
+    }
+    impl Distribution<u8> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u8 {
+            rng.next_u32() as u8
+        }
+    }
+    impl Distribution<u16> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u16 {
+            rng.next_u32() as u16
+        }
+    }
+    impl Distribution<u32> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u32 {
+            rng.next_u32()
+        }
+    }
+    impl Distribution<u64> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u64 {
+            rng.next_u64()
+        }
+    }
+    impl Distribution<usize> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> usize {
+            rng.next_u64() as usize
+        }
+    }
+    impl Distribution<i8> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i8 {
+            rng.next_u32() as i8
+        }
+    }
+    impl Distribution<i16> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i16 {
+            rng.next_u32() as i16
+        }
+    }
+    impl Distribution<i32> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i32 {
+            rng.next_u32() as i32
+        }
+    }
+    impl Distribution<i64> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i64 {
+            rng.next_u64() as i64
+        }
+    }
+    impl Distribution<isize> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> isize {
+            rng.next_u64() as isize
+        }
+    }
+    impl Distribution<f64> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> f64 {
+            let bits = rng.next_u64() >> 11;
+            (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+        }
+    }
+    impl Distribution<f32> for StandardUniform {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> f32 {
+            let bits = rng.next_u32() >> 8;
+            (bits as f32) * (1.0 / ((1u32 << 24) as f32))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Uniform<T> {
+        low: i128,
+        span: u128,
+        _marker: PhantomData<T>,
+    }
+
+    impl TryFrom<Range<i32>> for Uniform<i32> {
+        type Error = &'static str;
+        fn try_from(r: Range<i32>) -> Result<Self, Self::Error> {
+            if r.start >= r.end {
+                return Err("empty range");
+            }
+            Ok(Self {
+                low: i128::from(r.start),
+                span: (i128::from(r.end) - i128::from(r.start)) as u128,
+                _marker: PhantomData,
+            })
+        }
+    }
+
+    impl TryFrom<RangeInclusive<i32>> for Uniform<i32> {
+        type Error = &'static str;
+        fn try_from(r: RangeInclusive<i32>) -> Result<Self, Self::Error> {
+            let (s, e) = (*r.start(), *r.end());
+            if s > e {
+                return Err("empty range");
+            }
+            Ok(Self {
+                low: i128::from(s),
+                span: (i128::from(e) - i128::from(s) + 1) as u128,
+                _marker: PhantomData,
+            })
+        }
+    }
+
+    impl Distribution<i32> for Uniform<i32> {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i32 {
+            let offset = u128::from(rng.next_u64()) % self.span;
+            (self.low + (offset as i128)) as i32
+        }
+    }
+
+    impl TryFrom<Range<usize>> for Uniform<usize> {
+        type Error = &'static str;
+        fn try_from(r: Range<usize>) -> Result<Self, Self::Error> {
+            if r.start >= r.end {
+                return Err("empty range");
+            }
+            Ok(Self {
+                low: r.start as i128,
+                span: (r.end - r.start) as u128,
+                _marker: PhantomData,
+            })
+        }
+    }
+
+    impl Distribution<usize> for Uniform<usize> {
+        fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> usize {
+            let offset = u128::from(rng.next_u64()) % self.span;
+            (self.low + (offset as i128)) as usize
+        }
+    }
+}
+
+pub struct SampleIter<R, D, T> {
+    rng: R,
+    distr: D,
+    _marker: PhantomData<T>,
+}
+
+impl<R: Rng, D: distr::Distribution<T>, T> Iterator for SampleIter<R, D, T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        Some(self.distr.sample(&mut self.rng))
+    }
+}
+
+pub trait Rng: RngCore {
+    fn random<T>(&mut self) -> T
+    where
+        distr::StandardUniform: distr::Distribution<T>,
+    {
+        distr::Distribution::sample(&distr::StandardUniform, self)
+    }
+
+    fn r#gen<T>(&mut self) -> T
+    where
+        distr::StandardUniform: distr::Distribution<T>,
+    {
+        self.random()
+    }
+
+    fn random_iter<T>(self) -> SampleIter<Self, distr::StandardUniform, T>
+    where
+        Self: Sized,
+        distr::StandardUniform: distr::Distribution<T>,
+    {
+        SampleIter {
+            rng: self,
+            distr: distr::StandardUniform,
+            _marker: PhantomData,
+        }
+    }
+
+    fn sample<T, D: distr::Distribution<T>>(&mut self, distr: D) -> T {
+        distr.sample(self)
+    }
+
+    fn sample_iter<T, D: distr::Distribution<T>>(self, distr: D) -> SampleIter<Self, D, T>
+    where
+        Self: Sized,
+    {
+        SampleIter {
+            rng: self,
+            distr,
+            _marker: PhantomData,
+        }
+    }
+
+    fn gen_range<T, R>(&mut self, range: R) -> T
+    where
+        distr::Uniform<T>: TryFrom<R> + distr::Distribution<T>,
+    {
+        let u = distr::Uniform::<T>::try_from(range)
+            .ok()
+            .expect("cannot sample empty range");
+        distr::Distribution::sample(&u, self)
+    }
+
+    fn random_range<T, R>(&mut self, range: R) -> T
+    where
+        distr::Uniform<T>: TryFrom<R> + distr::Distribution<T>,
+    {
+        self.gen_range(range)
+    }
+}
+
+impl<T: RngCore + ?Sized> Rng for T {}
+
+pub mod seq {
+    use super::Rng;
+
+    pub trait IndexedRandom {
+        type Output;
+        fn choose<R: Rng + ?Sized>(&self, rng: &mut R) -> Option<&Self::Output>;
+    }
+
+    impl<T> IndexedRandom for [T] {
+        type Output = T;
+        fn choose<R: Rng + ?Sized>(&self, rng: &mut R) -> Option<&T> {
+            if self.is_empty() {
+                None
+            } else {
+                let idx = (rng.next_u64() as usize) % self.len();
+                Some(&self[idx])
+            }
+        }
+    }
+
+    pub trait SliceRandom {
+        fn shuffle<R: Rng + ?Sized>(&mut self, rng: &mut R);
+    }
+
+    impl<T> SliceRandom for [T] {
+        fn shuffle<R: Rng + ?Sized>(&mut self, rng: &mut R) {
+            for i in (1..self.len()).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                self.swap(i, j);
+            }
+        }
+    }
+}
+
+pub struct StubRng(u64);
+
+impl StubRng {
+    pub fn new() -> Self {
+        Self(0x1234_5678_9abc_def0)
+    }
+}
+
+impl Default for StubRng {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RngCore for StubRng {
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+pub mod prelude {
+    pub use crate::distr::Distribution;
+    pub use crate::seq::{IndexedRandom, SliceRandom};
+    pub use crate::{Rng, RngCore, SeedableRng};
+}
+`,
+  );
+
+  fs.mkdirSync(path.join(xorshiftDir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(xorshiftDir, "Cargo.toml"),
+    `[package]
+name = "rand_xorshift"
+version = "0.4.0"
+edition = "2021"
+
+[dependencies]
+rand = { path = "../oracle-rand-stub" }
+`,
+  );
+  fs.writeFileSync(
+    path.join(xorshiftDir, "src", "lib.rs"),
+    `#![forbid(unsafe_code)]
+#![allow(dead_code, unused)]
+
+use rand::{RngCore, SeedableRng};
+
+#[derive(Clone, Debug)]
+pub struct XorShiftRng {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+}
+
+impl SeedableRng for XorShiftRng {
+    type Seed = [u8; 16];
+
+    fn from_seed(seed: [u8; 16]) -> Self {
+        let mut x = u32::from_le_bytes([seed[0], seed[1], seed[2], seed[3]]);
+        let mut y = u32::from_le_bytes([seed[4], seed[5], seed[6], seed[7]]);
+        let mut z = u32::from_le_bytes([seed[8], seed[9], seed[10], seed[11]]);
+        let mut w = u32::from_le_bytes([seed[12], seed[13], seed[14], seed[15]]);
+        if (x | y | z | w) == 0 {
+            x = 0x193a_6754;
+            y = 0xa8a7_d469;
+            z = 0x9783_0e05;
+            w = 0x113b_a7bb;
+        }
+        Self { x, y, z, w }
+    }
+}
+
+impl RngCore for XorShiftRng {
+    fn next_u32(&mut self) -> u32 {
+        let t = self.x ^ (self.x << 11);
+        self.x = self.y;
+        self.y = self.z;
+        self.z = self.w;
+        self.w = (self.w ^ (self.w >> 19)) ^ (t ^ (t >> 8));
+        self.w
+    }
+}
+`,
+  );
+
+  return { randDir, xorshiftDir };
 }
 
 function generateCoretestsHarness(workDir, sysroot, tier, profile) {
@@ -243,26 +790,15 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     );
   }
 
-  const isRelease = profile === "release-balanced" || profile === "release-speed";
+  const isRelease = profile === "release-size" || profile === "release-speed";
   const isReleaseSpeed = profile === "release-speed";
   const pkgDir = path.join(workDir, `coretests-${tier}-${profile}`);
-  const randStubDir = path.join(workDir, "coretests-rand-stub");
-  if (!fs.existsSync(path.join(randStubDir, "src", "lib.rs"))) {
-    fs.mkdirSync(path.join(randStubDir, "src"), { recursive: true });
-    fs.writeFileSync(
-      path.join(randStubDir, "Cargo.toml"),
-      `[package]\nname = "rand"\nversion = "0.0.0"\nedition = "2021"\n`,
-    );
-    fs.writeFileSync(
-      path.join(randStubDir, "src", "lib.rs"),
-      `#![allow(dead_code, unused)]\npub trait Rng {\n    fn random<T: Default>(&mut self) -> T { T::default() }\n}\npub mod seq {\n    pub trait IndexedRandom {\n        type Output;\n        fn choose<R>(&self, _rng: &mut R) -> Option<&Self::Output>;\n    }\n    impl<T> IndexedRandom for [T] {\n        type Output = T;\n        fn choose<R>(&self, _rng: &mut R) -> Option<&T> { self.first() }\n    }\n}\npub struct StubRng;\nimpl Rng for StubRng {}\n`,
-    );
-  }
+  ensureOracleRandStubs(workDir);
   fs.rmSync(pkgDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
   fs.writeFileSync(
     path.join(pkgDir, "Cargo.toml"),
-    `[workspace]\n[package]\nname = "mires_oracle_coretests"\nversion = "0.1.0"\nedition = "${skiplist.edition}"\n\n[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]\nrand = { path = "../coretests-rand-stub" }\n`,
+    `[workspace]\n[package]\nname = "mires_oracle_coretests"\nversion = "0.1.0"\nedition = "${skiplist.edition}"\n\n[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]\nrand = { path = "../oracle-rand-stub" }\n`,
   );
   fs.writeFileSync(path.join(pkgDir, "src", "lib.rs"), "");
 
@@ -280,12 +816,45 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     }
     if (!skipLine) headerLines.push(line);
   }
-  const nativeRandHelper = `\n#[cfg(not(target_arch = "wasm32"))]\n#[allow(dead_code)]\npub(crate) fn test_rng() -> rand::StubRng {\n    rand::StubRng\n}\n`;
+  const nativeRandHelper = `\n#[cfg(not(target_arch = "wasm32"))]\n#[allow(dead_code)]\npub(crate) fn test_rng() -> rand::StubRng {\n    rand::StubRng::new()\n}\n`;
   const headerText = headerLines.join("\n") + nativeRandHelper + "\n";
 
-  function writeShard(shardName, body) {
+  // Group compile-time skipped items by module so ephemeral copies can gate ONLY
+  // those explicit skiplist entries without touching $SYSROOT.
+  const compileSkippedTests = {
+    ...(skiplist.compile_skipped_tests ?? {}),
+    ...(isRelease ? (skiplist.release_compile_skipped_tests ?? {}) : {}),
+  };
+  const compileSkippedHelpers = skiplist.compile_skipped_helpers ?? {};
+  const compileSkippedByMod = new Map();
+  for (const entryKey of [
+    ...Object.keys(compileSkippedTests),
+    ...Object.keys(compileSkippedHelpers),
+  ]) {
+    const idx = entryKey.indexOf("::");
+    if (idx === -1) continue;
+    const modName = entryKey.slice(0, idx);
+    const itemName = entryKey.slice(idx + 2);
+    if (!compileSkippedByMod.has(modName)) compileSkippedByMod.set(modName, []);
+    compileSkippedByMod.get(modName).push(itemName);
+  }
+
+  function writeShard(shardName, body, modsInShard = []) {
     const shardDir = path.join(pkgDir, "tests", shardName);
-    symlinkUpstreamEntries(upstreamTestsDir, shardDir);
+    const patchedFiles = [];
+    for (const m of modsInShard) {
+      if (compileSkippedByMod.has(m)) {
+        patchedFiles.push(`${m}.rs`);
+      }
+    }
+    symlinkUpstreamEntries(upstreamTestsDir, shardDir, ["lib.rs", ...patchedFiles]);
+    for (const m of modsInShard) {
+      if (compileSkippedByMod.has(m)) {
+        const raw = fs.readFileSync(path.join(upstreamTestsDir, `${m}.rs`), "utf8");
+        const gated = gateCompileSkippedItems(raw, compileSkippedByMod.get(m));
+        fs.writeFileSync(path.join(shardDir, `${m}.rs`), gated);
+      }
+    }
     fs.writeFileSync(path.join(shardDir, "main.rs"), headerText + body + "\n");
   }
 
@@ -298,6 +867,26 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
   const topMods = isRelease
     ? rawTopMods.filter((m) => !releaseSkipped.has(m))
     : rawTopMods;
+
+  // Recover inline #[test] functions from upstream fmt/mod.rs (+12 tests) and num/mod.rs (+170 tests).
+  const fmtModSrc = fs.readFileSync(path.join(upstreamTestsDir, "fmt", "mod.rs"), "utf8");
+  const fmtInlineBody = gateCompileSkippedItems(
+    fmtModSrc.replace(/^\s*mod\s+[a-z0-9_]+;\s*$/gm, ""),
+    compileSkippedByMod.get("fmt") ?? [],
+  );
+
+  const numModSrc = fs.readFileSync(path.join(upstreamTestsDir, "num", "mod.rs"), "utf8");
+  let numInlineBody = numModSrc
+    .replace(/^\s*#\[macro_use\]\s*$/gm, "")
+    .replace(/^\s*mod\s+[a-z0-9_]+;\s*$/gm, "")
+    .replace(/^\s*use\s+floats::\{[^}]*\};\s*$/gm, "");
+  numInlineBody = stripTopLevelFn(numInlineBody, "ldexp_f16");
+  numInlineBody = stripTopLevelFn(numInlineBody, "ldexp_f32");
+  numInlineBody = stripTopLevelFn(numInlineBody, "ldexp_f64");
+  numInlineBody = gateCompileSkippedItems(
+    numInlineBody,
+    compileSkippedByMod.get("num") ?? [],
+  );
 
   const numHelpers = `    use core::fmt::Debug;
     use core::num::{IntErrorKind, ParseIntError};
@@ -336,8 +925,18 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     }
 `;
 
+  const includeFmtRootInFast = Boolean(skiplist.fast_tier_include_fmt_root);
+  const includeNumRootInFast = Boolean(skiplist.fast_tier_include_num_root);
+
   if (tier === "fast") {
-    writeShard("core_fast", topMods.map((m) => `mod ${m};`).join("\n"));
+    const fastLines = topMods.map((m) => `mod ${m};`);
+    if (includeFmtRootInFast) {
+      fastLines.push(`mod fmt {\n${fmtInlineBody}\n}`);
+    }
+    writeShard("core_fast", fastLines.join("\n"), topMods);
+    if (includeNumRootInFast) {
+      writeShard("core_num_root", `mod num {\n${numInlineBody}\n}`);
+    }
   } else if (isRelease) {
     // In release profiles, shard modules into parallel binaries so jsc-link runs
     // concurrently across CPU cores. Name the chunk containing `any` `coretests`
@@ -348,7 +947,7 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
       const shardName = chunk.includes("any")
         ? "coretests"
         : `core_top_${Math.floor(i / chunkSize)}`;
-      writeShard(shardName, chunk.map((m) => `mod ${m};`).join("\n"));
+      writeShard(shardName, chunk.map((m) => `mod ${m};`).join("\n"), chunk);
     }
 
     const fmtSubs = (skiplist.enabled_submodules.fmt ?? []).filter(
@@ -356,6 +955,9 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     );
     for (const sub of fmtSubs) {
       writeShard(`core_fmt_${sub}`, `mod fmt {\n    mod ${sub};\n}`);
+    }
+    if (!releaseSkipped.has("fmt::root")) {
+      writeShard("core_fmt_root", `mod fmt {\n${fmtInlineBody}\n}`);
     }
 
     const numAll = skiplist.enabled_submodules.num ?? [];
@@ -367,6 +969,9 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     );
     const skipNumBulk = releaseSkipped.has("num::int_and_uint_suites");
 
+    if (!releaseSkipped.has("num::root")) {
+      writeShard("core_num_root", `mod num {\n${numInlineBody}\n}`);
+    }
     if (!skipNumBulk && uintSubs.length) {
       writeShard(
         "core_num_uint",
@@ -433,10 +1038,14 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
       generalLines.push(
         "mod fmt {\n" +
           skiplist.enabled_submodules.fmt.map((sub) => `    mod ${sub};`).join("\n") +
+          "\n" +
+          fmtInlineBody +
           "\n}",
       );
     }
-    writeShard("coretests", generalLines.join("\n"));
+    writeShard("coretests", generalLines.join("\n"), topMods);
+
+    writeShard("core_num_root", `mod num {\n${numInlineBody}\n}`);
 
     const numAll = skiplist.enabled_submodules.num ?? [];
     const uintSubs = numAll.filter((s) => /^u\d+$/.test(s));
@@ -492,6 +1101,10 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     }
   }
 
+  const activeModPrefixes = new Set(topMods);
+  if (tier === "full" || includeFmtRootInFast) activeModPrefixes.add("fmt");
+  if (tier === "full" || includeNumRootInFast) activeModPrefixes.add("num");
+
   const allSkippedTests = [
     ...Object.keys(skiplist.skipped_tests),
     ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
@@ -500,9 +1113,14 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
   const skipTests =
     tier === "fast"
       ? allSkippedTests.filter((t) =>
-          topMods.some((m) => t.startsWith(`${m}::`)),
+          [...activeModPrefixes].some((m) => t.startsWith(`${m}::`)),
         )
       : allSkippedTests;
+  const activeCompileSkippedCount = Object.keys(compileSkippedTests).filter((t) =>
+    tier === "full"
+      ? true
+      : [...activeModPrefixes].some((m) => t.startsWith(`${m}::`)),
+  ).length;
 
   return {
     manifestPath: path.join(pkgDir, "Cargo.toml"),
@@ -510,11 +1128,11 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     skippedModulesCount:
       Object.keys(skiplist.skipped_modules).length +
       (isRelease ? releaseSkipped.size : 0),
-    skippedTestsCount: skipTests.length,
+    skippedTestsCount: skipTests.length + activeCompileSkippedCount,
     enabledModulesSummary:
       tier === "fast"
         ? `${topMods.length} fast modules`
-        : `${topMods.length} top-level + fmt/num/iter submodules`,
+        : `${topMods.length} top-level + fmt/num/iter submodules + inline root tests`,
   };
 }
 
@@ -538,35 +1156,98 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile) {
     );
   }
 
-  const isRelease = profile === "release-balanced" || profile === "release-speed";
+  const isRelease = profile === "release-size" || profile === "release-speed";
   const isReleaseSpeed = profile === "release-speed";
   const pkgDir = path.join(workDir, `alloctests-${tier}-${profile}`);
+  ensureOracleRandStubs(workDir);
   fs.rmSync(pkgDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
   fs.writeFileSync(
     path.join(pkgDir, "Cargo.toml"),
-    `[workspace]\n[package]\nname = "mires_oracle_alloctests"\nversion = "0.1.0"\nedition = "${skiplist.edition}"\n`,
+    `[workspace]\n[package]\nname = "mires_oracle_alloctests"\nversion = "0.1.0"\nedition = "${skiplist.edition}"\n\n[dev-dependencies]\nrand = { path = "../oracle-rand-stub" }\nrand_xorshift = { path = "../oracle-rand-xorshift-stub" }\n`,
   );
   fs.writeFileSync(path.join(pkgDir, "src", "lib.rs"), "");
 
   const upstreamLib = fs.readFileSync(path.join(upstreamTestsDir, "lib.rs"), "utf8");
+  const libLines = upstreamLib.split("\n");
   const headerLines = ["#![allow(warnings)]"];
-  for (const line of upstreamLib.split("\n")) {
-    if (line.startsWith("mod ")) break;
-    headerLines.push(line);
+  let lastModLine = -1;
+  for (let i = 0; i < libLines.length; i++) {
+    if (libLines[i].startsWith("mod ")) {
+      lastModLine = i;
+    } else if (lastModLine === -1) {
+      headerLines.push(libLines[i]);
+    }
   }
+  const upstreamTail = lastModLine >= 0 ? libLines.slice(lastModLine + 1).join("\n") : "";
+  // Separate helper functions (`fn hash`, `fn test_rng`) from inline `#[test]` functions
+  // in `alloctests/tests/lib.rs` (recovering `test_boxed_hasher`!).
+  const firstTestIdx = upstreamTail.indexOf("#[test]");
+  const tailHelpers = firstTestIdx >= 0 ? upstreamTail.slice(0, firstTestIdx) : upstreamTail;
+  const tailInlineTests = firstTestIdx >= 0 ? upstreamTail.slice(firstTestIdx) : "";
+
   const commonPrefix = [
     ...headerLines,
     "",
-    "fn hash<T: Hash>(t: &T) -> u64 {",
-    "    let mut s = DefaultHasher::new();",
-    "    t.hash(&mut s);",
-    "    s.finish()",
-    "}",
+    tailHelpers.trim(),
     "",
     ...(skiplist.include_testing_helper ? ["mod testing;"] : []),
     "",
   ].join("\n");
+
+  const compileSkippedTests = skiplist.compile_skipped_tests ?? {};
+  const compileSkippedByMod = new Map();
+  for (const entryKey of Object.keys(compileSkippedTests)) {
+    const idx = entryKey.indexOf("::");
+    if (idx === -1) continue;
+    const modName = entryKey.slice(0, idx);
+    const itemName = entryKey.slice(idx + 2);
+    if (!compileSkippedByMod.has(modName)) compileSkippedByMod.set(modName, []);
+    compileSkippedByMod.get(modName).push(itemName);
+  }
+
+  function writeAllocShard(shardName, body, modsInShard = []) {
+    const shardDir = path.join(pkgDir, "tests", shardName);
+    const patchedEntries = [];
+    for (const m of modsInShard) {
+      if (compileSkippedByMod.has(m)) {
+        patchedEntries.push(`${m}.rs`);
+      }
+      if (m === "sort") {
+        patchedEntries.push("sort");
+      }
+    }
+    symlinkUpstreamEntries(upstreamTestsDir, shardDir, ["lib.rs", ...patchedEntries]);
+    for (const m of modsInShard) {
+      if (compileSkippedByMod.has(m)) {
+        const raw = fs.readFileSync(path.join(upstreamTestsDir, `${m}.rs`), "utf8");
+        const gated = gateCompileSkippedItems(raw, compileSkippedByMod.get(m));
+        fs.writeFileSync(path.join(shardDir, `${m}.rs`), gated);
+      }
+      if (m === "sort") {
+        // Mirror upstream `sort/` directory via symlinks except `tests.rs`, where
+        // we apply upstream's own Node.js-safe `TEST_LENGTHS` cap (upstream notes
+        // `// node.js gives out of memory error to use with length 1_100_000`)
+        // without ever editing `$SYSROOT`.
+        const sortSrcDir = path.join(upstreamTestsDir, "sort");
+        const sortDstDir = path.join(shardDir, "sort");
+        symlinkUpstreamEntries(sortSrcDir, sortDstDir, ["tests.rs"]);
+        let sortTestsSrc = fs.readFileSync(path.join(sortSrcDir, "tests.rs"), "utf8");
+        sortTestsSrc = sortTestsSrc.replace(
+          /#\[cfg\(miri\)\][\s\S]*?1_100_000,\s*\];/,
+          "const TEST_LENGTHS: &[usize] = &[2, 3, 4, 7, 10, 15, 20, 24, 33, 50, 100, 171, 300];",
+        );
+        if (compileSkippedByMod.has("sort")) {
+          sortTestsSrc = gateCompileSkippedItems(
+            sortTestsSrc,
+            compileSkippedByMod.get("sort"),
+          );
+        }
+        fs.writeFileSync(path.join(sortDstDir, "tests.rs"), sortTestsSrc);
+      }
+    }
+    fs.writeFileSync(path.join(shardDir, "main.rs"), `${commonPrefix}${body}\n`);
+  }
 
   const releaseSkipped = new Set([
     ...Object.keys(skiplist.release_skipped_modules ?? {}),
@@ -581,17 +1262,22 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile) {
   if (isRelease) {
     // One shard per module so jsc-link runs concurrently across CPU cores.
     for (const m of topMods) {
-      const shardDir = path.join(pkgDir, "tests", `alloc_${m}`);
-      symlinkUpstreamEntries(upstreamTestsDir, shardDir);
-      fs.writeFileSync(path.join(shardDir, "main.rs"), `${commonPrefix}mod ${m};\n`);
+      writeAllocShard(`alloc_${m}`, `mod ${m};`, [m]);
+    }
+    if (tailInlineTests.trim()) {
+      writeAllocShard("alloc_root", tailInlineTests.trim(), []);
     }
   } else {
-    const shardDir = path.join(pkgDir, "tests", "alloc_all");
-    symlinkUpstreamEntries(upstreamTestsDir, shardDir);
-    fs.writeFileSync(
-      path.join(shardDir, "main.rs"),
-      commonPrefix + topMods.map((m) => `mod ${m};`).join("\n") + "\n",
+    const nonSortMods = topMods.filter((m) => m !== "sort");
+    const modLines = nonSortMods.map((m) => `mod ${m};`).join("\n");
+    writeAllocShard(
+      "alloc_all",
+      `${modLines}\n\n${tailInlineTests.trim()}`,
+      nonSortMods,
     );
+    if (topMods.includes("sort")) {
+      writeAllocShard("alloc_sort", "mod sort;", ["sort"]);
+    }
   }
 
   const allSkippedTests = [
@@ -599,9 +1285,12 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile) {
     ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
     ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_tests ?? {}) : []),
   ];
-  const skipTests = allSkippedTests.filter((t) =>
-    topMods.some((m) => t.startsWith(`${m}::`)),
+  const skipTests = allSkippedTests.filter(
+    (t) => !t.includes("::") || topMods.some((m) => t.startsWith(`${m}::`)),
   );
+  const activeCompileSkippedCount = Object.keys(compileSkippedTests).filter((t) =>
+    topMods.some((m) => t.startsWith(`${m}::`)),
+  ).length;
 
   return {
     manifestPath: path.join(pkgDir, "Cargo.toml"),
@@ -609,8 +1298,567 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile) {
     skippedModulesCount:
       Object.keys(skiplist.skipped_modules).length +
       (isRelease ? releaseSkipped.size : 0),
-    skippedTestsCount: skipTests.length,
-    enabledModulesSummary: `${topMods.length} modules`,
+    skippedTestsCount: skipTests.length + activeCompileSkippedCount,
+    enabledModulesSummary: `${topMods.length} modules + lib.rs inline tests`,
+  };
+}
+
+function generateAllocInternalHarness(workDir, sysroot, tier, profile) {
+  const skiplist = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "alloc-internal", "skiplist.json"), "utf8"),
+  );
+  const libDir = path.join(sysroot, "lib", "rustlib", "src", "rust", "library");
+  const upstreamColDir = path.join(libDir, "alloc", "src", "collections");
+  const upstreamTestingDir = path.join(libDir, "alloctests", "testing");
+  if (!fs.existsSync(upstreamColDir) || !fs.existsSync(upstreamTestingDir)) {
+    throw new Error(
+      `Upstream rust-src alloc collections tests not found at ${upstreamColDir}. Install component 'rust-src'.`,
+    );
+  }
+
+  const isRelease = profile === "release-size" || profile === "release-speed";
+  const isReleaseSpeed = profile === "release-speed";
+  const pkgDir = path.join(workDir, `alloc-internal-${tier}-${profile}`);
+  ensureOracleRandStubs(workDir);
+  fs.rmSync(pkgDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(pkgDir, "Cargo.toml"),
+    `[workspace]
+[package]
+name = "mires_oracle_alloc_internal"
+version = "0.1.0"
+edition = "${skiplist.edition}"
+
+[dev-dependencies]
+rand = { path = "../oracle-rand-stub" }
+rand_xorshift = { path = "../oracle-rand-xorshift-stub" }
+`,
+  );
+  fs.writeFileSync(path.join(pkgDir, "src", "lib.rs"), "");
+
+  const compileSkippedTests = skiplist.compile_skipped_tests ?? {};
+  const compileSkippedByMod = new Map();
+  for (const key of Object.keys(compileSkippedTests)) {
+    const idx = key.indexOf("::");
+    if (idx === -1) continue;
+    const modName = key.slice(0, idx);
+    const fnName = key.slice(key.lastIndexOf("::") + 2);
+    if (!compileSkippedByMod.has(modName)) compileSkippedByMod.set(modName, []);
+    compileSkippedByMod.get(modName).push(fnName);
+  }
+
+  const releaseSkipped = new Set([
+    ...Object.keys(skiplist.release_skipped_modules ?? {}),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_modules ?? {}) : []),
+  ]);
+  const rawMods =
+    tier === "fast" ? skiplist.fast_tier_modules : skiplist.enabled_modules;
+  const activeMods = isRelease
+    ? rawMods.filter((m) => !releaseSkipped.has(m))
+    : rawMods;
+
+  const commonHeader = `#![allow(warnings)]
+#![allow(internal_features)]
+#![feature(
+    allocator_api,
+    assert_matches,
+    btree_cursors,
+    btree_merge,
+    const_btree_len,
+    deque_extend_front,
+    exact_size_is_empty,
+    linked_list_cursors,
+    linked_list_remove,
+    map_try_insert,
+    test,
+    trusted_len,
+    try_reserve_kind,
+    vec_deque_extract_if,
+    vec_deque_retain_range
+)]
+
+extern crate alloc;
+extern crate test;
+
+pub use alloc::{boxed, collections, fmt, rc, string, vec};
+
+mod testing {
+    pub mod crash_test;
+    pub mod macros;
+    pub mod ord_chaos;
+    pub mod rng;
+}
+
+mod test_helpers {
+    pub fn test_rng() -> rand_xorshift::XorShiftRng {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = std::hash::RandomState::new().build_hasher();
+        std::panic::Location::caller().hash(&mut hasher);
+        let hc64 = hasher.finish();
+        let seed_vec = hc64.to_le_bytes().into_iter().chain(0u8..8).collect::<Vec<u8>>();
+        let seed: [u8; 16] = seed_vec.as_slice().try_into().unwrap();
+        rand::SeedableRng::from_seed(seed)
+    }
+}
+`;
+
+  function stageTestingDir(shardDir) {
+    const dst = path.join(shardDir, "testing");
+    fs.mkdirSync(dst, { recursive: true });
+    for (const entry of fs.readdirSync(upstreamTestingDir)) {
+      fs.symlinkSync(path.join(upstreamTestingDir, entry), path.join(dst, entry));
+    }
+  }
+
+  for (const modName of activeMods) {
+    const shardDir = path.join(pkgDir, "tests", `alloc_int_${modName}`);
+    fs.mkdirSync(shardDir, { recursive: true });
+    stageTestingDir(shardDir);
+    const modSkipItems = compileSkippedByMod.get(modName) ?? [];
+
+    if (modName === "btree_set") {
+      const upstreamFile = path.join(upstreamColDir, "btree", "set", "tests.rs");
+      const subDir = path.join(shardDir, "btree_set");
+      fs.mkdirSync(subDir, { recursive: true });
+      if (modSkipItems.length === 0) {
+        fs.symlinkSync(upstreamFile, path.join(subDir, "tests.rs"));
+      } else {
+        const raw = fs.readFileSync(upstreamFile, "utf8");
+        fs.writeFileSync(
+          path.join(subDir, "tests.rs"),
+          gateCompileSkippedItems(raw, modSkipItems),
+        );
+      }
+      fs.writeFileSync(
+        path.join(shardDir, "main.rs"),
+        `${commonHeader}
+mod btree_set {
+    pub use alloc::collections::btree_set::*;
+    pub use alloc::vec::Vec;
+    pub use core::cmp::Ordering;
+    pub use core::fmt::Debug;
+    pub use core::hash::{Hash, Hasher};
+    mod tests;
+}
+`,
+      );
+    } else if (modName === "btree_map") {
+      const upstreamFile = path.join(upstreamColDir, "btree", "map", "tests.rs");
+      const subDir = path.join(shardDir, "btree_map");
+      fs.mkdirSync(subDir, { recursive: true });
+      let raw = fs.readFileSync(upstreamFile, "utf8");
+      // Replace the two private-field impl blocks (`self.root`, `NodeRef`) with public-API
+      // invariant checks via an extension trait in `super` (never editing $SYSROOT).
+      raw = replaceTopLevelBlock(raw, /^impl<K,\s*V>\s+BTreeMap<K,\s*V>\s*\{/, null);
+      raw = replaceTopLevelBlock(raw, /^impl<'a,\s*K:\s*'a,\s*V:\s*'a>\s+NodeRef</, null);
+      raw = gateCompileSkippedItems(raw, modSkipItems);
+      fs.writeFileSync(path.join(subDir, "tests.rs"), raw);
+      fs.writeFileSync(
+        path.join(shardDir, "main.rs"),
+        `${commonHeader}
+mod btree_map {
+    pub use alloc::collections::btree_map::Entry::{Occupied, Vacant};
+    pub use alloc::collections::btree_map::*;
+    pub use alloc::vec::Vec;
+    pub use core::borrow::Borrow;
+    pub use core::cmp::Ordering;
+    pub use core::mem;
+    pub use core::ops::{Bound, RangeBounds};
+
+    pub mod node {
+        pub const CAPACITY: usize = 11;
+    }
+
+    pub trait BTreeMapTestExt<K, V> {
+        fn check_invariants(&self);
+        fn check(&self)
+        where
+            K: core::fmt::Debug + Ord;
+        fn dump_keys(&self) -> alloc::string::String
+        where
+            K: core::fmt::Debug;
+        fn assert_strictly_ascending(&self)
+        where
+            K: core::fmt::Debug + Ord;
+        fn compact(&mut self)
+        where
+            K: Ord;
+    }
+
+    impl<K, V> BTreeMapTestExt<K, V> for BTreeMap<K, V> {
+        fn check_invariants(&self) {
+            assert_eq!(self.len(), self.keys().count());
+        }
+        fn check(&self)
+        where
+            K: core::fmt::Debug + Ord,
+        {
+            self.check_invariants();
+            self.assert_strictly_ascending();
+        }
+        fn dump_keys(&self) -> alloc::string::String
+        where
+            K: core::fmt::Debug,
+        {
+            alloc::format!("{:?}", self.keys().collect::<Vec<_>>())
+        }
+        fn assert_strictly_ascending(&self)
+        where
+            K: core::fmt::Debug + Ord,
+        {
+            let mut keys = self.keys();
+            if let Some(mut previous) = keys.next() {
+                for next in keys {
+                    assert!(previous < next, "{:?} >= {:?}", previous, next);
+                    previous = next;
+                }
+            }
+        }
+        fn compact(&mut self)
+        where
+            K: Ord,
+        {
+            let rebuilt: BTreeMap<K, V> = mem::take(self).into_iter().collect();
+            *self = rebuilt;
+        }
+    }
+
+    mod tests;
+}
+`,
+      );
+    } else if (modName === "vec_deque") {
+      const upstreamFile = path.join(upstreamColDir, "vec_deque", "tests.rs");
+      const subDir = path.join(shardDir, "vec_deque");
+      fs.mkdirSync(subDir, { recursive: true });
+      const raw = fs.readFileSync(upstreamFile, "utf8");
+      fs.writeFileSync(
+        path.join(subDir, "tests.rs"),
+        gateCompileSkippedItems(raw, modSkipItems),
+      );
+      fs.writeFileSync(
+        path.join(shardDir, "main.rs"),
+        `${commonHeader}
+mod vec_deque {
+    pub use alloc::collections::vec_deque::*;
+    pub use alloc::vec::Vec;
+    pub use alloc::vec;
+    pub use core::hash::{Hash, Hasher};
+    pub use core::mem;
+    pub use core::ops::RangeBounds;
+    mod tests;
+}
+`,
+      );
+    } else if (modName === "linked_list") {
+      const upstreamFile = path.join(upstreamColDir, "linked_list", "tests.rs");
+      const subDir = path.join(shardDir, "linked_list");
+      fs.mkdirSync(subDir, { recursive: true });
+      let raw = fs.readFileSync(upstreamFile, "utf8");
+      // Replace private `check_links` (which inspects private `head`/`tail`/`Node`) with
+      // public bidirectional iteration invariant check.
+      raw = replaceTopLevelBlock(
+        raw,
+        /^fn\s+check_links<T>\(list:\s*&LinkedList<T>\)/,
+        `fn check_links<T>(list: &LinkedList<T>) {
+    assert_eq!(list.iter().count(), list.len(), "forward iter count matches len");
+    assert_eq!(list.iter().rev().count(), list.len(), "reverse iter count matches len");
+    if list.is_empty() {
+        assert!(list.front().is_none());
+        assert!(list.back().is_none());
+    } else {
+        assert!(list.front().is_some());
+        assert!(list.back().is_some());
+    }
+}`,
+      );
+      raw = gateCompileSkippedItems(raw, modSkipItems);
+      fs.writeFileSync(path.join(subDir, "tests.rs"), raw);
+      fs.writeFileSync(
+        path.join(shardDir, "main.rs"),
+        `${commonHeader}
+mod linked_list {
+    pub use alloc::alloc::{AllocError, Allocator, Global, Layout};
+    pub use alloc::boxed::Box;
+    pub use alloc::collections::linked_list::*;
+    pub use alloc::vec;
+    pub use core::ptr::NonNull;
+    mod tests;
+}
+`,
+      );
+    } else {
+      throw new Error(`Unknown alloc-internal module '${modName}'`);
+    }
+  }
+
+  const allSkippedTests = [
+    ...Object.keys(skiplist.skipped_tests ?? {}),
+    ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_tests ?? {}) : []),
+  ];
+  const skipTests = allSkippedTests.filter((t) =>
+    activeMods.some((m) => t.startsWith(`${m}::`)),
+  );
+  const activeCompileSkippedCount = Object.keys(compileSkippedTests).filter((t) =>
+    activeMods.some((m) => t.startsWith(`${m}::`)),
+  ).length;
+
+  return {
+    manifestPath: path.join(pkgDir, "Cargo.toml"),
+    skipTests,
+    skippedModulesCount:
+      Object.keys(skiplist.skipped_modules ?? {}).length +
+      (isRelease ? releaseSkipped.size : 0),
+    skippedTestsCount: skipTests.length + activeCompileSkippedCount,
+    enabledModulesSummary: `${activeMods.length} alloc internal collection suites`,
+  };
+}
+
+function generateStdTestsHarness(workDir, sysroot, tier, profile) {
+  const skiplist = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "std-tests", "skiplist.json"), "utf8"),
+  );
+  const stdDir = path.join(sysroot, "lib", "rustlib", "src", "rust", "library", "std");
+  if (!fs.existsSync(stdDir)) {
+    throw new Error(
+      `Upstream rust-src std not found at ${stdDir}. Install component 'rust-src'.`,
+    );
+  }
+
+  const isRelease = profile === "release-size" || profile === "release-speed";
+  const isReleaseSpeed = profile === "release-speed";
+  const pkgDir = path.join(workDir, `std-tests-${tier}-${profile}`);
+  ensureOracleRandStubs(workDir);
+  fs.rmSync(pkgDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(pkgDir, "Cargo.toml"),
+    `[workspace]
+[package]
+name = "mires_oracle_std_tests"
+version = "0.1.0"
+edition = "${skiplist.edition}"
+
+[dev-dependencies]
+rand = { path = "../oracle-rand-stub" }
+rand_xorshift = { path = "../oracle-rand-xorshift-stub" }
+`,
+  );
+  fs.writeFileSync(path.join(pkgDir, "src", "lib.rs"), "");
+
+  const compileSkippedTests = skiplist.compile_skipped_tests ?? {};
+  const compileSkippedByMod = new Map();
+  for (const key of Object.keys(compileSkippedTests)) {
+    const idx = key.indexOf("::");
+    if (idx === -1) continue;
+    const modName = key.slice(0, idx);
+    const fnName = key.slice(key.lastIndexOf("::") + 2);
+    if (!compileSkippedByMod.has(modName)) compileSkippedByMod.set(modName, []);
+    compileSkippedByMod.get(modName).push(fnName);
+  }
+
+  const releaseSkipped = new Set([
+    ...Object.keys(skiplist.release_skipped_modules ?? {}),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_modules ?? {}) : []),
+  ]);
+  const rawMods =
+    tier === "fast" ? skiplist.fast_tier_modules : skiplist.enabled_modules;
+  const activeMods = isRelease
+    ? rawMods.filter((m) => !releaseSkipped.has(m))
+    : rawMods;
+
+  const stdSrcHeader = `#![allow(warnings)]
+#![allow(internal_features)]
+#![feature(
+    assert_matches,
+    buf_read_has_data_left,
+    bufreader_peek,
+    can_vector,
+    clone_to_uninit,
+    core_io_borrowed_buf,
+    error_generic_member_access,
+    exact_size_is_empty,
+    hashmap_internals,
+    io_const_error,
+    io_error_more,
+    io_slice_advance,
+    iter_order_by,
+    map_try_insert,
+    read_buf,
+    seek_stream_len,
+    test,
+    try_reserve_kind,
+    write_all_vectored
+)]
+
+extern crate alloc;
+extern crate std as realstd;
+extern crate test;
+
+pub use std::*;
+
+pub mod io {
+    pub use std::io::*;
+    pub const DEFAULT_BUF_SIZE: usize = 8 * 1024;
+}
+
+mod test_helpers {
+    pub fn test_rng() -> rand_xorshift::XorShiftRng {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = std::hash::RandomState::new().build_hasher();
+        std::panic::Location::caller().hash(&mut hasher);
+        let hc64 = hasher.finish();
+        let seed_vec = hc64.to_le_bytes().into_iter().chain(0u8..8).collect::<Vec<u8>>();
+        let seed: [u8; 16] = seed_vec.as_slice().try_into().unwrap();
+        rand::SeedableRng::from_seed(seed)
+    }
+}
+`;
+
+  const moduleSpecs = {
+    hash_map: {
+      kind: "src_mod",
+      file: path.join(stdDir, "src", "collections", "hash", "map", "tests.rs"),
+      superImports: "pub use std::collections::hash_map::*;",
+    },
+    hash_set: {
+      kind: "src_mod",
+      file: path.join(stdDir, "src", "collections", "hash", "set", "tests.rs"),
+      superImports: "pub use std::collections::hash_set::*;",
+    },
+    io_root: {
+      kind: "src_mod",
+      file: path.join(stdDir, "src", "io", "tests.rs"),
+      superImports: "pub use crate::io::*;",
+      patchRaw: (raw) =>
+        replaceTopLevelBlock(
+          raw.replace("BorrowedBuf, ", ""),
+          /^impl\s+Read\s+for\s+DataAndErrorReader\b/,
+          null,
+        ),
+    },
+    io_cursor: {
+      kind: "src_mod",
+      file: path.join(stdDir, "src", "io", "cursor", "tests.rs"),
+      superImports: "pub use crate::io::*;",
+    },
+    io_util: {
+      kind: "src_mod",
+      file: path.join(stdDir, "src", "io", "util", "tests.rs"),
+      superImports: "pub use crate::io::*;",
+      patchRaw: (raw) => raw.replace("BorrowedBuf, ", ""),
+    },
+    io_copy: {
+      kind: "src_mod",
+      file: path.join(stdDir, "src", "io", "copy", "tests.rs"),
+      superImports: "pub use crate::io::*;",
+    },
+    io_buffered: {
+      kind: "src_mod",
+      file: path.join(stdDir, "src", "io", "buffered", "tests.rs"),
+      superImports: "pub use crate::io::*;",
+      patchRaw: (raw) => raw.replace("BorrowedBuf, ", ""),
+    },
+    io_error: {
+      kind: "src_mod",
+      file: path.join(stdDir, "src", "io", "error", "tests.rs"),
+      superImports: "pub use crate::io::*;",
+      patchRaw: (raw) =>
+        raw
+          .replace("use crate::io::{Error, ErrorKind, const_error};", "use crate::io::{Error, ErrorKind};")
+          .replace("use crate::sys::io::{decode_error_kind, error_string};", ""),
+    },
+    path: {
+      kind: "standalone",
+      file: path.join(stdDir, "tests", "path.rs"),
+      patchRaw: (raw) =>
+        raw
+          .replace("#![feature(normalize_lexically)]\n", "")
+          .replace("#![feature(path_trailing_sep)]\n", ""),
+    },
+    error: {
+      kind: "standalone",
+      file: path.join(stdDir, "tests", "error.rs"),
+      patchRaw: (raw) =>
+        raw
+          .replace("#![feature(error_generic_member_access, error_reporter)]", "#![feature(error_generic_member_access)]")
+          .replace("use std::error::{Error, Report, Request};", "use std::error::{Error, Request};"),
+    },
+    num: {
+      kind: "standalone",
+      file: path.join(stdDir, "tests", "num.rs"),
+    },
+    panic: {
+      kind: "standalone",
+      file: path.join(stdDir, "tests", "panic.rs"),
+    },
+  };
+
+  for (const modName of activeMods) {
+    const spec = moduleSpecs[modName];
+    if (!spec) {
+      throw new Error(`Unknown std-tests module '${modName}'`);
+    }
+    const modSkipItems = compileSkippedByMod.get(modName) ?? [];
+    if (spec.kind === "standalone") {
+      const testsDir = path.join(pkgDir, "tests");
+      fs.mkdirSync(testsDir, { recursive: true });
+      const dstFile = path.join(testsDir, `std_${modName}.rs`);
+      if (modSkipItems.length === 0 && !spec.patchRaw) {
+        fs.symlinkSync(spec.file, dstFile);
+      } else {
+        let raw = fs.readFileSync(spec.file, "utf8");
+        if (spec.patchRaw) raw = spec.patchRaw(raw);
+        raw = gateCompileSkippedItems(raw, modSkipItems);
+        fs.writeFileSync(dstFile, "#![allow(warnings)]\n" + raw);
+      }
+    } else {
+      const shardDir = path.join(pkgDir, "tests", `std_${modName}`);
+      const subDir = path.join(shardDir, modName);
+      fs.mkdirSync(subDir, { recursive: true });
+      if (modSkipItems.length === 0 && !spec.patchRaw) {
+        fs.symlinkSync(spec.file, path.join(subDir, "tests.rs"));
+      } else {
+        let raw = fs.readFileSync(spec.file, "utf8");
+        if (spec.patchRaw) raw = spec.patchRaw(raw);
+        raw = gateCompileSkippedItems(raw, modSkipItems);
+        fs.writeFileSync(path.join(subDir, "tests.rs"), raw);
+      }
+      fs.writeFileSync(
+        path.join(shardDir, "main.rs"),
+        `${stdSrcHeader}
+mod ${modName} {
+    ${spec.superImports}
+    mod tests;
+}
+`,
+      );
+    }
+  }
+
+  const allSkippedTests = [
+    ...Object.keys(skiplist.skipped_tests ?? {}),
+    ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_tests ?? {}) : []),
+  ];
+  // Match both `mod::tests::fn` (src_mod) and standalone test names (`std_<mod>::fn` or bare `fn`).
+  const skipTests = allSkippedTests.filter((t) =>
+    activeMods.some((m) => t.startsWith(`${m}::`) || !t.includes("::")),
+  );
+  const activeCompileSkippedCount = Object.keys(compileSkippedTests).filter((t) =>
+    activeMods.some((m) => t.startsWith(`${m}::`)),
+  ).length;
+
+  return {
+    manifestPath: path.join(pkgDir, "Cargo.toml"),
+    skipTests,
+    skippedModulesCount:
+      Object.keys(skiplist.skipped_modules ?? {}).length +
+      (isRelease ? releaseSkipped.size : 0),
+    skippedTestsCount: skipTests.length + activeCompileSkippedCount,
+    enabledModulesSummary: `${activeMods.length} std upstream suites`,
   };
 }
 
@@ -688,12 +1936,10 @@ function runCargoMiresDiff({
     "--target-dir",
     targetDir,
     "--mires-root",
-    REPO_ROOT,
+    MIRES_ROOT,
   ];
-  if (profile === "release-balanced") {
-    args.push("--profile", "release-balanced");
-  } else if (profile === "release-speed") {
-    args.push("--profile", "release-speed");
+  if (profile === "release-size" || profile === "release-speed") {
+    args.push("--profile", profile);
   }
   args.push(...extraCargoArgs);
   if (harnessArgs.length > 0) {
@@ -703,6 +1949,7 @@ function runCargoMiresDiff({
   const env = { ...process.env };
   delete env.CARGO_INCREMENTAL;
   env.RCGJS_WITNESS_CHECK = env.RCGJS_WITNESS_CHECK ?? "1";
+  env.OVERRIDE_SEED = env.OVERRIDE_SEED ?? "42";
 
   const started = Date.now();
   const res = spawnSync(cargoMires, args, {
@@ -872,6 +2119,50 @@ function main() {
           cargoMires: opts.cargoMires,
           manifestPath: alloctestsHarness.manifestPath,
           targetDir: path.join(workDir, `target-alloctests-${opts.tier}-${profile}`),
+          profile,
+          extraCargoArgs: ["--tests"],
+          harnessArgs,
+          verbose: opts.verbose,
+        });
+      } else if (suite === "alloc-internal") {
+        const allocInternalHarness = generateAllocInternalHarness(
+          workDir,
+          sysroot,
+          opts.tier,
+          profile,
+        );
+        const harnessArgs = [];
+        for (const t of allocInternalHarness.skipTests) {
+          harnessArgs.push("--skip", t);
+        }
+        skippedModulesCount = allocInternalHarness.skippedModulesCount;
+        skippedTestsCount = allocInternalHarness.skippedTestsCount;
+        res = runCargoMiresDiff({
+          cargoMires: opts.cargoMires,
+          manifestPath: allocInternalHarness.manifestPath,
+          targetDir: path.join(workDir, `target-alloc-internal-${opts.tier}-${profile}`),
+          profile,
+          extraCargoArgs: ["--tests"],
+          harnessArgs,
+          verbose: opts.verbose,
+        });
+      } else if (suite === "std-tests") {
+        const stdTestsHarness = generateStdTestsHarness(
+          workDir,
+          sysroot,
+          opts.tier,
+          profile,
+        );
+        const harnessArgs = [];
+        for (const t of stdTestsHarness.skipTests) {
+          harnessArgs.push("--skip", t);
+        }
+        skippedModulesCount = stdTestsHarness.skippedModulesCount;
+        skippedTestsCount = stdTestsHarness.skippedTestsCount;
+        res = runCargoMiresDiff({
+          cargoMires: opts.cargoMires,
+          manifestPath: stdTestsHarness.manifestPath,
+          targetDir: path.join(workDir, `target-std-tests-${opts.tier}-${profile}`),
           profile,
           extraCargoArgs: ["--tests"],
           harnessArgs,

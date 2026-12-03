@@ -3,7 +3,7 @@
 //
 // Verifies the entire Mires JS/TS boundary contract end-to-end across:
 //   - Native Rust oracle (`oracle/js-ffi/native-oracle`)
-//   - Mires optimization profiles: `dev`, `release-balanced`, `release-speed` (RCGJS_WITNESS_CHECK=1)
+//   - Mires optimization profiles: `dev`, `release-size`, `release-speed` (RCGJS_WITNESS_CHECK=1)
 //   - JavaScript engines: Node (V8), Bun (JavaScriptCore), Deno (V8)
 //   - Strict TypeScript `.d.mts` verification (positive + `@ts-expect-error` negative tests)
 //
@@ -23,11 +23,22 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
+const MIRES_ROOT = process.env.MIRES_ROOT
+  ? path.resolve(process.env.MIRES_ROOT)
+  : REPO_ROOT;
 const SUITE_DIR = path.join(__dirname, "js-ffi");
 const WORK_DIR = path.join(REPO_ROOT, "target", "oracle-work", "js-ffi");
 
-const VALID_PROFILES = ["dev", "release-balanced", "release-speed"];
+const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
+const PROFILE_ALIASES = {
+  "release-balanced": "release-speed",
+  release: "release-speed",
+};
 const VALID_ENGINES = ["node", "bun", "deno"];
+
+function normalizeProfile(raw) {
+  return PROFILE_ALIASES[raw] ?? raw;
+}
 
 function parseArgs(argv) {
   let tier = "fast";
@@ -38,7 +49,7 @@ function parseArgs(argv) {
   let witness = "1";
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let cargoMires = path.join(
-    REPO_ROOT,
+    MIRES_ROOT,
     "target",
     "release",
     process.platform === "win32" ? "cargo-mires.exe" : "cargo-mires",
@@ -83,8 +94,8 @@ function parseArgs(argv) {
       console.log(`Usage: node oracle/run-js-ffi.mjs [OPTIONS]
 
 Options:
-  --tier <fast|full>         Suite tier (default: fast; fast=dev+release-balanced, full=+release-speed)
-  --profiles <p1,p2,...>     Explicit profiles: ${VALID_PROFILES.join(", ")}
+  --tier <fast|full>         Suite tier (default: fast; fast=dev+release-speed, full=dev+release-size+release-speed)
+  --profiles <p1,p2,...>     Explicit profiles: ${CANONICAL_PROFILES.join(", ")} (legacy alias: release-balanced -> release-speed)
   --engines <auto|e1,e2,...> Engines: auto (default) or subset of ${VALID_ENGINES.join(",")}
   --require-engines <csv>    Fail if any listed engine is not installed
   --require-tsc              Fail if TypeScript compiler (tsc) is not found
@@ -105,11 +116,18 @@ Options:
   if (witness !== "0" && witness !== "1") {
     throw new Error(`Invalid --witness '${witness}'; expected '0' or '1'`);
   }
-  const selectedProfiles =
-    profiles ?? (tier === "full" ? ["dev", "release-balanced", "release-speed"] : ["dev", "release-balanced"]);
-  for (const p of selectedProfiles) {
-    if (!VALID_PROFILES.includes(p)) {
-      throw new Error(`Unsupported profile '${p}'; expected one of: ${VALID_PROFILES.join(", ")}`);
+  const rawProfiles =
+    profiles ?? (tier === "full" ? [...CANONICAL_PROFILES] : ["dev", "release-speed"]);
+  const selectedProfiles = [];
+  for (const raw of rawProfiles) {
+    const p = normalizeProfile(raw);
+    if (!CANONICAL_PROFILES.includes(p)) {
+      throw new Error(
+        `Unsupported profile '${raw}'; expected one of: ${CANONICAL_PROFILES.join(", ")} (or legacy alias 'release-balanced')`,
+      );
+    }
+    if (!selectedProfiles.includes(p)) {
+      selectedProfiles.push(p);
     }
   }
 
@@ -220,7 +238,8 @@ function resolveEngines(explicitEngines, requireEngines) {
 function resolveTsc(requireTsc) {
   const candidates = [
     path.join(REPO_ROOT, "node_modules", ".bin", "tsc"),
-    "/Users/mikhail.pertsev/Desktop/OSS/mires/node_modules/.bin/tsc",
+    path.join(process.cwd(), "node_modules", ".bin", "tsc"),
+    ...(MIRES_ROOT !== REPO_ROOT ? [path.join(MIRES_ROOT, "node_modules", ".bin", "tsc")] : []),
     whichBinary("tsc"),
   ];
   for (const candidate of candidates) {
@@ -233,7 +252,7 @@ function resolveTsc(requireTsc) {
   }
   if (requireTsc) {
     throw new Error(
-      "TypeScript compiler `tsc` not found (checked repo node_modules, main checkout node_modules, and PATH), and --require-tsc was passed.",
+      "TypeScript compiler `tsc` not found (checked repo node_modules, cwd node_modules, and PATH), and --require-tsc was passed.",
     );
   }
   return { available: false, bin: null, version: null };
@@ -310,7 +329,7 @@ function buildMiresCrate({ cargoMires, pkg, profile, outDir, extraArgs, witness,
     "--profile",
     profile,
     "--mires-root",
-    REPO_ROOT,
+    MIRES_ROOT,
     "--out-dir",
     outDir,
     "--target-dir",

@@ -10,7 +10,7 @@
 #   scripts/fuzz/run.sh 200                             # seeds 0..199, all 9 families
 #   scripts/fuzz/run.sh 27 --all-profiles -j 4          # 3 seeds/family across all release profiles
 #   scripts/fuzz/run.sh 27 --all-profiles --mir-inline -j 4
-#   scripts/fuzz/run.sh --ci-smoke -j 4                 # 27 seeds (3/family) across dev, release-balanced, release-speed
+#   scripts/fuzz/run.sh --ci-smoke -j 4                 # 27 seeds (3/family) across dev, release-size, release-speed
 #   scripts/fuzz/run.sh 20 --seed 1000 --family d       # heap/alloc family starting at seed 1000
 #   scripts/fuzz/run.sh 10 --profile release-speed      # single profile mode
 #   scripts/fuzz/run.sh 50 --lane jir --opt on          # legacy lane/opt spelling
@@ -41,6 +41,8 @@ source "$script_dir/sysroot-cache.sh"
 export RCGJS_WITNESS_CHECK
 
 SHRINK_BUDGET=${SHRINK_BUDGET:-400}
+MIRES_RUN_TIMEOUT=${MIRES_RUN_TIMEOUT:-30}
+MIRES_JS_ENGINE=${MIRES_JS_ENGINE:-node}
 
 usage() {
 	cat <<'EOF'
@@ -49,11 +51,14 @@ usage: run.sh [<count>] [options]
 Options:
   --seed <first>                  First seed index (default: 0)
   --family <a|b|c|d|e|f|g|h|i>    Restrict generation to one family (default: seed % 9)
-  --profile <name>                Profile: dev | release-size | release-balanced | release-speed
+  --profile <name>                Profile: dev | release-size | release-speed (legacy alias: release-balanced)
   --profiles <p1,p2,...>          Comma-separated profile list
-  --all-profiles                  Compare LLVM wasm32 vs dev, release-size, release-balanced, release-speed
+  --all-profiles                  Compare LLVM wasm32 vs dev, release-size, release-speed
   --mir-inline                    Also compare release-speed with JSC_RUST_MIR_INLINE=on
-  --ci-smoke                      Preset: 27 seeds (3/family) across dev, release-balanced, release-speed
+  --rust-opt-level <0|1|2|3|s|z>  Pass JSC_RUST_OPT_LEVEL to compile_core.sh
+  --engine <node|bun|deno>        JS engine for executing compiled Mires output (default: node)
+  --timeout <secs>                Per-execution timeout in seconds (default: 30, 0 disables)
+  --ci-smoke                      Preset: 27 seeds (3/family) across dev, release-size, release-speed
   --fast-smoke                    Preset: 9 seeds (1/family) across dev, release-speed with --no-shrink
   --no-shrink                     Skip line-by-line shrinking on mismatch (still prints diff & keeps repro)
   --max-shrinks-per-family <N>    Shrink at most N failing seeds per family (0 = disable shrinking)
@@ -78,6 +83,79 @@ item_in_list() {
 	return 1
 }
 
+normalize_profile() {
+	case "$1" in
+	release-balanced | release) printf '%s' 'release-speed' ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
+resolve_engine_bin() {
+	local eng=$1
+	if command -v "$eng" >/dev/null 2>&1; then
+		command -v "$eng"
+		return 0
+	fi
+	local candidate
+	for candidate in "/opt/homebrew/bin/$eng" "/usr/local/bin/$eng"; do
+		if [ -x "$candidate" ]; then
+			printf '%s' "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
+run_with_timeout() {
+	local secs=$1
+	shift
+	if [ "$secs" -le 0 ] 2>/dev/null; then
+		"$@"
+		return $?
+	fi
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$secs" "$@"
+		return $?
+	fi
+	if command -v gtimeout >/dev/null 2>&1; then
+		gtimeout "$secs" "$@"
+		return $?
+	fi
+	if command -v perl >/dev/null 2>&1; then
+		perl -e '
+			my $t = shift @ARGV;
+			my $pid = fork();
+			die "fork: $!" unless defined $pid;
+			if ($pid == 0) { exec @ARGV or die "exec: $!"; }
+			local $SIG{ALRM} = sub {
+				kill "TERM", $pid;
+				select(undef, undef, undef, 0.2);
+				kill "KILL", $pid;
+				waitpid($pid, 0);
+				exit 124;
+			};
+			alarm $t;
+			waitpid($pid, 0);
+			alarm 0;
+			exit($? == -1 ? 127 : ($? & 127 ? 128 + ($? & 127) : $? >> 8));
+		' "$secs" "$@"
+		return $?
+	fi
+	"$@"
+}
+
+run_js_bundle() {
+	local eng=$1 eng_bin=$2 bundle=$3 secs=$4
+	case "$eng" in
+	node | bun) run_with_timeout "$secs" "$eng_bin" "$bundle" ;;
+	deno) run_with_timeout "$secs" "$eng_bin" run --no-lock "$bundle" ;;
+	*)
+		echo "run.sh: unsupported JS engine: $eng" >&2
+		return 2
+		;;
+	esac
+}
+
 # Maps a named profile label to its JS_EXTRA_ARGS string.
 profile_extra_args() {
 	local base=${2:-}
@@ -85,8 +163,11 @@ profile_extra_args() {
 	default)
 		printf '%s' "$base"
 		;;
-	dev | release-size | release-balanced | release-speed)
+	dev | release-size | release-speed)
 		printf '%s' "${base:+$base }js-profile=$1"
+		;;
+	release-balanced | release)
+		printf '%s' "${base:+$base }js-profile=release-speed"
 		;;
 	release-speed-mir-inline)
 		printf '%s' "${base:+$base }js-profile=release-speed"
@@ -128,27 +209,40 @@ compare_one_profile() {
 	local ch=$1 src=$2 dir=$3 extra_args=$4 mir_inline=$5
 	local shim="$root/runtime/shim.js"
 	local entry="$script_dir/entry.js"
+	local eng="${MIRES_JS_ENGINE:-node}"
+	local eng_bin="${MIRES_JS_ENGINE_BIN:-$eng}"
+	local secs="${MIRES_RUN_TIMEOUT:-30}"
 	mkdir -p "$dir"
 	if ! compile_llvm "$ch" "$src" "$dir/prog.wasm" "$dir/llvm.compile.log"; then
 		return 2
 	fi
 	if ! JS_EXTRA_ARGS="$extra_args" JSC_RUST_MIR_INLINE="$mir_inline" \
+		JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}" \
 		"$script_dir/compile_core.sh" "$src" "$dir/prog.js" \
 		>"$dir/js.compile.log" 2>&1; then
 		return 2
 	fi
 
-	node "$fuzz_dir/shim.mjs" "$dir/prog.wasm" >"$dir/llvm.out" 2>"$dir/llvm.err"
+	run_with_timeout "$secs" node "$fuzz_dir/shim.mjs" "$dir/prog.wasm" >"$dir/llvm.out" 2>"$dir/llvm.err"
 	local llvm_status=$?
-	cat "$shim" "$dir/prog.js" "$entry" | node - >"$dir/js.out" 2>"$dir/js.err"
+	cat "$shim" "$dir/prog.js" "$entry" >"$dir/bundle.js"
+	run_js_bundle "$eng" "$eng_bin" "$dir/bundle.js" "$secs" >"$dir/js.out" 2>"$dir/js.err"
 	local js_status=$?
 
 	local llvm_class=ok
 	local js_class=ok
-	[ "$llvm_status" -ne 0 ] && llvm_class=aborted
-	[ "$js_status" -ne 0 ] && js_class=aborted
+	if [ "$llvm_status" -eq 124 ]; then
+		llvm_class=timeout
+	elif [ "$llvm_status" -ne 0 ]; then
+		llvm_class=aborted
+	fi
+	if [ "$js_status" -eq 124 ]; then
+		js_class=timeout
+	elif [ "$js_status" -ne 0 ]; then
+		js_class=aborted
+	fi
 
-	if [ "$llvm_class" = "$js_class" ] && cmp -s "$dir/llvm.out" "$dir/js.out"; then
+	if [ "$llvm_class" != "timeout" ] && [ "$js_class" != "timeout" ] && [ "$llvm_class" = "$js_class" ] && cmp -s "$dir/llvm.out" "$dir/js.out"; then
 		return 1
 	fi
 	diff -u "$dir/llvm.out" "$dir/js.out" >"$dir/stdout.diff"
@@ -248,16 +342,24 @@ run_seed_worker() {
 	family=$(sed -n '1s/.*family \([a-i]\).*/\1/p' "$dir/prog.rs")
 	: "${family:=?}"
 
+	local eng="${MIRES_JS_ENGINE:-node}"
+	local eng_bin="${MIRES_JS_ENGINE_BIN:-$eng}"
+	local secs="${MIRES_RUN_TIMEOUT:-30}"
+
 	# Compile & run LLVM wasm32 ONCE per seed (shared oracle across all JS profiles).
 	if ! compile_llvm "$ch" "$dir/prog.rs" "$dir/prog.wasm" "$dir/llvm.compile.log"; then
 		printf '%s\t%s\tREJECTED\tllvm-compile-error\n' "$seed" "$family" >"$res_file"
 		printf '%6d  %s  COMPILE ERROR [llvm] (kept in %s)\n' "$seed" "$family" "$dir"
 		return 0
 	fi
-	node "$fuzz_dir/shim.mjs" "$dir/prog.wasm" >"$dir/llvm.out" 2>"$dir/llvm.err"
+	run_with_timeout "$secs" node "$fuzz_dir/shim.mjs" "$dir/prog.wasm" >"$dir/llvm.out" 2>"$dir/llvm.err"
 	local llvm_status=$?
 	local llvm_class=ok
-	[ "$llvm_status" -ne 0 ] && llvm_class=aborted
+	if [ "$llvm_status" -eq 124 ]; then
+		llvm_class=timeout
+	elif [ "$llvm_status" -ne 0 ]; then
+		llvm_class=aborted
+	fi
 
 	local raw_profiles=()
 	IFS=, read -r -a raw_profiles <<<"$profiles_csv"
@@ -283,6 +385,7 @@ run_seed_worker() {
 		mir_inline=$(profile_mir_inline "$prof")
 
 		if ! JS_EXTRA_ARGS="$extra_args" JSC_RUST_MIR_INLINE="$mir_inline" \
+			JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}" \
 			"$script_dir/compile_core.sh" "$dir/prog.rs" "$pdir/prog.js" \
 			>"$pdir/js.compile.log" 2>&1; then
 			if [ "$seed_status" != "MISMATCH" ]; then
@@ -292,12 +395,17 @@ run_seed_worker() {
 			continue
 		fi
 
-		cat "$shim" "$pdir/prog.js" "$entry" | node - >"$pdir/js.out" 2>"$pdir/js.err"
+		cat "$shim" "$pdir/prog.js" "$entry" >"$pdir/bundle.js"
+		run_js_bundle "$eng" "$eng_bin" "$pdir/bundle.js" "$secs" >"$pdir/js.out" 2>"$pdir/js.err"
 		local js_status=$?
 		local js_class=ok
-		[ "$js_status" -ne 0 ] && js_class=aborted
+		if [ "$js_status" -eq 124 ]; then
+			js_class=timeout
+		elif [ "$js_status" -ne 0 ]; then
+			js_class=aborted
+		fi
 
-		if [ "$llvm_class" = "$js_class" ] && cmp -s "$dir/llvm.out" "$pdir/js.out"; then
+		if [ "$llvm_class" != "timeout" ] && [ "$js_class" != "timeout" ] && [ "$llvm_class" = "$js_class" ] && cmp -s "$dir/llvm.out" "$pdir/js.out"; then
 			continue
 		fi
 
@@ -434,11 +542,11 @@ while [ "$#" -gt 0 ]; do
 		shift 2
 		;;
 	--profile)
-		profile=${2:-}
+		profile=$(normalize_profile "${2:-}")
 		case "$profile" in
-		dev | release-size | release-balanced | release-speed) ;;
+		dev | release-size | release-speed) ;;
 		*)
-			echo "run.sh: --profile must be dev, release-size, release-balanced or release-speed, got: $profile" >&2
+			echo "run.sh: --profile must be dev, release-size, or release-speed (legacy alias: release-balanced), got: ${2:-}" >&2
 			exit 2
 			;;
 		esac
@@ -459,6 +567,30 @@ while [ "$#" -gt 0 ]; do
 	--mir-inline)
 		mir_inline_flag=1
 		shift
+		;;
+	--rust-opt-level)
+		if [ "$#" -lt 2 ]; then
+			echo "run.sh: --rust-opt-level requires a value (0|1|2|3|s|z)" >&2
+			exit 2
+		fi
+		JSC_RUST_OPT_LEVEL=$2
+		shift 2
+		;;
+	--engine)
+		if [ "$#" -lt 2 ]; then
+			echo "run.sh: --engine requires one of: node, bun, deno" >&2
+			exit 2
+		fi
+		MIRES_JS_ENGINE=$2
+		shift 2
+		;;
+	--timeout)
+		if [ "$#" -lt 2 ]; then
+			echo "run.sh: --timeout requires a non-negative integer (seconds)" >&2
+			exit 2
+		fi
+		MIRES_RUN_TIMEOUT=$2
+		shift 2
 		;;
 	--ci-smoke)
 		ci_smoke=1
@@ -547,6 +679,34 @@ if ! [ "$jobs" -ge 1 ] 2>/dev/null; then
 	exit 2
 fi
 
+case "${JSC_RUST_OPT_LEVEL:-}" in
+"" | 0 | 1 | 2 | 3 | s | z) ;;
+*)
+	echo "run.sh: invalid JSC_RUST_OPT_LEVEL / --rust-opt-level: ${JSC_RUST_OPT_LEVEL}" >&2
+	exit 2
+	;;
+esac
+export JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}"
+
+if ! [ "$MIRES_RUN_TIMEOUT" -ge 0 ] 2>/dev/null; then
+	echo "run.sh: --timeout / MIRES_RUN_TIMEOUT must be a non-negative integer, got: $MIRES_RUN_TIMEOUT" >&2
+	exit 2
+fi
+export MIRES_RUN_TIMEOUT
+
+case "$MIRES_JS_ENGINE" in
+node | bun | deno) ;;
+*)
+	echo "run.sh: --engine must be node, bun, or deno, got: $MIRES_JS_ENGINE" >&2
+	exit 2
+	;;
+esac
+if ! MIRES_JS_ENGINE_BIN=$(resolve_engine_bin "$MIRES_JS_ENGINE"); then
+	echo "run.sh: JS engine '$MIRES_JS_ENGINE' not found in PATH" >&2
+	exit 1
+fi
+export MIRES_JS_ENGINE MIRES_JS_ENGINE_BIN
+
 # Compose base JS_EXTRA_ARGS (honoring caller's $JS_EXTRA_ARGS plus legacy --lane/--opt).
 base_extra_args=${JS_EXTRA_ARGS:-}
 if [ -n "$lane" ]; then
@@ -563,9 +723,12 @@ if [ -n "$profiles_opt" ]; then
 	IFS=, read -r -a raw_sel <<<"$profiles_opt"
 	for p in ${raw_sel[@]+"${raw_sel[@]}"}; do
 		[ -z "$p" ] && continue
+		p=$(normalize_profile "$p")
 		case "$p" in
-		dev | release-size | release-balanced | release-speed | release-speed-mir-inline)
-			selected_profiles+=("$p")
+		dev | release-size | release-speed | release-speed-mir-inline)
+			if ! item_in_list "$p" ${selected_profiles[@]+"${selected_profiles[@]}"}; then
+				selected_profiles+=("$p")
+			fi
 			;;
 		*)
 			echo "run.sh: unknown profile in --profiles: $p" >&2
@@ -578,9 +741,9 @@ if [ -n "$profiles_opt" ]; then
 		exit 2
 	fi
 elif [ "$all_profiles" -eq 1 ]; then
-	selected_profiles=(dev release-size release-balanced release-speed)
+	selected_profiles=(dev release-size release-speed)
 elif [ "$ci_smoke" -eq 1 ]; then
-	selected_profiles=(dev release-balanced release-speed)
+	selected_profiles=(dev release-size release-speed)
 elif [ "$fast_smoke" -eq 1 ]; then
 	selected_profiles=(dev release-speed)
 elif [ -n "$profile" ]; then
@@ -591,7 +754,7 @@ else
 	selected_profiles=(default)
 fi
 
-if [ "$mir_inline_flag" -eq 1 ]; then
+if [ "$mir_inline_flag" -eq 1 ] && ! item_in_list "release-speed-mir-inline" ${selected_profiles[@]+"${selected_profiles[@]}"}; then
 	selected_profiles+=(release-speed-mir-inline)
 fi
 
@@ -664,7 +827,7 @@ if ! rustup "+$channel" target list --installed 2>/dev/null | grep -qx wasm32-un
 fi
 
 last=$((first_seed + count - 1))
-echo "==> fuzzing seeds $first_seed..$last ($count seeds), profiles=[$profiles_csv], jobs=$jobs, panic=$jsc_panic_mode, witness=$RCGJS_WITNESS_CHECK, shrink_cap=$shrink_cap"
+echo "==> fuzzing seeds $first_seed..$last ($count seeds), profiles=[$profiles_csv], engine=$MIRES_JS_ENGINE, timeout=${MIRES_RUN_TIMEOUT}s, rust_opt=${JSC_RUST_OPT_LEVEL:-default}, jobs=$jobs, panic=$jsc_panic_mode, witness=$RCGJS_WITNESS_CHECK, shrink_cap=$shrink_cap"
 
 # ---------------------------------------------------------------------------
 # Run seeds (sequential or parallel via xargs -P)
