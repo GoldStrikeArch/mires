@@ -4888,6 +4888,9 @@ mod tests {
         let t_over = TypeId(4);
         let t_arr0_over = TypeId(5);
         let t_slice_over = TypeId(6);
+        let t_zst = TypeId(7);
+        let t_arr0_zst = TypeId(8);
+        let t_slice_zst = TypeId(9);
 
         let mut table = TypeTable::new();
         table.insert(scalar_desc(
@@ -4922,6 +4925,20 @@ mod tests {
             None,
         ));
         table.insert(scalar_desc(6, TypeKind::Slice(t_over), 0, None));
+        let mut zst = scalar_desc(7, TypeKind::Tuple(Vec::new()), 0, None);
+        zst.layout.zst = true;
+        zst.layout.align = Some(1);
+        table.insert(zst);
+        table.insert(scalar_desc(
+            8,
+            TypeKind::Array {
+                element: t_zst,
+                length: 0,
+            },
+            0,
+            None,
+        ));
+        table.insert(scalar_desc(9, TypeKind::Slice(t_zst), 0, None));
 
         let item_id = ItemId {
             definition: DefinitionId {
@@ -5000,6 +5017,13 @@ mod tests {
                 &cx.fatten(jsast::id("p"), t_arr0, t_slice_u8, false)
                     .unwrap()
             ),
+            "__rt.unwindow_slice(p, 0)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.fatten(jsast::id("p"), t_arr0_zst, t_slice_zst, false)
+                    .unwrap()
+            ),
             "{ $b: p || [], $o: 0, $l: 0 }"
         );
 
@@ -5044,6 +5068,14 @@ mod tests {
             jsast::expr_to_string(
                 &cx_linked
                     .fatten(jsast::id("p"), t_arr0, t_slice_u8, false)
+                    .unwrap()
+            ),
+            "__rt.unwindow_slice(p, 0)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx_linked
+                    .fatten(jsast::id("p"), t_arr0_zst, t_slice_zst, false)
                     .unwrap()
             ),
             "{ $b: p || $es_ebuf, $o: 0, $l: 0 }"

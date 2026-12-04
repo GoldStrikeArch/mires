@@ -1090,8 +1090,15 @@ mod tests {
         );
         assert_eq!(stats_read.asserts_removed, 1);
         with_effects.verify(&interns.types).expect("func verifies");
-        witness::check_all(&witnesses, &with_effects, &interns.types)
-            .expect("bounds witness checks");
+        witness::check_all_with_effects(
+            &witnesses,
+            &with_effects,
+            &interns.types,
+            Some(&interns),
+            None,
+            Some(&summaries),
+        )
+        .expect("bounds witness checks");
 
         // An effectful direct call still blocks bounds elision even with effects summaries.
         let mut eff_func = caller_eff;
@@ -1274,7 +1281,8 @@ mod tests {
             "0 < 2 and 1 < 2 elide; 2 < 2 stays"
         );
         func.verify(&interns.types).expect("func verifies");
-        witness::check_all(&witnesses, &func, &interns.types).expect("witness checks");
+        witness::check_all_with_interns(&witnesses, &func, &interns.types, Some(&interns), None)
+            .expect("witness checks");
 
         // 2. `Aggregate` raw slice packed into a tuple, extracted via `Field`, and `Convert`ed.
         let mut b2 = FuncBuilder::new(

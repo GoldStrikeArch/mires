@@ -478,8 +478,14 @@ fn checked(
             corrupt_witnesses(witnesses, target);
         }
     }
-    let check_res =
-        witness::check_all_with_interns(witnesses, func, cx.table, Some(cx.interns), cx.facts);
+    let check_res = witness::check_all_with_effects(
+        witnesses,
+        func,
+        cx.table,
+        Some(cx.interns),
+        cx.facts,
+        cx.effects,
+    );
     if check_res.is_err() {
         stats.witnesses_failed += 1;
         return Err(Decline::Proof(ProofDecline::Witness));

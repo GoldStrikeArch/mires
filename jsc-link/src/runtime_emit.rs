@@ -5143,7 +5143,7 @@ export { demo as demo, a as a, b as b, };
             format!(
                 "import * as __rt from {url:?};\n\
                  const p = __rt.alloc(16, 4);\n\
-                 const a = __rt.addr(p);\n\
+                 const a = __rt.addr(p, 1);\n\
                  if (a < 4096) throw new Error('expected minted addr >= 4096: ' + a);\n\
                  __rt.dealloc(p, 16, 4);\n",
                 url = format!("file://{}", shim_path.display()),

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::analysis::arena::{find_counted_push_loop_len, ProgramBoundsFacts, ReturnVecLen};
+use crate::analysis::effects::{Purity as EffectsPurity, Summaries as EffectsSummaries};
 use crate::analysis::heap::{is_direct_global_vec_ty, is_global_vec_ty, is_vec_len_field};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
@@ -1771,6 +1772,16 @@ impl WitnessIntervals {
     }
 
     fn metadata_interval(&self, cx: BuildCx<'_>, pointer: ValueId, bits: u32) -> WIv {
+        self.metadata_interval_inner(cx, pointer, bits, 4)
+    }
+
+    fn metadata_interval_inner(
+        &self,
+        cx: BuildCx<'_>,
+        pointer: ValueId,
+        bits: u32,
+        depth: u8,
+    ) -> WIv {
         let max = width_max(bits);
         let mut pointer = self.canon(pointer);
         let mut trim = 0u128;
@@ -1815,6 +1826,51 @@ impl WitnessIntervals {
                     iv.lo = iv.lo.saturating_sub(trim);
                     iv.hi = iv.hi.saturating_sub(trim);
                     return iv;
+                }
+                Some(OpKind::Aggregate { ty, fields, .. })
+                    if fields.len() == 2 && is_slice_ptr(cx.table, *ty) =>
+                {
+                    let Some(mut iv) = self.base_interval(fields[1]) else {
+                        return self.metadata_bound(cx, pointer, bits);
+                    };
+                    iv.lo = iv.lo.saturating_sub(trim);
+                    iv.hi = iv.hi.saturating_sub(trim);
+                    return iv;
+                }
+                Some(OpKind::Intrinsic { name, args, .. })
+                    if args.len() == 2
+                        && is_slice_ptr(cx.table, ptr_ty)
+                        && self.widths[args[1].0 as usize] == Some(bits)
+                        && cx
+                            .interns
+                            .is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
+                {
+                    let Some(mut iv) = self.base_interval(args[1]) else {
+                        return self.metadata_bound(cx, pointer, bits);
+                    };
+                    iv.lo = iv.lo.saturating_sub(trim);
+                    iv.hi = iv.hi.saturating_sub(trim);
+                    return iv;
+                }
+                Some(OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                }) => {
+                    let b = self.canon(*base);
+                    if let Some(OpKind::Aggregate { fields, .. }) = cx.def_use.def_kind(cx.func, b)
+                    {
+                        if let Some(&elem) = fields.get(*field as usize) {
+                            pointer = self.canon(elem);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Some(OpKind::Convert { v: source, .. })
+                    if same_slice_or_str_ptr(cx.table, ptr_ty, cx.func.values[*source].ty) =>
+                {
+                    pointer = self.canon(*source);
                 }
                 Some(OpKind::Call {
                     callee:
@@ -1905,6 +1961,65 @@ impl WitnessIntervals {
                 Some(OpKind::Copy(source) | OpKind::Move(source)) => {
                     pointer = self.canon(*source);
                 }
+                None if depth > 0 => {
+                    if let Some((blk, pos)) = cx.def_use.param_site(pointer) {
+                        if blk.0 != 0 {
+                            let preds = &cx.cfg.preds[blk.0 as usize];
+                            if !preds.is_empty() {
+                                let mut joined: Option<WIv> = None;
+                                let mut complete = true;
+                                for &pred in preds {
+                                    let mut saw_edge = false;
+                                    let mut visit_edge = |target: RBlockId, args: &[ValueId]| {
+                                        if target != blk {
+                                            return;
+                                        }
+                                        saw_edge = true;
+                                        if let Some(&arg) = args.get(pos) {
+                                            let iv = self.metadata_interval_inner(
+                                                cx,
+                                                arg,
+                                                bits,
+                                                depth - 1,
+                                            );
+                                            joined = Some(match joined {
+                                                Some(acc) => acc.join(iv),
+                                                None => iv,
+                                            });
+                                        } else {
+                                            complete = false;
+                                        }
+                                    };
+                                    match &cx.func.blocks[pred].term {
+                                        RTerm::Goto(t, args) => visit_edge(*t, args),
+                                        RTerm::Switch { cases, default, .. } => {
+                                            for &(_, t, ref args) in cases {
+                                                visit_edge(t, args);
+                                            }
+                                            visit_edge(default.0, &default.1);
+                                        }
+                                        RTerm::Invoke { normal, unwind, .. } => {
+                                            visit_edge(normal.0, &normal.1);
+                                            visit_edge(unwind.0, &unwind.1);
+                                        }
+                                        _ => {}
+                                    }
+                                    if !saw_edge {
+                                        complete = false;
+                                    }
+                                }
+                                if complete {
+                                    if let Some(mut iv) = joined {
+                                        iv.lo = iv.lo.saturating_sub(trim);
+                                        iv.hi = iv.hi.saturating_sub(trim);
+                                        return iv;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
                 _ => break,
             }
         }
@@ -1925,6 +2040,7 @@ pub(super) fn effect_between_site(
     func: &Func,
     table: &TypeTable,
     interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
     cfg: &Cfg,
     guard_block: RBlockId,
     assert_pos: Option<usize>,
@@ -1932,7 +2048,7 @@ pub(super) fn effect_between_site(
     site_pos: usize,
 ) -> bool {
     let from = assert_pos.map_or(0, |i| i + 1);
-    let effectful = |op: &Op| is_effectful_for_bounds(func, table, interns, op);
+    let effectful = |op: &Op| is_effectful_for_bounds(func, table, interns, effects, op);
     let start_blk = &func.blocks[guard_block];
     if guard_block == site_block {
         if site_pos <= from {
@@ -1971,11 +2087,18 @@ pub(super) fn is_effectful_for_bounds(
     func: &Func,
     table: &TypeTable,
     interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
     op: &Op,
 ) -> bool {
     if op_purity(&op.kind) != Purity::Effect {
         return false;
     }
+    let is_read_only_callee = |link_name| {
+        interns
+            .zip(effects)
+            .and_then(|(i, e)| e.callee(i, link_name))
+            .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
+    };
     let safe = match &op.kind {
         OpKind::Assert { .. }
         | OpKind::Drop {
@@ -1986,12 +2109,25 @@ pub(super) fn is_effectful_for_bounds(
         | OpKind::SetDiscriminant { .. }
         | OpKind::Materialize(_)
         | OpKind::Convert { .. } => true,
+        OpKind::Drop {
+            glue: DropGlue::Direct { link_name, .. },
+            ..
+        } => is_read_only_callee(*link_name),
         OpKind::CellStore { cell, .. } => !is_global_vec_ty(table, func.cells[*cell].ty),
         OpKind::SetField { base, .. } => !is_global_vec_ty(table, func.values[*base].ty),
         OpKind::StoreThrough { ptr, .. } => table
             .pointee(func.values[*ptr].ty)
             .is_none_or(|pt| !is_global_vec_ty(table, pt)),
-        OpKind::Call { semantic, .. } => is_len_preserving_call(*semantic),
+        OpKind::Call {
+            callee, semantic, ..
+        } => {
+            is_len_preserving_call(*semantic)
+                || (*semantic == CallSemantic::Ordinary
+                    && matches!(
+                        callee,
+                        Callee::Direct { link_name, .. } if is_read_only_callee(*link_name)
+                    ))
+        }
         OpKind::Intrinsic { name, .. } => interns.and_then(|i| i.str(*name)).is_some_and(|n| {
             matches!(
                 n,

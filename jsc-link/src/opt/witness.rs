@@ -15,6 +15,7 @@ use std::num::NonZeroU128;
 use std::sync::OnceLock;
 
 use crate::analysis::arena::ProgramBoundsFacts;
+use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{CellId, Func, OpKind, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
@@ -561,7 +562,7 @@ impl Witness {
         table: &TypeTable,
         arena_facts: Option<&ProgramBoundsFacts>,
     ) -> Result<(), WitnessError> {
-        let cx = WitnessCheckCx::new(func, table, None, arena_facts);
+        let cx = WitnessCheckCx::new(func, table, None, arena_facts, None);
         self.check_with_cx(&cx, table, arena_facts)
     }
 
@@ -676,7 +677,20 @@ pub fn check_all_with_interns(
     interns: Option<&Interns>,
     arena_facts: Option<&ProgramBoundsFacts>,
 ) -> Result<(), WitnessError> {
-    let cx = WitnessCheckCx::new(func, table, interns, arena_facts);
+    check_all_with_effects(witnesses, func, table, interns, arena_facts, None)
+}
+
+/// Checks every witness with optional `Interns`, whole-program [`ProgramBoundsFacts`], and
+/// interprocedural [`EffectsSummaries`].
+pub fn check_all_with_effects(
+    witnesses: &[Witness],
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+) -> Result<(), WitnessError> {
+    let cx = WitnessCheckCx::new(func, table, interns, arena_facts, effects);
     for witness in witnesses {
         witness
             .check_with_cx(&cx, table, arena_facts)
@@ -694,6 +708,7 @@ struct WitnessCheckCx<'a> {
     table: &'a TypeTable,
     interns: Option<&'a Interns>,
     arena_facts: Option<&'a ProgramBoundsFacts>,
+    effects: Option<&'a EffectsSummaries>,
     cfg: OnceCell<Cfg>,
     def_use: OnceCell<DefUse>,
     intervals: OnceCell<WitnessIntervals>,
@@ -705,12 +720,14 @@ impl<'a> WitnessCheckCx<'a> {
         table: &'a TypeTable,
         interns: Option<&'a Interns>,
         arena_facts: Option<&'a ProgramBoundsFacts>,
+        effects: Option<&'a EffectsSummaries>,
     ) -> Self {
         Self {
             func,
             table,
             interns,
             arena_facts,
+            effects,
             cfg: OnceCell::new(),
             def_use: OnceCell::new(),
             intervals: OnceCell::new(),

@@ -2803,6 +2803,7 @@ mod tests {
                 heap: Some(&heap_plan),
                 nested_clone: NestedClone::default(),
                 fat_str: cfg.fat_str,
+                track_panic_unwind: false,
             };
             let lowered = try_lower_slice_sort(&input, &func, None)
                 .expect("lowering succeeds")

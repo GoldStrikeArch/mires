@@ -1137,10 +1137,13 @@ fn pod_node_dense_size(node: &PodNode) -> Option<u64> {
         PodNode::NicheEnum {
             niche_bits,
             niche_offset,
-            payload,
+            untagged_fields,
             ..
         } => {
-            let psize = pod_node_dense_size(payload)?;
+            if untagged_fields.len() != 1 || untagged_fields[0].offset != 0 {
+                return None;
+            }
+            let psize = pod_node_dense_size(&untagged_fields[0].node)?;
             (*niche_offset == 0 && u64::from(*niche_bits / 8) == psize).then_some(psize)
         }
     }

@@ -365,6 +365,7 @@ fn check_bounds_dominating(
             cx.func,
             table,
             cx.interns,
+            cx.effects,
             cx.cfg(),
             fact_block,
             fact.site.assert_pos(),

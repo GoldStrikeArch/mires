@@ -611,8 +611,15 @@ fn run_pre_prune_range(
                 if let Some(target) = fault {
                     crate::opt::pipeline::corrupt_witnesses(&mut range_witnesses, target);
                 }
-                if crate::opt::witness::check_all(&range_witnesses, &rewritten, &interns.types)
-                    .is_err()
+                if crate::opt::witness::check_all_with_effects(
+                    &range_witnesses,
+                    &rewritten,
+                    &interns.types,
+                    Some(interns),
+                    None,
+                    effects,
+                )
+                .is_err()
                 {
                     return PrePruneRangeOutcome {
                         rewritten: None,
