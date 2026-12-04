@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "react-compiler-bench-rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+memo = []
+
+[dependencies]
+mires = { path = "../../../mires" }
+mires-react = { path = "../../../mires-react" }
