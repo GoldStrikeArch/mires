@@ -12,4 +12,7 @@ bench_toml = { path = "../bench_toml" }
 bench_yaml_rust2 = { path = "../bench_yaml_rust2" }
 bench_encoding_rs = { path = "../bench_encoding_rs" }
 bench_bytes = { path = "../bench_bytes" }
+bench_flate2 = { path = "../bench_flate2" }
+bench_url = { path = "../bench_url" }
+bench_sha2 = { path = "../bench_sha2" }
 ffi_core = { path = "../../js-ffi/ffi-core" }

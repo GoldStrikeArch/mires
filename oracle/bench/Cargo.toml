@@ -8,6 +8,9 @@ members = [
     "bench_yaml_rust2",
     "bench_encoding_rs",
     "bench_bytes",
+    "bench_flate2",
+    "bench_url",
+    "bench_sha2",
     "bench_native",
 ]
 

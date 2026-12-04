@@ -1,0 +1,22 @@
+[package]
+name = "bench_url"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+url = "2.5"
+
+[target.'cfg(mires)'.dependencies]
+mires = { path = "../../../mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mires)'] }

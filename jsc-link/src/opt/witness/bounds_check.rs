@@ -214,6 +214,100 @@ fn estimate_site_pos(func: &Func, intervals: &WitnessIntervals, site: BoundsSite
     None
 }
 
+/// When a same-block surviving `Assert(cond)` at `assert_pos` justifies a deleted `BoundsCheck`
+/// that shared the same `cond` (no orphaned `Lt(index, length)` exists in `site.block`),
+/// `estimate_site_pos` can fall back to `cond`'s own `Lt` (`<= assert_pos`) or an earlier array's
+/// `Proj::Index(index)` before `assert_pos`. In that exact case, locate the deleted check at an
+/// indexing use strictly after `assert_pos` only when no orphaned `Lt` and no unguarded indexing
+/// use of `site.index` appears between `cond`'s definition and `assert_pos`.
+fn same_block_shared_cond_site_pos(
+    func: &Func,
+    intervals: &WitnessIntervals,
+    site: BoundsSite,
+    cond: ValueId,
+    assert_pos: usize,
+) -> Option<usize> {
+    let blk = func.blocks.get(site.block)?;
+    let mut surviving_bounds_conds: BTreeSet<ValueId> = BTreeSet::new();
+    for op in blk.all_ops() {
+        if let OpKind::Assert {
+            cond: c,
+            expected: true,
+            msg: rcgjs_object::jir::repr::RAssertMessage::BoundsCheck { .. },
+            ..
+        } = &op.kind
+        {
+            surviving_bounds_conds.insert(*c);
+        }
+    }
+
+    let mut cond_def_pos: Option<usize> = None;
+    let mut after_uses: Vec<usize> = Vec::new();
+    let mut def_after: usize = 0;
+
+    for (pos, op) in blk.all_ops().enumerate() {
+        if let Some(res) = op.result {
+            if res == cond {
+                cond_def_pos = Some(pos);
+            }
+            if res == site.index || res == site.length {
+                def_after = def_after.max(pos + 1);
+            }
+        }
+        if let OpKind::Binary {
+            op: BinaryOp::Lt,
+            l,
+            r,
+            ..
+        } = &op.kind
+        {
+            let matches_pair = (*l == site.index && *r == site.length)
+                || (intervals.same_term(*l, site.index) && intervals.same_term(*r, site.length));
+            if matches_pair
+                && op
+                    .result
+                    .is_some_and(|res| !surviving_bounds_conds.contains(&res))
+            {
+                // An orphaned `Lt` exists: `estimate_site_pos` already placed the deleted check
+                // precisely at it, so do not override its position.
+                return None;
+            }
+        }
+        let is_idx_use = match &op.kind {
+            OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => path
+                .iter()
+                .any(|p| matches!(p, Proj::Index(v) if intervals.same_term(*v, site.index))),
+            OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(StandardOperation::VecIndex | StandardOperation::VecIndexMut),
+                args,
+                ..
+            } => args
+                .get(1)
+                .is_some_and(|&v| intervals.same_term(v, site.index)),
+            _ => false,
+        };
+        if is_idx_use {
+            if pos > assert_pos {
+                after_uses.push(pos);
+            } else if cond_def_pos.is_some_and(|def_p| pos > def_p) {
+                // An indexing use appears between `cond`'s definition and the surviving `Assert`:
+                // fail closed so a later assert cannot retroactively justify an earlier site.
+                return None;
+            }
+        }
+    }
+
+    // Prefer the second indexing use after `assert_pos` (the first belongs to the surviving
+    // guard), falling back to the first post-guard use if GVN/DCE merged the indexing op too.
+    let chosen = after_uses
+        .get(1)
+        .copied()
+        .or_else(|| after_uses.first().copied())?;
+    let pos = chosen.max(def_after);
+    (pos > assert_pos).then_some(pos)
+}
+
 fn check_bounds_numeric(
     cx: &WitnessCheckCx<'_>,
     table: &TypeTable,
@@ -381,10 +475,17 @@ fn check_bounds_dominating(
             continue;
         }
         matched_relation = true;
+        let mut eff_site_pos = site_pos;
         if let Some(assert_pos) = fact.site.assert_pos() {
-            if fact_block == site.block && assert_pos >= site_pos {
-                blocked_by_effect = true;
-                continue;
+            if fact_block == site.block && assert_pos >= eff_site_pos {
+                if let Some(refined) =
+                    same_block_shared_cond_site_pos(cx.func, intervals, site, cond, assert_pos)
+                {
+                    eff_site_pos = refined;
+                } else {
+                    blocked_by_effect = true;
+                    continue;
+                }
             }
         }
         if effect_between_site(
@@ -396,7 +497,7 @@ fn check_bounds_dominating(
             fact_block,
             fact.site.assert_pos(),
             site.block,
-            site_pos,
+            eff_site_pos,
         ) {
             blocked_by_effect = true;
             continue;

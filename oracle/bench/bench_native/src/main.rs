@@ -177,6 +177,9 @@ fn run_workload_once(name: &str) -> u32 {
         "yaml-rust2" => bench_yaml_rust2::run_once(),
         "encoding_rs" => bench_encoding_rs::run_once(),
         "bytes" => bench_bytes::run_once(),
+        "flate2" => bench_flate2::run_once(),
+        "url" => bench_url::run_once(),
+        "sha2" => bench_sha2::run_once(),
         "ffi-core" => ffi_core_once(),
         other => panic!("unknown workload: {other}"),
     }
@@ -191,6 +194,9 @@ fn run_workload_iters(name: &str, iters: u32) -> u32 {
         "yaml-rust2" => bench_yaml_rust2::run_iters(iters),
         "encoding_rs" => bench_encoding_rs::run_iters(iters),
         "bytes" => bench_bytes::run_iters(iters),
+        "flate2" => bench_flate2::run_iters(iters),
+        "url" => bench_url::run_iters(iters),
+        "sha2" => bench_sha2::run_iters(iters),
         "ffi-core" => ffi_core_iters(iters),
         other => panic!("unknown workload: {other}"),
     }

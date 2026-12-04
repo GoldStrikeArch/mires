@@ -3689,4 +3689,190 @@ mod tests {
         assert!(!parse_env_flag(OsStr::new("OFF")));
         assert!(!parse_env_flag(OsStr::new("no")));
     }
+
+    #[test]
+    fn same_block_shared_cond_witness_accepts_post_guard_and_rejects_pre_guard_use() {
+        use crate::jir::repr::Proj;
+
+        const U32: TypeId = TypeId(261);
+        const BOOL: TypeId = TypeId(262);
+        const SLICE_U32: TypeId = TypeId(263);
+        const REF_SLICE: TypeId = TypeId(264);
+        const REF_U32: TypeId = TypeId(265);
+        let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+            int: None,
+            is_indirect,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        let mut tbl = TypeTable::new();
+        tbl.insert(mk_u32_desc(U32));
+        tbl.insert(mk_bool_desc(BOOL));
+        tbl.insert(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(U32),
+            layout: LayoutFacts {
+                size: None,
+                sized: false,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js(SLICE_U32, true),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_SLICE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_U32,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js(REF_SLICE, false),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js(REF_U32, false),
+        });
+
+        let build = |use_between_lt_and_assert: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 261,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: vec![REF_SLICE, U32, U32],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let slice = b.param(REF_SLICE, OriginId(0));
+            let idx = b.param(U32, OriginId(0));
+            let len = b.param(U32, OriginId(0));
+            let cond = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: idx,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                OriginId(0),
+            );
+            if use_between_lt_and_assert {
+                let _ = b.op(
+                    entry,
+                    OpKind::BorrowView {
+                        root: Root::Value(slice),
+                        path: vec![Proj::Deref, Proj::Index(idx)],
+                        mutable: false,
+                    },
+                    REF_U32,
+                    OriginId(0),
+                );
+            }
+            b.effect(
+                entry,
+                OpKind::Assert {
+                    cond,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: idx,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::None,
+                },
+                OriginId(0),
+            );
+            let _ = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: false,
+                },
+                REF_U32,
+                OriginId(0),
+            );
+            let _ = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: false,
+                },
+                REF_U32,
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(Some(idx)));
+            (b.finish(), entry, idx, len, cond)
+        };
+
+        let (ok_func, entry, idx, len, cond) = build(false);
+        let ok_w = [Witness::BoundsRemoved {
+            block: entry,
+            index: idx,
+            length: len,
+            fact: BoundsFact::Dominating {
+                block: entry,
+                cond,
+                offset_index: 0,
+                offset_fact: 0,
+                strict: true,
+            },
+        }];
+        let ok_res = check_all(&ok_w, &ok_func, &tbl);
+        assert!(
+            ok_res.is_ok(),
+            "shared-cond same-block duplicate bounds check after Assert must verify: {ok_res:?}"
+        );
+
+        let (bad_func, entry_b, idx_b, len_b, cond_b) = build(true);
+        let bad_w = [Witness::BoundsRemoved {
+            block: entry_b,
+            index: idx_b,
+            length: len_b,
+            fact: BoundsFact::Dominating {
+                block: entry_b,
+                cond: cond_b,
+                offset_index: 0,
+                offset_fact: 0,
+                strict: true,
+            },
+        }];
+        assert!(
+            check_all(&bad_w, &bad_func, &tbl).is_err(),
+            "indexing use between Lt and surviving Assert must fail closed"
+        );
+    }
 }

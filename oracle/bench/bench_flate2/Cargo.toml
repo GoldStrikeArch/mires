@@ -1,0 +1,22 @@
+[package]
+name = "bench_flate2"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+
+[target.'cfg(mires)'.dependencies]
+mires = { path = "../../../mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mires)'] }

@@ -9,7 +9,10 @@
 //   5. yaml-rust2      (POD as_chunks + YAML parse + emit)
 //   6. encoding_rs     (POD as_chunks UTF-8 / Shift-JIS / UTF-16LE / Windows-1252)
 //   7. bytes           (_live_addrs bit-tagged Bytes::from(Vec<u8>) + BytesMut slicing)
-//   8. ffi-core        (#[js_export] FFI throughput: structs, Box<T> tree, Map, Set, JsFn)
+//   8. flate2          (miniz_oxide pure-Rust zlib + DEFLATE compress/decompress)
+//   9. url             (WHATWG URL parse, IDNA/punycode, relative resolution & query mutation)
+//  10. sha2            (SHA-256 + SHA-512 multi-block & streaming crypto hashing)
+//  11. ffi-core        (#[js_export] FFI throughput: structs, Box<T> tree, Map, Set, JsFn)
 //
 // For each workload, measures:
 //   - Bundle sizes (raw, gzip-9, brotli-11) across Mires release profiles (default:
@@ -103,6 +106,33 @@ const WORKLOADS = [
     archPath: "_live_addrs bit-tagged Bytes + BytesMut",
     expectedFatStr: false,
     defaultBatch: 80,
+    isFfi: false,
+  },
+  {
+    name: "flate2",
+    pkg: "bench_flate2",
+    manifest: BENCH_MANIFEST,
+    archPath: "miniz_oxide pure-Rust zlib/DEFLATE",
+    expectedFatStr: false,
+    defaultBatch: 15,
+    isFfi: false,
+  },
+  {
+    name: "url",
+    pkg: "bench_url",
+    manifest: BENCH_MANIFEST,
+    archPath: "WHATWG URL + IDNA/percent-encoding",
+    expectedFatStr: false,
+    defaultBatch: 25,
+    isFfi: false,
+  },
+  {
+    name: "sha2",
+    pkg: "bench_sha2",
+    manifest: BENCH_MANIFEST,
+    archPath: "SHA-256 (u32) + SHA-512 (u64 pair)",
+    expectedFatStr: false,
+    defaultBatch: 15,
     isFfi: false,
   },
   {
