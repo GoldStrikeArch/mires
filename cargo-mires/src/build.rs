@@ -462,7 +462,8 @@ pub(crate) fn build_target_rustflags(
 ///
 /// Included in `link_fp` (and `cargo mires test`'s build fingerprint) so changing any of
 /// these triggers a relink without invalidating cached dependency `.rlib`s.
-const LINK_ENV_VARS: [&str; 6] = [
+const LINK_ENV_VARS: [&str; 7] = [
+    "JSC_DISABLE_PASSES",
     "JSC_STR_PROVENANCE",
     "RCGJS_JIR_PASSES",
     "RCGJS_WITNESS_CHECK",
@@ -2130,17 +2131,29 @@ export function add(a, b) { return a + b; }
         let off_str_env = vec![("JSC_STR_PROVENANCE".to_owned(), "off".to_owned())];
         let witness_env = vec![("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())];
         let passes_env = vec![("RCGJS_JIR_PASSES".to_owned(), "constprop,dce".to_owned())];
+        let disable_loop_env = vec![("JSC_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())];
+        let disable_fn_env = vec![("JSC_DISABLE_PASSES".to_owned(), "fn_opt".to_owned())];
+
+        assert!(
+            LINK_ENV_VARS.contains(&"JSC_DISABLE_PASSES"),
+            "JSC_DISABLE_PASSES must be tracked in LINK_ENV_VARS"
+        );
 
         let fat_link = compute_link_fp(&tc, &link_args, &fat_str_env);
         let off_link = compute_link_fp(&tc, &link_args, &off_str_env);
         let witness_link = compute_link_fp(&tc, &link_args, &witness_env);
         let passes_link = compute_link_fp(&tc, &link_args, &passes_env);
+        let disable_loop_link = compute_link_fp(&tc, &link_args, &disable_loop_env);
+        let disable_fn_link = compute_link_fp(&tc, &link_args, &disable_fn_env);
 
         assert_ne!(base_link, fat_link);
         assert_ne!(base_link, off_link);
         assert_ne!(fat_link, off_link);
         assert_ne!(base_link, witness_link);
         assert_ne!(base_link, passes_link);
+        assert_ne!(base_link, disable_loop_link);
+        assert_ne!(base_link, disable_fn_link);
+        assert_ne!(disable_loop_link, disable_fn_link);
         assert_eq!(
             base_build,
             compute_build_fp(&tc, PanicMode::Unwind, &emit_args, &[])

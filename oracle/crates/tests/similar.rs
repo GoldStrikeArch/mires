@@ -1,8 +1,3 @@
-// Compiler bug (MIRES-ECO-012): similar diff algorithms throw `TypeError: Invalid value used as
-// weak map key` in `__rt.box` (`WeakMap.set`) under release-size and release-speed profiles.
-// Verified 100% passing in dev profile; gated on `cfg(debug_assertions)` until fixed.
-#![cfg(debug_assertions)]
-
 use similar::{Algorithm, ChangeTag, TextDiff};
 
 const OLD: &str = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n";

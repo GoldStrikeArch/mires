@@ -1256,6 +1256,14 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
             &[],
             &[("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())],
         );
+        let with_disable_passes = compute_test_build_fp(
+            &make_tc("dylib-1", "jsc-link-1"),
+            PanicMode::Unwind,
+            &emit_args,
+            &link_args,
+            &[],
+            &[("JSC_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())],
+        );
 
         let with_cfgs = compute_test_build_fp(
             &make_tc("dylib-1", "jsc-link-1"),
@@ -1270,8 +1278,10 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
         assert_ne!(base, new_dylib);
         assert_ne!(base, with_str_prov);
         assert_ne!(base, with_witness);
+        assert_ne!(base, with_disable_passes);
         assert_ne!(base, with_cfgs);
         assert_ne!(with_str_prov, with_witness);
+        assert_ne!(with_witness, with_disable_passes);
     }
 
     #[test]

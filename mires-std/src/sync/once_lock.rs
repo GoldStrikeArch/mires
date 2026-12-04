@@ -29,6 +29,10 @@ pub struct Once {
     state: Cell<u8>,
 }
 
+/// Initialization value for static [`Once`] values.
+#[deprecated(since = "1.38.0", note = "the `Once::new()` function is now preferred")]
+pub const ONCE_INIT: Once = Once::new();
+
 // SAFETY: `mires` targets single-threaded JS execution (`singlethread = true`).
 unsafe impl Sync for Once {}
 // SAFETY: `mires` targets single-threaded JS execution (`singlethread = true`).
