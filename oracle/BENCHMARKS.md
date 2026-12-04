@@ -6,7 +6,7 @@ This document records the reproducible real-world crate performance and bundle-s
 
 ## Environment & Methodology
 
-- **Branch / base**: `v8-wave` (v8 Speed Wave + Stage C Link-Time Optimization + `release-size` Differentiation + Strict Zero-Witness Guardrail + 3 Unseen Real Crates, measured atop `eabfd0cd`)
+- **Branch / base**: `main` (Correctness & v9 Speed Wave — `BigInt` array `(lo, hi)` scalarization, read-only `BigInt` table folding, constant-ref array/slice projection folding, `__rt.unwindow` / `raw_array_to_ref` LICM & zero-alloc fast paths, `1..=8` `read_array` inlining, and `>= 400`-local megafunction coalescing, measured atop `e952dbf8`)
 - **Host**: `darwin/arm64` (`Apple M5`, 10 cores)
 - **Rust toolchain**: `rustc 1.99.0-nightly (dc3f85158 2026-07-26)`
 - **JS engines**:
@@ -50,80 +50,79 @@ This document records the reproducible real-world crate performance and bundle-s
 
 ## 1. Bundle Sizes (`release-size` & `release-speed`, Raw / Gzip-9 / Brotli-11)
 
-All 11 workloads × 2 profiles (22 builds) compiled cleanly with `RCGJS_WITNESS_CHECK=1` and `--assert-zero-witness-failures` (**16,266 checked witnesses, 0 failures**).
+All 11 workloads × 2 profiles (22 builds) compiled cleanly with `RCGJS_WITNESS_CHECK=1` and `--assert-zero-witness-failures` (**15,795 checked witnesses, 0 failures**).
 
 | Workload | `fat_str` | `release-size` (raw / gz / br) | `release-speed` (raw / gz / br) | `size` vs `speed` (br) | LLVM `wasm32` (raw / gz / br) | `size` / `wasm32` (br) | `speed` / `wasm32` (br) |
 | :--- | :---: | :---: | :---: | ---: | :---: | ---: | ---: |
-| `serde_json` | `false` | 340.8 KB / 83.4 KB / **67.9 KB** | 414.4 KB / 108.1 KB / **83.5 KB** | **-18.7%** | 157.2 KB / 61.1 KB / **51.3 KB** | **1.33×** | 1.63× |
-| `pulldown-cmark` | `false` | 656.0 KB / 144.7 KB / **104.7 KB** | 799.8 KB / 202.4 KB / **142.2 KB** | **-26.4%** | 294.2 KB / 107.5 KB / **87.0 KB** | **1.20×** | 1.63× |
-| `regex` | `false` | 1920.9 KB / 445.4 KB / **260.0 KB** | 2277.4 KB / 563.6 KB / **331.8 KB** | **-21.6%** | 1156.2 KB / 362.8 KB / **243.1 KB** | **1.07×** | 1.36× |
-| `toml` | `true` (region) | 620.6 KB / 141.6 KB / **106.9 KB** | 810.9 KB / 196.3 KB / **141.2 KB** | **-24.3%** | 359.5 KB / 117.3 KB / **96.5 KB** | **1.11×** | 1.46× |
-| `yaml-rust2` | `false` | 371.9 KB / 99.9 KB / **81.1 KB** | 496.3 KB / 136.9 KB / **104.6 KB** | **-22.4%** | 233.8 KB / 86.0 KB / **71.4 KB** | **1.14×** | 1.47× |
-| `encoding_rs` | `false` | 542.5 KB / 193.3 KB / **132.4 KB** | 590.7 KB / 213.3 KB / **145.7 KB** | -9.1% | 243.8 KB / 154.7 KB / **120.2 KB** | **1.10×** | 1.21× |
-| `bytes` | `false` | 122.4 KB / 30.3 KB / **26.5 KB** | 133.8 KB / 33.4 KB / **28.7 KB** | -7.9% | 36.3 KB / 13.6 KB / **11.5 KB** | 2.29× | 2.49× |
-| `flate2` | `false` | 203.8 KB / 56.4 KB / **47.5 KB** | 237.1 KB / 67.0 KB / **54.9 KB** | **-13.5%** | 102.6 KB / 39.5 KB / **33.6 KB** | **1.41×** | 1.63× |
-| `url` | `false` | 670.0 KB / 131.3 KB / **104.0 KB** | 756.3 KB / 157.0 KB / **120.3 KB** | **-13.6%** | 272.5 KB / 99.4 KB / **77.7 KB** | **1.34×** | 1.55× |
-| `sha2` | `false` | 208.8 KB / 78.1 KB / **50.1 KB** | 217.6 KB / 81.0 KB / **51.6 KB** | -2.8% | 54.3 KB / 18.9 KB / **14.5 KB** | 3.46× | 3.56× |
-| `ffi-core` | `false` | 310.8 KB / 72.6 KB / **58.4 KB** | 294.7 KB / 69.5 KB / **56.2 KB** | +3.9% | n/a (JS FFI) | — | — |
+| `serde_json` | `false` | 319.5 KB / 79.0 KB / **63.9 KB** | 359.5 KB / 98.2 KB / **76.4 KB** | **-16.4%** | 157.2 KB / 61.1 KB / **51.3 KB** | **1.25×** | 1.49× |
+| `pulldown-cmark` | `false` | 648.8 KB / 145.7 KB / **105.6 KB** | 777.8 KB / 196.4 KB / **138.2 KB** | **-23.6%** | 294.2 KB / 107.5 KB / **87.0 KB** | **1.21×** | 1.59× |
+| `regex` | `false` | 1882.2 KB / 443.8 KB / **259.2 KB** | 2241.7 KB / 562.0 KB / **332.1 KB** | **-22.0%** | 1156.2 KB / 362.8 KB / **243.1 KB** | **1.07×** | 1.37× |
+| `toml` | `true` (region) | 595.4 KB / 143.5 KB / **108.2 KB** | 774.7 KB / 195.6 KB / **140.7 KB** | **-23.1%** | 359.5 KB / 117.3 KB / **96.5 KB** | **1.12×** | 1.46× |
+| `yaml-rust2` | `false` | 239.7 KB / 66.1 KB / **54.0 KB** | 295.5 KB / 82.0 KB / **63.9 KB** | **-15.6%** | 233.8 KB / 86.0 KB / **71.4 KB** | **0.76×** | **0.90×** |
+| `encoding_rs` | `false` | 536.0 KB / 194.1 KB / **133.2 KB** | 583.0 KB / 212.1 KB / **144.6 KB** | -7.9% | 243.8 KB / 154.7 KB / **120.2 KB** | **1.11×** | 1.20× |
+| `bytes` | `false` | 117.4 KB / 30.9 KB / **26.7 KB** | 127.9 KB / 33.8 KB / **28.6 KB** | -6.6% | 36.3 KB / 13.6 KB / **11.5 KB** | 2.31× | 2.48× |
+| `flate2` | `false` | 196.9 KB / 56.8 KB / **47.9 KB** | 232.0 KB / 68.4 KB / **56.0 KB** | **-14.5%** | 102.6 KB / 39.5 KB / **33.6 KB** | **1.43×** | 1.67× |
+| `url` | `false` | 647.3 KB / 130.7 KB / **103.9 KB** | 726.1 KB / 154.3 KB / **119.2 KB** | **-12.8%** | 272.5 KB / 99.4 KB / **77.7 KB** | **1.34×** | 1.53× |
+| `sha2` | `false` | 151.0 KB / 30.1 KB / **24.1 KB** | 158.1 KB / 32.6 KB / **25.8 KB** | -6.7% | 54.3 KB / 18.9 KB / **14.5 KB** | **1.66×** | 1.78× |
+| `ffi-core` | `false` | 294.6 KB / 73.4 KB / **59.2 KB** | 288.2 KB / 70.8 KB / **57.1 KB** | +3.7% | n/a (JS FFI) | — | — |
 
-> **Bundle-size takeaway**: Differentiating `release-size` cuts bundle size by **-13.2% raw / -14.7% Brotli-11** geomean across all 11 crates — and **-18.7% to -26.4% Brotli-11** across medium-to-large crates (`pulldown-cmark` -26.4%, `toml` -24.3%, `yaml-rust2` -22.4%, `regex` -21.6%, `serde_json` -18.7%). Over the wire (Brotli-11), `release-size` lands at **1.27× geomean of raw `wasm32`** across the 7 original wasm-comparable crates (**1.43×** across all 10 including `sha2`), with every medium-to-large crate between **1.07× and 1.41×** of `wasm32-unknown-unknown` (`regex` 1.07×, `encoding_rs` 1.10×, `toml` 1.11×, `yaml-rust2` 1.14×, `pulldown-cmark` 1.20×, `serde_json` 1.33×, `url` 1.34×, `flate2` 1.41×) — with zero WebAssembly instantiation glue, `wasm-bindgen` runtime, or linear memory copy bridge. Cumulative `release-speed` raw size reduction vs pre-v6 (`edd8a0fd`) stands at **-18.0%** geomean across the 8 core crates (`regex` -42.6%, `toml` -39.7%, `serde_json` -18.3%).
+> **Bundle-size takeaway**: Differentiating `release-size` cuts bundle size by **-12.1% raw / -13.6% Brotli-11** geomean across all 11 crates — and **-15.6% to -23.6% Brotli-11** across medium-to-large crates (`pulldown-cmark` -23.6%, `toml` -23.1%, `regex` -22.0%, `serde_json` -16.4%, `yaml-rust2` -15.6%). Over the wire (Brotli-11), `release-size` now lands at **1.20× geomean of raw `wasm32`** across the 7 original wasm-comparable crates (**1.27×** across all 10 including `sha2`, down from `1.43×` in v8!). `yaml-rust2` is **smaller than raw LLVM `wasm32`** in both profiles (**0.76×** `release-size` / **0.90×** `release-speed`), `sha2` dropped **-51.9% / -50.0% Brotli-11** (`50.1 KB → 24.1 KB` / `51.6 KB → 25.8 KB`, dropping from `3.46×` → **1.66×** of `wasm32`), and every medium-to-large crate sits between **0.76× and 1.43×** of `wasm32-unknown-unknown` — with zero WebAssembly instantiation glue, `wasm-bindgen` runtime, or linear memory copy bridge.
 
 ---
 
 ## 2. Execution Time — Median (p95) per Iteration (`release-speed`)
 
-Parity status: **PASS (11/11 workloads × 2 profiles, 100% bit-exact checksum match across Native, LLVM `wasm32`, Node, Bun, and Deno; 16,266/16,266 optimizer witnesses passed with 0 failures)**.
-- **8-crate v8 vs v7 (`e4966168`) geomean speedup**: **1.26× (Node) / 1.09× (Bun) / 1.24× (Deno)**
-- **8-crate cumulative v6 + v7 + v8 vs pre-v6 (`edd8a0fd`) geomean speedup**: **2.86× (Node) / 2.25× (Bun) / 3.03× (Deno)**
+Parity status: **PASS (11/11 workloads × 2 profiles, 100% bit-exact checksum match across Native, LLVM `wasm32`, Node, Bun, and Deno; 15,795/15,795 optimizer witnesses passed with 0 failures)**.
+- **11-crate geomean speedup vs v8 (`eabfd0cd`)**: **1.29× (Node) / 1.39× (Bun) / 1.26× (Deno)**
 
-| Workload | Native `rustc -O` | LLVM `wasm32` (Node) | Mires `speed` (Node) | Mires `speed` (Bun) | Mires `speed` (Deno) | `speed` / `wasm32` (Node / Deno) | Speedup vs v7 (N / B / D) | Speedup vs `edd8a0fd` (N / B / D) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `serde_json` | 0.017 ms (0.020 ms) | 0.018 ms (0.030 ms) | 0.072 ms (0.080 ms) | 0.106 ms (0.178 ms) | **0.060 ms** (0.074 ms) | **4.1× / 3.4×** | **1.42×** / 1.05× / **1.54×** | **5.68× / 3.75× / 7.92×** |
-| `pulldown-cmark` | 0.014 ms (0.015 ms) | 0.041 ms (0.069 ms) | 0.134 ms (0.185 ms) | 0.226 ms (0.301 ms) | **0.119 ms** (0.205 ms) | **3.3× / 2.9×** | **1.67× / 1.54× / 1.83×** | **1.67× / 1.83× / 2.01×** |
-| `regex` | 0.023 ms (0.025 ms) | 0.039 ms (0.072 ms) | 0.219 ms (0.263 ms) | 0.426 ms (0.675 ms) | **0.204 ms** (0.268 ms) | **5.6× / 5.2×** | **1.63× / 1.18× / 1.71×** | **3.32× / 2.16× / 3.49×** |
-| `toml` (region `fat_str`) | 0.013 ms (0.015 ms) | 0.044 ms (0.096 ms) | 0.183 ms (0.258 ms) | 0.337 ms (0.566 ms) | **0.172 ms** (0.255 ms) | **4.2× / 4.0×** | 0.99× / 0.77× / **1.05×** | **1.98× / 1.67× / 1.90×** |
-| `yaml-rust2` | 0.038 ms (0.043 ms) | 0.051 ms (0.061 ms) | **0.523 ms** (0.619 ms) | 0.608 ms (1.31 ms) | 0.592 ms (1.30 ms) | 10.3× / 11.7× | **1.17× / 1.13×** / 0.95× | **3.15× / 2.90× / 2.86×** |
-| `encoding_rs` | 0.038 ms (0.038 ms) | 0.094 ms (0.190 ms) | 0.292 ms (0.333 ms) | 0.383 ms (0.409 ms) | **0.280 ms** (0.298 ms) | **3.1× / 3.0×** | 1.03× / **1.07×** / 0.96× | **6.49× / 3.31× / 6.48×** |
-| `bytes` | 2.98 µs (3.39 µs) | 3.72 µs (4.96 µs) | 0.037 ms (0.039 ms) | 0.066 ms (0.090 ms)¹ | **0.030 ms** (0.036 ms) | 9.9× / **8.1×** | **1.17×** / 0.96× / **1.13×** | **1.70× / 1.54× / 1.75×** |
-| `flate2` *(new)* | 0.059 ms (0.064 ms) | 0.078 ms (0.080 ms) | 1.00 ms (1.04 ms) | **0.724 ms** (1.81 ms) | 0.858 ms (0.994 ms) | 12.8× / 11.0× | — | — |
-| `url` *(new)* | 0.014 ms (0.015 ms) | 0.032 ms (0.033 ms) | 0.273 ms (0.315 ms) | 0.414 ms (0.554 ms) | **0.244 ms** (0.287 ms) | **8.4× / 7.5×** | — | — |
-| `sha2` *(new)* | 0.042 ms (0.043 ms) | 0.104 ms (0.106 ms) | 8.87 ms (9.25 ms) | 21.66 ms (22.12 ms) | **8.48 ms** (9.89 ms) | 85.3× / 81.5×² | — | — |
-| `ffi-core` | 2.68 µs (2.91 µs) | n/a (JS FFI) | 0.020 ms (0.025 ms) | **0.017 ms** (0.048 ms) | 0.020 ms (0.032 ms) | n/a | **1.15× / 1.18× / 1.05×** | **2.07× / 1.77× / 2.08×** |
+| Workload | Native `rustc -O` | LLVM `wasm32` (Node) | Mires `speed` (Node) | Mires `speed` (Bun) | Mires `speed` (Deno) | `speed` / `wasm32` (Node / Deno) | Speedup vs v8 (N / B / D) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `serde_json` | 0.017 ms (0.018 ms) | 0.016 ms (0.033 ms) | 0.071 ms (0.077 ms) | 0.102 ms (0.131 ms) | **0.062 ms** (0.072 ms) | **4.4× / 3.9×** | **1.02× / 1.04×** / 0.96× |
+| `pulldown-cmark` | 0.014 ms (0.015 ms) | 0.022 ms (0.042 ms) | **0.153 ms** (0.224 ms) | 0.191 ms (0.244 ms) | 0.165 ms (0.202 ms) | 6.9× / 7.4× | 0.88× / **1.18×** / 0.72× |
+| `regex` | 0.023 ms (0.026 ms) | 0.048 ms (0.073 ms) | 0.192 ms (0.239 ms) | 0.324 ms (0.378 ms) | **0.174 ms** (0.213 ms) | **4.0× / 3.6×** | **1.14× / 1.31× / 1.18×** |
+| `toml` (region `fat_str`) | 0.013 ms (0.013 ms) | 0.044 ms (0.086 ms) | 0.186 ms (0.245 ms) | 0.233 ms (0.441 ms) | **0.172 ms** (0.242 ms) | **4.2× / 3.9×** | 0.98× / **1.45× / 1.00×** |
+| `yaml-rust2` | 0.039 ms (0.041 ms) | 0.048 ms (0.104 ms) | 0.196 ms (0.234 ms) | 0.283 ms (0.544 ms) | **0.190 ms** (0.234 ms) | **4.1× / 3.9×** | **2.67× / 2.15× / 3.12×** |
+| `encoding_rs` | 0.038 ms (0.039 ms) | 0.095 ms (0.192 ms) | 0.301 ms (0.346 ms) | 0.409 ms (0.424 ms) | **0.279 ms** (0.308 ms) | **3.2× / 2.9×** | 0.97× / 0.94× / **1.00×** |
+| `bytes` | 3.00 µs (3.00 µs) | 3.56 µs (4.96 µs) | 0.040 ms (0.044 ms) | 0.057 ms (0.089 ms)¹ | **0.036 ms** (0.040 ms) | 11.4× / **10.1×** | 0.91× / **1.15×** / 0.83× |
+| `flate2` | 0.059 ms (0.061 ms) | 0.079 ms (0.088 ms) | 0.410 ms (0.471 ms) | 0.568 ms (1.11 ms) | **0.357 ms** (0.402 ms) | **5.2× / 4.5×** | **2.44× / 1.27× / 2.40×** |
+| `url` | 0.014 ms (0.018 ms) | 0.032 ms (0.034 ms) | 0.276 ms (0.312 ms) | 0.499 ms (0.588 ms) | **0.253 ms** (0.305 ms) | **8.7× / 8.0×** | 0.99× / 0.83× / 0.96× |
+| `sha2` | 0.042 ms (0.047 ms) | 0.104 ms (0.106 ms) | 3.47 ms (8.43 ms) | **3.06 ms** (3.64 ms) | 3.38 ms (4.13 ms) | 33.3× / 32.5×² | **2.56× / 7.08× / 2.51×** |
+| `ffi-core` | 2.90 µs (2.92 µs) | n/a (JS FFI) | **0.018 ms** (0.025 ms) | 0.019 ms (0.048 ms) | 0.019 ms (0.028 ms) | n/a | **1.11×** / 0.90× / **1.06×** |
 
-¹ On `bytes`, Bun's 3-batch warmup catches JSC mid-tier-up in `release-speed` (0.066 ms); with sustained warmup Bun FTL reaches **0.025 ms**, and `release-size` already hits **0.037 ms** on Bun under the standard 3-batch harness.
-² `sha2` exercises SHA-512 `compress512` over `[u64; 8]` state and `[u64; 80]` message-schedule arrays, which currently lower to boxed `BigInt` array operations rather than split `i64_pair` typed arrays (top v9 target).
+¹ On `bytes`, Bun's 3-batch warmup catches JSC mid-tier-up in `release-speed` (0.057 ms); `release-size` already hits **0.040 ms** on Bun under the standard 3-batch harness.
+² `sha2` `compress512` now scalarizes its `[u64; 16]` message schedule to signed-`Int32` `(lo, hi)` pairs and folds its read-only `K64` BigInt table into inline `Int32` literals (cutting `asIntN` calls from 864 → 64/block and shrinking Brotli-11 by >50%); the remaining gap vs `wasm32` is V8 Maglev compile/bytecode size on the fully unrolled 63 KB `compress512` body plus the 8-element `a[0..7]` state array boundary.
 
 ### `release-size` Timing, Build Times, and Witness Counts
 
 | Workload | `release-size` Median (Node / Bun / Deno) | `release-speed` Median (Node / Bun / Deno) | Build Time (`size` / `speed`) | Witnesses Passed (`size` / `speed`, 0 fail) |
 | :--- | :---: | :---: | :---: | :---: |
-| `serde_json` | 0.091 / 0.103 / 0.081 ms | **0.072** / 0.106 / **0.060 ms** | 4.7s / 7.3s | 358 / 568 |
-| `pulldown-cmark` | 0.140 / **0.215** / 0.129 ms | **0.134** / 0.226 / **0.119 ms** | 10.0s / 11.2s | 674 / 1,010 |
-| `regex` | 0.326 / **0.375** / 0.327 ms | **0.219** / 0.426 / **0.204 ms** | 16.2s / 18.3s | 2,463 / 3,110 |
-| `toml` | 0.186 / **0.289** / **0.162 ms** | **0.183** / 0.337 / 0.172 ms | 12.2s / 12.8s | 823 / 1,548 |
-| `yaml-rust2` | **0.428 / 0.583 / 0.388 ms** | 0.523 / 0.608 / 0.592 ms | 5.4s / 6.2s | 557 / 621 |
-| `encoding_rs` | 1.27 / 1.01 / 1.37 ms | **0.292 / 0.383 / 0.280 ms** | 5.6s / 7.3s | 104 / 195 |
-| `bytes` | 0.038 / **0.037** / 0.030 ms | **0.037** / 0.066 / **0.030 ms** | 1.4s / 1.9s | 90 / 94 |
-| `flate2` | 1.04 / 0.887 / 1.01 ms | **1.00 / 0.724 / 0.858 ms** | 6.2s / 5.3s | 399 / 486 |
-| `url` | **0.252 / 0.411 / 0.231 ms** | 0.273 / 0.414 / 0.244 ms | 9.8s / 9.7s | 305 / 447 |
-| `sha2` | **8.60 / 20.99** / 8.54 ms | 8.87 / 21.66 / **8.48 ms** | 1.9s / 2.2s | 22 / 22 |
-| `ffi-core` | 0.027 / 0.024 / 0.026 ms | **0.020 / 0.017 / 0.020 ms** | 2.5s / 2.3s | 1,156 / 1,214 |
+| `serde_json` | 0.092 / **0.089** / 0.083 ms | **0.071** / 0.102 / **0.062 ms** | 4.4s / 6.5s | 342 / 572 |
+| `pulldown-cmark` | **0.150** / 0.210 / 0.178 ms | 0.153 / **0.191** / **0.165 ms** | 8.3s / 9.0s | 634 / 818 |
+| `regex` | 0.304 / **0.317** / 0.296 ms | **0.192** / 0.324 / **0.174 ms** | 17.7s / 19.6s | 2,351 / 2,952 |
+| `toml` | **0.178** / 0.322 / 0.184 ms | 0.186 / **0.233** / **0.172 ms** | 12.8s / 12.9s | 805 / 1,474 |
+| `yaml-rust2` | **0.186** / 0.343 / **0.190 ms** | 0.196 / **0.283** / **0.190 ms** | 5.7s / 6.1s | 579 / 660 |
+| `encoding_rs` | 1.07 / 0.864 / 1.11 ms | **0.301 / 0.409 / 0.279 ms** | 5.9s / 7.9s | 110 / 236 |
+| `bytes` | 0.043 / **0.040** / 0.039 ms | **0.040** / 0.057 / **0.036 ms** | 1.5s / 2.0s | 92 / 101 |
+| `flate2` | 0.774 / 0.633 / 0.712 ms | **0.410 / 0.568 / 0.357 ms** | 6.6s / 5.8s | 407 / 478 |
+| `url` | **0.243 / 0.394 / 0.229 ms** | 0.276 / 0.499 / 0.253 ms | 8.4s / 9.7s | 302 / 446 |
+| `sha2` | **3.36** / 3.18 / 3.48 ms | 3.47 / **3.06 / 3.38 ms** | 2.0s / 2.2s | 29 / 29 |
+| `ffi-core` | 0.024 / 0.023 / 0.027 ms | **0.018 / 0.019 / 0.019 ms** | 2.5s / 2.4s | 1,169 / 1,209 |
 
 ### Throughput Summary (`ops/sec` on Mires `release-speed`)
 
 | Workload | Native | LLVM `wasm32` (Node) | Mires `speed` (Node) | Mires `speed` (Bun) | Mires `speed` (Deno) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `serde_json` | 58,766 | 56,236 | 13,822 | 9,435 | **16,531** |
-| `pulldown-cmark` | 71,608 | 24,388 | 7,476 | 4,418 | **8,376** |
-| `regex` | 43,573 | 25,476 | 4,564 | 2,347 | **4,909** |
-| `toml` | 76,094 | 22,943 | 5,451 | 2,964 | **5,799** |
-| `yaml-rust2` | 26,013 | 19,762 | **1,910** | 1,644 | 1,690 |
-| `encoding_rs` | 26,647 | 10,640 | 3,420 | 2,612 | **3,566** |
-| `bytes` | 335,079 | 268,607 | 27,259 | 15,160 | **33,193** |
-| `flate2` | 17,058 | 12,769 | 999 | **1,381** | 1,166 |
-| `url` | 70,505 | 30,928 | 3,668 | 2,417 | **4,097** |
-| `sha2` | 23,740 | 9,613 | 113 | 46 | **118** |
-| `ffi-core` | 373,134 | n/a | 49,892 | **59,131** | 49,946 |
+| `serde_json` | 58,562 | 62,463 | 14,172 | 9,769 | **16,038** |
+| `pulldown-cmark` | 73,108 | 45,038 | **6,536** | 5,233 | 6,078 |
+| `regex` | 44,161 | 20,702 | 5,219 | 3,086 | **5,762** |
+| `toml` | 77,788 | 22,711 | 5,362 | 4,292 | **5,807** |
+| `yaml-rust2` | 25,701 | 20,737 | 5,107 | 3,537 | **5,266** |
+| `encoding_rs` | 26,655 | 10,484 | 3,319 | 2,446 | **3,589** |
+| `bytes` | 333,796 | 280,660 | 24,695 | 17,402 | **27,728** |
+| `flate2` | 17,050 | 12,697 | 2,438 | 1,759 | **2,798** |
+| `url` | 70,597 | 31,504 | 3,621 | 2,005 | **3,951** |
+| `sha2` | 23,816 | 9,619 | 288 | **327** | 296 |
+| `ffi-core` | 344,828 | n/a | **55,494** | 53,032 | 53,074 |
 
 ---
 
@@ -141,22 +140,19 @@ Measured on Node `v26.8.1` (`darwin/arm64`, `scripts/runtime-addr.test.mjs` + co
 
 ## Key Observations & Next Optimization Targets
 
-1. **v8 Speed Wave gains (`e4966168` → `eabfd0cd`, 1.26× Node / 1.09× Bun / 1.24× Deno geomean over v7; **2.86× / 2.25× / 3.03× cumulative vs pre-v6 `edd8a0fd`**)**:
-   - **Own-Symbol side-tables (`_boxes`, `_offset0_of`) + `heap.rs` `ref_to_raw_slot_ptrs` narrowing (`a8044b57`)**: Replacing `WeakMap`-backed `_boxes` and `_offset0_of` (`note_prefix`) with own-Symbol property side-tables (guarded by `hasOwnProperty` + `Object.isExtensible` with WeakMap fallback) and stopping local/slice `&raw const` pointers from poisoning unrelated structs eliminated `nv_box_track_slot` entirely across all 13/13 Suite A ports and delivered massive cross-suite real-crate wins:
-     - **`pulldown-cmark`**: **1.67× Node / 1.54× Bun / 1.83× Deno vs v7** → **2.9×–3.3× of `wasm32`** (**8,376 ops/s** on Deno).
-     - **`regex`**: **1.63× Node / 1.18× Bun / 1.71× Deno vs v7** → **5.2×–5.6× of `wasm32`** (**3.32×–3.49× vs pre-v6**).
-     - **`serde_json`**: **1.42× Node / 1.54× Deno vs v7** → **3.4×–4.1× of `wasm32`** (**16,531 ops/s** on Deno, **5.68×–7.92× vs pre-v6**).
-     - **`bytes`** (**1.17× Node / 1.13× Deno vs v7**, **8.1× of `wasm32`**, 33.2k ops/s), **`yaml-rust2`** (**1.17× Node / 1.13× Bun vs v7**; `release-size` reaches **0.388 ms** Deno / **7.6× of `wasm32`**), and **`ffi-core`** (**1.15×–1.18× vs v7**, **59.1k ops/s** on Bun).
-   - **Suite A (13 real-world JS library ports, 2,013/2,013 strict canonical parity)**: Overall geomean improved to **`0.726×` vs Vanilla JS** (**1.38× faster than Vanilla JS overall**, **1.23× faster than pre-v6**, **19 / 22 cases faster than Vanilla JS**), with `big-js/bench-mixed` jumping **1.22×** over v7 to `0.753×` via `unroll.rs` `Expr::Undefined` `copyWithin` matching, `d3-hierarchy/bench-treemap` recovering **1.12×** to `0.720×`, `ky/bench-requests` improving to `0.580×`, and `marked/bench-parse` to `0.764×` (`0.729×` on `gfm`).
-2. **Stage C `jsc-link` link-time speedup (`872d5e30`)**:
-   - Parallelizing per-function analyses and lowering passes via `par.rs`, sharing invoke-pruning witnesses, zero-clone snapshots, and SCC inline wavefronts cut end-to-end build times another **1.6×–2.5×** over Stage B (**3.1×–4.1× faster than pre-Stage-B**): `regex` `57.5s → 34.9s → 18.3s` (`16.2s` in `release-size`), `toml` `43.2s → 32.2s → 12.8s`, `pulldown-cmark` `44.2s → 26.6s → 11.2s`, `serde_json` `29.7s → 11.7s → 7.3s` (`4.7s` in `release-size`).
-3. **Differentiated `release-size` (`06a32883`) + Strict Zero-Witness Guardrail (`60035bf8`) + Unseen Crate Coverage (`eabfd0cd`)**:
-   - `release-size` trims **18.7%–26.4%** off medium/large Brotli-11 bundles without touching `release-speed` throughput, landing within **1.07×–1.41×** of raw `wasm32` across every medium-to-large crate.
-   - `--assert-zero-witness-failures` is now enabled by default in `oracle/run-bench.mjs` and immediately caught a real same-block shared-`cond` witness false positive on unseen `flate2` (`miniz_oxide`), fixed cleanly in `bounds_check.rs` (`16,266/16,266` witnesses passed with `0` failures).
-4. **Next runtime targets (v9)**:
-   - **`sha2` (`compress512` `[u64; 8]` / `[u64; 80]` BigInt arrays, 81×–85× of `wasm32`)**: Extending `i64_pair` lowering from scalar registers to fixed-size `[u64; N]` / `[i64; N]` arrays (split hi/lo `Int32Array` pairs) can eliminate BigInt heap allocation in 64-bit crypto and hashing inner loops.
-   - **`yaml-rust2` & `url` (where `release-size` outperforms `release-speed` on V8: `0.388 vs 0.592 ms` and `0.231 vs 0.244 ms`)**: Tuning `release-speed` inliner/code-growth caps for large state-machine functions to preserve V8 TurboFan inlining budgets while retaining `encoding_rs`/`regex`/`serde_json` speedups.
-   - **`flate2` (`miniz_oxide` hash-chain & bit-writer loops, 11×–12.8× of `wasm32`)** and **Suite A (`fflate/bench-compress` 1.047×, `minisearch` 1.34×–1.83×)**: Pushing Suite A from **19/22 → 22/22** faster than Vanilla JS.
+1. **v9 Runtime & Bundle-Size Wave (`eabfd0cd` → `main`, **1.29× Node / 1.39× Bun / 1.26× Deno** 11-crate geomean speedup over v8)**:
+   - **`BigInt` array `(lo, hi)` scalarization (`post_opt/bigint_array.rs`) + whole-program read-only `BigInt` table folding (`hoist_consts/bigint_props.rs`) + megafunction local coalescing (`coalesce.rs`) + `1..=8` `read_array` inlining (`ptr.rs`)**:
+     - **`sha2`**: **2.56× Node / 7.08× Bun / 2.51× Deno** (`8.87 → 3.47 ms` Node, `21.66 → 3.06 ms` Bun, `8.48 → 3.38 ms` Deno), while shrinking Brotli-11 by **-51.9% (`release-size`: `50.1 KB → 24.1 KB`)** and **-50.0% (`release-speed`: `51.6 KB → 25.8 KB`)** — dropping `sha2` from `3.46×` → **`1.66×`** of raw `wasm32`. Works identically on ES2018-guarded (`release-size`) and ES2020+ (`release-speed`) BigInt tables.
+   - **Window-slot (`Box<[T; N]>`) LICM (`loop_opt/hoist.rs`) + zero-alloc inline `$w` unwindow fast path + post-probe full-buffer `.subarray` elision (`post_opt/dce_copy.rs`)**:
+     - **`flate2`**: **2.44× Node / 1.27× Bun / 2.40× Deno** (`1.00 → 0.410 ms` Node, `0.858 → 0.357 ms` Deno — cutting the gap to `wasm32` from `12.8× / 11.0×` down to **`5.2× / 4.5×`**) by hoisting `miniz_oxide`'s `a.b.dict`/`a.b.next` window slots out of `find_match` and eliminating per-access `__rt.unwindow` `{ $b, $o }` and `.subarray(0, 33026)` allocations across `find_match`/`compress_block`/`compress_fast` without perturbing inline probe budgets (`encoding_rs` holds steady at **`0.301 ms` Node / `0.279 ms` Deno**, `2.9×–3.2×` of `wasm32`).
+   - **Correctness-wave cleanup & `yaml-rust2` leap**:
+     - **`yaml-rust2`**: **2.67× Node / 2.15× Bun / 3.12× Deno** (`0.523 → 0.196 ms` Node, `0.592 → 0.190 ms` Deno — **`3.9×–4.1×` of `wasm32`**) while shrinking Brotli-11 by **-33.4% / -38.9%** to **0.76× (`release-size`) / 0.90× (`release-speed`)** of raw LLVM `wasm32`.
+     - **`regex`**: **1.14× Node / 1.31× Bun / 1.18× Deno** (`0.219 → 0.192 ms` Node, `0.204 → 0.174 ms` Deno — **`3.6×–4.0×` of `wasm32`**).
+2. **v8 Speed Wave gains (`e4966168` → `eabfd0cd`, 1.26× Node / 1.09× Bun / 1.24× Deno geomean over v7; **2.86× / 2.25× / 3.03× cumulative vs pre-v6 `edd8a0fd`**)**:
+   - Own-Symbol side-tables (`_boxes`, `_offset0_of`) + `heap.rs` `ref_to_raw_slot_ptrs` narrowing (`a8044b57`), Stage C `jsc-link` parallel link-time speedup (`872d5e30`), differentiated `release-size` (`06a32883`), and strict zero-witness verification (`RCGJS_WITNESS_STRICT=1`).
+3. **Next runtime targets**:
+   - **`sha2` (`compress512` V8 TurboFan tier-up & `a[0..7]` state array, 32.5×–33.3× of `wasm32`)**: Outlining/splitting SHA-512 round chunks or scalarizing the 8-element `a[0..7]` state array to keep `compress512` well below V8's TurboFan bytecode-size cap.
+   - **`url` (where `release-size` still edges `release-speed`: `0.229 vs 0.253 ms` Deno)** and **`bytes` (`_boxes.set` `Object.defineProperty` overhead on fresh `Bytes` allocations)**: Reducing `bytes_to_bstr` round-trips in `url` and fast-pathing fresh `Box` registration.
 
 ---
 

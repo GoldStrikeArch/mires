@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jsast::{
     self, walk_expr, walk_stmt, ArrowBody, BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
 };
 
 use super::exclusions::{collect_js_text_tokens_and_strings, ProgramExclusions};
+use super::tables::exact_int_lit;
 use super::{par_chunks, par_for_each_mut, LoweredRow};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -953,6 +955,769 @@ pub(super) fn split_bigint_props(lowered: &mut [LoweredRow], exclusions: &Progra
         };
         rewriter.visit_stmt_mut(&mut item.decl);
         if rewriter.changed {
+            item.refs = super::super::lane::refs_of(&item.decl, item_name);
+        }
+    });
+}
+
+// =============================================================================================
+// Whole-program read-only `BigInt` lookup-table constant-index folding (`K64[0..79]`, etc.)
+// =============================================================================================
+
+/// Collects single-write local aliases `alias = T` inside a function body whose every use is
+/// strictly read-only `alias[idx]` or `alias.length`.
+fn collect_fn_table_aliases(
+    params: &[String],
+    body: &[Stmt],
+    cands: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    struct AliasScan<'a> {
+        cands: &'a BTreeSet<String>,
+        declared: BTreeMap<String, usize>,
+        init_target: BTreeMap<String, String>,
+        writes: BTreeMap<String, usize>,
+        bad: BTreeSet<String>,
+    }
+
+    impl AliasScan<'_> {
+        fn scan_expr(&mut self, expr: &Expr, is_lhs: bool) {
+            match expr {
+                Expr::Ident(id) => {
+                    self.bad.insert(id.clone());
+                }
+                Expr::Index(obj, idx) => {
+                    if !is_lhs {
+                        if let Expr::Ident(_) = obj.as_ref() {
+                            self.scan_expr(idx, false);
+                            return;
+                        }
+                    }
+                    self.scan_expr(obj, false);
+                    self.scan_expr(idx, false);
+                }
+                Expr::Member(obj, prop) => {
+                    if !is_lhs && prop == "length" {
+                        if let Expr::Ident(_) = obj.as_ref() {
+                            return;
+                        }
+                    }
+                    self.scan_expr(obj, false);
+                }
+                Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
+                    if let Expr::Ident(id) = l.as_ref() {
+                        *self.writes.entry(id.clone()).or_default() += 1;
+                        self.bad.insert(id.clone());
+                    } else {
+                        self.scan_expr(l, true);
+                    }
+                    self.scan_expr(r, false);
+                }
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        self.bad.insert(p.clone());
+                    }
+                    walk_expr(self, expr);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    impl Visit for AliasScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                    if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
+                        *self.writes.entry(dst.clone()).or_default() += 1;
+                        if self.cands.contains(src) && dst != src {
+                            self.init_target.insert(dst.clone(), src.clone());
+                            return;
+                        }
+                        self.bad.insert(dst.clone());
+                        return;
+                    }
+                    self.scan_expr(lhs, true);
+                    self.scan_expr(rhs, false);
+                }
+                Stmt::Let(n, init) => {
+                    *self.declared.entry(n.clone()).or_default() += 1;
+                    if let Some(e) = init {
+                        self.bad.insert(n.clone());
+                        self.scan_expr(e, false);
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        *self.declared.entry(n.clone()).or_default() += 1;
+                        if let Some(e) = init {
+                            self.bad.insert(n.clone());
+                            self.scan_expr(e, false);
+                        }
+                    }
+                }
+                Stmt::Const(n, e) => {
+                    self.bad.insert(n.clone());
+                    self.scan_expr(e, false);
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.bad.insert(binding.clone());
+                    walk_stmt(self, stmt);
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.bad.insert(name.clone());
+                    for p in params {
+                        self.bad.insert(p.clone());
+                    }
+                    walk_stmt(self, stmt);
+                }
+                Stmt::Raw(text) => {
+                    let mut dummy = BTreeSet::new();
+                    collect_js_text_tokens_and_strings(text, &mut self.bad, &mut dummy);
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            self.scan_expr(expr, false);
+        }
+    }
+
+    let mut scan = AliasScan {
+        cands,
+        declared: BTreeMap::new(),
+        init_target: BTreeMap::new(),
+        writes: BTreeMap::new(),
+        bad: BTreeSet::new(),
+    };
+    for p in params {
+        scan.bad.insert(p.clone());
+    }
+    scan.visit_stmts(body);
+
+    // Exclude any alias captured inside a nested arrow/function.
+    struct CaptureScan<'a> {
+        bad: &'a mut BTreeSet<String>,
+        in_nested: bool,
+    }
+    impl Visit for CaptureScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let Stmt::FunctionDecl { .. } = stmt {
+                let prev = self.in_nested;
+                self.in_nested = true;
+                walk_stmt(self, stmt);
+                self.in_nested = prev;
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Arrow(..) = expr {
+                let prev = self.in_nested;
+                self.in_nested = true;
+                walk_expr(self, expr);
+                self.in_nested = prev;
+                return;
+            }
+            if self.in_nested {
+                if let Expr::Ident(id) = expr {
+                    self.bad.insert(id.clone());
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    CaptureScan {
+        bad: &mut scan.bad,
+        in_nested: false,
+    }
+    .visit_stmts(body);
+
+    scan.init_target
+        .into_iter()
+        .filter(|(alias, _)| {
+            scan.declared.get(alias).copied() == Some(1)
+                && scan.writes.get(alias).copied() == Some(1)
+                && !scan.bad.contains(alias)
+        })
+        .collect()
+}
+
+fn collect_bigint_table_candidates(
+    table: &BTreeMap<JsName, LinkItem>,
+    lowered: &[LoweredRow],
+    live: &BTreeSet<JsName>,
+    exclusions: &ProgramExclusions,
+) -> BTreeMap<String, Vec<(i32, i32)>> {
+    let lowered_ok: BTreeSet<&JsName> = lowered
+        .iter()
+        .filter_map(|(name, res, _, _)| res.is_ok().then_some(name))
+        .collect();
+
+    let mut cand_tables: BTreeMap<String, Vec<(i32, i32)>> = BTreeMap::new();
+    for (item_name, res, _, _) in lowered.iter() {
+        let Ok(item) = res else { continue };
+        if !live.contains(item_name) {
+            continue;
+        }
+        if table
+            .get(item_name)
+            .is_some_and(|t| t.linkage.exported || t.kind == ItemKind::Import)
+        {
+            continue;
+        }
+        fn unwrap_array(expr: &Expr) -> Option<&Vec<Expr>> {
+            match expr {
+                Expr::Array(elems) => Some(elems),
+                // ES2018 target wraps top-level BigInt arrays in
+                // `typeof BigInt === "function" ? [...] : []` for load safety.
+                Expr::Cond(cond, then_e, else_e)
+                    if matches!(
+                        cond.as_ref(),
+                        Expr::Binary(BinOp::StrictEq, lhs, rhs)
+                            if matches!(
+                                lhs.as_ref(),
+                                Expr::Unary(UnOp::TypeOf, id)
+                                    if matches!(id.as_ref(), Expr::Ident(n) if n == "BigInt")
+                            ) && matches!(rhs.as_ref(), Expr::Str(s) if s == "function")
+                    ) && matches!(else_e.as_ref(), Expr::Array(e) if e.is_empty()) =>
+                {
+                    match then_e.as_ref() {
+                        Expr::Array(elems) => Some(elems),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        let arr_opt = match &item.decl {
+            Stmt::Const(n, init) | Stmt::Let(n, Some(init)) if n == item_name.as_str() => {
+                unwrap_array(init)
+            }
+            _ => None,
+        };
+        let Some(elems) = arr_opt else { continue };
+        if elems.len() < 2 || exclusions.raw_tokens.contains(item_name.as_str()) {
+            continue;
+        }
+        let mut parsed = Vec::with_capacity(elems.len());
+        let mut all_bi = true;
+        for e in elems {
+            if let Some(pair) = parse_bigint_const(e) {
+                parsed.push(pair);
+            } else {
+                all_bi = false;
+                break;
+            }
+        }
+        if all_bi {
+            cand_tables.insert(item_name.as_str().to_owned(), parsed);
+        }
+    }
+    if cand_tables.is_empty() {
+        return cand_tables;
+    }
+
+    // Disqualify any candidate referenced by a non-lowered live item.
+    for item in table.values() {
+        if !live.contains(&item.name) || lowered_ok.contains(&item.name) {
+            continue;
+        }
+        cand_tables
+            .retain(|c, _| !item.refs.iter().any(|r| r.as_str() == c) && !item.js.contains(c));
+    }
+    cand_tables
+}
+
+fn filter_readonly_bigint_tables(
+    lowered: &[LoweredRow],
+    cand_tables: &mut BTreeMap<String, Vec<(i32, i32)>>,
+) {
+    // Whole-program read-only verification: every use of `T` across all other lowered items must
+    // be `T[idx]` (read), `T.length`, or `alias = T` (where `alias` is a read-only local alias).
+    let cand_names: BTreeSet<String> = cand_tables.keys().cloned().collect();
+    let chunks = par_chunks(lowered.len());
+    let disqualified_chunks: Vec<BTreeSet<String>> = crate::par::map(&chunks, |range| {
+        struct ReadOnlyCheck<'a> {
+            cands: &'a BTreeSet<String>,
+            aliases: &'a BTreeMap<String, String>,
+            disqualified: &'a mut BTreeSet<String>,
+        }
+        impl ReadOnlyCheck<'_> {
+            fn disqualify(&mut self, id: &str) {
+                if self.cands.contains(id) {
+                    self.disqualified.insert(id.to_owned());
+                }
+            }
+            fn expr(&mut self, e: &Expr, is_lhs: bool) {
+                match e {
+                    Expr::Ident(id) => self.disqualify(id),
+                    Expr::Index(obj, idx) => {
+                        if !is_lhs {
+                            if let Expr::Ident(id) = obj.as_ref() {
+                                if self.cands.contains(id) {
+                                    self.expr(idx, false);
+                                    return;
+                                }
+                            }
+                        }
+                        self.expr(obj, false);
+                        self.expr(idx, false);
+                    }
+                    Expr::Member(obj, prop) => {
+                        if !is_lhs && prop == "length" {
+                            if let Expr::Ident(id) = obj.as_ref() {
+                                if self.cands.contains(id) {
+                                    return;
+                                }
+                            }
+                        }
+                        self.expr(obj, false);
+                    }
+                    Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
+                        self.expr(l, true);
+                        self.expr(r, false);
+                    }
+                    Expr::Arrow(params, _) => {
+                        for p in params {
+                            self.disqualify(p);
+                        }
+                        walk_expr(self, e);
+                    }
+                    _ => walk_expr(self, e),
+                }
+            }
+        }
+        impl Visit for ReadOnlyCheck<'_> {
+            fn visit_stmt(&mut self, s: &Stmt) {
+                match s {
+                    Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                        if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
+                            if self.aliases.get(dst).is_some_and(|t| t == src) {
+                                return;
+                            }
+                        }
+                        self.expr(lhs, true);
+                        self.expr(rhs, false);
+                    }
+                    Stmt::Const(n, _) | Stmt::Let(n, _) => {
+                        self.disqualify(n);
+                        walk_stmt(self, s);
+                    }
+                    Stmt::Lets(decls) => {
+                        for (n, _) in decls {
+                            self.disqualify(n);
+                        }
+                        walk_stmt(self, s);
+                    }
+                    Stmt::TryCatch { binding, .. } => {
+                        self.disqualify(binding);
+                        walk_stmt(self, s);
+                    }
+                    Stmt::FunctionDecl { name, params, .. } => {
+                        self.disqualify(name);
+                        for p in params {
+                            self.disqualify(p);
+                        }
+                        walk_stmt(self, s);
+                    }
+                    _ => walk_stmt(self, s),
+                }
+            }
+            fn visit_expr(&mut self, e: &Expr) {
+                self.expr(e, false);
+            }
+        }
+
+        let mut disqualified = BTreeSet::new();
+        let empty_aliases = BTreeMap::new();
+        for (item_name, res, _, _) in &lowered[range.clone()] {
+            let Ok(item) = res else { continue };
+            if cand_names.contains(item_name.as_str()) {
+                continue;
+            }
+            if let Stmt::FunctionDecl {
+                name, params, body, ..
+            } = &item.decl
+            {
+                if cand_names.contains(name) || params.iter().any(|p| cand_names.contains(p)) {
+                    for c in &cand_names {
+                        if c == name || params.iter().any(|p| p == c) {
+                            disqualified.insert(c.clone());
+                        }
+                    }
+                }
+                let aliases = collect_fn_table_aliases(params, body, &cand_names);
+                let mut checker = ReadOnlyCheck {
+                    cands: &cand_names,
+                    aliases: &aliases,
+                    disqualified: &mut disqualified,
+                };
+                checker.visit_stmts(body);
+            } else {
+                let mut checker = ReadOnlyCheck {
+                    cands: &cand_names,
+                    aliases: &empty_aliases,
+                    disqualified: &mut disqualified,
+                };
+                checker.visit_stmt(&item.decl);
+            }
+        }
+        disqualified
+    });
+    for part in disqualified_chunks {
+        for bad in part {
+            cand_tables.remove(&bad);
+        }
+    }
+}
+
+fn rewrite_fn_bigint_table_reads(
+    params: &[String],
+    body: &mut Vec<Stmt>,
+    cand_tables: &BTreeMap<String, Vec<(i32, i32)>>,
+    valid_names: &BTreeSet<String>,
+) -> bool {
+    // Skip if function shadows `BigInt` or `Number`.
+    let mut bound = BTreeSet::new();
+    for p in params.iter() {
+        bound.insert(p.clone());
+    }
+    struct DeclScan<'a>(&'a mut BTreeSet<String>);
+    impl Visit for DeclScan<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            match s {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                    self.0.insert(n.clone());
+                }
+                Stmt::Lets(ds) => {
+                    for (n, _) in ds {
+                        self.0.insert(n.clone());
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.0.insert(binding.clone());
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.0.insert(name.clone());
+                    for p in params {
+                        self.0.insert(p.clone());
+                    }
+                }
+                _ => {}
+            }
+            walk_stmt(self, s);
+        }
+    }
+    DeclScan(&mut bound).visit_stmts(body);
+    if bound.contains("BigInt") || bound.contains("Number") {
+        return false;
+    }
+
+    let aliases = collect_fn_table_aliases(params, body, valid_names);
+
+    // Collect single-write temps `tmp = table_or_alias[const_K]` whose every read is
+    // `Number(BigInt.asIntN(32, tmp))` or `Number(BigInt.asIntN(32, tmp >> 32n))`.
+    struct ConstTempScan<'a> {
+        tables: &'a BTreeMap<String, Vec<(i32, i32)>>,
+        aliases: &'a BTreeMap<String, String>,
+        declared: BTreeMap<String, usize>,
+        writes: BTreeMap<String, usize>,
+        const_pair: BTreeMap<String, (i32, i32)>,
+        bad: BTreeSet<String>,
+        in_nested: bool,
+    }
+    impl ConstTempScan<'_> {
+        fn resolve_table_const(&self, obj: &Expr, idx: &Expr) -> Option<(i32, i32)> {
+            let Expr::Ident(id) = obj else {
+                return None;
+            };
+            let tname = self.aliases.get(id).unwrap_or(id);
+            let elems = self.tables.get(tname)?;
+            let k = exact_int_lit(idx)?;
+            if k < 0 {
+                return None;
+            }
+            elems.get(usize::try_from(k).ok()?).copied()
+        }
+    }
+    impl Visit for ConstTempScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                    if let Expr::Ident(dst) = lhs.as_ref() {
+                        *self.writes.entry(dst.clone()).or_default() += 1;
+                        if !self.in_nested {
+                            if let Expr::Index(obj, idx) = rhs.as_ref() {
+                                if let Some(pair) = self.resolve_table_const(obj, idx) {
+                                    self.const_pair.insert(dst.clone(), pair);
+                                    return;
+                                }
+                            }
+                        }
+                        self.bad.insert(dst.clone());
+                        self.visit_expr(rhs);
+                        return;
+                    }
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                }
+                Stmt::Let(n, init) => {
+                    *self.declared.entry(n.clone()).or_default() += 1;
+                    if let Some(e) = init {
+                        self.bad.insert(n.clone());
+                        self.visit_expr(e);
+                    }
+                }
+                Stmt::Lets(ds) => {
+                    for (n, init) in ds {
+                        *self.declared.entry(n.clone()).or_default() += 1;
+                        if let Some(e) = init {
+                            self.bad.insert(n.clone());
+                            self.visit_expr(e);
+                        }
+                    }
+                }
+                Stmt::Const(n, e) => {
+                    self.bad.insert(n.clone());
+                    self.visit_expr(e);
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.bad.insert(binding.clone());
+                    walk_stmt(self, stmt);
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.bad.insert(name.clone());
+                    for p in params {
+                        self.bad.insert(p.clone());
+                    }
+                    let prev = self.in_nested;
+                    self.in_nested = true;
+                    walk_stmt(self, stmt);
+                    self.in_nested = prev;
+                }
+                Stmt::Raw(text) => {
+                    let mut dummy = BTreeSet::new();
+                    collect_js_text_tokens_and_strings(text, &mut self.bad, &mut dummy);
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if !self.in_nested {
+                if let Some((_, Expr::Ident(_))) = match_unpack_bigint_part(expr) {
+                    return;
+                }
+            }
+            match expr {
+                Expr::Ident(id) => {
+                    self.bad.insert(id.clone());
+                }
+                Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
+                    if let Expr::Ident(id) = l.as_ref() {
+                        *self.writes.entry(id.clone()).or_default() += 1;
+                        self.bad.insert(id.clone());
+                    } else {
+                        self.visit_expr(l);
+                    }
+                    self.visit_expr(r);
+                }
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        self.bad.insert(p.clone());
+                    }
+                    let prev = self.in_nested;
+                    self.in_nested = true;
+                    walk_expr(self, expr);
+                    self.in_nested = prev;
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut tscan = ConstTempScan {
+        tables: cand_tables,
+        aliases: &aliases,
+        declared: BTreeMap::new(),
+        writes: BTreeMap::new(),
+        const_pair: BTreeMap::new(),
+        bad: BTreeSet::new(),
+        in_nested: false,
+    };
+    for p in params.iter() {
+        tscan.bad.insert(p.clone());
+    }
+    tscan.visit_stmts(body);
+
+    let folded_temps: BTreeMap<String, (i32, i32)> = tscan
+        .const_pair
+        .into_iter()
+        .filter(|(tmp, _)| {
+            tscan.declared.get(tmp).copied() == Some(1)
+                && tscan.writes.get(tmp).copied() == Some(1)
+                && !tscan.bad.contains(tmp)
+        })
+        .collect();
+
+    struct TableFoldRewriter<'a> {
+        tables: &'a BTreeMap<String, Vec<(i32, i32)>>,
+        aliases: &'a BTreeMap<String, String>,
+        folded_temps: &'a BTreeMap<String, (i32, i32)>,
+        changed: bool,
+    }
+    impl VisitMut for TableFoldRewriter<'_> {
+        fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
+            let mut out = Vec::with_capacity(stmts.len());
+            for mut stmt in std::mem::take(stmts) {
+                if let Stmt::ExprStmt(Expr::Assign(lhs, _)) = &stmt {
+                    if let Expr::Ident(dst) = lhs.as_ref() {
+                        if self.folded_temps.contains_key(dst) {
+                            self.changed = true;
+                            continue;
+                        }
+                    }
+                }
+                self.visit_stmt_mut(&mut stmt);
+                out.push(stmt);
+            }
+            *stmts = out;
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if let Some((part, inner)) = match_unpack_bigint_part(expr) {
+                let pair = match inner {
+                    Expr::Ident(tmp) => self.folded_temps.get(tmp).copied(),
+                    Expr::Index(obj, idx) => {
+                        if let (Expr::Ident(id), Some(k)) = (obj.as_ref(), exact_int_lit(idx)) {
+                            if k >= 0 {
+                                let tname = self.aliases.get(id).unwrap_or(id);
+                                self.tables
+                                    .get(tname)
+                                    .and_then(|elems| elems.get(usize::try_from(k).ok()?))
+                                    .copied()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((lo, hi)) = pair {
+                    *expr = jsast::num(f64::from(match part {
+                        UnpackPart::Lo => lo,
+                        UnpackPart::Hi => hi,
+                    }));
+                    self.changed = true;
+                    return;
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+
+    let mut rw = TableFoldRewriter {
+        tables: cand_tables,
+        aliases: &aliases,
+        folded_temps: &folded_temps,
+        changed: false,
+    };
+    rw.visit_block_mut(body);
+
+    // Remove now-dead local alias assignments `alias = T;` if `alias` is no longer read.
+    if rw.changed && !aliases.is_empty() {
+        strip_dead_table_aliases(body, &aliases);
+    }
+    rw.changed
+}
+
+fn strip_dead_table_aliases(body: &mut Vec<Stmt>, aliases: &BTreeMap<String, String>) {
+    let mut still_read: BTreeSet<String> = BTreeSet::new();
+    struct AliasReadScan<'a> {
+        aliases: &'a BTreeMap<String, String>,
+        still_read: &'a mut BTreeSet<String>,
+    }
+    impl Visit for AliasReadScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = stmt {
+                if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
+                    if self.aliases.get(dst).is_some_and(|t| t == src) {
+                        return;
+                    }
+                }
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Ident(id) = expr {
+                if self.aliases.contains_key(id) {
+                    self.still_read.insert(id.clone());
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    AliasReadScan {
+        aliases,
+        still_read: &mut still_read,
+    }
+    .visit_stmts(body);
+
+    let dead_aliases: BTreeSet<String> = aliases
+        .keys()
+        .filter(|a| !still_read.contains(*a))
+        .cloned()
+        .collect();
+    if !dead_aliases.is_empty() {
+        struct StripAlias<'a>(&'a BTreeSet<String>);
+        impl VisitMut for StripAlias<'_> {
+            fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
+                stmts.retain(|s| {
+                    if let Stmt::ExprStmt(Expr::Assign(lhs, _)) = s {
+                        if let Expr::Ident(dst) = lhs.as_ref() {
+                            return !self.0.contains(dst);
+                        }
+                    }
+                    true
+                });
+                for s in stmts.iter_mut() {
+                    self.visit_stmt_mut(s);
+                }
+            }
+        }
+        StripAlias(&dead_aliases).visit_block_mut(body);
+    }
+}
+
+/// Folds constant-indexed `Number(BigInt.asIntN(32, T[K]))` / `>> 32n` reads (direct or through
+/// single-write unpack temps and single-write table aliases) of internal read-only module-level
+/// `BigInt` arrays directly into signed-`Int32` literals, allowing dead tables (e.g. SHA-512's
+/// `K64` `$ms$h...`) to be tree-shaken out completely.
+pub(super) fn fold_readonly_bigint_tables(
+    table: &BTreeMap<JsName, LinkItem>,
+    lowered: &mut [LoweredRow],
+    live: &BTreeSet<JsName>,
+    exclusions: &ProgramExclusions,
+) {
+    let mut cand_tables = collect_bigint_table_candidates(table, lowered, live, exclusions);
+    if cand_tables.is_empty() {
+        return;
+    }
+    filter_readonly_bigint_tables(lowered, &mut cand_tables);
+    if cand_tables.is_empty() {
+        return;
+    }
+    let valid_names: BTreeSet<String> = cand_tables.keys().cloned().collect();
+
+    par_for_each_mut(lowered, |(item_name, res, _, _)| {
+        let Ok(item) = res else { return };
+        if !item.refs.iter().any(|r| valid_names.contains(r.as_str())) {
+            return;
+        }
+        let Stmt::FunctionDecl { params, body, .. } = &mut item.decl else {
+            return;
+        };
+        if rewrite_fn_bigint_table_reads(params, body, &cand_tables, &valid_names) {
             item.refs = super::super::lane::refs_of(&item.decl, item_name);
         }
     });

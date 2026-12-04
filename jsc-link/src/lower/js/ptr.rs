@@ -809,11 +809,12 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// Inlines `__rt.read_array(window_slot, N)` for small scalar arrays (`1 <= N <= 4`) when
-    /// neither lazy byte views (`_bv`) nor raw-alloc split blocks (`_split_of`) can be active.
-    /// Returning a bare `[B[O], B[O + 1], ...]` array literal lets `rcgjs_object::sroa` strip the
-    /// downstream `.slice()` clone and fold `(b => (b[0] | b[1] << 8))(...)` into direct scalar
-    /// loads with zero allocations and zero runtime calls.
+    /// Inlines `__rt.read_array(window_slot, N)` for small scalar arrays (`1 <= N <= 8`, covering
+    /// `u16`/`u32`/`u64`/`f64::from_{le,be}_bytes`) when neither lazy byte views (`_bv`) nor
+    /// raw-alloc split blocks (`_split_of`) can be active. Returning a bare `[B[O], B[O + 1], ...]`
+    /// array literal lets `rcgjs_object::sroa` strip the downstream `.slice()` clone and fold
+    /// `(b => (b[0] | b[1] << 8))(...)` into direct scalar loads with zero allocations and zero
+    /// runtime calls.
     fn try_inline_read_array(
         &mut self,
         element: TypeId,
@@ -823,7 +824,7 @@ impl<'a> JsCx<'a> {
         if !self.opts.is_optimized()
             || self.byte_views.raw_byte_derefs
             || self.heap().non_rc_raw_alloc_reachable
-            || !(1..=4).contains(&length)
+            || !(1..=8).contains(&length)
             || self.table.is_indirect(element)
             || self.table.is_zst(element)
         {

@@ -1,7 +1,7 @@
 //! Constant propagation and folding over JIR-R: promoted constant references, static and
 //! known-variant discriminants, constant comparisons, settled asserts, and constant switches.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::index_vec::IndexVec;
 
@@ -26,9 +26,53 @@ fn is_direct_const_tree(tree: &ConstTree) -> bool {
     }
 }
 
-/// Steps a `(ConstTree, TypeId)` through `[Downcast?, Field]*` projections of a `BorrowView`.
+/// Projects a constant array or slice `ConstTree` at index `idx` (or `len - idx` when `from_end`).
+fn index_const_tree<'a>(
+    table: &TypeTable,
+    tree: &'a ConstTree,
+    ty: TypeId,
+    offset: u64,
+    from_end: bool,
+) -> Option<(&'a ConstTree, TypeId)> {
+    match (table.get(ty).map(|d| &d.kind), tree) {
+        (Some(TypeKind::Array { element, length }), ConstTree::Aggregate(elems)) => {
+            if elems.len() as u64 != *length {
+                return None;
+            }
+            let idx = if from_end {
+                length.checked_sub(offset)?
+            } else {
+                offset
+            };
+            if idx >= *length {
+                return None;
+            }
+            let elem_tree = elems.get(usize::try_from(idx).ok()?)?;
+            Some((elem_tree, *element))
+        }
+        (Some(TypeKind::Slice(element)), ConstTree::Slice(elems)) => {
+            let len = elems.len() as u64;
+            let idx = if from_end {
+                len.checked_sub(offset)?
+            } else {
+                offset
+            };
+            if idx >= len {
+                return None;
+            }
+            let elem_tree = elems.get(usize::try_from(idx).ok()?)?;
+            Some((elem_tree, *element))
+        }
+        _ => None,
+    }
+}
+
+/// Steps a `(ConstTree, TypeId)` through `[Downcast?, Field | ConstantIndex | Index(const)]*`
+/// projections of a `BorrowView`.
 fn project_const_tree<'a>(
     table: &TypeTable,
+    values: &IndexVec<ValueId, ValueDef>,
+    scalar_consts: &BTreeMap<ValueId, (u128, u8)>,
     mut tree: &'a ConstTree,
     mut ty: TypeId,
     proj: &[Proj],
@@ -90,6 +134,23 @@ fn project_const_tree<'a>(
                 tree = next_tree;
                 ty = field_ty;
             }
+            Proj::ConstantIndex {
+                offset, from_end, ..
+            } if pending_variant.is_none() => {
+                let (next_tree, next_ty) = index_const_tree(table, tree, ty, offset, from_end)?;
+                tree = next_tree;
+                ty = next_ty;
+            }
+            Proj::Index(idx_val) if pending_variant.is_none() => {
+                let (false, bits) = table.int_info(values[idx_val].ty)? else {
+                    return None;
+                };
+                let (raw, raw_bytes) = scalar_consts.get(&idx_val).copied()?;
+                let idx = u64::try_from(mask_bits(mask(raw, raw_bytes), bits)).ok()?;
+                let (next_tree, next_ty) = index_const_tree(table, tree, ty, idx, false)?;
+                tree = next_tree;
+                ty = next_ty;
+            }
             _ => return None,
         }
     }
@@ -99,20 +160,164 @@ fn project_const_tree<'a>(
     Some((tree, ty))
 }
 
-/// Folds `Deref` of promoted constant references (`Const(ConstTree::Reference(inner))`) and pure
-/// projected `BorrowView`s thereof directly into `OpKind::Const(sub_tree)` for direct, non-cloned
-/// pointees. This eliminates boxed 1-element constant arrays such as `g = [-1]` for
-/// `&Some(Ordering::Less)` after `PartialEq::eq` is inlined.
-pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool {
-    let mut const_refs: BTreeMap<ValueId, (ConstTree, TypeId)> = BTreeMap::new();
+fn collect_const_val_taints_and_scalars(
+    func: &Func,
+) -> (BTreeMap<ValueId, (u128, u8)>, BTreeSet<ValueId>) {
+    let mut scalar_consts: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
+    let mut tainted: BTreeSet<ValueId> = BTreeSet::new();
+    let mut derived_from: Vec<(ValueId, ValueId)> = Vec::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::SetField { base, v, .. } => {
+                    tainted.insert(*base);
+                    tainted.insert(*v);
+                }
+                OpKind::SetDiscriminant { base, .. } => {
+                    tainted.insert(*base);
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    ..
+                } => {
+                    tainted.insert(*v);
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    glue,
+                    ..
+                } if !matches!(glue, crate::jir::semantic::DropGlue::None) => {
+                    tainted.insert(*v);
+                }
+                OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                    if let Some(res) = op.result {
+                        scalar_consts.insert(res, (*bits, *bytes));
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    if let Some(res) = op.result {
+                        derived_from.push((res, *src));
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    mutable: false,
+                    ..
+                } => {
+                    if let Some(res) = op.result {
+                        derived_from.push((res, *src));
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Field { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::Deref(_)
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Assert { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::SpillRead(_)
+                | OpKind::Zombie(_)
+                | OpKind::Drop { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. } => {}
+                other => {
+                    other.for_each_use(|u| {
+                        tainted.insert(u);
+                    });
+                }
+            }
+        }
+        match &block.term {
+            crate::jir::repr::RTerm::Return(Some(v)) => {
+                tainted.insert(*v);
+            }
+            crate::jir::repr::RTerm::Goto(_, args) => {
+                for v in args {
+                    tainted.insert(*v);
+                }
+            }
+            crate::jir::repr::RTerm::Switch { cases, default, .. } => {
+                for (_, _, args) in cases {
+                    for v in args {
+                        tainted.insert(*v);
+                    }
+                }
+                for v in &default.1 {
+                    tainted.insert(*v);
+                }
+            }
+            crate::jir::repr::RTerm::Invoke { normal, unwind, .. } => {
+                for v in &normal.1 {
+                    tainted.insert(*v);
+                }
+                for v in &unwind.1 {
+                    tainted.insert(*v);
+                }
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let before = tainted.len();
+        for &(dst, src) in &derived_from {
+            if tainted.contains(&dst) {
+                tainted.insert(src);
+            }
+        }
+        if tainted.len() == before {
+            break;
+        }
+    }
     for _ in 0..4 {
-        let before = const_refs.len();
+        let before = scalar_consts.len();
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                if scalar_consts.contains_key(&res) {
+                    continue;
+                }
+                if let OpKind::Copy(src) | OpKind::Move(src) = &op.kind {
+                    if let Some(c) = scalar_consts.get(src).copied() {
+                        scalar_consts.insert(res, c);
+                    }
+                }
+            }
+        }
+        if scalar_consts.len() == before {
+            break;
+        }
+    }
+    (scalar_consts, tainted)
+}
+
+/// Folds `Deref` of promoted constant references (`Const(ConstTree::Reference(inner))`,
+/// `Const(ConstTree::Slice(elems))`) and pure projected `BorrowView`s thereof (including constant
+/// array/slice element indices `Proj::ConstantIndex` and `Proj::Index(const)`) directly into
+/// `OpKind::Const(sub_tree)` for direct, non-cloned pointees. This eliminates boxed 1-element
+/// constant arrays (`&Some(Ordering::Less)`) as well as constant-indexed lookup-table reads such
+/// as `K64[0..79]` in unrolled SHA-512 compression.
+pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool {
+    let (scalar_consts, tainted) = collect_const_val_taints_and_scalars(func);
+
+    let mut const_refs: BTreeMap<ValueId, (ConstTree, TypeId)> = BTreeMap::new();
+    let mut const_vals: BTreeMap<ValueId, (ConstTree, TypeId)> = BTreeMap::new();
+    for _ in 0..4 {
+        let before = const_refs.len() + const_vals.len();
         for block in &func.blocks {
             for op in block.all_ops() {
                 let Some(result) = op.result else {
                     continue;
                 };
-                if const_refs.contains_key(&result) {
+                if const_refs.contains_key(&result) || const_vals.contains_key(&result) {
                     continue;
                 }
                 let res_def = func.values[result];
@@ -121,37 +326,83 @@ pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool 
                 }
                 match &op.kind {
                     OpKind::Const(ConstTree::Reference(inner)) => {
-                        if let Some((pointee, _, false)) = table.ptr_info(res_def.ty) {
+                        if let Some((pointee, false, false)) = table.ptr_info(res_def.ty) {
                             const_refs.insert(result, ((**inner).clone(), pointee));
                         }
+                    }
+                    OpKind::Const(ConstTree::Variant { variant, fields })
+                        if table
+                            .ptr_info(res_def.ty)
+                            .is_some_and(|(_, is_mut, is_raw)| !is_mut && !is_raw) =>
+                    {
+                        if let Some((pointee, false, false)) = table.ptr_info(res_def.ty) {
+                            if let Some(elem) = fields.get(*variant as usize) {
+                                const_refs.insert(result, (elem.clone(), pointee));
+                            }
+                        }
+                    }
+                    OpKind::Const(ConstTree::Slice(elems)) => {
+                        if let Some((pointee, false, false)) = table.ptr_info(res_def.ty) {
+                            const_refs.insert(result, (ConstTree::Slice(elems.clone()), pointee));
+                        }
+                    }
+                    OpKind::Const(tree @ (ConstTree::Aggregate(_) | ConstTree::Variant { .. }))
+                        if !tainted.contains(&result) =>
+                    {
+                        const_vals.insert(result, (tree.clone(), res_def.ty));
                     }
                     OpKind::Copy(src) | OpKind::Move(src) => {
                         if let Some((tree, pointee)) = const_refs.get(src).cloned() {
                             if table
                                 .ptr_info(res_def.ty)
-                                .is_some_and(|(pt, _, is_raw)| !is_raw && pt == pointee)
+                                .is_some_and(|(pt, is_mut, is_raw)| {
+                                    !is_mut && !is_raw && pt == pointee
+                                })
                             {
                                 const_refs.insert(result, (tree, pointee));
+                            }
+                        } else if !tainted.contains(&result) {
+                            if let Some((tree, ty)) = const_vals.get(src).cloned() {
+                                if res_def.ty == ty {
+                                    const_vals.insert(result, (tree, ty));
+                                }
                             }
                         }
                     }
                     OpKind::BorrowView {
                         root: Root::Value(src),
                         path,
-                        ..
+                        mutable: false,
                     } => {
-                        let [Proj::Deref, rest @ ..] = path.as_slice() else {
-                            continue;
+                        let projected = if let [Proj::Deref, rest @ ..] = path.as_slice() {
+                            const_refs.get(src).and_then(|(base_tree, base_ty)| {
+                                project_const_tree(
+                                    table,
+                                    &func.values,
+                                    &scalar_consts,
+                                    base_tree,
+                                    *base_ty,
+                                    rest,
+                                )
+                            })
+                        } else {
+                            const_vals.get(src).and_then(|(base_tree, base_ty)| {
+                                project_const_tree(
+                                    table,
+                                    &func.values,
+                                    &scalar_consts,
+                                    base_tree,
+                                    *base_ty,
+                                    path,
+                                )
+                            })
                         };
-                        let Some((base_tree, base_ty)) = const_refs.get(src).cloned() else {
-                            continue;
-                        };
-                        if let Some((sub_tree, sub_ty)) =
-                            project_const_tree(table, &base_tree, base_ty, rest)
-                        {
+                        if let Some((sub_tree, sub_ty)) = projected {
                             if table
                                 .ptr_info(res_def.ty)
-                                .is_some_and(|(pt, _, is_raw)| !is_raw && pt == sub_ty)
+                                .is_some_and(|(pt, is_mut, is_raw)| {
+                                    !is_mut && !is_raw && pt == sub_ty
+                                })
                             {
                                 const_refs.insert(result, (sub_tree.clone(), sub_ty));
                             }
@@ -161,7 +412,7 @@ pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool 
                 }
             }
         }
-        if const_refs.len() == before {
+        if const_refs.len() + const_vals.len() == before {
             break;
         }
     }

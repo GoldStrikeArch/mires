@@ -3567,3 +3567,270 @@ fn size_first_post_opt_skips_code_expanding_passes_while_keeping_shrinking_folds
         speed_js.len()
     );
 }
+
+#[test]
+fn scalarize_const_bigint_arrays_handles_opaque_literal_forwarding_and_negatives() {
+    let unpack_lo = |e: Expr| {
+        jsast::binary(
+            BinOp::BitOr,
+            jsast::call(
+                jsast::id("Number"),
+                vec![jsast::method_call(
+                    jsast::id("BigInt"),
+                    "asIntN",
+                    vec![jsast::num(32.0), e],
+                )],
+            ),
+            jsast::num(0.0),
+        )
+    };
+    let unpack_hi = |e: Expr| {
+        jsast::binary(
+            BinOp::BitOr,
+            jsast::call(
+                jsast::id("Number"),
+                vec![jsast::method_call(
+                    jsast::id("BigInt"),
+                    "asIntN",
+                    vec![
+                        jsast::num(32.0),
+                        jsast::binary(BinOp::Shr, e, Expr::BigInt("32".to_owned())),
+                    ],
+                )],
+            ),
+            jsast::num(0.0),
+        )
+    };
+    let pack = |lo: Expr, hi: Expr| {
+        jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(
+                BinOp::Shl,
+                jsast::call(
+                    jsast::id("BigInt"),
+                    vec![jsast::binary(BinOp::UShr, hi, jsast::num(0.0))],
+                ),
+                Expr::BigInt("32".to_owned()),
+            ),
+            jsast::call(
+                jsast::id("BigInt"),
+                vec![jsast::binary(BinOp::UShr, lo, jsast::num(0.0))],
+            ),
+        )
+    };
+
+    // 1. Positive: opaque init + pack write + direct forwarding + saved temp across overwrite.
+    let mut pos = Stmt::FunctionDecl {
+        name: "sha512_like".to_owned(),
+        params: vec!["src".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("w".to_owned(), None),
+                ("t0".to_owned(), None),
+                ("t1".to_owned(), None),
+                ("lo".to_owned(), None),
+                ("hi".to_owned(), None),
+                ("lo2".to_owned(), None),
+                ("hi2".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::id("w"),
+                jsast::call(jsast::id("to_u64s"), vec![jsast::id("src")]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t0"),
+                jsast::index(jsast::id("w"), jsast::num(0.0)),
+            ),
+            jsast::assign_stmt(jsast::id("lo"), unpack_lo(jsast::id("t0"))),
+            jsast::assign_stmt(jsast::id("hi"), unpack_hi(jsast::id("t0"))),
+            // Read into t1, overwrite w[0], then unpack t1 (must preserve old value via saved temp!).
+            jsast::assign_stmt(
+                jsast::id("t1"),
+                jsast::index(jsast::id("w"), jsast::num(0.0)),
+            ),
+            jsast::assign_stmt(
+                jsast::index(jsast::id("w"), jsast::num(0.0)),
+                pack(
+                    jsast::binary(BinOp::Add, jsast::id("lo"), jsast::num(1.0)),
+                    jsast::id("hi"),
+                ),
+            ),
+            jsast::assign_stmt(jsast::id("lo2"), unpack_lo(jsast::id("t1"))),
+            jsast::assign_stmt(jsast::id("hi2"), unpack_hi(jsast::id("t1"))),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::BitXor,
+                jsast::id("lo2"),
+                jsast::id("hi2"),
+            ))),
+        ],
+    };
+    let empty = HashSet::new();
+    run_speed_post_opts_with_mode(&mut pos, PostOptMode::SizeFirst, &empty);
+    let pos_js = jsast::stmt_to_string(&pos);
+    assert!(
+        !pos_js.contains("BigInt(lo") && pos_js.contains("$w_0l0") && pos_js.contains("$t1_l0"),
+        "expected BigInt array write pack eliminated and scalarized into $w_0l0/$t1_l0 lanes:\n{pos_js}"
+    );
+    // Initial unpack of w[0] stays (opaque init), but saved-temp unpack after overwrite is gone!
+    assert_eq!(
+        pos_js.matches("asIntN").count(),
+        2,
+        "expected only the 2 initial unpacks from opaque `to_u64s(src)`:\n{pos_js}"
+    );
+
+    // 2. Negative: escaping array (`return w`) or dynamic index (`w[i]`) must NOT scalarize.
+    let mut neg = Stmt::FunctionDecl {
+        name: "dyn_idx".to_owned(),
+        params: vec!["i".to_owned()],
+        body: vec![
+            jsast::lets(vec![("w".to_owned(), None), ("x".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("w"),
+                Expr::Array(vec![
+                    Expr::BigInt("1".to_owned()),
+                    Expr::BigInt("2".to_owned()),
+                ]),
+            ),
+            jsast::assign_stmt(jsast::id("x"), jsast::index(jsast::id("w"), jsast::id("i"))),
+            Stmt::Return(Some(unpack_lo(jsast::id("x")))),
+        ],
+    };
+    run_speed_post_opts_with_mode(&mut neg, PostOptMode::SpeedFirst, &empty);
+    let neg_js = jsast::stmt_to_string(&neg);
+    assert!(
+        !neg_js.contains("$w_0l0") && neg_js.contains("w[i]"),
+        "dynamic-indexed BigInt array must not scalarize:\n{neg_js}"
+    );
+}
+
+#[test]
+fn inline_unwindow_fast_path_rewrites_single_use_and_skips_escaping() {
+    let mk_unw_idx = |t: &str, arg: Expr, idx: Expr| {
+        jsast::index(
+            jsast::seq(vec![
+                jsast::assign(jsast::id(t), jsast::rt_call("unwindow", vec![arg])),
+                jsast::member(jsast::id(t), rcgjs_object::ptr::BUF),
+            ]),
+            jsast::binary(
+                BinOp::Add,
+                jsast::member(jsast::id(t), rcgjs_object::ptr::OFF),
+                idx,
+            ),
+        )
+    };
+    let mut decl = Stmt::FunctionDecl {
+        name: "unw_fast".to_owned(),
+        params: vec!["p".to_owned(), "a".to_owned(), "i".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("t0".to_owned(), None),
+                ("t1".to_owned(), None),
+                ("t2".to_owned(), None),
+                ("t3".to_owned(), None),
+                ("b1".to_owned(), None),
+                ("o1".to_owned(), None),
+                ("v".to_owned(), None),
+            ]),
+            // 1. Direct ident read: `v = (t0 = __rt.unwindow(p), t0.$b)[t0.$o + i]`
+            jsast::assign_stmt(
+                jsast::id("v"),
+                mk_unw_idx("t0", jsast::id("p"), jsast::id("i")),
+            ),
+            // 2. Member expr write: `(t1 = __rt.unwindow(a.dict), t1.$b)[t1.$o + i] = v`
+            jsast::assign_stmt(
+                mk_unw_idx("t1", jsast::member(jsast::id("a"), "dict"), jsast::id("i")),
+                jsast::id("v"),
+            ),
+            // 3. Split compound-assign pair: `b1 = (t2 = __rt.unwindow(a.codes), t2.$b); o1 = t2.$o + i;`
+            jsast::assign_stmt(
+                jsast::id("b1"),
+                jsast::seq(vec![
+                    jsast::assign(
+                        jsast::id("t2"),
+                        jsast::rt_call("unwindow", vec![jsast::member(jsast::id("a"), "codes")]),
+                    ),
+                    jsast::member(jsast::id("t2"), rcgjs_object::ptr::BUF),
+                ]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("o1"),
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::member(jsast::id("t2"), rcgjs_object::ptr::OFF),
+                    jsast::id("i"),
+                ),
+            ),
+            // 4. Negative: escaping `t3` (3 reads!) must NOT be rewritten.
+            jsast::assign_stmt(
+                jsast::id("v"),
+                mk_unw_idx("t3", jsast::id("p"), jsast::id("i")),
+            ),
+            Stmt::Return(Some(jsast::id("t3"))),
+        ],
+    };
+    run_speed_post_opts(&mut decl);
+    let js = jsast::stmt_to_string(&decl);
+    assert!(
+        js.contains(
+            "t0 = p !== null && typeof p === \"object\" && p.$w !== undefined ? p : __rt.unwindow(p)"
+        ),
+        "expected ident unwindow fast path:\n{js}"
+    );
+    assert!(
+        js.contains("t1 = a.dict, t1 = t1 !== null && typeof t1 === \"object\" && t1.$w !== undefined ? t1 : __rt.unwindow(t1)"),
+        "expected member-expr write unwindow fast path:\n{js}"
+    );
+    assert!(
+        js.contains("t2 = a.codes, t2 = t2 !== null && typeof t2 === \"object\" && t2.$w !== undefined ? t2 : __rt.unwindow(t2)"),
+        "expected split pair unwindow fast path:\n{js}"
+    );
+    assert!(
+        js.contains("(t3 = __rt.unwindow(p), t3.$b)[t3.$o + i]"),
+        "escaping t3 must NOT be fast-pathed:\n{js}"
+    );
+}
+
+#[test]
+fn elide_full_length_raw_array_subarray_skips_probe_and_rewrites_final() {
+    let mk_fn = || Stmt::FunctionDecl {
+        name: "arr_ref_sub".to_owned(),
+        params: vec!["g".to_owned()],
+        body: vec![Stmt::Return(Some(jsast::cond(
+            jsast::binary(BinOp::StrictNe, jsast::id("g"), jsast::null()),
+            jsast::method_call(
+                jsast::member(jsast::id("g"), rcgjs_object::ptr::BUF),
+                "subarray",
+                vec![
+                    jsast::member(jsast::id("g"), rcgjs_object::ptr::OFF),
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::member(jsast::id("g"), rcgjs_object::ptr::OFF),
+                        jsast::num(33026.0),
+                    ),
+                ],
+            ),
+            jsast::rt_call(
+                "array_ref",
+                vec![jsast::id("g"), jsast::num(33026.0), jsast::num(1.0)],
+            ),
+        )))],
+    };
+    let empty = HashSet::new();
+    let mut probe = mk_fn();
+    run_speed_post_opts_with_mode(&mut probe, PostOptMode::Probe, &empty);
+    let probe_js = jsast::stmt_to_string(&probe);
+    assert!(
+        !probe_js.contains("g.$o === 0"),
+        "Probe mode must not inflate raw_array_to_ref size:\n{probe_js}"
+    );
+
+    let mut size_fn = mk_fn();
+    run_speed_post_opts_with_mode(&mut size_fn, PostOptMode::SizeFirst, &empty);
+    let size_js = jsast::stmt_to_string(&size_fn);
+    assert!(
+        size_js.contains(
+            "g.$o === 0 && g.$b.length === 33026 ? g.$b : g.$b.subarray(g.$o, g.$o + 33026)"
+        ),
+        "SizeFirst/SpeedFirst must emit zero-alloc full-buffer check:\n{size_js}"
+    );
+}

@@ -4629,3 +4629,447 @@ fn mutated_indirect_const_param_is_never_rematerialized() {
         assert_eq!(join_block.params.len(), 1);
     }
 }
+
+#[test]
+fn const_fold_projects_const_arrays_slices_and_non_ptr_variants() {
+    use crate::jir::types::PointerForm;
+
+    const U64: TypeId = TypeId(40);
+    const USIZE: TypeId = TypeId(41);
+    const ARR_U64: TypeId = TypeId(42);
+    const REF_ARR: TypeId = TypeId(43);
+    const REF_U64: TypeId = TypeId(44);
+    const SLICE_U64: TypeId = TypeId(45);
+    const REF_SLICE: TypeId = TypeId(46);
+    const MUT_REF_ARR: TypeId = TypeId(47);
+    const REF_I32: TypeId = TypeId(48);
+
+    let mut types = option_table();
+    let mk_desc = |id: TypeId,
+                   kind: TypeKind,
+                   int: Option<IntFacts>,
+                   pointer_form: Option<PointerForm>,
+                   is_indirect: bool| TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout: LayoutFacts {
+            size: Some(8),
+            align: Some(8),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int,
+            is_indirect,
+            needs_clone: is_indirect,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    types.insert(mk_desc(
+        U64,
+        TypeKind::Integer {
+            signed: false,
+            bits: 64,
+        },
+        Some(IntFacts {
+            signed: false,
+            bits: 64,
+            repr: IntRepr::BigInt,
+        }),
+        None,
+        false,
+    ));
+    types.insert(mk_desc(
+        USIZE,
+        TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        },
+        Some(IntFacts {
+            signed: false,
+            bits: 32,
+            repr: IntRepr::Number,
+        }),
+        None,
+        false,
+    ));
+    types.insert(mk_desc(
+        ARR_U64,
+        TypeKind::Array {
+            element: U64,
+            length: 2,
+        },
+        None,
+        None,
+        true,
+    ));
+    types.insert(mk_desc(
+        REF_ARR,
+        TypeKind::Reference {
+            pointee: ARR_U64,
+            mutable: false,
+        },
+        None,
+        Some(PointerForm::Thin),
+        false,
+    ));
+    types.insert(mk_desc(
+        MUT_REF_ARR,
+        TypeKind::Reference {
+            pointee: ARR_U64,
+            mutable: true,
+        },
+        None,
+        Some(PointerForm::Thin),
+        false,
+    ));
+    types.insert(mk_desc(
+        REF_U64,
+        TypeKind::Reference {
+            pointee: U64,
+            mutable: false,
+        },
+        None,
+        Some(PointerForm::Thin),
+        false,
+    ));
+    types.insert(mk_desc(SLICE_U64, TypeKind::Slice(U64), None, None, true));
+    types.insert(mk_desc(
+        REF_SLICE,
+        TypeKind::Reference {
+            pointee: SLICE_U64,
+            mutable: false,
+        },
+        None,
+        Some(PointerForm::FatSlice),
+        false,
+    ));
+    types.insert(mk_desc(
+        REF_I32,
+        TypeKind::Reference {
+            pointee: I32,
+            mutable: false,
+        },
+        None,
+        Some(PointerForm::Thin),
+        false,
+    ));
+
+    let k0 = ConstTree::Scalar {
+        bits: 0x428a_2f98_d728_ae22,
+        bytes: 8,
+    };
+    let k1 = ConstTree::Scalar {
+        bits: 0x7137_4491_23ef_65cd,
+        bytes: 8,
+    };
+
+    // 1. ConstantIndex + dynamic-const Index on immutable `ConstTree::Reference(Aggregate)` + `ConstTree::Slice`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 910,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![],
+                result: U64,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let arr_ref = b.op(
+            entry,
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(vec![
+                k0.clone(),
+                k1.clone(),
+            ])))),
+            REF_ARR,
+            NO_ORIGIN,
+        );
+        let idx1 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let elem_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr_ref),
+                path: vec![Proj::Deref, Proj::Index(idx1)],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        let loaded = b.op(entry, OpKind::Deref(elem_ref), U64, NO_ORIGIN);
+        let slice_ref = b.op(
+            entry,
+            OpKind::Const(ConstTree::Slice(vec![k0.clone(), k1.clone()])),
+            REF_SLICE,
+            NO_ORIGIN,
+        );
+        let s_elem_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(slice_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        let loaded2 = b.op(entry, OpKind::Deref(s_elem_ref), U64, NO_ORIGIN);
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: loaded,
+                r: loaded2,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        run(&mut func, &types);
+        let const_u64s: Vec<u128> = func.blocks[entry]
+            .all_ops()
+            .filter_map(|op| match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, bytes: 8 }) => Some(*bits),
+                _ => None,
+            })
+            .collect();
+        let expected_sum = 0x428a_2f98_d728_ae22u128 + 0x7137_4491_23ef_65cdu128;
+        assert!(
+            const_u64s.contains(&expected_sum),
+            "expected constant array & slice element derefs to fold and sum to {expected_sum}: {const_u64s:?}"
+        );
+    }
+
+    // 2. Non-pointer `ConstTree::Variant` (enum `Option::Some(77)`) still folds through `const_vals`!
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 911,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![],
+                result: I32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let ev = b.op(
+            entry,
+            OpKind::Const(ConstTree::Variant {
+                variant: 1,
+                fields: vec![ConstTree::Scalar { bits: 77, bytes: 4 }],
+            }),
+            OPTION,
+            NO_ORIGIN,
+        );
+        let f_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(ev),
+                path: vec![
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field { field: 0, ty: I32 },
+                ],
+                mutable: false,
+            },
+            REF_I32,
+            NO_ORIGIN,
+        );
+        let loaded = b.op(entry, OpKind::Deref(f_ref), I32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(loaded)));
+        let mut func = b.finish();
+        run(&mut func, &types);
+        assert!(
+            func.blocks[entry].all_ops().any(|op| matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar { bits: 77, bytes: 4 })
+            )),
+            "expected non-pointer ConstTree::Variant field borrow+deref to fold"
+        );
+    }
+
+    // 3. Negative: mutably borrowed by-value `ConstTree::Aggregate` must NOT fold.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 912,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![],
+                result: U64,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let arr = b.op(
+            entry,
+            OpKind::Const(ConstTree::Aggregate(vec![k0, k1])),
+            ARR_U64,
+            NO_ORIGIN,
+        );
+        let mut_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: vec![],
+                mutable: true,
+            },
+            MUT_REF_ARR,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 2,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                function: None,
+                args: vec![mut_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            NO_ORIGIN,
+        );
+        let elem_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: vec![Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 1,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        let loaded = b.op(entry, OpKind::Deref(elem_ref), U64, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(loaded)));
+        let mut func = b.finish();
+        run(&mut func, &types);
+        assert!(
+            func.blocks[entry]
+                .all_ops()
+                .any(|op| matches!(op.kind, OpKind::Deref(_))),
+            "mutably borrowed constant array must keep Deref"
+        );
+    }
+
+    // 4. Negative (serde_json `round_downward_test` regression): `SetField` mutating a local
+    //    `Const(Variant)` / `Const(Aggregate)` (even after `Move`) or an immutable borrow escaping
+    //    to a `Call` (interior mutability `Cell::set`) must NEVER fold to the initial constant!
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 913,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![],
+                result: I32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let ev = b.op(
+            entry,
+            OpKind::Const(ConstTree::Variant {
+                variant: 1,
+                fields: vec![ConstTree::Scalar { bits: 64, bytes: 4 }],
+            }),
+            OPTION,
+            NO_ORIGIN,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            I32,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::SetField {
+                base: ev,
+                variant: Some(1),
+                field: 0,
+                v: one,
+            },
+            NO_ORIGIN,
+        );
+        let f_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(ev),
+                path: vec![
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field { field: 0, ty: I32 },
+                ],
+                mutable: false,
+            },
+            REF_I32,
+            NO_ORIGIN,
+        );
+        let loaded = b.op(entry, OpKind::Deref(f_ref), I32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(loaded)));
+        let mut func = b.finish();
+        run(&mut func, &types);
+        assert!(
+            !func.blocks[entry].all_ops().any(|op| matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 })
+            )) && func.blocks[entry]
+                .all_ops()
+                .any(|op| matches!(op.kind, OpKind::Deref(_))),
+            "SetField-mutated constant struct/enum must NOT fold back to initial value 64"
+        );
+    }
+}

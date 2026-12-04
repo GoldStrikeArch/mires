@@ -1,14 +1,15 @@
 //! Loop-invariant property hoisting (LICM across cold diverging calls).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
-use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, Visit, VisitMut};
+use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut};
 
 use super::super::ast_util::{
     alloc_fresh_local, collect_written_idents_expr, collect_written_idents_stmts_with,
-    count_ident_reads_stmts, exact_u32, expr_has_side_effect, expr_reads_ident, is_panic_callee,
-    negate_bool_expr, rt_call, rt_member, scan_local_rw_usage, stmts_definitely_diverge,
-    WriteScanMode,
+    count_ident_reads_stmts, exact_u32, expr_has_side_effect, expr_mentions_ident,
+    expr_reads_ident, is_panic_callee, is_pure_math_callee, negate_bool_expr, rt_call, rt_member,
+    scan_local_rw_usage, stmts_definitely_diverge, WriteScanMode,
 };
 use super::unroll::detect_loop_counter;
 use super::util::{
@@ -59,7 +60,7 @@ impl LicmState {
         }
     }
 
-    fn record_unconditional_expr(&mut self, expr: &Expr) {
+    fn record_unconditional_expr(&mut self, expr: &Expr, local_names: &HashSet<String>) {
         let mut bases = HashSet::new();
         UncondPropVisitor {
             bases: &mut bases,
@@ -72,7 +73,7 @@ impl LicmState {
             }
             self.non_null.insert(b);
         }
-        if expr_has_non_panic_call(expr) {
+        if expr_has_mutating_call(expr, local_names) {
             self.invalidate_calls();
         }
         let mut prop_w = HashSet::new();
@@ -88,6 +89,8 @@ struct HoistPropsCx<'a> {
     extra_decls: &'a mut Vec<(String, Option<Expr>)>,
     escaped_locals: &'a mut HashSet<String>,
     immutable_slices: &'a HashSet<String>,
+    fn_ident_reads: HashMap<String, usize>,
+    fn_has_raw: bool,
 }
 
 struct LoopHoistAnalysis {
@@ -95,7 +98,9 @@ struct LoopHoistAnalysis {
     props_written_in_loop: HashSet<(String, String)>,
     any_prop_name_written: HashSet<String>,
     field_prop_reads: HashMap<(String, String), usize>,
+    unwindow_field_reads: HashSet<(String, String)>,
     has_non_panic: bool,
+    has_mutating_call: bool,
     loop_non_null: HashSet<String>,
 }
 
@@ -112,6 +117,7 @@ pub(in super::super) fn hoist_loop_invariant_props(
     sink_speculative_loop_stmts(stmts, local_names);
     let mut escaped_locals: HashSet<String> = HashSet::new();
     collect_escaped_idents_stmts(stmts, local_names, &mut escaped_locals);
+    let (fn_ident_reads, fn_has_raw) = count_all_ident_reads_in_fn(stmts);
     let mut state = LicmState::default();
     state.non_null.extend(immutable_slices.iter().cloned());
     let mut cx = HoistPropsCx {
@@ -119,6 +125,8 @@ pub(in super::super) fn hoist_loop_invariant_props(
         extra_decls,
         escaped_locals: &mut escaped_locals,
         immutable_slices,
+        fn_ident_reads,
+        fn_has_raw,
     };
     hoist_props_in_block(stmts, &mut cx, &mut state);
 }
@@ -154,9 +162,14 @@ fn static_prop_access(expr: &Expr) -> Option<(&Expr, &str)> {
     }
 }
 
-fn record_binding_init(name: &str, init: Option<&Expr>, state: &mut LicmState) {
+fn record_binding_init(
+    name: &str,
+    init: Option<&Expr>,
+    state: &mut LicmState,
+    local_names: &HashSet<String>,
+) {
     if let Some(rhs) = init {
-        state.record_unconditional_expr(rhs);
+        state.record_unconditional_expr(rhs, local_names);
         let alias = static_prop_access(rhs).and_then(|(base, prop)| match base {
             Expr::Ident(b) => Some((b.clone(), prop.to_owned())),
             _ => None,
@@ -176,15 +189,15 @@ fn record_binding_init(name: &str, init: Option<&Expr>, state: &mut LicmState) {
     }
 }
 
-fn step_expr_licm_state(expr: &Expr, state: &mut LicmState) {
+fn step_expr_licm_state(expr: &Expr, state: &mut LicmState, local_names: &HashSet<String>) {
     match expr {
         Expr::Seq(items) => {
             for item in items {
-                step_expr_licm_state(item, state);
+                step_expr_licm_state(item, state, local_names);
             }
         }
         Expr::Assign(lhs, rhs) => {
-            state.record_unconditional_expr(rhs);
+            state.record_unconditional_expr(rhs, local_names);
             if let Expr::Ident(dst) = lhs.as_ref() {
                 let dst_clone = dst.clone();
                 let alias = static_prop_access(rhs.as_ref()).and_then(|(base, prop)| match base {
@@ -202,7 +215,7 @@ fn step_expr_licm_state(expr: &Expr, state: &mut LicmState) {
                     }
                 }
             } else {
-                state.record_unconditional_expr(lhs);
+                state.record_unconditional_expr(lhs, local_names);
                 match lhs.as_ref() {
                     Expr::Member(_, prop) => {
                         state.invalidate_prop_name(prop);
@@ -224,7 +237,7 @@ fn step_expr_licm_state(expr: &Expr, state: &mut LicmState) {
             }
         }
         other => {
-            state.record_unconditional_expr(other);
+            state.record_unconditional_expr(other, local_names);
             let mut written = HashSet::new();
             collect_written_idents_expr(other, &mut written);
             for w in written {
@@ -254,28 +267,28 @@ fn join_licm_states(a: &LicmState, b: &LicmState) -> LicmState {
     }
 }
 
-fn update_licm_state_stmts(stmts: &[Stmt], state: &mut LicmState) {
+fn update_licm_state_stmts(stmts: &[Stmt], state: &mut LicmState, local_names: &HashSet<String>) {
     for stmt in stmts {
         match stmt {
             Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
-                step_expr_licm_state(e, state);
+                step_expr_licm_state(e, state, local_names);
             }
-            Stmt::Let(n, init) => record_binding_init(n, init.as_ref(), state),
-            Stmt::Const(n, rhs) => record_binding_init(n, Some(rhs), state),
+            Stmt::Let(n, init) => record_binding_init(n, init.as_ref(), state, local_names),
+            Stmt::Const(n, rhs) => record_binding_init(n, Some(rhs), state, local_names),
             Stmt::Lets(decls) => {
                 for (n, init) in decls {
-                    record_binding_init(n, init.as_ref(), state);
+                    record_binding_init(n, init.as_ref(), state, local_names);
                 }
             }
-            Stmt::Block(b) => update_licm_state_stmts(b, state),
+            Stmt::Block(b) => update_licm_state_stmts(b, state, local_names),
             Stmt::If(cond, a, b) => {
-                state.record_unconditional_expr(cond);
+                state.record_unconditional_expr(cond, local_names);
                 let mut a_st = state.clone();
-                update_licm_state_stmts(a, &mut a_st);
+                update_licm_state_stmts(a, &mut a_st, local_names);
                 let a_div = stmts_definitely_diverge(a);
                 if let Some(eb) = b {
                     let mut b_st = state.clone();
-                    update_licm_state_stmts(eb, &mut b_st);
+                    update_licm_state_stmts(eb, &mut b_st, local_names);
                     let b_div = stmts_definitely_diverge(eb);
                     if b_div && !a_div {
                         *state = a_st;
@@ -297,7 +310,8 @@ fn update_licm_state_stmts(stmts: &[Stmt], state: &mut LicmState) {
                     WriteScanMode::NON_DIVERGING,
                 );
                 collect_any_prop_name_writes_stmts(std::slice::from_ref(other), &mut prop_w);
-                let has_call = stmts_have_non_panic_call(std::slice::from_ref(other));
+                let has_call =
+                    stmts_have_mutating_call(std::slice::from_ref(other), local_names, false);
                 state.invalidate_effects(written, prop_w, has_call);
             }
         }
@@ -311,7 +325,7 @@ fn hoist_props_if(
     cx: &mut HoistPropsCx<'_>,
     state: &mut LicmState,
 ) {
-    state.record_unconditional_expr(cond);
+    state.record_unconditional_expr(cond, cx.local_names);
     let mut a_st = state.clone();
     if stmts_have_loop(a) {
         hoist_props_in_block(a, cx, &mut a_st);
@@ -320,10 +334,10 @@ fn hoist_props_if(
             .iter()
             .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
         {
-            update_licm_state_stmts(&a[last_lp + 1..], &mut a_st);
+            update_licm_state_stmts(&a[last_lp + 1..], &mut a_st, cx.local_names);
         }
     } else {
-        update_licm_state_stmts(a, &mut a_st);
+        update_licm_state_stmts(a, &mut a_st, cx.local_names);
     }
     let a_div = stmts_definitely_diverge(a);
 
@@ -335,10 +349,10 @@ fn hoist_props_if(
                 .iter()
                 .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
             {
-                update_licm_state_stmts(&eb[last_lp + 1..], &mut b_st);
+                update_licm_state_stmts(&eb[last_lp + 1..], &mut b_st, cx.local_names);
             }
         } else {
-            update_licm_state_stmts(eb, &mut b_st);
+            update_licm_state_stmts(eb, &mut b_st, cx.local_names);
         }
         let b_div = stmts_definitely_diverge(eb);
         if b_div && !a_div {
@@ -359,7 +373,7 @@ fn hoist_props_switch(
     cx: &mut HoistPropsCx<'_>,
     state: &mut LicmState,
 ) {
-    state.record_unconditional_expr(disc);
+    state.record_unconditional_expr(disc, cx.local_names);
     let mut written = HashSet::new();
     let mut prop_w = HashSet::new();
     let mut has_call = false;
@@ -370,7 +384,7 @@ fn hoist_props_switch(
         }
         collect_written_idents_stmts_with(&c.body, &mut written, WriteScanMode::NON_DIVERGING);
         collect_any_prop_name_writes_stmts(&c.body, &mut prop_w);
-        has_call |= stmts_have_non_panic_call(&c.body);
+        has_call |= stmts_have_mutating_call(&c.body, cx.local_names, false);
     }
     state.invalidate_effects(written, prop_w, has_call);
 }
@@ -422,13 +436,13 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
             }
         },
         Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
-            step_expr_licm_state(e, state);
+            step_expr_licm_state(e, state, cx.local_names);
         }
-        Stmt::Let(n, init) => record_binding_init(n, init.as_ref(), state),
-        Stmt::Const(n, rhs) => record_binding_init(n, Some(rhs), state),
+        Stmt::Let(n, init) => record_binding_init(n, init.as_ref(), state, cx.local_names),
+        Stmt::Const(n, rhs) => record_binding_init(n, Some(rhs), state, cx.local_names),
         Stmt::Lets(decls) => {
             for (n, init) in decls {
-                record_binding_init(n, init.as_ref(), state);
+                record_binding_init(n, init.as_ref(), state, cx.local_names);
             }
         }
         _ => {}
@@ -445,19 +459,26 @@ fn analyze_loop_hoist_candidates(
     let mut props_written_in_loop = HashSet::new();
     let mut any_prop_name_written = HashSet::new();
     let mut field_prop_reads: HashMap<(String, String), usize> = HashMap::new();
+    let mut unwindow_field_reads: HashSet<(String, String)> = HashSet::new();
     let lp = stmts[loop_idx].as_loop().expect("loop");
     if let Some(c) = lp.cond {
         collect_written_idents_expr(c, &mut assigned_in_loop);
         collect_prop_writes_expr(c, &mut props_written_in_loop);
         collect_any_prop_name_writes_expr(c, &mut any_prop_name_written);
         collect_field_prop_reads_expr(c, &mut field_prop_reads);
+        collect_unwindow_field_reads_expr(c, &mut unwindow_field_reads);
     }
     collect_written_idents_stmts_with(lp.body, &mut assigned_in_loop, WriteScanMode::NON_DIVERGING);
     collect_prop_writes_stmts(lp.body, &mut props_written_in_loop);
     collect_any_prop_name_writes_stmts(lp.body, &mut any_prop_name_written);
     collect_field_prop_reads_stmts(lp.body, &mut field_prop_reads);
+    collect_unwindow_field_reads_stmts(lp.body, &mut unwindow_field_reads);
     let has_non_panic =
         lp.cond.is_some_and(expr_has_non_panic_call) || stmts_have_non_panic_call(lp.body);
+    let has_mutating_call = lp
+        .cond
+        .is_some_and(|c| expr_has_mutating_call(c, local_names))
+        || stmts_have_mutating_call(lp.body, local_names, true);
 
     let mut loop_non_null = state.non_null.clone();
     // Any object unconditionally dereferenced on loop entry (e.g. `while (g < a.len)` or
@@ -527,14 +548,17 @@ fn analyze_loop_hoist_candidates(
         props_written_in_loop,
         any_prop_name_written,
         field_prop_reads,
+        unwindow_field_reads,
         has_non_panic,
+        has_mutating_call,
         loop_non_null,
     }
 }
 
-/// Round 1 (call-free loops only): hoist repeated invariant container fields (`a.matrix`,
-/// `a.query`) and propagate straight-line loop-local aliases (`G = $hp_0; G.buf` -> `$hp_0.buf`)
-/// so Round 2 can hoist the underlying `.buf`/`.off`/`.len` lanes out of the loop too.
+/// Round 1 (mutation-free loops only): hoist repeated invariant container fields (`a.matrix`,
+/// `a.query`, `a.b.dict`) and propagate straight-line loop-local aliases (`G = $hp_0; G.buf` ->
+/// `$hp_0.buf`, `ai = $hp_1; __rt.unwindow(ai)` -> `__rt.unwindow($hp_1)`) so Round 2 / Round 3
+/// can hoist the underlying `.buf`/`.off`/`.len` and window-slot lanes out of the loop too.
 fn hoist_loop_field_props(
     loop_stmt: &mut Stmt,
     analysis: &mut LoopHoistAnalysis,
@@ -542,7 +566,7 @@ fn hoist_loop_field_props(
     state: &LicmState,
     pre_hoisted_stmts: &mut Vec<Stmt>,
 ) {
-    if analysis.has_non_panic {
+    if analysis.has_mutating_call {
         return;
     }
     let has_nested_loop = loop_stmt
@@ -550,19 +574,24 @@ fn hoist_loop_field_props(
         .is_some_and(|lp| stmts_have_loop(lp.body));
     for round in 0..2 {
         if round > 0 {
+            analysis.unwindow_field_reads.clear();
             if let Some(lp) = loop_stmt.as_loop() {
                 if let Some(c) = lp.cond {
                     collect_field_prop_reads_expr(c, &mut analysis.field_prop_reads);
+                    collect_unwindow_field_reads_expr(c, &mut analysis.unwindow_field_reads);
                 }
                 collect_field_prop_reads_stmts(lp.body, &mut analysis.field_prop_reads);
+                collect_unwindow_field_reads_stmts(lp.body, &mut analysis.unwindow_field_reads);
             }
         }
         let mut field_cands: Vec<(String, String)> = analysis
             .field_prop_reads
             .drain()
             .filter_map(|((obj, prop), count)| {
-                let allow_single =
-                    has_nested_loop || state.non_null_props.contains(&(obj.clone(), prop.clone()));
+                let key = (obj.clone(), prop.clone());
+                let allow_single = has_nested_loop
+                    || state.non_null_props.contains(&key)
+                    || analysis.unwindow_field_reads.contains(&key);
                 if (count < 2 && !allow_single)
                     || matches!(
                         obj.as_str(),
@@ -571,6 +600,7 @@ fn hoist_loop_field_props(
                             | "BigInt"
                             | "Object"
                             | "Array"
+                            | "ArrayBuffer"
                             | "String"
                             | "Number"
                             | "Reflect"
@@ -608,7 +638,12 @@ fn hoist_loop_field_props(
         }
         if let Some(lp) = loop_stmt.as_loop_mut() {
             let mut aliases = HashMap::new();
-            propagate_loop_slice_aliases_stmts(lp.body, &analysis.assigned_in_loop, &mut aliases);
+            propagate_loop_slice_aliases_stmts(
+                lp.body,
+                &analysis.assigned_in_loop,
+                cx.local_names,
+                &mut aliases,
+            );
         }
         // Refresh per-(ident, prop) writes after Round 1 rewrites (e.g. `a.entries.len = f` ->
         // `$hp_0.len = f`) so Round 2 observes direct writes to hoisted temps too.
@@ -747,7 +782,36 @@ fn hoist_loop_props(
     cx: &mut HoistPropsCx<'_>,
     state: &mut LicmState,
 ) -> usize {
-    // First recurse into nested loops (innermost loops first!).
+    let mut pre_hoisted_stmts: Vec<Stmt> = Vec::new();
+    let has_nested = stmts[i]
+        .as_loop()
+        .is_some_and(|lp| stmts_have_loop(lp.body));
+    let mut extra_inner_non_null: HashSet<String> = HashSet::new();
+
+    // For mutation-free nested loops (e.g. LZ77 `find_match`), hoist outer-loop-invariant field
+    // chains and window-slot unpackings (`__rt.unwindow` / `raw_array_to_ref`) BEFORE recursing
+    // so they are hoisted ONCE out of the outermost invariant loop instead of inside an outer loop.
+    if has_nested {
+        let mut pre_analysis = analyze_loop_hoist_candidates(stmts, i, cx.local_names, state);
+        if !pre_analysis.has_mutating_call {
+            let prev_nn = pre_analysis.loop_non_null.clone();
+            hoist_loop_field_props(
+                &mut stmts[i],
+                &mut pre_analysis,
+                cx,
+                state,
+                &mut pre_hoisted_stmts,
+            );
+            for nn in &pre_analysis.loop_non_null {
+                if !prev_nn.contains(nn) {
+                    extra_inner_non_null.insert(nn.clone());
+                }
+            }
+            hoist_loop_window_ops(&mut stmts[i], &pre_analysis, cx, &mut pre_hoisted_stmts);
+        }
+    }
+
+    // Recurse into nested loops to hoist inner-only invariants.
     if let Some(lp) = stmts[i].as_loop_mut() {
         let mut written = HashSet::new();
         let mut prop_w = HashSet::new();
@@ -757,15 +821,18 @@ fn hoist_loop_props(
         }
         collect_written_idents_stmts_with(lp.body, &mut written, WriteScanMode::NON_DIVERGING);
         collect_any_prop_name_writes_stmts(lp.body, &mut prop_w);
-        let has_call = lp.cond.as_deref().is_some_and(expr_has_non_panic_call)
-            || stmts_have_non_panic_call(lp.body);
+        let has_call = lp
+            .cond
+            .as_deref()
+            .is_some_and(|c| expr_has_mutating_call(c, cx.local_names))
+            || stmts_have_mutating_call(lp.body, cx.local_names, true);
         let mut inner_st = state.clone();
+        inner_st.non_null.extend(extra_inner_non_null);
         inner_st.invalidate_effects(written, prop_w, has_call);
         hoist_props_in_block(lp.body, cx, &mut inner_st);
     }
 
     let mut analysis = analyze_loop_hoist_candidates(stmts, i, cx.local_names, state);
-    let mut pre_hoisted_stmts: Vec<Stmt> = Vec::new();
     hoist_loop_field_props(
         &mut stmts[i],
         &mut analysis,
@@ -774,16 +841,22 @@ fn hoist_loop_props(
         &mut pre_hoisted_stmts,
     );
     hoist_loop_slice_props(&mut stmts[i], &analysis, cx, &mut pre_hoisted_stmts);
+    hoist_loop_window_ops(&mut stmts[i], &analysis, cx, &mut pre_hoisted_stmts);
 
     let spliced = pre_hoisted_stmts.len();
     if spliced > 0 {
         stmts.splice(i..i, pre_hoisted_stmts);
     }
 
+    let post_has_mutating_call = stmts[i + spliced].as_loop().is_some_and(|lp| {
+        lp.cond
+            .is_some_and(|c| expr_has_mutating_call(c, cx.local_names))
+            || stmts_have_mutating_call(lp.body, cx.local_names, false)
+    });
     state.invalidate_effects(
         analysis.assigned_in_loop,
         analysis.any_prop_name_written,
-        analysis.has_non_panic,
+        post_has_mutating_call,
     );
     spliced
 }
@@ -998,15 +1071,44 @@ fn collect_slice_prop_reads_stmts(stmts: &[Stmt], out: &mut HashMap<(String, Str
 }
 
 /// Propagates straight-line loop-local invariant aliases (`G = $hp_0; an = G.buf, ao = G.len;` ->
-/// `an = $hp_0.buf, ao = $hp_0.len;`) so a 2nd-level slice-prop LICM pass sees invariant bases.
-fn propagate_loop_slice_aliases_expr(expr: &mut Expr, aliases: &HashMap<String, String>) {
-    struct Rewriter<'a>(&'a HashMap<String, String>);
+/// `an = $hp_0.buf, ao = $hp_0.len;`, plus `__rt.unwindow(ai)` / `raw_array_to_ref(g)` ->
+/// `$hp_1`) so 2nd-level slice-prop and window-slot LICM passes see invariant bases.
+fn propagate_loop_slice_aliases_expr(
+    expr: &mut Expr,
+    aliases: &HashMap<String, String>,
+    local_names: &HashSet<String>,
+) {
+    struct Rewriter<'a> {
+        aliases: &'a HashMap<String, String>,
+        local_names: &'a HashSet<String>,
+    }
     impl VisitMut for Rewriter<'_> {
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if let Some(p_name) = match_raw_array_to_ref_ident(expr, self.local_names) {
+                if let Some(inv) = self.aliases.get(p_name) {
+                    let from = p_name.to_owned();
+                    let to = inv.clone();
+                    replace_ident_in_expr(expr, &from, &to);
+                    return;
+                }
+            }
+            if let Expr::Call(callee, args) = expr {
+                if rt_member(callee) == Some("unwindow") && matches!(args.len(), 1 | 2) {
+                    if let Expr::Ident(id) = &mut args[0] {
+                        if let Some(inv) = self.aliases.get(id) {
+                            *id = inv.clone();
+                        }
+                    }
+                    for a in args.iter_mut().skip(1) {
+                        self.visit_expr_mut(a);
+                    }
+                    return;
+                }
+            }
             match expr {
                 Expr::Member(obj, prop) if is_slice_prop(prop) => {
                     if let Expr::Ident(id) = obj.as_mut() {
-                        if let Some(inv) = self.0.get(id) {
+                        if let Some(inv) = self.aliases.get(id) {
                             *id = inv.clone();
                             return;
                         }
@@ -1014,7 +1116,7 @@ fn propagate_loop_slice_aliases_expr(expr: &mut Expr, aliases: &HashMap<String, 
                 }
                 Expr::Index(obj, key) if matches!(key.as_ref(), Expr::Str(prop) if is_slice_prop(prop)) => {
                     if let Expr::Ident(id) = obj.as_mut() {
-                        if let Some(inv) = self.0.get(id) {
+                        if let Some(inv) = self.aliases.get(id) {
                             *id = inv.clone();
                             return;
                         }
@@ -1042,22 +1144,27 @@ fn propagate_loop_slice_aliases_expr(expr: &mut Expr, aliases: &HashMap<String, 
             }
         }
     }
-    Rewriter(aliases).visit_expr_mut(expr);
+    Rewriter {
+        aliases,
+        local_names,
+    }
+    .visit_expr_mut(expr);
 }
 
 fn propagate_loop_slice_aliases_assign(
     expr: &mut Expr,
     assigned_in_loop: &HashSet<String>,
+    local_names: &HashSet<String>,
     aliases: &mut HashMap<String, String>,
 ) {
     match expr {
         Expr::Seq(items) => {
             for item in items {
-                propagate_loop_slice_aliases_assign(item, assigned_in_loop, aliases);
+                propagate_loop_slice_aliases_assign(item, assigned_in_loop, local_names, aliases);
             }
         }
         Expr::Assign(lhs, rhs) => {
-            propagate_loop_slice_aliases_expr(rhs, aliases);
+            propagate_loop_slice_aliases_expr(rhs, aliases, local_names);
             if let Expr::Ident(dst) = lhs.as_ref() {
                 let dst = dst.clone();
                 aliases.remove(&dst);
@@ -1068,15 +1175,15 @@ fn propagate_loop_slice_aliases_assign(
                 }
             } else {
                 if let Expr::Member(base, _) = lhs.as_mut() {
-                    propagate_loop_slice_aliases_expr(base, aliases);
+                    propagate_loop_slice_aliases_expr(base, aliases, local_names);
                 } else if let Expr::Index(base, key) = lhs.as_mut() {
                     if matches!(key.as_ref(), Expr::Str(_)) {
-                        propagate_loop_slice_aliases_expr(base, aliases);
+                        propagate_loop_slice_aliases_expr(base, aliases, local_names);
                     } else {
-                        propagate_loop_slice_aliases_expr(lhs, aliases);
+                        propagate_loop_slice_aliases_expr(lhs, aliases, local_names);
                     }
                 } else {
-                    propagate_loop_slice_aliases_expr(lhs, aliases);
+                    propagate_loop_slice_aliases_expr(lhs, aliases, local_names);
                 }
                 let mut w = HashSet::new();
                 collect_written_idents_expr(lhs, &mut w);
@@ -1086,7 +1193,7 @@ fn propagate_loop_slice_aliases_assign(
             }
         }
         other => {
-            propagate_loop_slice_aliases_expr(other, aliases);
+            propagate_loop_slice_aliases_expr(other, aliases, local_names);
             let mut w = HashSet::new();
             collect_written_idents_expr(other, &mut w);
             for k in w {
@@ -1099,15 +1206,16 @@ fn propagate_loop_slice_aliases_assign(
 fn propagate_loop_slice_aliases_stmts(
     stmts: &mut [Stmt],
     assigned_in_loop: &HashSet<String>,
+    local_names: &HashSet<String>,
     aliases: &mut HashMap<String, String>,
 ) {
     for stmt in stmts.iter_mut() {
         match stmt {
             Stmt::ExprStmt(e) => {
-                propagate_loop_slice_aliases_assign(e, assigned_in_loop, aliases);
+                propagate_loop_slice_aliases_assign(e, assigned_in_loop, local_names, aliases);
             }
             Stmt::Const(dst, rhs) | Stmt::Let(dst, Some(rhs)) => {
-                propagate_loop_slice_aliases_expr(rhs, aliases);
+                propagate_loop_slice_aliases_expr(rhs, aliases, local_names);
                 let dst = dst.clone();
                 aliases.remove(&dst);
                 if let Expr::Ident(src) = rhs {
@@ -1117,7 +1225,7 @@ fn propagate_loop_slice_aliases_stmts(
                 }
             }
             Stmt::Throw(e) | Stmt::Return(Some(e)) => {
-                propagate_loop_slice_aliases_expr(e, aliases);
+                propagate_loop_slice_aliases_expr(e, aliases, local_names);
                 let mut w = HashSet::new();
                 collect_written_idents_expr(e, &mut w);
                 for k in w {
@@ -1125,17 +1233,17 @@ fn propagate_loop_slice_aliases_stmts(
                 }
             }
             Stmt::If(c, a, b) => {
-                propagate_loop_slice_aliases_expr(c, aliases);
+                propagate_loop_slice_aliases_expr(c, aliases, local_names);
                 let mut cw = HashSet::new();
                 collect_written_idents_expr(c, &mut cw);
                 for k in cw {
                     aliases.remove(&k);
                 }
                 let mut a_al = aliases.clone();
-                propagate_loop_slice_aliases_stmts(a, assigned_in_loop, &mut a_al);
+                propagate_loop_slice_aliases_stmts(a, assigned_in_loop, local_names, &mut a_al);
                 if let Some(b) = b {
                     let mut b_al = aliases.clone();
-                    propagate_loop_slice_aliases_stmts(b, assigned_in_loop, &mut b_al);
+                    propagate_loop_slice_aliases_stmts(b, assigned_in_loop, local_names, &mut b_al);
                 }
                 let mut w = HashSet::new();
                 collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
@@ -1147,12 +1255,70 @@ fn propagate_loop_slice_aliases_stmts(
                 }
             }
             Stmt::Block(b) => {
-                propagate_loop_slice_aliases_stmts(b, assigned_in_loop, aliases);
+                propagate_loop_slice_aliases_stmts(b, assigned_in_loop, local_names, aliases);
+            }
+            Stmt::LoopForever(_, b) => {
+                let mut w = HashSet::new();
+                collect_written_idents_stmts_with(b, &mut w, WriteScanMode::ALL);
+                for k in &w {
+                    aliases.remove(k);
+                }
+                let mut inner_al = aliases.clone();
+                propagate_loop_slice_aliases_stmts(b, assigned_in_loop, local_names, &mut inner_al);
+            }
+            Stmt::While(c, b) => {
+                let mut w = HashSet::new();
+                collect_written_idents_expr(c, &mut w);
+                collect_written_idents_stmts_with(b, &mut w, WriteScanMode::ALL);
+                for k in &w {
+                    aliases.remove(k);
+                }
+                propagate_loop_slice_aliases_expr(c, aliases, local_names);
+                let mut inner_al = aliases.clone();
+                propagate_loop_slice_aliases_stmts(b, assigned_in_loop, local_names, &mut inner_al);
             }
             Stmt::Labeled(_, inner) => {
-                if let Stmt::Block(b) = inner.as_mut() {
-                    let mut b_al = aliases.clone();
-                    propagate_loop_slice_aliases_stmts(b, assigned_in_loop, &mut b_al);
+                match inner.as_mut() {
+                    Stmt::Block(b) => {
+                        let mut b_al = aliases.clone();
+                        propagate_loop_slice_aliases_stmts(
+                            b,
+                            assigned_in_loop,
+                            local_names,
+                            &mut b_al,
+                        );
+                    }
+                    Stmt::LoopForever(_, b) => {
+                        let mut w = HashSet::new();
+                        collect_written_idents_stmts_with(b, &mut w, WriteScanMode::ALL);
+                        for k in &w {
+                            aliases.remove(k);
+                        }
+                        let mut inner_al = aliases.clone();
+                        propagate_loop_slice_aliases_stmts(
+                            b,
+                            assigned_in_loop,
+                            local_names,
+                            &mut inner_al,
+                        );
+                    }
+                    Stmt::While(c, b) => {
+                        let mut w = HashSet::new();
+                        collect_written_idents_expr(c, &mut w);
+                        collect_written_idents_stmts_with(b, &mut w, WriteScanMode::ALL);
+                        for k in &w {
+                            aliases.remove(k);
+                        }
+                        propagate_loop_slice_aliases_expr(c, aliases, local_names);
+                        let mut inner_al = aliases.clone();
+                        propagate_loop_slice_aliases_stmts(
+                            b,
+                            assigned_in_loop,
+                            local_names,
+                            &mut inner_al,
+                        );
+                    }
+                    _ => {}
                 }
                 let mut w = HashSet::new();
                 collect_written_idents_stmts_with(
@@ -1498,6 +1664,710 @@ fn replace_hoisted_props_stmt(stmt: &mut Stmt, subst: &HashMap<(String, String),
         }
     }
     Rewriter(subst).visit_stmt_mut(stmt);
+}
+
+fn count_all_ident_reads_in_fn(stmts: &[Stmt]) -> (HashMap<String, usize>, bool) {
+    struct Counter {
+        reads: HashMap<String, usize>,
+        has_raw: bool,
+    }
+    impl Visit for Counter {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(stmt, Stmt::Raw(_)) {
+                self.has_raw = true;
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Raw(_) => {
+                    self.has_raw = true;
+                }
+                Expr::Ident(id) => {
+                    *self.reads.entry(id.clone()).or_default() += 1;
+                }
+                Expr::Assign(lhs, rhs) => {
+                    if !matches!(lhs.as_ref(), Expr::Ident(_)) {
+                        self.visit_expr(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut c = Counter {
+        reads: HashMap::new(),
+        has_raw: false,
+    };
+    c.visit_stmts(stmts);
+    (c.reads, c.has_raw)
+}
+
+fn is_typed_array_ctor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Uint8Array"
+            | "Int8Array"
+            | "Uint16Array"
+            | "Int16Array"
+            | "Uint32Array"
+            | "Int32Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+    )
+}
+
+fn is_pure_char_callee_local(callee: &Expr) -> bool {
+    match callee {
+        Expr::Member(obj, prop) => match obj.as_ref() {
+            Expr::Ident(base) if base == "String" && prop == "fromCharCode" => true,
+            Expr::Ident(base) if base == "__rt" && prop == "bstr_char" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn flatten_and_terms<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary(BinOp::And, l, r) = expr {
+        flatten_and_terms(l, out);
+        flatten_and_terms(r, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn is_member_of_ident(expr: &Expr, ident: &str, prop: &str) -> bool {
+    matches!(expr, Expr::Member(obj, p) if p == prop && matches!(obj.as_ref(), Expr::Ident(id) if id == ident))
+}
+
+fn expr_is_pure_raw_array_cond(expr: &Expr, p: &str, local_names: &HashSet<String>) -> bool {
+    struct Checker<'a> {
+        p: &'a str,
+        local_names: &'a HashSet<String>,
+    }
+    impl TryVisit for Checker<'_> {
+        type Break = ();
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Ident(id) => {
+                    if id == self.p
+                        || ((id == "ArrayBuffer" || is_typed_array_ctor_name(id))
+                            && !self.local_names.contains(id))
+                    {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                }
+                Expr::Num(_)
+                | Expr::RawNum(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Null
+                | Expr::Undefined => ControlFlow::Continue(()),
+                Expr::Unary(UnOp::TypeOf, inner) => self.visit_expr(inner),
+                Expr::Binary(
+                    BinOp::And
+                    | BinOp::StrictEq
+                    | BinOp::StrictNe
+                    | BinOp::Ge
+                    | BinOp::Le
+                    | BinOp::Add,
+                    l,
+                    r,
+                ) => {
+                    self.visit_expr(l)?;
+                    self.visit_expr(r)
+                }
+                Expr::Member(obj, prop)
+                    if matches!(prop.as_str(), "$b" | "$o" | "$w" | "constructor" | "length") =>
+                {
+                    self.visit_expr(obj)
+                }
+                Expr::Call(callee, args)
+                    if args.len() == 1
+                        && matches!(
+                            callee.as_ref(),
+                            Expr::Member(obj, prop)
+                                if prop == "isView"
+                                    && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
+                                    && !self.local_names.contains("ArrayBuffer")
+                        ) =>
+                {
+                    self.visit_expr(&args[0])
+                }
+                _ => ControlFlow::Break(()),
+            }
+        }
+    }
+    Checker { p, local_names }.visit_expr(expr).is_continue()
+}
+
+fn expr_is_raw_array_subarray(expr: &Expr, p: &str) -> bool {
+    let is_subarray_call = |e: &Expr| -> bool {
+        let Expr::Call(callee, args) = e else {
+            return false;
+        };
+        let Expr::Member(obj, prop) = callee.as_ref() else {
+            return false;
+        };
+        if prop != "subarray"
+            || args.len() != 2
+            || !is_member_of_ident(obj, p, rcgjs_object::ptr::BUF)
+        {
+            return false;
+        }
+        let ok_arg = |a: &Expr| -> bool {
+            is_member_of_ident(a, p, rcgjs_object::ptr::OFF)
+                || matches!(
+                    a,
+                    Expr::Binary(BinOp::Add, l, r)
+                        if is_member_of_ident(l, p, rcgjs_object::ptr::OFF)
+                            && matches!(r.as_ref(), Expr::Num(_))
+                )
+        };
+        ok_arg(&args[0]) && ok_arg(&args[1])
+    };
+    if is_subarray_call(expr) {
+        return true;
+    }
+    if let Expr::Cond(cond, t, e) = expr {
+        if is_member_of_ident(t, p, rcgjs_object::ptr::BUF) && is_subarray_call(e) {
+            if let Expr::Binary(BinOp::And, l, r) = cond.as_ref() {
+                let off_zero = matches!(
+                    l.as_ref(),
+                    Expr::Binary(BinOp::StrictEq, a, b)
+                        if is_member_of_ident(a, p, rcgjs_object::ptr::OFF)
+                            && matches!(b.as_ref(), Expr::Num(n) if *n == 0.0)
+                );
+                let len_eq = matches!(
+                    r.as_ref(),
+                    Expr::Binary(BinOp::StrictEq, a, b)
+                        if matches!(
+                            a.as_ref(),
+                            Expr::Member(buf, prop)
+                                if prop == "length"
+                                    && is_member_of_ident(buf, p, rcgjs_object::ptr::BUF)
+                        ) && matches!(b.as_ref(), Expr::Num(_))
+                );
+                return off_zero && len_eq;
+            }
+        }
+    }
+    false
+}
+
+/// Recognizes the `raw_array_to_ref` window-slot fast-path ternary emitted by `ptr.rs` when
+/// applied to an identifier `p`:
+/// `p !== null && typeof p === "object" && p.$w !== void 0 && (ArrayBuffer.isView(p.$b) && ...) ? ... : __rt.array_ref(p, N[, es])`.
+fn match_raw_array_to_ref_ident<'a>(
+    expr: &'a Expr,
+    local_names: &HashSet<String>,
+) -> Option<&'a str> {
+    let Expr::Cond(cond, then_e, else_e) = expr else {
+        return None;
+    };
+    let ("array_ref", args) = rt_call(else_e)? else {
+        return None;
+    };
+    if !(args.len() == 2 || args.len() == 3) {
+        return None;
+    }
+    let Expr::Ident(p) = &args[0] else {
+        return None;
+    };
+    if !matches!(&args[1], Expr::Num(n) if n.is_finite() && *n >= 1.0) {
+        return None;
+    }
+    if args.len() == 3 && !matches!(&args[2], Expr::Num(_)) {
+        return None;
+    }
+    let mut terms = Vec::new();
+    flatten_and_terms(cond, &mut terms);
+    if terms.len() < 5 {
+        return None;
+    }
+    let t0_ok = matches!(
+        terms[0],
+        Expr::Binary(BinOp::StrictNe, l, r)
+            if matches!(l.as_ref(), Expr::Ident(id) if id == p)
+                && matches!(r.as_ref(), Expr::Null)
+    );
+    let t1_ok = matches!(
+        terms[1],
+        Expr::Binary(BinOp::StrictEq, l, r)
+            if matches!(
+                l.as_ref(),
+                Expr::Unary(UnOp::TypeOf, inner)
+                    if matches!(inner.as_ref(), Expr::Ident(id) if id == p)
+            ) && matches!(r.as_ref(), Expr::Str(s) if s == "object")
+    );
+    let t2_ok = matches!(
+        terms[2],
+        Expr::Binary(BinOp::StrictNe, l, r)
+            if is_member_of_ident(l, p, rcgjs_object::ptr::WINDOW)
+                && matches!(r.as_ref(), Expr::Undefined)
+    );
+    let t3_ok = matches!(
+        terms[3],
+        Expr::Call(callee, cargs)
+            if cargs.len() == 1
+                && is_member_of_ident(&cargs[0], p, rcgjs_object::ptr::BUF)
+                && matches!(
+                    callee.as_ref(),
+                    Expr::Member(obj, prop)
+                        if prop == "isView"
+                            && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
+                            && !local_names.contains("ArrayBuffer")
+                )
+    );
+    let t4_ok = matches!(
+        terms[4],
+        Expr::Binary(BinOp::StrictEq, l, r)
+            if matches!(
+                l.as_ref(),
+                Expr::Member(buf, prop)
+                    if prop == "constructor"
+                        && is_member_of_ident(buf, p, rcgjs_object::ptr::BUF)
+            ) && matches!(
+                r.as_ref(),
+                Expr::Ident(ctor)
+                    if is_typed_array_ctor_name(ctor) && !local_names.contains(ctor)
+            )
+    );
+    if !(t0_ok && t1_ok && t2_ok && t3_ok && t4_ok) {
+        return None;
+    }
+    if !expr_is_pure_raw_array_cond(cond, p, local_names) || !expr_is_raw_array_subarray(then_e, p)
+    {
+        return None;
+    }
+    Some(p.as_str())
+}
+
+fn replace_ident_in_expr(expr: &mut Expr, from: &str, to: &str) {
+    struct Renamer<'a> {
+        from: &'a str,
+        to: &'a str,
+    }
+    impl VisitMut for Renamer<'_> {
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if let Expr::Ident(id) = expr {
+                if id == self.from {
+                    *id = self.to.to_owned();
+                }
+                return;
+            }
+            if !matches!(expr, Expr::Arrow(..)) {
+                jsast::walk_expr_mut(self, expr);
+            }
+        }
+    }
+    Renamer { from, to }.visit_expr_mut(expr);
+}
+
+struct MutatingCallFinder<'a> {
+    local_names: &'a HashSet<String>,
+    skip_diverging: bool,
+}
+
+impl TryVisit for MutatingCallFinder<'_> {
+    type Break = ();
+    fn visit_stmts(&mut self, stmts: &[Stmt]) -> ControlFlow<()> {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if self.skip_diverging
+                && matches!(stmt, Stmt::ExprStmt(_))
+                && matches!(stmts.get(i + 1), Some(Stmt::Throw(_)))
+            {
+                continue;
+            }
+            self.visit_stmt(stmt)?;
+        }
+        ControlFlow::Continue(())
+    }
+    fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+        match stmt {
+            Stmt::Throw(_) | Stmt::FunctionDecl { .. } => ControlFlow::Continue(()),
+            Stmt::TryCatch { body, handler, .. } => {
+                // A `throw` inside `try` can be caught and resume the enclosing loop, so do not
+                // treat diverging statements inside `try` as exiting the loop.
+                let prev = self.skip_diverging;
+                self.skip_diverging = false;
+                let res = self.visit_stmts(body);
+                self.skip_diverging = prev;
+                res?;
+                self.visit_stmts(handler)
+            }
+            Stmt::If(c, a, b) if self.skip_diverging => {
+                self.visit_expr(c)?;
+                if !stmts_definitely_diverge(a) {
+                    self.visit_stmts(a)?;
+                }
+                if let Some(eb) = b {
+                    if !stmts_definitely_diverge(eb) {
+                        self.visit_stmts(eb)?;
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+            _ => jsast::try_walk_stmt(self, stmt),
+        }
+    }
+    fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if match_raw_array_to_ref_ident(expr, self.local_names).is_some() {
+            return ControlFlow::Continue(());
+        }
+        match expr {
+            Expr::New(..) | Expr::Raw(_) => ControlFlow::Break(()),
+            Expr::Arrow(..) => ControlFlow::Continue(()),
+            Expr::Call(callee, args) => {
+                if is_panic_callee(callee) {
+                    return ControlFlow::Continue(());
+                }
+                let is_readonly_rt = matches!(rt_member(callee), Some("unwindow" | "array_ref"));
+                let is_pure_array_check = matches!(
+                    callee.as_ref(),
+                    Expr::Member(obj, prop)
+                        if (prop == "isView"
+                            && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
+                            && !self.local_names.contains("ArrayBuffer"))
+                            || (prop == "isArray"
+                                && matches!(obj.as_ref(), Expr::Ident(b) if b == "Array")
+                                && !self.local_names.contains("Array"))
+                );
+                if !is_pure_math_callee(callee)
+                    && !is_pure_char_callee_local(callee)
+                    && !is_readonly_rt
+                    && !is_pure_array_check
+                {
+                    return ControlFlow::Break(());
+                }
+                for a in args {
+                    self.visit_expr(a)?;
+                }
+                ControlFlow::Continue(())
+            }
+            _ => jsast::try_walk_expr(self, expr),
+        }
+    }
+}
+
+fn expr_has_mutating_call(expr: &Expr, local_names: &HashSet<String>) -> bool {
+    MutatingCallFinder {
+        local_names,
+        skip_diverging: true,
+    }
+    .visit_expr(expr)
+    .is_break()
+}
+
+fn stmts_have_mutating_call(
+    stmts: &[Stmt],
+    local_names: &HashSet<String>,
+    skip_diverging: bool,
+) -> bool {
+    MutatingCallFinder {
+        local_names,
+        skip_diverging,
+    }
+    .visit_stmts(stmts)
+    .is_break()
+}
+
+struct UnwindowFieldCollector<'a>(&'a mut HashSet<(String, String)>);
+
+impl Visit for UnwindowFieldCollector<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+            jsast::walk_stmt(self, stmt);
+        }
+    }
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Some(("unwindow", args)) = rt_call(expr) {
+            if let Some(arg0) = args.first() {
+                if let Some((Expr::Ident(obj), prop)) = static_prop_access(arg0) {
+                    if is_hoistable_field_prop(prop) {
+                        self.0.insert((obj.clone(), prop.to_owned()));
+                    }
+                }
+            }
+        }
+        if !matches!(expr, Expr::Arrow(..)) {
+            jsast::walk_expr(self, expr);
+        }
+    }
+}
+
+fn collect_unwindow_field_reads_expr(expr: &Expr, out: &mut HashSet<(String, String)>) {
+    UnwindowFieldCollector(out).visit_expr(expr);
+}
+
+fn collect_unwindow_field_reads_stmts(stmts: &[Stmt], out: &mut HashSet<(String, String)>) {
+    UnwindowFieldCollector(out).visit_stmts(stmts);
+}
+
+/// Matches `($t = __rt.unwindow(p[, width]), $t.$b)[$t.$o (+ idx)?]` where `p` is an identifier.
+/// Returns `(temp_name, ptr_ident)`.
+fn match_unwindow_ident_index(expr: &Expr) -> Option<(&str, &str)> {
+    let Expr::Index(base, key) = expr else {
+        return None;
+    };
+    let Expr::Seq(items) = base.as_ref() else {
+        return None;
+    };
+    if items.len() != 2 {
+        return None;
+    }
+    let Expr::Assign(lhs, rhs) = &items[0] else {
+        return None;
+    };
+    let Expr::Ident(t) = lhs.as_ref() else {
+        return None;
+    };
+    if !is_member_of_ident(&items[1], t, rcgjs_object::ptr::BUF) {
+        return None;
+    }
+    let ("unwindow", args) = rt_call(rhs)? else {
+        return None;
+    };
+    if args.is_empty() || args.len() > 2 {
+        return None;
+    }
+    let Expr::Ident(p) = &args[0] else {
+        return None;
+    };
+    if p == t {
+        return None;
+    }
+    if args.len() == 2 && (expr_has_side_effect(&args[1]) || expr_mentions_ident(&args[1], t)) {
+        return None;
+    }
+    let key_ok = is_member_of_ident(key, t, rcgjs_object::ptr::OFF)
+        || matches!(
+            key.as_ref(),
+            Expr::Binary(BinOp::Add, l, r)
+                if is_member_of_ident(l, t, rcgjs_object::ptr::OFF) && !expr_mentions_ident(r, t)
+        );
+    key_ok.then_some((t.as_str(), p.as_str()))
+}
+
+/// Round 3 (mutation-free loops only): hoist loop-invariant window-slot unpackings
+/// (`($t = __rt.unwindow(p), $t.$b)[$t.$o + idx]`) and `raw_array_to_ref(p)` checks out of the
+/// loop with exception-free preheader guards, eliminating per-iteration `__rt.unwindow` calls,
+/// `{ $b, $o }` allocations, and repeated TypedArray validation checks.
+fn hoist_loop_window_ops(
+    loop_stmt: &mut Stmt,
+    analysis: &LoopHoistAnalysis,
+    cx: &mut HoistPropsCx<'_>,
+    pre_hoisted_stmts: &mut Vec<Stmt>,
+) {
+    if analysis.has_mutating_call
+        || cx.fn_has_raw
+        || analysis
+            .any_prop_name_written
+            .contains(rcgjs_object::ptr::BUF)
+        || analysis
+            .any_prop_name_written
+            .contains(rcgjs_object::ptr::OFF)
+        || analysis
+            .any_prop_name_written
+            .contains(rcgjs_object::ptr::WINDOW)
+    {
+        return;
+    }
+
+    struct Collector<'a> {
+        assigned_in_loop: &'a HashSet<String>,
+        local_names: &'a HashSet<String>,
+        fn_ident_reads: &'a HashMap<String, usize>,
+        unwindow_ptrs: HashSet<String>,
+        raw_array_cands: HashMap<String, (Expr, Expr)>,
+    }
+    impl Visit for Collector<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Some((t, p)) = match_unwindow_ident_index(expr) {
+                if !self.assigned_in_loop.contains(p)
+                    && self.fn_ident_reads.get(t).copied() == Some(2)
+                {
+                    self.unwindow_ptrs.insert(p.to_owned());
+                }
+            }
+            if let Some(p) = match_raw_array_to_ref_ident(expr, self.local_names) {
+                if !self.assigned_in_loop.contains(p) {
+                    if let Expr::Cond(cond, then_e, _) = expr {
+                        let key = format!("{cond}||{then_e}");
+                        self.raw_array_cands
+                            .entry(key)
+                            .or_insert_with(|| ((**cond).clone(), (**then_e).clone()));
+                    }
+                    return;
+                }
+            }
+            if !matches!(expr, Expr::Arrow(..)) {
+                jsast::walk_expr(self, expr);
+            }
+        }
+    }
+
+    let mut collector = Collector {
+        assigned_in_loop: &analysis.assigned_in_loop,
+        local_names: cx.local_names,
+        fn_ident_reads: &cx.fn_ident_reads,
+        unwindow_ptrs: HashSet::new(),
+        raw_array_cands: HashMap::new(),
+    };
+    collector.visit_stmt(loop_stmt);
+    let Collector {
+        unwindow_ptrs,
+        mut raw_array_cands,
+        ..
+    } = collector;
+
+    if unwindow_ptrs.is_empty() && raw_array_cands.is_empty() {
+        return;
+    }
+
+    let mut unwindow_map: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut unw_ptrs: Vec<String> = unwindow_ptrs.into_iter().collect();
+    unw_ptrs.sort();
+    for p in unw_ptrs {
+        let hw = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hw_");
+        let hb = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hb_");
+        let ho = alloc_fresh_local(cx.local_names, cx.extra_decls, "$ho_");
+        let is_win = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, jsast::id(&p), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(UnOp::TypeOf, jsast::id(&p)),
+                    jsast::string("object"),
+                ),
+            ),
+            jsast::binary(
+                BinOp::StrictNe,
+                jsast::member(jsast::id(&p), rcgjs_object::ptr::WINDOW),
+                jsast::undefined(),
+            ),
+        );
+        pre_hoisted_stmts.push(jsast::assign_stmt(jsast::id(&hw), is_win));
+        pre_hoisted_stmts.push(jsast::assign_stmt(
+            jsast::id(&hb),
+            jsast::cond(
+                jsast::id(&hw),
+                jsast::member(jsast::id(&p), rcgjs_object::ptr::BUF),
+                jsast::undefined(),
+            ),
+        ));
+        pre_hoisted_stmts.push(jsast::assign_stmt(
+            jsast::id(&ho),
+            jsast::cond(
+                jsast::id(&hw),
+                jsast::member(jsast::id(&p), rcgjs_object::ptr::OFF),
+                jsast::num(0),
+            ),
+        ));
+        unwindow_map.insert(p, (hw, hb, ho));
+    }
+
+    let mut raw_arr_map: HashMap<String, String> = HashMap::new();
+    let mut raw_keys: Vec<String> = raw_array_cands.keys().cloned().collect();
+    raw_keys.sort();
+    for key in raw_keys {
+        let (cond, then_e) = raw_array_cands.remove(&key).expect("key present");
+        let ha = alloc_fresh_local(cx.local_names, cx.extra_decls, "$ha_");
+        pre_hoisted_stmts.push(jsast::assign_stmt(
+            jsast::id(&ha),
+            jsast::cond(cond, then_e, jsast::undefined()),
+        ));
+        raw_arr_map.insert(key, ha);
+    }
+
+    struct Rewriter<'a> {
+        local_names: &'a HashSet<String>,
+        fn_ident_reads: &'a HashMap<String, usize>,
+        unwindow_map: &'a HashMap<String, (String, String, String)>,
+        raw_arr_map: &'a HashMap<String, String>,
+    }
+    impl VisitMut for Rewriter<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if !self.raw_arr_map.is_empty()
+                && match_raw_array_to_ref_ident(expr, self.local_names).is_some()
+            {
+                if let Expr::Cond(cond, then_e, _) = expr {
+                    let key = format!("{cond}||{then_e}");
+                    if let Some(ha) = self.raw_arr_map.get(&key) {
+                        let placeholder = Expr::Undefined;
+                        let Expr::Cond(_, _, else_e) = std::mem::replace(expr, placeholder) else {
+                            unreachable!()
+                        };
+                        *expr = jsast::cond(
+                            jsast::binary(BinOp::StrictNe, jsast::id(ha), jsast::undefined()),
+                            jsast::id(ha),
+                            *else_e,
+                        );
+                        return;
+                    }
+                }
+            }
+            if !self.unwindow_map.is_empty() {
+                let matched = match_unwindow_ident_index(expr).and_then(|(t, p)| {
+                    if self.fn_ident_reads.get(t).copied() == Some(2) {
+                        self.unwindow_map.get(p).cloned()
+                    } else {
+                        None
+                    }
+                });
+                if let Some((hw, hb, ho)) = matched {
+                    let placeholder = Expr::Undefined;
+                    let Expr::Index(base, key) = std::mem::replace(expr, placeholder) else {
+                        unreachable!()
+                    };
+                    let new_base = jsast::cond(jsast::id(&hw), jsast::id(&hb), *base);
+                    let new_key = match *key {
+                        Expr::Binary(BinOp::Add, off_member, mut idx) => {
+                            self.visit_expr_mut(&mut idx);
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::cond(jsast::id(&hw), jsast::id(&ho), *off_member),
+                                *idx,
+                            )
+                        }
+                        off_member => jsast::cond(jsast::id(&hw), jsast::id(&ho), off_member),
+                    };
+                    *expr = jsast::index(new_base, new_key);
+                    return;
+                }
+            }
+            if !matches!(expr, Expr::Arrow(..)) {
+                jsast::walk_expr_mut(self, expr);
+            }
+        }
+    }
+
+    Rewriter {
+        local_names: cx.local_names,
+        fn_ident_reads: &cx.fn_ident_reads,
+        unwindow_map: &unwindow_map,
+        raw_arr_map: &raw_arr_map,
+    }
+    .visit_stmt_mut(loop_stmt);
 }
 
 // =================================================================================================
@@ -3332,6 +4202,214 @@ mod v6_2d_tests {
         assert!(
             !js.contains("$hb_") && !js.contains("$ho_"),
             "must NOT hoist b.$b/b.$o under pre-loop `if (d === g)` when else does not exit:\n{js}"
+        );
+    }
+
+    #[test]
+    fn hoists_nested_loop_unwindow_and_raw_array_to_ref_across_diverging_tails() {
+        let mk_unw = |t: &str, arg: Expr, idx: Expr| {
+            jsast::index(
+                jsast::seq(vec![
+                    jsast::assign(jsast::id(t), jsast::rt_call("unwindow", vec![arg])),
+                    jsast::member(jsast::id(t), rcgjs_object::ptr::BUF),
+                ]),
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::member(jsast::id(t), rcgjs_object::ptr::OFF),
+                    idx,
+                ),
+            )
+        };
+        let mk_raw_arr = |p: &str| {
+            let p_id = || jsast::id(p);
+            let p_b = || jsast::member(p_id(), rcgjs_object::ptr::BUF);
+            let p_o = || jsast::member(p_id(), rcgjs_object::ptr::OFF);
+            let p_w = || jsast::member(p_id(), rcgjs_object::ptr::WINDOW);
+            let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
+            let cond = and(
+                and(
+                    and(
+                        jsast::binary(BinOp::StrictNe, p_id(), jsast::null()),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, p_id()),
+                            jsast::string("object"),
+                        ),
+                    ),
+                    jsast::binary(BinOp::StrictNe, p_w(), jsast::undefined()),
+                ),
+                and(
+                    and(
+                        and(
+                            jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![p_b()]),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(p_b(), "constructor"),
+                                jsast::id("Uint8Array"),
+                            ),
+                        ),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, p_o()),
+                            jsast::string("number"),
+                        ),
+                    ),
+                    and(
+                        jsast::binary(BinOp::Ge, p_o(), jsast::num(0.0)),
+                        jsast::binary(
+                            BinOp::Le,
+                            jsast::binary(BinOp::Add, p_o(), jsast::num(33026.0)),
+                            jsast::member(p_b(), "length"),
+                        ),
+                    ),
+                ),
+            );
+            let sub = jsast::cond(
+                and(
+                    jsast::binary(BinOp::StrictEq, p_o(), jsast::num(0.0)),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(p_b(), "length"),
+                        jsast::num(33026.0),
+                    ),
+                ),
+                p_b(),
+                jsast::method_call(
+                    p_b(),
+                    "subarray",
+                    vec![p_o(), jsast::binary(BinOp::Add, p_o(), jsast::num(33026.0))],
+                ),
+            );
+            jsast::cond(
+                cond,
+                sub,
+                jsast::rt_call(
+                    "array_ref",
+                    vec![p_id(), jsast::num(33026.0), jsast::num(1.0)],
+                ),
+            )
+        };
+
+        // Positive: `a.b.dict` deref before nested loop + diverging tail `$panic(); throw $err();`
+        let mut body = vec![
+            jsast::assign_stmt(
+                jsast::id("m"),
+                jsast::member(jsast::member(jsast::id("a"), "b"), "dict"),
+            ),
+            jsast::assign_stmt(
+                jsast::id("v"),
+                mk_unw("t0", jsast::id("m"), jsast::num(0.0)),
+            ),
+            Stmt::LoopForever(
+                None,
+                vec![
+                    Stmt::LoopForever(
+                        None,
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::id("g"),
+                                jsast::member(jsast::member(jsast::id("a"), "b"), "dict"),
+                            ),
+                            Stmt::If(
+                                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::num(8.0)),
+                                vec![
+                                    jsast::assign_stmt(jsast::id("r"), mk_raw_arr("g")),
+                                    jsast::assign_stmt(
+                                        jsast::id("v"),
+                                        mk_unw(
+                                            "t1",
+                                            jsast::member(
+                                                jsast::member(jsast::id("a"), "b"),
+                                                "next",
+                                            ),
+                                            jsast::id("i"),
+                                        ),
+                                    ),
+                                    Stmt::Break(None),
+                                ],
+                                None,
+                            ),
+                            Stmt::ExprStmt(jsast::call(jsast::id("panic_oob"), vec![])),
+                            Stmt::Throw(jsast::call(jsast::id("abort"), vec![])),
+                        ],
+                    ),
+                    Stmt::Break(None),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("v"))),
+        ];
+        let mut locals: HashSet<String> = ["a", "i", "m", "v", "g", "r", "t0", "t1"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut extra_decls = Vec::new();
+        hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+        let js = jsast::stmt_to_string(&jsast::function(
+            "find_match_like",
+            vec!["a".into(), "i".into()],
+            body,
+        ));
+        assert!(
+            js.contains("$hw_")
+                && js.contains("$hb_")
+                && js.contains("$ho_")
+                && js.contains("$ha_"),
+            "expected window-slot unwindow + raw_array_to_ref hoisted outside outer loop:\n{js}"
+        );
+        // Ensure hoisting happened BEFORE the outer `for (;;)`, not only inside it:
+        let first_for = js.find("for (;;)").expect("outer loop");
+        let first_hw = js.find("$hw_").expect("$hw_");
+        let first_ha = js.find("$ha_").expect("$ha_");
+        assert!(
+            first_hw < first_for && first_ha < first_for,
+            "expected $hw_ and $ha_ hoisted before outer loop:\n{js}"
+        );
+
+        // Negative: `try { mutate(); throw e; } catch (e) {}` inside loop must block hoisting!
+        let mut neg_body = vec![
+            jsast::assign_stmt(
+                jsast::id("m"),
+                jsast::member(jsast::member(jsast::id("a"), "b"), "dict"),
+            ),
+            Stmt::LoopForever(
+                None,
+                vec![
+                    Stmt::TryCatch {
+                        body: vec![
+                            Stmt::ExprStmt(jsast::call(jsast::id("mutate"), vec![jsast::id("a")])),
+                            Stmt::Throw(jsast::num(1.0)),
+                        ],
+                        binding: "e".to_owned(),
+                        handler: vec![],
+                    },
+                    jsast::assign_stmt(
+                        jsast::id("v"),
+                        mk_unw("t0", jsast::id("m"), jsast::id("i")),
+                    ),
+                    Stmt::Break(None),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("v"))),
+        ];
+        let mut neg_locals: HashSet<String> = ["a", "i", "m", "v", "t0", "e"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut neg_extra = Vec::new();
+        hoist_loop_invariant_props(
+            &mut neg_body,
+            &mut neg_locals,
+            &mut neg_extra,
+            &HashSet::new(),
+        );
+        let neg_js = jsast::stmt_to_string(&jsast::function(
+            "caught_try_blocks_hoist",
+            vec!["a".into(), "i".into()],
+            neg_body,
+        ));
+        assert!(
+            !neg_js.contains("$hw_"),
+            "caught throw inside try must block window-op LICM:\n{neg_js}"
         );
     }
 }

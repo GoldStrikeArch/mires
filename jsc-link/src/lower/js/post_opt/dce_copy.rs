@@ -1462,6 +1462,368 @@ pub(super) fn optimize_reflect_get(body: &mut [Stmt]) {
     rewrite_reflect_stmts(body, &mut known);
 }
 
+fn is_unwindow_member(expr: &Expr, ident: &str, prop: &str) -> bool {
+    matches!(
+        expr,
+        Expr::Member(obj, p) if p == prop && matches!(obj.as_ref(), Expr::Ident(id) if id == ident)
+    )
+}
+
+fn key_starts_with_unwindow_off(key: &Expr, t: &str) -> bool {
+    is_unwindow_member(key, t, rcgjs_object::ptr::OFF)
+        || matches!(
+            key,
+            Expr::Binary(BinOp::Add, l, r)
+                if is_unwindow_member(l, t, rcgjs_object::ptr::OFF) && !expr_mentions_ident(r, t)
+        )
+}
+
+fn build_unwindow_fast_check(target: &str) -> Expr {
+    jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::StrictNe, jsast::id(target), jsast::null()),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, jsast::id(target)),
+                jsast::string("object"),
+            ),
+        ),
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::member(jsast::id(target), rcgjs_object::ptr::WINDOW),
+            jsast::undefined(),
+        ),
+    )
+}
+
+/// Rewrites `($t = __rt.unwindow(arg[, w]), $t.$b)` in place into a zero-alloc `$w` fast path.
+/// Returns `true` if rewritten.
+fn rewrite_unwindow_seq_fast(seq_expr: &mut Expr, expected_t: &str) -> bool {
+    let Expr::Seq(items) = seq_expr else {
+        return false;
+    };
+    if items.len() != 2 {
+        return false;
+    }
+    if !is_unwindow_member(&items[1], expected_t, rcgjs_object::ptr::BUF) {
+        return false;
+    }
+    let Expr::Assign(lhs, rhs) = &mut items[0] else {
+        return false;
+    };
+    if !matches!(lhs.as_ref(), Expr::Ident(id) if id == expected_t) {
+        return false;
+    }
+    let Some(("unwindow", args)) = super::super::ast_util::rt_call(rhs) else {
+        return false;
+    };
+    if args.is_empty()
+        || args.len() > 2
+        || expr_mentions_ident(&args[0], expected_t)
+        || (args.len() == 2
+            && (expr_has_side_effect(&args[1]) || expr_mentions_ident(&args[1], expected_t)))
+    {
+        return false;
+    }
+    let is_pure_ident = matches!(&args[0], Expr::Ident(p) if p != expected_t);
+    let orig_rhs = std::mem::replace(rhs.as_mut(), Expr::Undefined);
+    let Expr::Call(callee, mut call_args) = orig_rhs else {
+        unreachable!()
+    };
+    if is_pure_ident {
+        let p_name = match &call_args[0] {
+            Expr::Ident(p) => p.clone(),
+            _ => unreachable!(),
+        };
+        let fallback = Expr::Call(callee, call_args);
+        *rhs.as_mut() = jsast::cond(
+            build_unwindow_fast_check(&p_name),
+            jsast::id(&p_name),
+            fallback,
+        );
+        true
+    } else {
+        let arg0 = std::mem::replace(&mut call_args[0], jsast::id(expected_t));
+        let fallback = Expr::Call(callee, call_args);
+        let init_assign = jsast::assign(jsast::id(expected_t), arg0);
+        let check_assign = jsast::assign(
+            jsast::id(expected_t),
+            jsast::cond(
+                build_unwindow_fast_check(expected_t),
+                jsast::id(expected_t),
+                fallback,
+            ),
+        );
+        let buf_read = items.pop().expect("len == 2");
+        items.clear();
+        items.push(init_assign);
+        items.push(check_assign);
+        items.push(buf_read);
+        true
+    }
+}
+
+fn match_unwindow_seq_temp(expr: &Expr) -> Option<&str> {
+    let Expr::Seq(items) = expr else {
+        return None;
+    };
+    if items.len() != 2 {
+        return None;
+    }
+    let Expr::Assign(lhs, rhs) = &items[0] else {
+        return None;
+    };
+    let Expr::Ident(t) = lhs.as_ref() else {
+        return None;
+    };
+    if !is_unwindow_member(&items[1], t, rcgjs_object::ptr::BUF) {
+        return None;
+    }
+    let ("unwindow", args) = super::super::ast_util::rt_call(rhs)? else {
+        return None;
+    };
+    if args.is_empty()
+        || args.len() > 2
+        || expr_mentions_ident(&args[0], t)
+        || (args.len() == 2 && (expr_has_side_effect(&args[1]) || expr_mentions_ident(&args[1], t)))
+    {
+        return None;
+    }
+    Some(t.as_str())
+}
+
+/// Inline zero-allocation `$w !== void 0` fast-path for non-hoisted `($t = __rt.unwindow(p),
+/// $t.$b)[$t.$o + idx]` element reads/writes and split compound-assignment pairs
+/// (`d1 = ($t = __rt.unwindow(p), $t.$b); d2 = $t.$o + idx;`).
+///
+/// Safe because `$t` is proven to have exactly 2 reads across the entire function (`$t.$b` and
+/// `$t.$o`, both evaluated immediately with no intervening `$b`/`$o` mutations), never escapes,
+/// and `$w` is only ever present on compiler window-slot objects `{ $b, $o, $w }`.
+pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
+    struct ReadCounter {
+        reads: HashMap<String, usize>,
+        has_raw: bool,
+    }
+    impl Visit for ReadCounter {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(stmt, Stmt::Raw(_)) {
+                self.has_raw = true;
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Raw(_) => self.has_raw = true,
+                Expr::Ident(id) => {
+                    *self.reads.entry(id.clone()).or_default() += 1;
+                }
+                Expr::Assign(lhs, rhs) => {
+                    if !matches!(lhs.as_ref(), Expr::Ident(_)) {
+                        self.visit_expr(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut counter = ReadCounter {
+        reads: HashMap::new(),
+        has_raw: false,
+    };
+    counter.visit_stmts(body);
+    if counter.has_raw {
+        return;
+    }
+
+    struct Rewriter<'a> {
+        reads: &'a HashMap<String, usize>,
+    }
+    impl Rewriter<'_> {
+        fn rewrite_pair_assigns(&self, first: &mut Expr, second: &Expr) {
+            let Expr::Assign(lhs1, rhs1) = first else {
+                return;
+            };
+            let Expr::Ident(d1) = lhs1.as_ref() else {
+                return;
+            };
+            let Some(t) = match_unwindow_seq_temp(rhs1).map(str::to_owned) else {
+                return;
+            };
+            if d1 == &t || self.reads.get(&t).copied() != Some(2) {
+                return;
+            }
+            let Expr::Assign(lhs2, rhs2) = second else {
+                return;
+            };
+            if !matches!(lhs2.as_ref(), Expr::Ident(d2) if d2 != &t)
+                || !key_starts_with_unwindow_off(rhs2, &t)
+            {
+                return;
+            }
+            rewrite_unwindow_seq_fast(rhs1, &t);
+        }
+        fn rewrite_stmt_slice(&mut self, stmts: &mut [Stmt]) {
+            for i in 0..stmts.len() {
+                if i + 1 < stmts.len() {
+                    let (head, tail) = stmts.split_at_mut(i + 1);
+                    if let (Stmt::ExprStmt(e1), Stmt::ExprStmt(e2)) = (&mut head[i], &tail[0]) {
+                        self.rewrite_pair_assigns(e1, e2);
+                    }
+                }
+                self.visit_stmt_mut(&mut stmts[i]);
+            }
+        }
+    }
+    impl VisitMut for Rewriter<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::If(c, a, b) => {
+                    self.visit_expr_mut(c);
+                    self.rewrite_stmt_slice(a);
+                    if let Some(eb) = b {
+                        self.rewrite_stmt_slice(eb);
+                    }
+                }
+                Stmt::Block(b) | Stmt::LoopForever(_, b) => {
+                    self.rewrite_stmt_slice(b);
+                }
+                Stmt::While(c, b) => {
+                    self.visit_expr_mut(c);
+                    self.rewrite_stmt_slice(b);
+                }
+                Stmt::Switch(d, cases) => {
+                    self.visit_expr_mut(d);
+                    for c in cases {
+                        for t in &mut c.tests {
+                            self.visit_expr_mut(t);
+                        }
+                        self.rewrite_stmt_slice(&mut c.body);
+                    }
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    self.rewrite_stmt_slice(body);
+                    self.rewrite_stmt_slice(handler);
+                }
+                _ => jsast::walk_stmt_mut(self, stmt),
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Seq(items) = expr {
+                for i in 0..items.len() {
+                    if i + 1 < items.len() {
+                        let (head, tail) = items.split_at_mut(i + 1);
+                        self.rewrite_pair_assigns(&mut head[i], &tail[0]);
+                    }
+                }
+            }
+            if let Expr::Index(base, key) = expr {
+                if let Some(t) = match_unwindow_seq_temp(base).map(str::to_owned) {
+                    if self.reads.get(&t).copied() == Some(2)
+                        && key_starts_with_unwindow_off(key, &t)
+                    {
+                        rewrite_unwindow_seq_fast(base, &t);
+                    }
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+
+    let mut rw = Rewriter {
+        reads: &counter.reads,
+    };
+    rw.rewrite_stmt_slice(body);
+}
+
+/// Rewrites `raw_array_to_ref` fast-path `buf.subarray(off, off + N)` branches into
+/// `off === 0 && buf.length === N ? buf : buf.subarray(off, off + N)` after inline pricing
+/// (`PostOptMode::SizeFirst` and `SpeedFirst`), avoiding per-access TypedArray view allocations
+/// on full-buffer `Box<[T; N]>` window slots (e.g. `flate2`'s 33 KB LZ77 dictionary) without
+/// inflating inline probe costs (which would prevent `Zip::next` inlining in `encoding_rs`).
+pub(super) fn elide_full_length_raw_array_subarray(body: &mut [Stmt]) {
+    fn is_pure_slot_atom(expr: &Expr) -> bool {
+        matches!(expr, Expr::Ident(_) | Expr::Num(_))
+            || matches!(
+                expr,
+                Expr::Member(obj, prop)
+                    if matches!(obj.as_ref(), Expr::Ident(_))
+                        && (prop == rcgjs_object::ptr::BUF || prop == rcgjs_object::ptr::OFF)
+            )
+    }
+
+    struct Rewriter;
+    impl VisitMut for Rewriter {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Cond(_, then_e, else_e) = expr {
+                if let Some(("array_ref", fb_args)) = super::super::ast_util::rt_call(else_e) {
+                    if let Some(Expr::Num(len_f)) = fb_args.get(1) {
+                        if len_f.is_finite() && *len_f >= 1.0 && len_f.fract() == 0.0 {
+                            let len_val = *len_f;
+                            if let Expr::Call(callee, sub_args) = then_e.as_ref() {
+                                if sub_args.len() == 2 {
+                                    if let Expr::Member(buf_expr, prop) = callee.as_ref() {
+                                        let off_expr = &sub_args[0];
+                                        let end_matches = matches!(
+                                            &sub_args[1],
+                                            Expr::Binary(BinOp::Add, l, r)
+                                                if l.as_ref() == off_expr
+                                                    && matches!(r.as_ref(), Expr::Num(n) if *n == len_val)
+                                        ) || (matches!(off_expr, Expr::Num(n) if *n == 0.0)
+                                            && matches!(&sub_args[1], Expr::Num(n) if *n == len_val));
+                                        if prop == "subarray"
+                                            && end_matches
+                                            && is_pure_slot_atom(buf_expr)
+                                            && is_pure_slot_atom(off_expr)
+                                        {
+                                            let buf_c = (**buf_expr).clone();
+                                            let off_c = off_expr.clone();
+                                            let orig_sub =
+                                                std::mem::replace(then_e.as_mut(), Expr::Undefined);
+                                            let guard = jsast::binary(
+                                                BinOp::And,
+                                                jsast::binary(
+                                                    BinOp::StrictEq,
+                                                    off_c,
+                                                    jsast::num(0.0),
+                                                ),
+                                                jsast::binary(
+                                                    BinOp::StrictEq,
+                                                    jsast::member(buf_c.clone(), "length"),
+                                                    jsast::num(len_val),
+                                                ),
+                                            );
+                                            *then_e.as_mut() = jsast::cond(guard, buf_c, orig_sub);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+    Rewriter.visit_stmts_mut(body);
+}
+
 // =============================================================================================
 // Straight-line non-escaping slice-literal SROA & Copy-struct array-slot swap clone elision
 // =============================================================================================

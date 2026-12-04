@@ -2329,3 +2329,140 @@ fn collect_ascii_const_names_and_location_bstr_bytes_const() {
         loc_hc.1.js
     );
 }
+
+#[test]
+fn fold_readonly_bigint_tables_folds_direct_es2018_alias_and_skips_mutated() {
+    let unpack_lo = |e: Expr| {
+        jsast::call(
+            jsast::id("Number"),
+            vec![jsast::method_call(
+                jsast::id("BigInt"),
+                "asIntN",
+                vec![jsast::num(32.0), e],
+            )],
+        )
+    };
+    let unpack_hi = |e: Expr| {
+        jsast::call(
+            jsast::id("Number"),
+            vec![jsast::method_call(
+                jsast::id("BigInt"),
+                "asIntN",
+                vec![
+                    jsast::num(32.0),
+                    jsast::binary(BinOp::Shr, e, Expr::BigInt("32".to_owned())),
+                ],
+            )],
+        )
+    };
+    // 0x428a2f98d728ae22u64 => lo = -685199838, hi = 1116352408
+    let k0_dec = "4794697086780616226";
+    // 0x7137449123ef65cdu64 => lo = 602891725, hi = 1899447441
+    let k1_dec = "8158064640168781261";
+
+    let tbl_plain = jsast::const_(
+        "$ms$k64",
+        Expr::Array(vec![
+            Expr::BigInt(k0_dec.to_owned()),
+            Expr::BigInt(k1_dec.to_owned()),
+        ]),
+    );
+    let tbl_es2018 = jsast::const_(
+        "$ms$k64_es18",
+        jsast::cond(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, jsast::id("BigInt")),
+                jsast::string("function"),
+            ),
+            Expr::Array(vec![
+                jsast::call(jsast::id("BigInt"), vec![jsast::string(k0_dec)]),
+                jsast::call(jsast::id("BigInt"), vec![jsast::string(k1_dec)]),
+            ]),
+            Expr::Array(Vec::new()),
+        ),
+    );
+    let tbl_mut = jsast::const_(
+        "$ms$mut_bi",
+        Expr::Array(vec![
+            Expr::BigInt(k0_dec.to_owned()),
+            Expr::BigInt(k1_dec.to_owned()),
+        ]),
+    );
+
+    let fn_user = jsast::function(
+        "use_tables",
+        vec![],
+        vec![
+            jsast::lets(vec![
+                ("al".to_owned(), None),
+                ("t0".to_owned(), None),
+                ("t1".to_owned(), None),
+                ("t2".to_owned(), None),
+                ("a".to_owned(), None),
+                ("b".to_owned(), None),
+                ("c".to_owned(), None),
+                ("d".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("al"), jsast::id("$ms$k64")),
+            jsast::assign_stmt(
+                jsast::id("t0"),
+                jsast::index(jsast::id("al"), jsast::num(0.0)),
+            ),
+            jsast::assign_stmt(jsast::id("a"), unpack_lo(jsast::id("t0"))),
+            jsast::assign_stmt(jsast::id("b"), unpack_hi(jsast::id("t0"))),
+            jsast::assign_stmt(
+                jsast::id("t1"),
+                jsast::index(jsast::id("$ms$k64_es18"), jsast::num(1.0)),
+            ),
+            jsast::assign_stmt(jsast::id("c"), unpack_lo(jsast::id("t1"))),
+            // Mutated table must NOT fold:
+            jsast::assign_stmt(
+                jsast::index(jsast::id("$ms$mut_bi"), jsast::num(0.0)),
+                Expr::BigInt("0".to_owned()),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t2"),
+                jsast::index(jsast::id("$ms$mut_bi"), jsast::num(1.0)),
+            ),
+            jsast::assign_stmt(jsast::id("d"), unpack_lo(jsast::id("t2"))),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b")),
+                jsast::binary(BinOp::Add, jsast::id("c"), jsast::id("d")),
+            ))),
+        ],
+    );
+
+    let opts = Opts {
+        optimizer: OptimizerMode::On,
+        ..Opts::default()
+    };
+    let (_, lowered, _, _, _) = test_run(
+        opts,
+        vec![
+            ("$ms$k64", tbl_plain),
+            ("$ms$k64_es18", tbl_es2018),
+            ("$ms$mut_bi", tbl_mut),
+            ("use_tables", fn_user),
+        ],
+    );
+    let user_item = lowered
+        .iter()
+        .find(|(n, _, _, _)| n.as_str() == "use_tables")
+        .and_then(|(_, r, _, _)| r.as_ref().ok())
+        .expect("use_tables");
+    let js = jsast::stmt_to_string(&user_item.decl);
+    assert!(
+        js.contains("-685199838") && js.contains("1116352408") && js.contains("602891725"),
+        "expected plain + ES2018 read-only BigInt tables folded to signed Int32 literals:\n{js}"
+    );
+    assert!(
+        !js.contains("$ms$k64") && !js.contains("$ms$k64_es18"),
+        "expected dead table refs and aliases stripped so tables tree-shake out:\n{js}"
+    );
+    assert!(
+        js.contains("$ms$mut_bi[1]"),
+        "mutated BigInt table must NOT fold:\n{js}"
+    );
+}

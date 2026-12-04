@@ -5,6 +5,7 @@
 //! literal temps like `k = "Some"` / `E = "children"` / `ah = 14`, `Reflect.get(a, "children")`,
 //! and adjacent `$__mires_i64_div` rem+div pairs).
 
+mod bigint_array;
 mod coalesce;
 mod dce_copy;
 mod float_opt;
@@ -150,6 +151,26 @@ pub(super) fn run_speed_post_opts_with_mode(
     //    `__rt.tail_ref(x).$p` loads, sink pure index loads past short-circuit guards, then
     //    version hot checked loops with a single exact pre-loop guard.
     let mut extra_decls: Vec<(String, Option<Expr>)> = Vec::new();
+    // 5b. Scalarize non-escaping constant-indexed local `BigInt` arrays (e.g. SHA-512's
+    //     `w: [u64; 16]`) into signed-`Int32` `(lo, hi)` register pairs. Shrinks both code size
+    //     and runtime, so enabled in both `SizeFirst` and `SpeedFirst`.
+    if !super::pass_disabled("i64_pair") {
+        crate::profile::time("post_opt.bigint_array", || {
+            bigint_array::scalarize_const_bigint_arrays(
+                params,
+                body,
+                &mut local_names,
+                &mut extra_decls,
+            );
+        });
+    }
+    // 5c. Elide `.subarray(0, N)` view allocations on full-buffer `raw_array_to_ref` window slots
+    //     (`Box<[T; N]>`). Runs after inline pricing (`mode != Probe`) so inline probes stay
+    //     unchanged while both `SizeFirst` and `SpeedFirst` (and downstream LICM) get zero-alloc
+    //     direct buffer access.
+    crate::profile::time("post_opt.raw_array_subarray", || {
+        dce_copy::elide_full_length_raw_array_subarray(body);
+    });
     if speed_first {
         crate::profile::time("post_opt.cse_charcode", || {
             dce_copy::cse_dominating_char_code_at(body, &mut local_names, &mut extra_decls);
@@ -242,10 +263,16 @@ pub(super) fn run_speed_post_opts_with_mode(
         });
     }
 
-    // 7. Spec-identical `Reflect.get(o, k)` fast-path + dominated object-guard CSE.
-    if speed_first && !local_names.contains("Reflect") {
-        crate::profile::time("post_opt.reflect_get", || {
-            dce_copy::optimize_reflect_get(body);
+    // 7. Spec-identical `Reflect.get(o, k)` fast-path + dominated object-guard CSE, and zero-alloc
+    //    inline `$w` window-slot fast-path for remaining non-hoisted `__rt.unwindow` accesses.
+    if speed_first {
+        if !local_names.contains("Reflect") {
+            crate::profile::time("post_opt.reflect_get", || {
+                dce_copy::optimize_reflect_get(body);
+            });
+        }
+        crate::profile::time("post_opt.unwindow_fast", || {
+            dce_copy::inline_unwindow_fast_path(body);
         });
     }
 

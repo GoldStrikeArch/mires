@@ -87,6 +87,7 @@ struct CandidateSet {
     prefix_end: usize,
     candidates: Vec<String>,
     cand_idx: HashMap<String, usize>,
+    unused_decls: HashSet<String>,
 }
 
 fn collect_candidates(
@@ -162,27 +163,32 @@ fn collect_candidates(
 
     let mut candidates: Vec<String> = Vec::new();
     let mut cand_idx: HashMap<String, usize> = HashMap::new();
+    let mut unused_decls: HashSet<String> = HashSet::new();
     for name in candidate_order {
         if param_set.contains(name.as_str())
             || init_decls.contains(&name)
             || decl_counts.get(&name).copied().unwrap_or(0) != 1
             || scan.disqualified.contains(&name)
             || scan.declared.contains(&name)
-            || !scan.used_outside_nested.contains(&name)
         {
+            continue;
+        }
+        if !scan.used_outside_nested.contains(&name) {
+            unused_decls.insert(name);
             continue;
         }
         let idx = candidates.len();
         cand_idx.insert(name.clone(), idx);
         candidates.push(name);
     }
-    if candidates.len() < min_candidates {
+    if unused_decls.is_empty() && (candidates.len() < min_candidates || candidates.len() > 8192) {
         return None;
     }
     Some(CandidateSet {
         prefix_end,
         candidates,
         cand_idx,
+        unused_decls,
     })
 }
 
@@ -751,16 +757,21 @@ fn apply_renames_and_prune(
     body: &mut Vec<Stmt>,
     mut prefix_end: usize,
     rename: &HashMap<String, String>,
+    unused_decls: &HashSet<String>,
 ) {
-    rename_idents_local_stmts(&mut body[prefix_end..], rename);
+    if !rename.is_empty() {
+        rename_idents_local_stmts(&mut body[prefix_end..], rename);
+    }
     let mut i = 0;
     while i < prefix_end {
         let remove = match &mut body[i] {
             Stmt::Lets(decls) => {
-                decls.retain(|(n, init)| init.is_some() || !rename.contains_key(n));
+                decls.retain(|(n, init)| {
+                    init.is_some() || (!rename.contains_key(n) && !unused_decls.contains(n))
+                });
                 decls.is_empty()
             }
-            Stmt::Let(n, None) => rename.contains_key(n),
+            Stmt::Let(n, None) => rename.contains_key(n) || unused_decls.contains(n),
             _ => false,
         };
         if remove {
@@ -827,14 +838,17 @@ pub(crate) fn coalesce_disjoint_locals_decl(decl: &mut Stmt, is_recursive: bool)
         name, params, body, ..
     } = decl
     {
-        // Only coalesce recursive functions (direct self-recursion or mutual-recursion SCC)
-        // with huge local frames (>220 uninit temporaries, e.g. `jmespath::eval` and
-        // `marked::tok_list`/`block_tokens`) so deep recursion stays within V8's stack budget
-        // without adding register/type-feedback pressure to non-recursive hot functions
-        // (`d3-hierarchy`, `diff`).
-        if is_recursive || body_calls_self(name, body) {
-            coalesce_disjoint_locals(params, body);
-        }
+        // Coalesce recursive functions with large frames (>220 uninit temps) so deep recursion
+        // stays within V8's stack budget, AND coalesce giant non-recursive unrolled functions
+        // (>=400 uninit temps, e.g. SHA-256/SHA-512 `compress_block`) so V8 Ignition stays out
+        // of Wide/ExtraWide 16-bit register operand bloat and TurboFan optimizes cleanly, without
+        // touching normal hot functions (`d3-hierarchy`, `diff`).
+        let min_candidates = if is_recursive || body_calls_self(name, body) {
+            221
+        } else {
+            400
+        };
+        coalesce_disjoint_locals_with_threshold(params, body, min_candidates);
     }
 }
 
@@ -847,12 +861,6 @@ pub(super) fn body_calls_self(self_name: &str, stmts: &[Stmt]) -> bool {
     })
 }
 
-fn coalesce_disjoint_locals(params: &[String], body: &mut Vec<Stmt>) {
-    // Only coalesce directly self-recursive functions with very large local frames (>220 uninit
-    // temporaries) to keep deep-recursion V8 stack frames compact.
-    coalesce_disjoint_locals_with_threshold(params, body, 221);
-}
-
 pub(super) fn coalesce_disjoint_locals_with_threshold(
     params: &[String],
     body: &mut Vec<Stmt>,
@@ -862,20 +870,25 @@ pub(super) fn coalesce_disjoint_locals_with_threshold(
         return;
     };
     let n = cands.candidates.len();
-    let Some((live_at_entry, graph)) =
-        LivenessScan::analyze(&cands.cand_idx, n, &body[cands.prefix_end..])
-    else {
-        return;
+    let rename = if n >= min_candidates && n <= 8192 {
+        if let Some((live_at_entry, graph)) =
+            LivenessScan::analyze(&cands.cand_idx, n, &body[cands.prefix_end..])
+        {
+            let buckets = classify_buckets(&cands.cand_idx, n, &body[cands.prefix_end..]);
+            Coalescer {
+                candidates: &cands.candidates,
+                graph: &graph,
+                buckets: &buckets,
+                live_at_entry: &live_at_entry,
+            }
+            .compute_rename_map()
+        } else {
+            HashMap::new()
+        }
+    } else {
+        HashMap::new()
     };
-    let buckets = classify_buckets(&cands.cand_idx, n, &body[cands.prefix_end..]);
-    let rename = Coalescer {
-        candidates: &cands.candidates,
-        graph: &graph,
-        buckets: &buckets,
-        live_at_entry: &live_at_entry,
-    }
-    .compute_rename_map();
-    if !rename.is_empty() {
-        apply_renames_and_prune(body, cands.prefix_end, &rename);
+    if !rename.is_empty() || !cands.unused_decls.is_empty() {
+        apply_renames_and_prune(body, cands.prefix_end, &rename, &cands.unused_decls);
     }
 }

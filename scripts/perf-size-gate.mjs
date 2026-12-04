@@ -33,13 +33,13 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const WORK_DIR = path.join(REPO_ROOT, "target", "oracle-work", "bench");
 
-// Baselines from oracle/BENCHMARKS.md (v8 baseline, Brotli-11 bytes).
+// Baselines from oracle/BENCHMARKS.md (v9 baseline, Brotli-11 bytes).
 const GATE_WORKLOADS = [
   {
     name: "serde_json",
     pkg: "bench_serde_json",
     expectedFatStr: false,
-    baselineBr: { "release-size": 69530, "release-speed": 85504 },
+    baselineBr: { "release-size": 65440, "release-speed": 78269 },
     minSizeReductionPct: 10,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -47,7 +47,7 @@ const GATE_WORKLOADS = [
     name: "pulldown-cmark",
     pkg: "bench_pulldown_cmark",
     expectedFatStr: false,
-    baselineBr: { "release-size": 107213, "release-speed": 145613 },
+    baselineBr: { "release-size": 108162, "release-speed": 141542 },
     minSizeReductionPct: 10,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -55,7 +55,7 @@ const GATE_WORKLOADS = [
     name: "toml",
     pkg: "bench_toml",
     expectedFatStr: true,
-    baselineBr: { "release-size": 109466, "release-speed": 144589 },
+    baselineBr: { "release-size": 110753, "release-speed": 144045 },
     minSizeReductionPct: 10,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -63,7 +63,7 @@ const GATE_WORKLOADS = [
     name: "yaml-rust2",
     pkg: "bench_yaml_rust2",
     expectedFatStr: false,
-    baselineBr: { "release-size": 83046, "release-speed": 107110 },
+    baselineBr: { "release-size": 55270, "release-speed": 65460 },
     minSizeReductionPct: 10,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -71,7 +71,7 @@ const GATE_WORKLOADS = [
     name: "bytes",
     pkg: "bench_bytes",
     expectedFatStr: false,
-    baselineBr: { "release-size": 27136, "release-speed": 29389 },
+    baselineBr: { "release-size": 27355, "release-speed": 29299 },
     minSizeReductionPct: 0,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -79,7 +79,7 @@ const GATE_WORKLOADS = [
     name: "sha2",
     pkg: "bench_sha2",
     expectedFatStr: false,
-    baselineBr: { "release-size": 51302, "release-speed": 52838 },
+    baselineBr: { "release-size": 24658, "release-speed": 26415 },
     minSizeReductionPct: 0,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },

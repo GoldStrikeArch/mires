@@ -32,7 +32,7 @@ pub(super) use bstr_const::{
     collect_ascii_const_names, rewrite_bstr_location_const_item, synthesize_bstr_const_item,
 };
 
-use self::bigint_props::split_bigint_props;
+use self::bigint_props::{fold_readonly_bigint_tables, split_bigint_props};
 use self::exclusions::collect_program_exclusions;
 use self::tables::{
     collect_bound_idents, collect_declared_locals, collect_potential_table_locals, exact_int_lit,
@@ -966,8 +966,10 @@ pub(crate) fn run(
     }
 
     // Pass 3: Upgrade internal read-only top-level integer static array items (`CRCT`, `DEO`, etc.)
-    // to `const NAME = new <TypedArray>([...])`.
+    // to `const NAME = new <TypedArray>([...])`, and fold constant-indexed reads of read-only
+    // `BigInt` lookup tables (e.g. SHA-512 `K64`) directly into signed-`Int32` `(lo, hi)` literals.
     upgrade_readonly_static_int_arrays(table, lowered, live, &exclusions);
+    fold_readonly_bigint_tables(table, lowered, live, &exclusions);
 
     added_any
 }
