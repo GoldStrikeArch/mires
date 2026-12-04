@@ -241,3 +241,63 @@ test("copy, copy_nonoverlapping, and write_bytes handle $w array window slots", 
   rt.write_bytes({ $b: dstBuf, $o: 0, $w: 4 }, 0, 1, [0n, 0n, 0n, 0n]);
   assert.deepEqual(dstBuf, [0n, 0n, 0n, 0n]);
 });
+
+test("pod_byte_view and pod_unbyte_view support wide scalar string leaves (PodScalars)", () => {
+  const rt = makeRuntime();
+  // struct Vertex { pos: [f32; 3], color: u32 } -> 16 bytes
+  const dag = [
+    "f32",
+    ["a", 0, 4, 3],
+    "u32",
+    ["s", [], [0, "pos", 1, 12], [12, "color", 2, 4]],
+  ];
+  const verts = [{ pos: [1.0, -2.5, 0.25], color: 0x11223344 }];
+  const bv = rt.pod_byte_view({ $b: verts, $o: 0 }, 16, dag, false);
+  assert.equal(bv.$b[12], 0x44);
+  assert.equal(bv.$b[13], 0x33);
+  assert.equal(bv.$b[14], 0x22);
+  assert.equal(bv.$b[15], 0x11);
+  // Write through byte view -> mutates struct in place
+  bv.$b[12] = 0x99;
+  assert.equal(verts[0].color, 0x11223399);
+
+  // Reverse pod_unbyte_view over raw Uint8Array
+  const raw = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) raw[i] = bv.$b[i];
+  const uv = rt.pod_unbyte_view({ $b: raw, $o: 0 }, 16, dag);
+  assert.equal(uv.$b[0].pos[0], 1.0);
+  assert.equal(uv.$b[0].pos[1], -2.5);
+  assert.equal(uv.$b[0].color, 0x11223399);
+  uv.$b[0].pos[2] = 4.0;
+  uv.$b[0].color = 0xaabbccdd;
+  assert.equal(raw[12], 0xdd);
+  assert.equal(raw[15], 0xaa);
+  const viewF32 = new DataView(raw.buffer).getFloat32(8, true);
+  assert.equal(viewF32, 4.0);
+});
+
+test("unscale returns a lazy refuse view for non-heap sentinel buffers and unwindow/pod_window_slot guard numeric addresses", () => {
+  const rt = makeRuntime();
+  const ctrl = [255, 255, 255, 255, 255, 255, 255, 255];
+  const p = { $b: ctrl, $o: 0 };
+  const bad = rt.unscale(p, 8, () => ({}));
+  // Metadata / provenance ops must succeed without dereferencing
+  assert.equal(rt.ptr_eq(bad, p), true);
+  assert.equal(rt.addr(bad, 8), rt.addr(p, 1));
+  const scaled = rt.scale(bad, 8);
+  assert.equal(scaled.$b, ctrl);
+  assert.equal(scaled.$o, 0);
+  assert.equal(rt.slice_from_parts(bad, 0).$l, 0);
+  assert.equal(rt.erase_indirect(bad, 8).$b, bad.$b);
+  // Any dereference or non-empty slice must abort with the exact unscale message
+  assert.throws(() => bad.$b[0], /is not a byte view of 8-byte elements/);
+  assert.throws(() => {
+    bad.$b[0] = {};
+  }, /is not a byte view of 8-byte elements/);
+  assert.throws(() => rt.slice_from_parts(bad, 1), /is not a byte view of 8-byte elements/);
+  // Numeric-address guards on pod_window_slot and unwindow
+  assert.equal(rt.pod_window_slot(0, 9), 0);
+  assert.equal(rt.pod_window_slot(null, 4), null);
+  const dangling = rt.unwindow({ $b: 16, $o: 0 }, 8);
+  assert.equal(rt.addr(dangling, 1), 16);
+});

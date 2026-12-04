@@ -77,10 +77,24 @@ test("scalar byte views alias storage and aggregate byte punning still refuses",
 
   const signed = rt.unscale_scalar(pointer, 4, () => 0, "i32");
   assert.equal(signed.$b[signed.$o], -1985229329);
+  const badUnscaled = rt.unscale(pointer, 4, () => ({ value: 0 }), null);
   assert.throws(
-    () => rt.unscale(pointer, 4, () => ({ value: 0 }), null),
+    () => badUnscaled.$b[badUnscaled.$o],
     /is not a byte view of 4-byte elements/,
   );
+  assert.throws(
+    () => {
+      badUnscaled.$b[badUnscaled.$o] = { value: 1 };
+    },
+    /is not a byte view of 4-byte elements/,
+  );
+  assert.throws(
+    () => rt.slice_from_parts(badUnscaled, 1),
+    /is not a byte view of 4-byte elements/,
+  );
+  assert.equal(rt.slice_from_parts(badUnscaled, 0).$l, 0);
+  assert.equal(rt.ptr_eq(badUnscaled, pointer), true);
+  assert.deepEqual(rt.scale(badUnscaled, 4), pointer);
   // An unaligned word is the bytes at its offset (MIRES-018), in the view of its own phase.
   const odd = rt.unscale_scalar({ $b: bytes, $o: 1 }, 4, () => 0, "u32");
   assert.equal(odd.$b[odd.$o], 0xff89abcd);

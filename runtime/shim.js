@@ -389,6 +389,18 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
         if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
         return { $b: b, $o: p.$o, $l: 0, $s: p.$s };
       }
+      if (globalThis.__rt._unscale_refuse_of !== null) {
+        const ur = globalThis.__rt._unscale_refuse_of.get(b);
+        if (ur !== undefined) {
+          if (len > 0) {
+            throw __rt.abort_error(new Error(
+              "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
+                "-byte elements, so it cannot be cast back to one",
+            ));
+          }
+          return { $b: b, $o: p.$o, $l: 0 };
+        }
+      }
       if (globalThis.__rt._bv !== null && byte !== undefined && (p.$es !== undefined || (_has_views && b[globalThis.__rt._view_sym] !== undefined))) {
         return globalThis.__rt._bv.slice(p, len, byte);
       }
@@ -431,6 +443,18 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
     if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
     return { $b: p.$b, $o: p.$o, $l: 0, $s: p.$s };
   }
+  if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object") {
+    const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
+    if (ur !== undefined) {
+      if (len > 0) {
+        throw __rt.abort_error(new Error(
+          "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
+            "-byte elements, so it cannot be cast back to one",
+        ));
+      }
+      return { $b: p.$b, $o: p.$o, $l: 0 };
+    }
+  }
   if (byte !== undefined && globalThis.__rt._bv !== null && (p.$es !== undefined || (_has_views && typeof p.$b === "object" && p.$b !== null && p.$b[globalThis.__rt._view_sym] !== undefined))) {
     return globalThis.__rt._bv.slice(p, len, byte);
   }
@@ -444,6 +468,7 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
 // statically absent: TurboFan inlines this and can escape-analyze the returned slice record.
 globalThis.__rt.sfp = (p, len) =>
   p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number"
+    && (len === 0 || globalThis.__rt._unscale_refuse_of === null || !globalThis.__rt._unscale_refuse_of.has(p.$b))
     ? { $b: p.$b, $o: p.$o, $l: len }
     : globalThis.__rt.slice_from_parts(p, len);
 
@@ -790,6 +815,16 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
           inBytes = true;
           if (es === undefined) es = 1;
           buf = scalar.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._unscale_refuse_of !== null) {
+        const ur = globalThis.__rt._unscale_refuse_of.get(buf);
+        if (ur !== undefined) {
+          off = ur.off + (inBytes ? off : off * ur.size);
+          inBytes = true;
+          es = 1;
+          buf = ur.buf;
           continue;
         }
       }
@@ -1497,6 +1532,10 @@ globalThis.__rt.ptr_eq = (a, b) => {
     while (p.$pr !== undefined) p = p.$pr;
     let pb = p.$b, po = typeof p.$o === "number" ? p.$o : 0;
     let ps = p.$s !== undefined ? 1 : p.$es !== undefined ? p.$es : 1;
+    if (globalThis.__rt._unscale_refuse_of !== null && typeof pb === "object" && pb !== null) {
+      const ur = globalThis.__rt._unscale_refuse_of.get(pb);
+      if (ur !== undefined) { po = ur.off + po * ur.size; ps = 1; pb = ur.buf; }
+    }
     if (globalThis.__rt._scalar_view_of !== null && typeof pb === "object" && pb !== null) {
       const psv = globalThis.__rt._scalar_view_of.get(pb);
       if (psv !== undefined) { po = po * psv.size + psv.phase; ps = 1; pb = psv.buf; }
@@ -1685,6 +1724,16 @@ globalThis.__rt.ptr_eq = (a, b) => {
         continue;
       }
     }
+    if (globalThis.__rt._unscale_refuse_of !== null) {
+      const ur = globalThis.__rt._unscale_refuse_of.get(lb);
+      if (ur !== undefined) {
+        lo = ur.off + (lInB ? lo : lo * ur.size);
+        lInB = true;
+        lEs = 1;
+        lb = ur.buf;
+        continue;
+      }
+    }
     const blk = globalThis.__rt._blk_get(lb);
     if (blk !== undefined && blk.typed !== undefined && lb !== blk.typed && blk.hdr === undefined) {
       lInB = true;
@@ -1787,6 +1836,16 @@ globalThis.__rt.ptr_eq = (a, b) => {
         rInB = true;
         if (rEs === undefined) rEs = 1;
         rb = sv.buf;
+        continue;
+      }
+    }
+    if (globalThis.__rt._unscale_refuse_of !== null) {
+      const ur = globalThis.__rt._unscale_refuse_of.get(rb);
+      if (ur !== undefined) {
+        ro = ur.off + (rInB ? ro : ro * ur.size);
+        rInB = true;
+        rEs = 1;
+        rb = ur.buf;
         continue;
       }
     }
@@ -3566,7 +3625,8 @@ globalThis.__rt.erase_indirect = (p, size) => {
     p.$b !== null &&
     typeof p.$b === "object" &&
     p.$s === undefined &&
-    p.$w === undefined
+    p.$w === undefined &&
+    (globalThis.__rt._unscale_refuse_of === null || !globalThis.__rt._unscale_refuse_of.has(p.$b))
   ) {
     const v = p.$b[p.$o];
     if (v !== null && typeof v === "object") {
@@ -3603,6 +3663,7 @@ globalThis.__rt.erase_array = (p, n, es, totalSize) => {
     p.$b !== null &&
     typeof p.$b === "object" &&
     p.$s === undefined &&
+    (globalThis.__rt._unscale_refuse_of === null || !globalThis.__rt._unscale_refuse_of.has(p.$b)) &&
     (p.$w !== undefined || p.$b[p.$o] !== undefined)
   ) {
     const v = globalThis.__rt.array_ref(p, n, es > 0 ? es : undefined);
@@ -3687,6 +3748,12 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
       throw __rt.abort_error(new Error(
         "rustc_codegen_js: a nested zero-offset aggregate field has no byte view",
       ));
+    }
+  }
+  if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
+    if (ur !== undefined) {
+      return { $b: ur.buf, $o: ur.off + p.$o * size };
     }
   }
   if (globalThis.__rt._split_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
@@ -4083,6 +4150,16 @@ globalThis.__rt._unwrap_view = (p) => {
       es = pref.ps;
       buf = pref.buf;
       continue;
+    }
+    if (globalThis.__rt._unscale_refuse_of !== null) {
+      const ur = globalThis.__rt._unscale_refuse_of.get(buf);
+      if (ur !== undefined) {
+        off = ur.off + (inBytes ? off : off * ur.size);
+        inBytes = true;
+        es = 1;
+        buf = ur.buf;
+        continue;
+      }
     }
     if (globalThis.__rt._split_of !== null) {
       const sp = globalThis.__rt._split_of.get(buf);
@@ -5626,12 +5703,11 @@ globalThis.__rt._resolve_fm = (p, size, tfp) => {
 };
 
 globalThis.__rt.pod_window_slot = (p, w) => {
+  if (p === null || typeof p !== "object") return p;
   const width = w === undefined ? 1 : w;
-  if (p !== null && typeof p === "object") {
-    if (p.$fp !== undefined) return p;
-    if (typeof p.$o === "string") {
-      return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $w: width };
-    }
+  if (p.$fp !== undefined) return p;
+  if (typeof p.$o === "string") {
+    return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $w: width };
   }
   return { $b: p.$b, $o: p.$o, $w: width };
 };
@@ -5711,6 +5787,10 @@ globalThis.__rt._dag_init = (dag, nid) => {
   if (typeof n === "number") {
     return n === 3 ? BigInt("0") : n === 4 ? false : n === 5 ? undefined : 0;
   }
+  if (typeof n === "string") {
+    const parts = globalThis.__rt._scalar_parts(n);
+    return parts !== null && parts.bits > 32 && parts.kind !== "f" ? BigInt("0") : 0;
+  }
   const tag = n[0];
   if (tag === "a") {
     const out = new Array(n[3]);
@@ -5732,7 +5812,7 @@ globalThis.__rt._dag_init = (dag, nid) => {
 globalThis.__rt._dag_clone = (dag, nid, val) => {
   if (val === undefined || val === null) return val;
   const n = dag[nid];
-  if (typeof n === "number") return val;
+  if (typeof n === "number" || typeof n === "string") return val;
   const tag = n[0];
   if (tag === "a") {
     const out = new Array(n[3]);
@@ -5769,6 +5849,21 @@ globalThis.__rt._dag_read_byte = (dag, nid, val, off, signed) => {
       }
       return signed && b > 127 ? b - 256 : b;
     }
+    if (typeof n === "string") {
+      const parts = globalThis.__rt._scalar_parts(n);
+      let b;
+      if (parts.kind === "f") {
+        const dv = _dag_fbuf || (_dag_fbuf = new DataView(new ArrayBuffer(8)));
+        if (parts.bits === 32) dv.setFloat32(0, val, true);
+        else dv.setFloat64(0, val, true);
+        b = dv.getUint8(off);
+      } else if (parts.bits <= 32) {
+        b = (val >>> (off * 8)) & 255;
+      } else {
+        b = Number((BigInt.asUintN(parts.bits, val) >> BigInt(off * 8)) & BigInt("255"));
+      }
+      return signed && b > 127 ? b - 256 : b;
+    }
     if (n[0] === "a") {
       const idx = Math.floor(off / n[2]);
       off -= idx * n[2];
@@ -5790,6 +5885,7 @@ globalThis.__rt._dag_read_byte = (dag, nid, val, off, signed) => {
     if (!found) return undefined;
   }
 };
+let _dag_fbuf = null;
 
 globalThis.__rt._dag_write_byte = (dag, nid, container, prop, off, byte) => {
   while (true) {
@@ -5806,6 +5902,10 @@ globalThis.__rt._dag_write_byte = (dag, nid, container, prop, off, byte) => {
       } else {
         globalThis.__rt._set_prop(container, prop, n === 1 && b > 127 ? b - 256 : b);
       }
+      return;
+    }
+    if (typeof n === "string") {
+      globalThis.__rt._byte_store(container, prop, off, globalThis.__rt._scalar_parts(n), byte);
       return;
     }
     let cur = typeof prop === "string" && !Object.prototype.hasOwnProperty.call(container, prop) ? undefined : container[prop];
@@ -5843,6 +5943,10 @@ globalThis.__rt._dag_write_sub = (dag, nid, buf, baseOff, val) => {
     buf[baseOff] = val & 255;
     return;
   }
+  if (typeof n === "string") {
+    globalThis.__rt._scalar_store(buf, baseOff, globalThis.__rt._scalar_parts(n), val);
+    return;
+  }
   const tag = n[0];
   if (tag === "a") {
     const elemId = n[1], esz = n[2], len = n[3];
@@ -5863,6 +5967,9 @@ globalThis.__rt._dag_alias = (dag, nid, buf, baseOff) => {
     const b = buf[baseOff] & 255;
     return n === 1 && b > 127 ? b - 256 : b;
   }
+  if (typeof n === "string") {
+    return globalThis.__rt._scalar_load(buf, baseOff, globalThis.__rt._scalar_parts(n));
+  }
   const tag = n[0];
   if (tag === "a") {
     const elemId = n[1], esz = n[2], len = n[3];
@@ -5878,6 +5985,19 @@ globalThis.__rt._dag_alias = (dag, nid, buf, baseOff) => {
           },
           set: (v) => {
             buf[at] = v & 255;
+          },
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    } else if (typeof dag[elemId] === "string") {
+      const parts = globalThis.__rt._scalar_parts(dag[elemId]);
+      for (let i = 0; i < len; i++) {
+        const at = baseOff + i * esz;
+        Object.defineProperty(out, i, {
+          get: () => globalThis.__rt._scalar_load(buf, at, parts),
+          set: (v) => {
+            globalThis.__rt._scalar_store(buf, at, parts, v);
           },
           enumerable: true,
           configurable: true,
@@ -5917,6 +6037,16 @@ globalThis.__rt._dag_alias = (dag, nid, buf, baseOff) => {
         },
         set: (v) => {
           buf[childOff] = v & 255;
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    } else if (typeof dag[childId] === "string") {
+      const parts = globalThis.__rt._scalar_parts(dag[childId]);
+      Object.defineProperty(out, f[1], {
+        get: () => globalThis.__rt._scalar_load(buf, childOff, parts),
+        set: (v) => {
+          globalThis.__rt._scalar_store(buf, childOff, parts, v);
         },
         enumerable: true,
         configurable: true,
@@ -6895,6 +7025,40 @@ globalThis.__rt.uninit_cast = (p, fromSize, toSize, fallback) => {
 // what a zero element of the target type looks like, so the cast hands over a
 // factory for one (`alloc_support::zero_factory`), or `null` when it cannot
 // spell one.
+globalThis.__rt._unscale_refuse_of = null;
+globalThis.__rt._unscale_refuse_view = (buf, off, size) => {
+  if (globalThis.__rt._unscale_refuse_of === null) {
+    globalThis.__rt._unscale_refuse_of = new WeakMap();
+  }
+  const vs = globalThis.__rt._view_sym;
+  _has_views = true;
+  const refuse = () => {
+    throw __rt.abort_error(new Error(
+      "rustc_codegen_js: this pointer is not a byte view of " + size +
+        "-byte elements, so it cannot be cast back to one",
+    ));
+  };
+  const view = new Proxy({}, {
+    get(_t, prop, receiver) {
+      if (prop === vs) return 1;
+      if (typeof prop === "string") {
+        const idx = Number(prop);
+        if (Number.isInteger(idx) && String(idx) === prop) refuse();
+      }
+      return Reflect.get(_t, prop, receiver);
+    },
+    set(_t, prop, value, receiver) {
+      if (typeof prop === "string") {
+        const idx = Number(prop);
+        if (Number.isInteger(idx) && String(idx) === prop) refuse();
+      }
+      return Reflect.set(_t, prop, value, receiver);
+    },
+  });
+  globalThis.__rt._unscale_refuse_of.set(view, { buf, off, size });
+  return view;
+};
+
 globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
   if (typeof p === "function") return p;
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
@@ -6966,6 +7130,9 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
     const rawBuf = globalThis.__rt._bv.unwrap_buf(p.$b);
     const block = globalThis.__rt._heap_block(rawBuf);
     if (block !== undefined) return globalThis.__rt._retype(p, block, size, mk, undefined, cl);
+  }
+  if (p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    return { $b: globalThis.__rt._unscale_refuse_view(p.$b, p.$o, size), $o: 0 };
   }
   throw __rt.abort_error(new Error(
     "rustc_codegen_js: this pointer is not a byte view of " + size +
@@ -7294,6 +7461,11 @@ globalThis.__rt.unwindow = (p, width) => {
   }
   if (p.$w !== undefined) {
     return { $b: p.$b, $o: p.$o };
+  }
+  if (typeof p.$b === "number" && p.$pr === undefined) {
+    const step = p.$s !== undefined ? 1 : p.$es !== undefined ? p.$es : 1;
+    const addr = (p.$b + (typeof p.$o === "number" ? p.$o * step : 0)) >>> 0;
+    return addr > 0 && addr < 4096 ? globalThis.__rt._dangling(addr) : addr;
   }
   const buf = p.$b;
   const off = p.$o;

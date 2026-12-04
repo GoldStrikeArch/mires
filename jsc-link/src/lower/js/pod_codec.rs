@@ -1582,6 +1582,11 @@ pub(crate) enum PodByteKind {
     /// containing at least one byte leaf and at least one thin byte pointer leaf
     /// (e.g. `semver::Identifier`).
     MixedBytePtr,
+    /// Zero-padding struct/tuple whose non-ZST leaves are valid-all-bit-patterns primitive
+    /// integers/floats (`u8`/`i8` and at least one multi-byte `u16`..`i128`/`f32`/`f64`,
+    /// never references, pointers, padding, `bool`, `char`, unions, or multi-byte enums; e.g.
+    /// `bytemuck::Pod` structs like `#[repr(C)] struct Vertex { pos: [f32; 3], color: u32 }`).
+    PodScalars,
 }
 
 /// Compact deduplicated DAG descriptor for byte-viewable POD aggregates.
@@ -1590,6 +1595,7 @@ pub(crate) enum PodByteKind {
 /// - `0`: `u8` leaf (1 byte)
 /// - `1`: `i8` leaf (1 byte)
 /// - `2`: raw thin byte pointer leaf (4 bytes, little-endian address / inline packed bytes)
+/// - `"u16"`..`"i128"` / `"f32"` / `"f64"`: wide primitive scalar leaf (2/4/8/16 bytes, LE)
 /// - `["a", elem_id, elem_size, len]`: fixed-length array
 /// - `["t", arity, [off, idx, node_id, size], ...]`: tuple
 /// - `["s", [zst_key, ...], [off, key, node_id, size], ...]`: struct
@@ -1600,6 +1606,7 @@ struct PodByteDagBuilder<'a> {
     memo: BTreeMap<TypeId, usize>,
     has_byte_leaf: bool,
     has_ptr_leaf: bool,
+    has_wide_scalar_leaf: bool,
 }
 
 const MAX_POD_BYTE_DAG_NODES: usize = 64;
@@ -1613,6 +1620,7 @@ impl<'a> PodByteDagBuilder<'a> {
             memo: BTreeMap::new(),
             has_byte_leaf: false,
             has_ptr_leaf: false,
+            has_wide_scalar_leaf: false,
         }
     }
 
@@ -1649,6 +1657,31 @@ impl<'a> PodByteDagBuilder<'a> {
             TypeKind::Integer { signed, bits: 8 } => {
                 self.has_byte_leaf = true;
                 self.push_node(peeled, jsast::num(if *signed { 1 } else { 0 }))
+            }
+            TypeKind::Integer {
+                signed,
+                bits: bits @ (16 | 32 | 64 | 128),
+            } => {
+                self.has_wide_scalar_leaf = true;
+                let tag = match (signed, bits) {
+                    (false, 16) => "u16",
+                    (true, 16) => "i16",
+                    (false, 32) => "u32",
+                    (true, 32) => "i32",
+                    (false, 64) => "u64",
+                    (true, 64) => "i64",
+                    (false, 128) => "u128",
+                    (true, 128) => "i128",
+                    _ => return None,
+                };
+                self.push_node(peeled, jsast::string(tag))
+            }
+            TypeKind::Float {
+                bits: bits @ (32 | 64),
+            } => {
+                self.has_wide_scalar_leaf = true;
+                let tag = if *bits == 32 { "f32" } else { "f64" };
+                self.push_node(peeled, jsast::string(tag))
             }
             TypeKind::Adt {
                 form: NominalForm::Enum,
@@ -1768,11 +1801,12 @@ impl<'a> PodByteDagBuilder<'a> {
 
 /// Classifies an indirect aggregate (`Struct` or `Tuple`) into a compact DAG descriptor for
 /// aliasing byte views when it has zero padding and every non-ZST leaf is `u8`/`i8` (or `u8`/`i8`
-/// mixed with raw thin byte pointers like `semver::Identifier`).
+/// mixed with raw thin byte pointers like `semver::Identifier`, or valid-all-bit-patterns wide
+/// integer/float scalars like `bytemuck::Pod` structs).
 ///
-/// Explicitly rejects multi-byte scalar structs (e.g. `Pair { a: u32, b: u32 }`), structs with
-/// padding, structs containing references, and native carriers (`Vec`/`String`/`BTreeMap`) so all
-/// fail-closed non-scalar byte-view guards remain intact.
+/// Explicitly rejects structs with padding, structs mixing wide scalars with pointers, structs
+/// containing references, `bool`/`char`, multi-byte enums, unions, and native carriers
+/// (`Vec`/`String`/`BTreeMap`) so all fail-closed non-POD byte-view guards remain intact.
 pub(crate) fn classify_pod_byte_dag(
     table: &TypeTable,
     interns: &Interns,
@@ -1801,13 +1835,20 @@ pub(crate) fn classify_pod_byte_dag(
     }
     let mut builder = PodByteDagBuilder::new(table, interns);
     let root = builder.build(peeled, 0)?;
-    if root + 1 != builder.nodes.len() || !builder.has_byte_leaf {
+    if root + 1 != builder.nodes.len() {
         return None;
     }
-    let kind = if builder.has_ptr_leaf {
+    if builder.has_wide_scalar_leaf && builder.has_ptr_leaf {
+        return None;
+    }
+    let kind = if builder.has_wide_scalar_leaf {
+        PodByteKind::PodScalars
+    } else if builder.has_ptr_leaf && builder.has_byte_leaf {
         PodByteKind::MixedBytePtr
-    } else {
+    } else if builder.has_byte_leaf {
         PodByteKind::HomogeneousBytes
+    } else {
+        return None;
     };
     Some((kind, total_size, jsast::array(builder.nodes)))
 }
@@ -2630,8 +2671,15 @@ mod tests {
         assert_eq!(ikind, PodByteKind::MixedBytePtr);
         assert_eq!(isz, 8);
 
-        // Must stay fail-closed for Pair { a: u32, b: u32 } and structs with padding holes.
-        assert!(classify_pod_byte_dag(&interns.types, &interns, pair_u32_ty).is_none());
+        // Zero-padding multi-byte scalar structs classify as `PodScalars`, while structs with
+        // padding holes remain rejected.
+        let (pkind, psz, pdag) = classify_pod_byte_dag(&interns.types, &interns, pair_u32_ty)
+            .expect("PairU32 zero-padding PodScalars");
+        assert_eq!(pkind, PodByteKind::PodScalars);
+        assert_eq!(psz, 8);
+        let pdag_js =
+            jsast::expr_to_string_styled_for_target(&pdag, Style::Compact, EcmaTarget::Es2018);
+        assert!(pdag_js.contains("\"u32\""), "unexpected DAG: {pdag_js}");
         assert!(classify_pod_byte_dag(&interns.types, &interns, padded_ty).is_none());
     }
 

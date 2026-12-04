@@ -1,4 +1,4 @@
-//! Regression test: `realloc` on a scaled non-scalar pointer MUST preserve `.sc`
+//! Regression test: `realloc` on a scaled non-POD pointer MUST preserve `.sc`
 //! so subsequent byte reads still abort fail-closed as non-scalar storage.
 
 #![no_std]
@@ -16,19 +16,19 @@ use core::hint::black_box;
 
 #[repr(C)]
 #[allow(dead_code)]
-struct Pair {
-    a: u32,
+struct Padded {
+    a: u8,
     b: u32,
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_entry() {
     unsafe {
-        let p = Box::into_raw(Box::new(Pair {
-            a: black_box(0x1122_3344),
+        let p = Box::into_raw(Box::new(Padded {
+            a: black_box(0x44),
             b: black_box(0x5566_7788),
         }));
-        let l1 = Layout::new::<Pair>();
+        let l1 = Layout::new::<Padded>();
         let grown = realloc(p as *mut u8, l1, 16);
         let b = *grown;
         js_log_i32(b as i32);

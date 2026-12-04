@@ -815,7 +815,9 @@ fn analyze_func(
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Cast { .. } => {
-                    if let Some((is_raw, reason)) = classify_cast(ty_table, op, &mut cast_hits) {
+                    if let Some((is_raw, reason)) =
+                        classify_cast(ty_table, interns, in_stdlib_alloc, op, &mut cast_hits)
+                    {
                         if debug {
                             eprintln!(
                                 "[bv] {} ({}): {reason}",
@@ -1385,7 +1387,7 @@ pub(crate) fn find_local_scalar_byte_copies(
         }
         for op in block.all_ops() {
             if matches!(op.kind, OpKind::Cast { .. }) {
-                let _ = classify_cast(ty_table, op, &mut cast_hits);
+                let _ = classify_cast(ty_table, interns, false, op, &mut cast_hits);
             }
         }
     }
@@ -1605,7 +1607,13 @@ fn ptr_pointee_is_wide_or_erased(table: &TypeTable, ty: TypeId) -> bool {
 }
 
 /// Returns `Some((is_raw_bv, reason))` if the cast immediately requires byte-view machinery.
-fn classify_cast(table: &TypeTable, op: &Op, hits: &mut CastHits) -> Option<(bool, &'static str)> {
+fn classify_cast(
+    table: &TypeTable,
+    interns: &Interns,
+    in_stdlib_alloc: bool,
+    op: &Op,
+    hits: &mut CastHits,
+) -> Option<(bool, &'static str)> {
     let OpKind::Cast { kind, v, from, to } = op.kind else {
         return None;
     };
@@ -1654,12 +1662,51 @@ fn classify_cast(table: &TypeTable, op: &Op, hits: &mut CastHits) -> Option<(boo
         }
     }
 
-    // Slice/Array of wide elements -> 1-byte pointer.
-    let eff_from = match value::kind(table, from_p) {
-        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => table.peeled(*e),
-        _ => from_p,
-    };
+    // Peel nested Slice/Array layers on the source pointee (e.g. `*const [u32; 64] -> *const [u8; 256]`).
+    let mut eff_from = from_p;
+    while let Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) =
+        value::kind(table, eff_from)
+    {
+        eff_from = table.peeled(*e);
+    }
     let eff_from_size = value::size_of(table, eff_from);
+
+    // Wide scalar (or array of wide scalars) or homogeneous-byte aggregate -> byte-integer array
+    // (`[u8; N]` / `[i8; N]` / `[MaybeUninit<u8>; N]`): needs `scale_scalar` / `pod_byte_view`
+    // (`elide_scale_scalar = false`) while keeping `raw_byte_derefs = false` and Tier A on.
+    if let Some(TypeKind::Array { element, .. }) = value::kind(table, to_p) {
+        if is_byte_int(table, table.peeled(*element)) {
+            if matches!(
+                crate::lower::js::pod_codec::classify_pod_byte_dag(table, interns, from_p),
+                Some((
+                    crate::lower::js::pod_codec::PodByteKind::HomogeneousBytes,
+                    _,
+                    _
+                ))
+            ) {
+                return Some((false, "pod_byte_to_byte_array"));
+            }
+            if eff_from_size.is_some_and(|s| s > 1) && scalar_view_origin(table, eff_from).is_some()
+            {
+                return Some((false, "scale_scalar_to_byte_array"));
+            }
+        }
+    }
+
+    // User/crate 1-byte pointer -> zero-padding POD-scalar struct (`bytemuck::from_bytes` /
+    // `cast_slice::<u8, Vertex>`): needs `pod_unbyte_view` (`elide_scale_scalar = false`), while
+    // keeping stdlib allocator wrappers (`RawVec`/`Box`/`Vec`) completely free of byte views.
+    if !in_stdlib_alloc
+        && from_size == Some(1)
+        && !table.is_indirect(from_p)
+        && is_byte_int(table, from_p)
+        && matches!(
+            crate::lower::js::pod_codec::classify_pod_byte_dag(table, interns, to_p),
+            Some((crate::lower::js::pod_codec::PodByteKind::PodScalars, _, _))
+        )
+    {
+        return Some((false, "byte_to_pod_scalars"));
+    }
 
     if to_size == Some(1) && !table.is_indirect(to_p) {
         if let Some(es) = eff_from_size.filter(|&s| s > 1) {

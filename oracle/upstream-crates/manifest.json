@@ -191,10 +191,11 @@
       "tier": "full",
       "lib": false,
       "tests": [
+        "canonical",
         "no_std",
         "recursion"
       ],
-      "notes": "tests/canonical.rs hits MIRES-ECO-019 (rand_chacha 0.3.1 u32->[u8;256] ptr cast); codec/error/macro/tag require rstest.",
+      "notes": "tests/canonical.rs, no_std, and recursion pass across all profiles; codec/error/macro/tag require rstest.",
       "skippedTests": {
         "array": "Tests 10,000+ deep recursion (exceeds JS call stack limit vs native 8MB stack).",
         "map": "Tests 10,000+ deep recursion (exceeds JS call stack limit vs native 8MB stack)."
@@ -442,6 +443,7 @@
         "embed",
         "escape",
         "helper_function_lifetime",
+        "helper_macro",
         "helper_with_space",
         "issue_756",
         "root_var",
@@ -451,7 +453,7 @@
         "whitespace"
       ],
       "noDefaultFeatures": true,
-      "notes": "12/13 integration suites with testing feature; helper_macro uses time formatting (blocked in dev by MIRES-ECO-005); lib tests require tempfile/env_logger.",
+      "notes": "All 13/13 integration suites with testing feature pass across all profiles; lib tests require tempfile/env_logger.",
       "skippedTests": {},
       "features": [
         "testing"
@@ -469,10 +471,8 @@
         "serde",
         "set"
       ],
-      "notes": "Lib tests use lazy_static (blocked by MIRES-ECO-017: missing mires-std::sync::ONCE_INIT) and std::thread::scope; tests/rayon.rs uses rayon. Integration suites equivalent_trait, hasher, serde (serde_test), and set (rand) run cleanly.",
-      "skippedTests": {
-        "map_serde_tokens_empty": "Compiler bug (MIRES-ECO-018): runtime error 'this pointer is not a byte view of 8-byte elements, so it cannot be cast back to one'."
-      },
+      "notes": "Lib tests use lazy_static (blocked by MIRES-ECO-017: missing mires-std::sync::ONCE_INIT) and std::thread::scope; tests/rayon.rs uses rayon. Integration suites equivalent_trait, hasher, serde (serde_test), and set (rand) run cleanly with 0 skips.",
+      "skippedTests": {},
       "features": [
         "serde"
       ]
@@ -1100,6 +1100,7 @@
       "lib": true,
       "tests": [
         "clone_rope",
+        "crlf",
         "fix_tree",
         "from_reader",
         "from_str"
@@ -1110,7 +1111,7 @@
       ],
       "enableGetrandom02Custom": true,
       "skippedTests": {},
-      "notes": "Lib + 4 integration suites; tests/crlf.rs pulls in rand_chacha 0.3.1 (blocked by MIRES-ECO-019)."
+      "notes": "Lib + all 5 integration suites including tests/crlf.rs (rand_chacha 0.3.1)."
     },
     {
       "name": "roxmltree",
@@ -1500,10 +1501,7 @@
         "derive",
         "alloc"
       ],
-      "skippedTests": {
-        "zeroize_vec_entire_capacity": "Inspects freed Vec spare capacity memory (NativeVec uses JS array storage without raw spare capacity bytes).",
-        "zeroizing_dyn_trait": "Compiler bug (MIRES-ECO-023): runtime error 'cannot view 8-byte non-scalar elements as a byte slice'."
-      }
+      "skippedTests": {}
     }
   ]
 }

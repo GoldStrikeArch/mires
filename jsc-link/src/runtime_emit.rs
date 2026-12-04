@@ -658,6 +658,9 @@ impl ShimElisionFlags {
         if !has("_scalar_view") {
             null_flags.insert("_scalar_view_of");
         }
+        if !has("_unscale_refuse_view") {
+            null_flags.insert("_unscale_refuse_of");
+        }
         if elide_blocks || !has("_split_init") {
             null_flags.insert("_split_of");
         }

@@ -1,9 +1,3 @@
-// Compiler bug (MIRES-ECO-013): `zerocopy::FromBytes::ref_from_bytes` fails in dev profile with
-// `runtime error: rustc_codegen_js: this pointer does not name a valid offset field of the target
-// aggregate` (passes 100% in release-size & release-speed). Gated on `cfg(not(debug_assertions))`
-// until fixed.
-#![cfg(not(debug_assertions))]
-
 use zerocopy::byteorder::big_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 

@@ -77,7 +77,7 @@
     },
     {
       "id": "MIRES-ECO-005",
-      "status": "open",
+      "status": "fixed",
       "crate": "time",
       "version": "0.3.55",
       "alsoAffects": [
@@ -89,7 +89,7 @@
       ],
       "kind": "compile_refusal",
       "error": "core/src/ptr/const_ptr.rs:49:9: rustc_codegen_js cannot cast a pointer to time::num_fmt::truncated_subsecond_from_nanos::Digits into a pointer to [std::mem::MaybeUninit<u8>; 9]",
-      "mitigation": "oracle/crates/tests/time.rs avoids instantiating Time::fmt_into_buffer in dev (assert!(a == b)); handlebars tests/helper_macro.rs excluded in manifest.json."
+      "mitigation": "Fixed in jsc-link/src/lower/js/ptr.rs (allow unequal-size HomogeneousBytes -> [u8/i8; N] via pod_window_slot(pod_byte_view(...), N)) and jsc-link/src/analysis/byte_views.rs (classify pod_byte_to_byte_array). Enabled Time::to_string()/Rfc3339 formatting in oracle/crates/tests/time.rs (2/2 x 3) and tests/helper_macro.rs in handlebars@6.4.4 (47/47 x 3, 0 skips)."
     },
     {
       "id": "MIRES-ECO-006",
@@ -209,7 +209,7 @@
     },
     {
       "id": "MIRES-ECO-013",
-      "status": "open",
+      "status": "fixed",
       "crate": "zerocopy",
       "version": "0.8.66",
       "test": "oracle/crates/tests/zerocopy.rs (PacketHeader::ref_from_bytes)",
@@ -218,21 +218,22 @@
       ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: this pointer does not name a valid offset field of the target aggregate (passes 100% in release-size & release-speed)",
-      "mitigation": "oracle/crates/tests/zerocopy.rs gated with #![cfg(not(debug_assertions))]."
+      "mitigation": "Fixed in jsc-link/src/lower/js/ptr.rs (emit unproject_field_or with unwindow -> byte-ptr cast fallback for byte-array -> struct casts when the target struct also has a matching non-zero-offset byte-array field) and runtime/shim.js::unwindow (numeric-$b guard). Removed #![cfg(not(debug_assertions))] from oracle/crates/tests/zerocopy.rs (verified 2/2 x 3 profiles)."
     },
     {
       "id": "MIRES-ECO-014",
-      "status": "open",
+      "status": "fixed",
       "crate": "bytemuck",
       "version": "1.25.2",
       "test": "bytemuck::bytes_of(&Vertex) on 12-byte #[repr(C)] struct",
       "profiles": [
+        "dev",
         "release-size",
         "release-speed"
       ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: cannot view 12-byte non-scalar elements as a byte slice",
-      "mitigation": "oracle/crates/tests/bytemuck.rs tests scalar POD slices/casts and unaligned reads; struct bytes_of documented as blocked."
+      "mitigation": "Fixed via PodByteKind::PodScalars in jsc-link/src/lower/js/{pod_codec,ptr}.rs, byte_views.rs (byte_to_pod_scalars outside stdlib alloc wrappers), and wide-scalar string leaves in runtime/shim.js::_dag_*. Added Vertex/MixedPod bytes_of/from_bytes/cast_slice tests to oracle/crates/tests/bytemuck.rs (verified 3/3 x 3 profiles)."
     },
     {
       "id": "MIRES-ECO-015",
@@ -285,7 +286,7 @@
     },
     {
       "id": "MIRES-ECO-018",
-      "status": "open",
+      "status": "fixed",
       "crate": "hashbrown",
       "version": "0.15.5",
       "test": "tests/serde.rs::map_serde_tokens_empty",
@@ -296,11 +297,11 @@
       ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: this pointer is not a byte view of 8-byte elements, so it cannot be cast back to one",
-      "mitigation": "Explicit skippedTests entry in oracle/upstream-crates/manifest.json for hashbrown."
+      "mitigation": "Fixed via lazy _unscale_refuse_view in runtime/shim.js::unscale (deferring non-heap sentinel refusal to dereference/non-empty slice while preserving eager heap-retype guards, scale roundtrips, ptr_eq, addr, and runtime_emit.rs dead-branch pruning). Removed map_serde_tokens_empty skip on hashbrown@0.15.5 (verified 11/11 x 3, 0 skips)."
     },
     {
       "id": "MIRES-ECO-019",
-      "status": "open",
+      "status": "fixed",
       "crate": "rand_chacha",
       "version": "0.3.1",
       "alsoAffects": [
@@ -316,7 +317,7 @@
       ],
       "kind": "compile_refusal",
       "error": "rand_chacha-0.3.1/src/chacha.rs:92:27: rustc_codegen_js cannot cast a pointer to u32 into a pointer to [u8; 256]",
-      "mitigation": "Excluded tests/canonical.rs (ciborium) and tests/crlf.rs (ropey) in manifest.json; curve25519-dalek covered via oracle/crates/tests/curve25519_dalek.rs."
+      "mitigation": "Fixed in jsc-link/src/lower/js/ptr.rs::cast_pointer_to_array (wide scalar -> byte-integer array via pod_window_slot(scale_scalar(...), N)), jsc-link/src/analysis/byte_views.rs (scale_scalar_to_byte_array), and runtime/shim.js::pod_window_slot. Enabled tests/canonical.rs on ciborium@0.2.2 (5/5 x 3) and tests/crlf.rs on ropey@1.6.1 (372/370/370 x 3, 0 skips)."
     },
     {
       "id": "MIRES-ECO-020",
@@ -366,10 +367,10 @@
     },
     {
       "id": "MIRES-ECO-023",
-      "status": "open",
+      "status": "fixed",
       "crate": "zeroize",
       "version": "1.9.2",
-      "test": "tests/zeroize.rs::zeroizing_dyn_trait",
+      "test": "tests/zeroize.rs::{zeroizing_dyn_trait,zeroize_vec_entire_capacity}",
       "profiles": [
         "dev",
         "release-size",
@@ -377,7 +378,7 @@
       ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: cannot view 8-byte non-scalar elements as a byte slice",
-      "mitigation": "Explicit skippedTests entry in oracle/upstream-crates/manifest.json for zeroize."
+      "mitigation": "Fixed via PodByteKind::PodScalars byte views and excluding PodScalars from uninit_cast in jsc-link/src/lower/js/ptr.rs so zeroize writes directly into MaybeUninit<PanicOnNonZeroDrop(u64)> spare capacity. Removed both skippedTests on zeroize@1.9.2 (verified 36/36 x 3 profiles, 0 skips)."
     },
     {
       "id": "MIRES-ECO-024",

@@ -2400,18 +2400,48 @@ impl<'a> JsCx<'a> {
             return Ok(windowed);
         }
         if let Some(TypeKind::Array { element, length }) = value::kind(table, from) {
+            let element = *element;
+            let length = *length;
             // Check container-of / `Arc::from_raw` (`*const [T; N] -> *mut ArcInner<[T; N]>`)
-            // BEFORE unwindowing the array down to its element type.
+            // BEFORE unwindowing the array down to its element type. When peeling nested arrays
+            // reaches a 1-byte non-indirect element (e.g. `zerocopy`'s dev-mode
+            // `*mut u8 -> *mut [u8; 8] -> *mut PacketHeader` where `PacketHeader` also has a
+            // `[u8; 8]` field at a non-zero offset), fall back to unwindow + byte-ptr cast when
+            // the runtime pointer is not a field-back pointer.
             let rev_fields = self.nonzero_offset_fields(to, Some(from));
             if !rev_fields.is_empty() {
+                if !(is_vec_alloc_hook && !table.crosses_transparent_union(from_pointee)) {
+                    let mut leaf = table.peeled(element);
+                    while let Some(TypeKind::Array { element: inner, .. }) =
+                        value::kind(table, leaf)
+                    {
+                        leaf = table.peeled(*inner);
+                    }
+                    if size_of(table, leaf) == Some(1) && !table.is_indirect(leaf) {
+                        let unwindowed = Self::lower_unwindow(jsast::id("$p"), length);
+                        if let Ok(fallback) =
+                            self.cast_pointer_at(element, to, unwindowed, depth + 1)
+                        {
+                            let fallback_fn = self.hoist_ptr_const(
+                                "$uf",
+                                jsast::arrow(vec!["$p".to_owned()], fallback),
+                            );
+                            let pairs = self
+                                .hoist_ptr_const("$fp", self.field_offset_pairs_expr(&rev_fields));
+                            return Ok(jsast::rt_call(
+                                "unproject_field_or",
+                                vec![value, pairs, fallback_fn],
+                            ));
+                        }
+                    }
+                }
                 return Ok(jsast::rt_call(
                     "unproject_field",
                     vec![value, self.field_offset_pairs_expr(&rev_fields)],
                 ));
             }
             if !(is_vec_alloc_hook && !table.crosses_transparent_union(from_pointee)) {
-                let element = *element;
-                let unwindowed = Self::lower_unwindow(value, *length);
+                let unwindowed = Self::lower_unwindow(value, length);
                 return self.cast_pointer_at(element, to, unwindowed, depth + 1);
             }
         }
@@ -2510,6 +2540,11 @@ impl<'a> JsCx<'a> {
                     super::pod_codec::classify_pod_byte_dag(table, self.interns, from),
                     Some((super::pod_codec::PodByteKind::HomogeneousBytes, _, _))
                 )
+                && !(!self.byte_views.elide_scale_scalar
+                    && matches!(
+                        super::pod_codec::classify_pod_byte_dag(table, self.interns, from),
+                        Some((super::pod_codec::PodByteKind::PodScalars, _, _))
+                    ))
                 && self.reproject_to_field(from, to, &value, depth).is_none()
                 && self.zero_offset_field(from, to).is_none()
             {
@@ -2826,35 +2861,47 @@ impl<'a> JsCx<'a> {
                 return Some(projected);
             }
         }
-        // Homogeneous-byte or homogeneous-element struct -> `[T; N]` of equal size (e.g.
-        // `sha2::compress256` casting `*const GenericArray<u8, U64> -> *const [u8; 64]`, or
-        // `generic-array` casting `*const GenericArray<i32, U4> -> *const [i32; 4]`).
-        if from_size == to_size && from_size > 0 {
+        // Homogeneous-byte struct -> `[u8/i8; N]` (equal-size uses `pod_byte_array_view`,
+        // unequal-size such as `time::Digits` (16B) -> `[MaybeUninit<u8>; 9]` in dev windows
+        // `pod_byte_view` to `length`), and equal-size homogeneous-element struct -> `[T; N]`
+        // (`generic-array` casting `*const GenericArray<i32, U4> -> *const [i32; 4]`).
+        if from_size > 0 {
             if let Some(TypeKind::Array { element, length }) = value::kind(table, to) {
                 let elem_ty = table.peeled(*element);
                 if let Some(TypeKind::Integer { signed, bits: 8 }) = value::kind(table, elem_ty) {
                     if let Some((super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
                         super::pod_codec::classify_pod_byte_dag(table, self.interns, from)
                     {
-                        let mut arguments = vec![value, jsast::num(size as f64), dag];
-                        if *signed {
-                            arguments.push(Expr::Bool(true));
+                        if from_size == to_size || !self.byte_views.elide_scale_scalar {
+                            let mut arguments = vec![value, jsast::num(size as f64), dag];
+                            if *signed {
+                                arguments.push(Expr::Bool(true));
+                            }
+                            if from_size == to_size {
+                                return Some(jsast::rt_call("pod_byte_array_view", arguments));
+                            }
+                            let byte_view = jsast::rt_call("pod_byte_view", arguments);
+                            return Some(jsast::rt_call(
+                                "pod_window_slot",
+                                vec![byte_view, jsast::num(*length as f64)],
+                            ));
                         }
-                        return Some(jsast::rt_call("pod_byte_array_view", arguments));
                     }
                 }
-                if let Some((count, dag)) = super::pod_codec::classify_pod_elem_dag(
-                    table,
-                    self.interns,
-                    from,
-                    elem_ty,
-                    false,
-                ) {
-                    if count == *length {
-                        return Some(jsast::rt_call(
-                            "pod_elem_array_view",
-                            vec![value, jsast::num(count as f64), dag],
-                        ));
+                if from_size == to_size {
+                    if let Some((count, dag)) = super::pod_codec::classify_pod_elem_dag(
+                        table,
+                        self.interns,
+                        from,
+                        elem_ty,
+                        false,
+                    ) {
+                        if count == *length {
+                            return Some(jsast::rt_call(
+                                "pod_elem_array_view",
+                                vec![value, jsast::num(count as f64), dag],
+                            ));
+                        }
                     }
                 }
             }
@@ -2886,8 +2933,12 @@ impl<'a> JsCx<'a> {
                         }
                         return Some(jsast::rt_call("scale_scalar", arguments));
                     }
-                    if let Some((super::pod_codec::PodByteKind::MixedBytePtr, size, dag)) =
-                        super::pod_codec::classify_pod_byte_dag(table, self.interns, from)
+                    if let Some((
+                        super::pod_codec::PodByteKind::MixedBytePtr
+                        | super::pod_codec::PodByteKind::PodScalars,
+                        size,
+                        dag,
+                    )) = super::pod_codec::classify_pod_byte_dag(table, self.interns, from)
                     {
                         let mut arguments = vec![value, jsast::num(size as f64), dag];
                         if *signed {
@@ -5114,6 +5165,22 @@ impl<'a> JsCx<'a> {
                 "unscale"
             };
             Some(jsast::rt_call(member, arguments))
+        } else if !self.byte_views.elide_scale_scalar
+            && element_size == Some(1)
+            && !table.is_indirect(element)
+            && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
+        {
+            if let Some(TypeKind::Integer { signed, bits: 8 }) = value::kind(table, element) {
+                self.scalar_view_kind(from_pointee).map(|kind| {
+                    let mut arguments = vec![value.clone(), jsast::num(from_size as f64), kind];
+                    if *signed {
+                        arguments.push(Expr::Bool(true));
+                    }
+                    jsast::rt_call("scale_scalar", arguments)
+                })
+            } else {
+                None
+            }
         } else {
             None
         }?;
@@ -5309,13 +5376,19 @@ impl<'a> JsCx<'a> {
         if !table.crosses_transparent_union(from_pointee)
             && self.scalar_view_kind(to_pointee).is_none()
         {
-            if let Some((super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
+            if let Some((kind, size, dag)) =
                 super::pod_codec::classify_pod_byte_dag(table, self.interns, to)
             {
-                return jsast::rt_call(
-                    "pod_unbyte_view",
-                    vec![value, jsast::num(size as f64), dag],
-                );
+                if kind == super::pod_codec::PodByteKind::HomogeneousBytes
+                    || (kind == super::pod_codec::PodByteKind::PodScalars
+                        && !skip_zero_factory
+                        && !self.byte_views.elide_scale_scalar)
+                {
+                    return jsast::rt_call(
+                        "pod_unbyte_view",
+                        vec![value, jsast::num(size as f64), dag],
+                    );
+                }
             }
             if let Some((leaf_ty, count, dag)) =
                 super::pod_codec::classify_pod_elem_dag_auto(table, self.interns, to)
