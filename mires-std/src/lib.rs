@@ -303,20 +303,21 @@ pub use core_crate::{
 /// message.
 #[panic_handler]
 fn panic_handler(info: &core_crate::panic::PanicInfo<'_>) -> ! {
-    let location = info
-        .location()
-        .unwrap_or_else(core_crate::panic::Location::caller);
-    let can_unwind = info.can_unwind();
-    if let Some(msg) = info.message().as_str() {
-        panicking::panic_with_static_str_at(msg, location, can_unwind)
+    if panicking::has_custom_hook() {
+        panicking::panic_handler_with_hook(info)
     } else {
-        #[cfg(mires_panic_fmt_minimal)]
-        {
-            panicking::panic_with_static_str_at("panicked", location, can_unwind)
-        }
-        #[cfg(not(mires_panic_fmt_minimal))]
-        {
-            panicking::panic_with_fmt_at(format_args!("{}", info.message()), location, can_unwind)
+        let can_unwind = info.can_unwind();
+        if let Some(msg) = info.message().as_str() {
+            panicking::panic_with_static_str_no_hook(msg, can_unwind)
+        } else {
+            #[cfg(mires_panic_fmt_minimal)]
+            {
+                panicking::panic_with_static_str_no_hook("panicked", can_unwind)
+            }
+            #[cfg(not(mires_panic_fmt_minimal))]
+            {
+                panicking::panic_with_fmt_no_hook(format_args!("{}", info.message()), can_unwind)
+            }
         }
     }
 }

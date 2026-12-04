@@ -315,6 +315,8 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         packed_arr_vec_types: BTreeSet::from([vec_obj]),
         fat_str: false,
         identity_free_array_params: std::collections::BTreeMap::new(),
+        observed_zst_fields: BTreeSet::new(),
+        all_zst_fields_observed: false,
     };
 
     let std_call = |res, op, args, name| Op {

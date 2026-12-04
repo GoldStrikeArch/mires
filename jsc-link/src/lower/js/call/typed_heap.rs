@@ -1013,6 +1013,8 @@ mod tests {
             packed_arr_vec_types: BTreeSet::new(),
             fat_str: false,
             identity_free_array_params: std::collections::BTreeMap::new(),
+            observed_zst_fields: BTreeSet::new(),
+            all_zst_fields_observed: false,
         };
 
         let mut values: IndexVec<ValueId, ValueDef> = IndexVec::new();

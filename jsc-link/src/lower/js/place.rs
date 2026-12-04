@@ -515,11 +515,14 @@ impl<'a> JsCx<'a> {
         if let JsPlace::SoaElem { buf, off, elem_ty } = &state.current {
             let (buf, off, elem_ty) = (buf.clone(), off.clone(), *elem_ty);
             if table.is_zst(field_ty) {
+                let preserve_zst_addr = self
+                    .heap
+                    .is_none_or(|h| h.zst_field_needs_addr(table, field_ty));
                 let parent_size = table
                     .get(table.peeled(elem_ty))
                     .and_then(|d| d.layout.size)
                     .unwrap_or(0);
-                let addr = if parent_size > 0 {
+                let addr = if preserve_zst_addr && parent_size > 0 {
                     self.zst_field_addr(ptr::slot(buf, off), parent_size, field_offset)
                 } else {
                     jsast::undefined()
@@ -571,9 +574,14 @@ impl<'a> JsCx<'a> {
         } else if table.is_zst(field_ty) {
             // A zero-sized field inside a non-ZST container (such as `ArcInner<Zst>::data` at
             // byte offset 8, or `slab::Entry::<()>::Occupied(())` inside `Vec<Entry<()>>`) has
-            // no storage of its own, but taking `&` or `&raw` of it must preserve the enclosing
-            // container's byte-offset address so `Arc::from_raw`, `ptr::byte_sub`, and
-            // `Slab::key_of` can recover the container pointer or element index.
+            // no storage of its own. When whole-program heap analysis proves this ZST type's
+            // address may be observed (e.g. `Arc::from_raw`, `ptr::byte_sub`, `Slab::key_of`),
+            // preserve the enclosing container's byte-offset address (boxing bare indirect
+            // containers via `__rt.box`). Otherwise, skip `__rt.box` so hot zero-sized fields
+            // like `&self.alloc` (`Global`) and `HashSet`'s `()` pay zero WeakMap/slot overhead.
+            let preserve_zst_addr = self
+                .heap
+                .is_none_or(|h| h.zst_field_needs_addr(table, field_ty));
             let parent_ty = table.peeled(state.ty);
             let parent_size = table
                 .get(parent_ty)
@@ -581,26 +589,29 @@ impl<'a> JsCx<'a> {
                 .unwrap_or(0);
             let parent_slot = if parent_size > 0 {
                 match &state.current {
-                    JsPlace::Slot { pointer, .. } | JsPlace::Array(pointer, _) => {
-                        Some(pointer.clone())
+                    JsPlace::Slot { pointer, .. } => Some(pointer.clone()),
+                    JsPlace::Array(pointer, _) if preserve_zst_addr => Some(pointer.clone()),
+                    JsPlace::SoaElem { buf, off, .. } if preserve_zst_addr => {
+                        Some(ptr::slot(buf.clone(), off.clone()))
                     }
-                    JsPlace::SoaElem { buf, off, .. } => Some(ptr::slot(buf.clone(), off.clone())),
-                    JsPlace::Deref(value) if table.is_indirect(parent_ty) => {
+                    JsPlace::Deref(value) if preserve_zst_addr && table.is_indirect(parent_ty) => {
                         Some(jsast::rt_call("box", vec![value.clone()]))
                     }
-                    JsPlace::Var(value) if state.object && table.is_indirect(parent_ty) => {
+                    JsPlace::Var(value)
+                        if preserve_zst_addr && state.object && table.is_indirect(parent_ty) =>
+                    {
                         Some(jsast::rt_call("box", vec![value.clone()]))
                     }
-                    JsPlace::Var(Expr::Index(base, idx)) => {
+                    JsPlace::Var(Expr::Index(base, idx)) if preserve_zst_addr => {
                         Some(reborrowed(base, idx).cloned().unwrap_or_else(|| {
                             ptr::slot(base.as_ref().clone(), idx.as_ref().clone())
                         }))
                     }
-                    JsPlace::Var(Expr::Member(base, name)) => Some(ptr::slot(
+                    JsPlace::Var(Expr::Member(base, name)) if preserve_zst_addr => Some(ptr::slot(
                         base.as_ref().clone(),
                         jsast::string(name.clone()),
                     )),
-                    JsPlace::Var(value) if table.is_indirect(parent_ty) => {
+                    JsPlace::Var(value) if preserve_zst_addr && table.is_indirect(parent_ty) => {
                         Some(jsast::rt_call("box", vec![value.clone()]))
                     }
                     _ => None,
@@ -613,14 +624,16 @@ impl<'a> JsCx<'a> {
                 state.current = JsPlace::Unit(addr);
                 state.field_slot = false;
                 state.field_parent_slot = None;
-            } else if matches!(
-                table.enum_repr(parent_ty),
-                Some(
-                    rcgjs_object::jir::types::EnumRepr::IntTag { fieldless: true }
-                        | rcgjs_object::jir::types::EnumRepr::NullNiche { .. }
-                        | rcgjs_object::jir::types::EnumRepr::SentinelNiche { .. }
+            } else if !preserve_zst_addr
+                || matches!(
+                    table.enum_repr(parent_ty),
+                    Some(
+                        rcgjs_object::jir::types::EnumRepr::IntTag { fieldless: true }
+                            | rcgjs_object::jir::types::EnumRepr::NullNiche { .. }
+                            | rcgjs_object::jir::types::EnumRepr::SentinelNiche { .. }
+                    )
                 )
-            ) {
+            {
                 state.current = JsPlace::Unit(jsast::undefined());
                 state.field_slot = false;
                 state.field_parent_slot = None;

@@ -403,6 +403,9 @@ impl<'a> LaneDriver<'a> {
                 }
             }
         }
+        if self.opts.is_optimized() {
+            fold_unused_custom_panic_hook(self.table, &self.live, &mut pristine_funcs);
+        }
         let empty_native_bodies = BTreeMap::new();
         let str_prov = crate::analysis::str_provenance::analyze_plan(
             self.table,
@@ -1793,6 +1796,9 @@ impl<'a> LaneDriver<'a> {
             let ctx = self.indexes.ctx();
             build_funcs(self.table, &self.original_names, &ctx)
         };
+        if self.opts.is_optimized() {
+            fold_unused_custom_panic_hook(self.table, &self.live, &mut funcs);
+        }
         // The O group re-runs on the pristine table and Funcs (both `run_o` and `post_o`,
         // matching a plan-less run), so the retried program is byte-identical to
         // `js-jir-flat-abi=off`.
@@ -2884,6 +2890,165 @@ pub(super) fn propagated_alloc_term(
 }
 
 /// Phase A: the JIR-R of every offered **function**, or the decline that stopped it.
+/// When `std::panicking::set_hook` is unreachable in the whole-program link graph, no custom
+/// panic hook can ever be installed at runtime. Folding `std::panicking::has_custom_hook() -> bool`
+/// (and its direct call sites) to `false` lets Phase O eliminate the dead `invoke_custom_hook` /
+/// `PANIC_HOOK_CUSTOM` / `PanicHookInfo` / `<&str as Any>` branches before `str_provenance` and
+/// `heap` analyses run.
+fn fold_unused_custom_panic_hook(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+) {
+    let is_std_panicking_item = |item: &LinkItem, tail: &str| {
+        item.crate_name == "std"
+            && (item.debug_path == tail
+                || item
+                    .debug_path
+                    .strip_prefix("std::")
+                    .is_some_and(|rest| rest == tail))
+    };
+    let hook_install_reachable = live.iter().any(|name| {
+        table.get(name).is_some_and(|item| {
+            item.crate_name == "std"
+                && (item.debug_path.ends_with("::set_hook")
+                    || item.debug_path.ends_with("::update_hook"))
+        })
+    });
+    if hook_install_reachable {
+        return;
+    }
+    let has_custom_names: BTreeSet<JsName> = live
+        .iter()
+        .filter(|name| {
+            table
+                .get(*name)
+                .is_some_and(|item| is_std_panicking_item(item, "panicking::has_custom_hook"))
+        })
+        .cloned()
+        .collect();
+    if has_custom_names.is_empty() {
+        return;
+    }
+    let mut folded_names: BTreeSet<JsName> = BTreeSet::new();
+    for name in &has_custom_names {
+        let Some(Ok(func)) = funcs.get_mut(name) else {
+            continue;
+        };
+        if !func.params.is_empty() {
+            continue;
+        }
+        let Some(item) = table.get_mut(name) else {
+            continue;
+        };
+        let is_bool_ret = item.jir.interns().is_some_and(|interns| {
+            matches!(
+                interns.types.get(func.sig.result).map(|d| &d.kind),
+                Some(rcgjs_object::jir::types::TypeKind::Bool)
+            )
+        });
+        if !is_bool_ret {
+            continue;
+        }
+        let origin = func
+            .blocks
+            .get(rcgjs_object::jir::repr::RBlockId(0))
+            .and_then(|b| b.plain_ops.first().map(|op| op.origin))
+            .unwrap_or(rcgjs_object::jir::OriginId(0));
+        let mut values = rcgjs_object::index_vec::IndexVec::new();
+        let ret_val = values.push(rcgjs_object::jir::repr::ValueDef {
+            ty: func.sig.result,
+            carrier: rcgjs_object::jir::repr::Carrier::Baseline,
+            origin,
+        });
+        let mut blocks = rcgjs_object::index_vec::IndexVec::new();
+        blocks.push(rcgjs_object::jir::repr::RBlock {
+            id: rcgjs_object::jir::repr::RBlockId(0),
+            params: Vec::new(),
+            plain_ops: vec![rcgjs_object::jir::repr::Op {
+                result: Some(ret_val),
+                origin,
+                kind: rcgjs_object::jir::repr::OpKind::Const(
+                    rcgjs_object::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 1 },
+                ),
+            }],
+            term: rcgjs_object::jir::repr::RTerm::Return(Some(ret_val)),
+        });
+        func.sig.abi.inline = rcgjs_object::jir::semantic::InlineHint::Always;
+        func.values = values;
+        func.cells = rcgjs_object::index_vec::IndexVec::new();
+        func.blocks = blocks;
+        item.refs.clear();
+        folded_names.insert(name.clone());
+    }
+    if folded_names.is_empty() {
+        return;
+    }
+    if std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some() {
+        eprintln!(
+            "[panic-hook] folded {} unused `has_custom_hook` symbol(s) to false",
+            folded_names.len()
+        );
+    }
+    // Directly substitute calls to folded `has_custom_hook()` with `false` even inside `#[cold]`
+    // panic functions so Phase O CFG simplification immediately removes dead hook branches.
+    for (fname, res) in funcs.iter_mut() {
+        let Ok(func) = res else {
+            continue;
+        };
+        let Some(interns) = table.get(fname).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        for block in &mut func.blocks {
+            for op in &mut block.plain_ops {
+                if let rcgjs_object::jir::repr::OpKind::Call {
+                    callee: Callee::Direct { link_name, .. },
+                    args,
+                    ..
+                } = &op.kind
+                {
+                    if args.is_empty()
+                        && interns
+                            .str(*link_name)
+                            .is_some_and(|s| folded_names.contains(s))
+                    {
+                        op.kind = rcgjs_object::jir::repr::OpKind::Const(
+                            rcgjs_object::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 1 },
+                        );
+                    }
+                }
+            }
+            let replace_invoke = match &block.term {
+                rcgjs_object::jir::repr::RTerm::Invoke { op, normal, .. } => match &op.kind {
+                    rcgjs_object::jir::repr::OpKind::Call {
+                        callee: Callee::Direct { link_name, .. },
+                        args,
+                        ..
+                    } if args.is_empty()
+                        && interns
+                            .str(*link_name)
+                            .is_some_and(|s| folded_names.contains(s)) =>
+                    {
+                        Some((op.result, op.origin, normal.0, normal.1.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((result, origin, normal_block, normal_args)) = replace_invoke {
+                block.plain_ops.push(rcgjs_object::jir::repr::Op {
+                    result,
+                    origin,
+                    kind: rcgjs_object::jir::repr::OpKind::Const(
+                        rcgjs_object::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 1 },
+                    ),
+                });
+                block.term = rcgjs_object::jir::repr::RTerm::Goto(normal_block, normal_args);
+            }
+        }
+    }
+}
+
 ///
 /// A `static` and a vtable are absent: they have no `Func`, and phase C lowers them from the
 /// body's own tree.

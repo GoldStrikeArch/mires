@@ -64,35 +64,62 @@ fn payload_message(payload: &(dyn Any + Send)) -> String {
 /// JavaScript automatically leaves unwind depth at `0`.
 ///
 /// Sound on single-threaded JavaScript targets (`singlethread = true`).
-struct PanicState {
+/// Single-threaded global panic depth/catch counters (primitive-only so
+/// `str_provenance` never treats flag reads as `&str`-carrying static access).
+struct PanicDepthState {
     catch_base_depth: Cell<usize>,
     catch_depth: Cell<usize>,
+}
+
+// SAFETY: `mires` targets single-threaded JavaScript execution (`singlethread = true`),
+// so no concurrent thread can access `PanicDepthState`.
+unsafe impl Sync for PanicDepthState {}
+
+static PANIC_DEPTH: PanicDepthState = PanicDepthState {
+    catch_base_depth: Cell::new(0),
+    catch_depth: Cell::new(0),
+};
+
+/// Single-threaded global panic payload stack (separate from `PANIC_DEPTH` so
+/// `panic = "abort"` and `R`/`!R` region-scoped `fat_str` code never pull
+/// `&str`/`dyn Any` static references through depth checks).
+struct PanicPayloads {
     payloads: UnsafeCell<Vec<PanicPayload>>,
 }
 
 // SAFETY: `mires` targets single-threaded JavaScript execution (`singlethread = true`),
-// so no concurrent thread can access `PanicState`.
-unsafe impl Sync for PanicState {}
+// so no concurrent thread can access `PanicPayloads`.
+unsafe impl Sync for PanicPayloads {}
 
-static PANIC_STATE: PanicState = PanicState {
-    catch_base_depth: Cell::new(0),
-    catch_depth: Cell::new(0),
+static PANIC_PAYLOADS: PanicPayloads = PanicPayloads {
     payloads: UnsafeCell::new(Vec::new()),
 };
 
-/// Single-threaded global panic hook storage.
-struct PanicHookState {
+/// Primitive-only flags for the global panic hook (kept separate from
+/// `PANIC_HOOK_CUSTOM` so `panicking()` and fast checks never reference a
+/// `dyn Fn(&PanicHookInfo<'_>)` static across `fat_str` region boundaries).
+struct PanicHookFlags {
     has_custom: Cell<bool>,
     in_hook: Cell<bool>,
+}
+
+// SAFETY: `mires` targets single-threaded JavaScript execution (`singlethread = true`).
+unsafe impl Sync for PanicHookFlags {}
+
+static PANIC_HOOK_FLAGS: PanicHookFlags = PanicHookFlags {
+    has_custom: Cell::new(false),
+    in_hook: Cell::new(false),
+};
+
+/// Single-threaded global custom panic hook closure storage.
+struct PanicHookCustom {
     custom: UnsafeCell<Option<HookFn>>,
 }
 
 // SAFETY: `mires` targets single-threaded JavaScript execution (`singlethread = true`).
-unsafe impl Sync for PanicHookState {}
+unsafe impl Sync for PanicHookCustom {}
 
-static PANIC_HOOK: PanicHookState = PanicHookState {
-    has_custom: Cell::new(false),
-    in_hook: Cell::new(false),
+static PANIC_HOOK_CUSTOM: PanicHookCustom = PanicHookCustom {
     custom: UnsafeCell::new(None),
 };
 
@@ -108,26 +135,37 @@ fn default_hook(info: &PanicHookInfo<'_>) {
     }
 }
 
+/// Returns whether a custom panic hook has been registered via `std::panic::set_hook`.
+///
+/// Kept `#[inline(never)]` so `jsc-link` can fold calls to `false` (and DCE
+/// `invoke_custom_hook`, `PANIC_HOOK_CUSTOM`, `PanicHookInfo`, and `<&str as Any>`)
+/// whenever `std::panicking::set_hook` is unreachable in the whole-program call graph.
+#[inline(never)]
+pub(crate) fn has_custom_hook() -> bool {
+    PANIC_HOOK_FLAGS.has_custom.get()
+}
+
 /// Registers a custom panic hook, replacing the previously registered hook.
+#[inline(never)]
 pub(crate) fn set_hook(hook: HookFn) {
-    if panicking() || PANIC_HOOK.in_hook.get() {
+    if panicking() || PANIC_HOOK_FLAGS.in_hook.get() {
         panic!("cannot modify the panic hook from a panicking thread");
     }
     // Replace before dropping the previous hook so a panicking Drop leaves the new hook installed.
-    // SAFETY: Single-threaded execution; `in_hook` is false so no borrow of `PANIC_HOOK.custom` is active.
-    let old = unsafe { (*PANIC_HOOK.custom.get()).replace(hook) };
-    PANIC_HOOK.has_custom.set(true);
+    // SAFETY: Single-threaded execution; `in_hook` is false so no borrow of `PANIC_HOOK_CUSTOM` is active.
+    let old = unsafe { (*PANIC_HOOK_CUSTOM.custom.get()).replace(hook) };
+    PANIC_HOOK_FLAGS.has_custom.set(true);
     drop(old);
 }
 
 /// Unregisters the current panic hook and returns it, registering the default hook in its place.
 pub(crate) fn take_hook() -> HookFn {
-    if panicking() || PANIC_HOOK.in_hook.get() {
+    if panicking() || PANIC_HOOK_FLAGS.in_hook.get() {
         panic!("cannot modify the panic hook from a panicking thread");
     }
-    PANIC_HOOK.has_custom.set(false);
-    // SAFETY: Single-threaded execution; `in_hook` is false so no borrow of `PANIC_HOOK.custom` is active.
-    let prev = unsafe { (*PANIC_HOOK.custom.get()).take() };
+    PANIC_HOOK_FLAGS.has_custom.set(false);
+    // SAFETY: Single-threaded execution; `in_hook` is false so no borrow of `PANIC_HOOK_CUSTOM` is active.
+    let prev = unsafe { (*PANIC_HOOK_CUSTOM.custom.get()).take() };
     prev.unwrap_or_else(|| Box::new(default_hook))
 }
 
@@ -150,21 +188,21 @@ fn invoke_custom_hook(
     location: &'static Location<'static>,
     can_unwind: bool,
 ) {
-    if !PANIC_HOOK.has_custom.get() || PANIC_HOOK.in_hook.get() {
+    if !PANIC_HOOK_FLAGS.has_custom.get() || PANIC_HOOK_FLAGS.in_hook.get() {
         return;
     }
     struct HookGuard;
     impl Drop for HookGuard {
         fn drop(&mut self) {
-            PANIC_HOOK.in_hook.set(false);
+            PANIC_HOOK_FLAGS.in_hook.set(false);
         }
     }
-    PANIC_HOOK.in_hook.set(true);
+    PANIC_HOOK_FLAGS.in_hook.set(true);
     let _guard = HookGuard;
     // SAFETY: Single-threaded execution; `in_hook` is true so `set_hook`/`take_hook`/`update_hook`
-    // cannot mutate `PANIC_HOOK.custom` while this reference is alive.
+    // cannot mutate `PANIC_HOOK_CUSTOM.custom` while this reference is alive.
     unsafe {
-        if let Some(ref hook) = *PANIC_HOOK.custom.get() {
+        if let Some(ref hook) = *PANIC_HOOK_CUSTOM.custom.get() {
             let info = PanicHookInfo::new(payload, location, can_unwind);
             hook(&info);
         }
@@ -174,7 +212,7 @@ fn invoke_custom_hook(
 /// Returns `true` if the current execution is unwinding due to a panic.
 #[inline]
 pub(crate) fn panicking() -> bool {
-    crate::sys::unwind_depth() > 0 || PANIC_HOOK.in_hook.get()
+    crate::sys::unwind_depth() > 0 || (has_custom_hook() && PANIC_HOOK_FLAGS.in_hook.get())
 }
 
 /// Returns the current panic nesting depth (internal hook for `mires-test`).
@@ -189,35 +227,35 @@ pub fn panic_depth() -> usize {
 #[doc(hidden)]
 pub fn take_panic_payload(restore_depth: usize) -> Option<Box<dyn Any + Send>> {
     crate::sys::set_unwind_depth(restore_depth);
-    PANIC_STATE.catch_base_depth.set(restore_depth);
-    if PANIC_STATE.catch_depth.get() > restore_depth {
-        PANIC_STATE.catch_depth.set(restore_depth);
+    PANIC_DEPTH.catch_base_depth.set(restore_depth);
+    if PANIC_DEPTH.catch_depth.get() > restore_depth {
+        PANIC_DEPTH.catch_depth.set(restore_depth);
     }
     pop_payload_above(restore_depth).map(PanicPayload::into_any)
 }
 
 #[inline]
 fn payload_stack_len() -> usize {
-    // SAFETY: Single-threaded execution; no overlapping borrows of `PANIC_STATE.payloads`.
-    unsafe { (*PANIC_STATE.payloads.get()).len() }
+    // SAFETY: Single-threaded execution; no overlapping borrows of `PANIC_PAYLOADS.payloads`.
+    unsafe { (*PANIC_PAYLOADS.payloads.get()).len() }
 }
 
 #[inline]
 fn push_payload(payload: PanicPayload) {
-    if PANIC_STATE.catch_depth.get() == 0 {
+    if PANIC_DEPTH.catch_depth.get() == 0 {
         return;
     }
-    // SAFETY: Single-threaded execution; no overlapping borrows of `PANIC_STATE.payloads`.
+    // SAFETY: Single-threaded execution; no overlapping borrows of `PANIC_PAYLOADS.payloads`.
     unsafe {
-        (*PANIC_STATE.payloads.get()).push(payload);
+        (*PANIC_PAYLOADS.payloads.get()).push(payload);
     }
 }
 
 #[inline]
 fn pop_payload_above(prev_len: usize) -> Option<PanicPayload> {
-    // SAFETY: Single-threaded execution; no overlapping borrows of `PANIC_STATE.payloads`.
+    // SAFETY: Single-threaded execution; no overlapping borrows of `PANIC_PAYLOADS.payloads`.
     unsafe {
-        let stack = &mut *PANIC_STATE.payloads.get();
+        let stack = &mut *PANIC_PAYLOADS.payloads.get();
         if stack.len() > prev_len {
             let last = stack.pop();
             stack.truncate(prev_len);
@@ -230,25 +268,64 @@ fn pop_payload_above(prev_len: usize) -> Option<PanicPayload> {
 
 #[inline]
 fn truncate_payloads(len: usize) {
-    // SAFETY: Single-threaded execution; no overlapping borrows of `PANIC_STATE.payloads`.
+    // SAFETY: Single-threaded execution; no overlapping borrows of `PANIC_PAYLOADS.payloads`.
     unsafe {
-        (*PANIC_STATE.payloads.get()).truncate(len);
+        (*PANIC_PAYLOADS.payloads.get()).truncate(len);
     }
+}
+
+#[inline]
+fn is_double_panic() -> bool {
+    (cfg!(panic = "unwind") && crate::sys::unwind_depth() > PANIC_DEPTH.catch_base_depth.get())
+        || (has_custom_hook() && PANIC_HOOK_FLAGS.in_hook.get())
+}
+
+/// Dispatches a `#[panic_handler]` invocation when a custom panic hook is installed.
+#[cold]
+#[inline(never)]
+pub(crate) fn panic_handler_with_hook(info: &core_crate::panic::PanicInfo<'_>) -> ! {
+    let location = info
+        .location()
+        .unwrap_or_else(core_crate::panic::Location::caller);
+    let can_unwind = info.can_unwind();
+    if let Some(msg) = info.message().as_str() {
+        panic_with_static_str_at(msg, location, can_unwind)
+    } else {
+        #[cfg(mires_panic_fmt_minimal)]
+        {
+            panic_with_static_str_at("panicked", location, can_unwind)
+        }
+        #[cfg(not(mires_panic_fmt_minimal))]
+        {
+            panic_with_fmt_at(
+                core_crate::format_args!("{}", info.message()),
+                location,
+                can_unwind,
+            )
+        }
+    }
+}
+
+/// Raises a panic with a static message `&'static str` when no custom panic hook is active.
+///
+/// Takes a single `&str` parameter so region-scoped `fat_str` can bridge this exit
+/// cleanly without pulling panic internals into a fat-str region.
+#[cold]
+#[inline(never)]
+pub(crate) fn panic_with_static_str_no_hook(msg: &'static str, can_unwind: bool) -> ! {
+    finish_static_str_panic(msg, can_unwind)
 }
 
 /// Raises a panic with a static message `&'static str`.
 ///
-/// Allocates nothing and avoids `core::fmt` and `dyn Any` when no custom panic
-/// hook is installed, so ordinary programs stay small and free of `TypeId` dependencies.
+/// Always kept `#[cold] #[inline(never)]` so panic sites stay compact and
+/// region-scoped `fat_str` can bridge this single-`&str` exit cleanly without
+/// pulling `PANIC_HOOK_CUSTOM` / `PANIC_PAYLOADS` into a fat-str region.
 #[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
-#[cfg_attr(all(mires_panic_fmt_minimal, panic = "abort"), inline(always))]
-#[cfg_attr(
-    not(all(mires_panic_fmt_minimal, panic = "abort")),
-    inline(never),
-    cold
-)]
+#[inline(never)]
+#[cold]
 pub(crate) fn panic_with_static_str(msg: &'static str) -> ! {
-    if PANIC_HOOK.has_custom.get() {
+    if has_custom_hook() {
         panic_with_static_str_at(msg, Location::caller(), true)
     } else {
         finish_static_str_panic(msg, true)
@@ -262,10 +339,9 @@ pub(crate) fn panic_with_static_str_at(
     location: &'static Location<'static>,
     can_unwind: bool,
 ) -> ! {
-    let prev_depth = crate::sys::unwind_depth();
-    let is_double = prev_depth > PANIC_STATE.catch_base_depth.get() || PANIC_HOOK.in_hook.get();
+    let is_double = is_double_panic();
     let allow_unwind = cfg!(panic = "unwind") && can_unwind && !is_double;
-    if PANIC_HOOK.has_custom.get() {
+    if has_custom_hook() {
         invoke_custom_hook(&msg, location, allow_unwind);
     }
     if allow_unwind {
@@ -280,8 +356,7 @@ pub(crate) fn panic_with_static_str_at(
 
 #[inline]
 fn finish_static_str_panic(msg: &'static str, can_unwind: bool) -> ! {
-    let prev_depth = crate::sys::unwind_depth();
-    let is_double = prev_depth > PANIC_STATE.catch_base_depth.get() || PANIC_HOOK.in_hook.get();
+    let is_double = is_double_panic();
     let allow_unwind = cfg!(panic = "unwind") && can_unwind && !is_double;
     if allow_unwind {
         push_payload(PanicPayload::StaticStr(msg));
@@ -325,6 +400,30 @@ pub(crate) fn panic_with_fmt(args: crate::fmt::Arguments<'_>) -> ! {
 #[cfg(not(mires_panic_fmt_minimal))]
 #[inline(never)]
 #[cold]
+pub(crate) fn panic_with_fmt_no_hook(args: crate::fmt::Arguments<'_>, can_unwind: bool) -> ! {
+    if let Some(s) = args.as_str() {
+        finish_static_str_panic(s, can_unwind)
+    } else {
+        let text = alloc_crate::fmt::format(args);
+        let is_double = is_double_panic();
+        let allow_unwind = cfg!(panic = "unwind") && can_unwind && !is_double;
+        if allow_unwind {
+            if PANIC_DEPTH.catch_depth.get() > 0 {
+                let msg_copy = text.clone();
+                push_payload(PanicPayload::OwnedString(msg_copy));
+            }
+            crate::sys::panic_error(&text)
+        } else if is_double {
+            crate::sys::abort("panic in a destructor during cleanup")
+        } else {
+            crate::sys::abort(&text)
+        }
+    }
+}
+
+#[cfg(not(mires_panic_fmt_minimal))]
+#[inline(never)]
+#[cold]
 pub(crate) fn panic_with_fmt_at(
     args: crate::fmt::Arguments<'_>,
     location: &'static Location<'static>,
@@ -334,14 +433,13 @@ pub(crate) fn panic_with_fmt_at(
         panic_with_static_str_at(s, location, can_unwind)
     } else {
         let text = alloc_crate::fmt::format(args);
-        let prev_depth = crate::sys::unwind_depth();
-        let is_double = prev_depth > PANIC_STATE.catch_base_depth.get() || PANIC_HOOK.in_hook.get();
+        let is_double = is_double_panic();
         let allow_unwind = cfg!(panic = "unwind") && can_unwind && !is_double;
-        if PANIC_HOOK.has_custom.get() {
+        if has_custom_hook() {
             invoke_custom_hook(&text, location, allow_unwind);
         }
         if allow_unwind {
-            if PANIC_STATE.catch_depth.get() > 0 {
+            if PANIC_DEPTH.catch_depth.get() > 0 {
                 let msg_copy = text.clone();
                 push_payload(PanicPayload::OwnedString(msg_copy));
             }
@@ -382,10 +480,9 @@ pub fn begin_panic<M: Any + Send>(msg: M) -> ! {
     let location = Location::caller();
     let boxed: Box<dyn Any + Send> = Box::new(msg);
     let text = payload_message(&*boxed);
-    let prev_depth = crate::sys::unwind_depth();
-    let is_double = prev_depth > PANIC_STATE.catch_base_depth.get() || PANIC_HOOK.in_hook.get();
+    let is_double = is_double_panic();
     let allow_unwind = cfg!(panic = "unwind") && !is_double;
-    if PANIC_HOOK.has_custom.get() {
+    if has_custom_hook() {
         invoke_custom_hook(&*boxed, location, allow_unwind);
     }
     if allow_unwind {
@@ -403,8 +500,7 @@ pub fn begin_panic<M: Any + Send>(msg: M) -> ! {
 #[cold]
 pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
     let text = payload_message(&*payload);
-    let prev_depth = crate::sys::unwind_depth();
-    let is_double = prev_depth > PANIC_STATE.catch_base_depth.get() || PANIC_HOOK.in_hook.get();
+    let is_double = is_double_panic();
     if cfg!(panic = "unwind") && !is_double {
         push_payload(PanicPayload::Any(payload));
         crate::sys::panic_error(&text)
@@ -435,19 +531,19 @@ where
     }
 
     let prev_depth = crate::sys::unwind_depth();
-    let prev_base = PANIC_STATE.catch_base_depth.get();
-    let prev_catch = PANIC_STATE.catch_depth.get();
+    let prev_base = PANIC_DEPTH.catch_base_depth.get();
+    let prev_catch = PANIC_DEPTH.catch_depth.get();
     let prev_payload_len = payload_stack_len();
-    PANIC_STATE.catch_base_depth.set(prev_depth);
-    PANIC_STATE.catch_depth.set(prev_catch.saturating_add(1));
+    PANIC_DEPTH.catch_base_depth.set(prev_depth);
+    PANIC_DEPTH.catch_depth.set(prev_catch.saturating_add(1));
     let mut data = CatchData {
         f: Some(f),
         out: None,
     };
     let raw = (&mut data as *mut CatchData<F, R>).cast::<u8>();
     let res = crate::sys::catch_unwind_raw(trampoline::<F, R>, raw);
-    PANIC_STATE.catch_base_depth.set(prev_base);
-    PANIC_STATE.catch_depth.set(prev_catch);
+    PANIC_DEPTH.catch_base_depth.set(prev_base);
+    PANIC_DEPTH.catch_depth.set(prev_catch);
     crate::sys::set_unwind_depth(prev_depth);
     if res.ok {
         truncate_payloads(prev_payload_len);
