@@ -8,7 +8,8 @@ use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, VisitMut};
 
 use super::super::ast_util::{
     exact_i32, exact_int_lit, exact_u32, expr_has_side_effect, has_unlabeled_switch_break,
-    is_pos_zero, math_member, negate_bool_expr, num_expr_i32, to_i32_bits,
+    is_pos_zero, is_pure_math_callee, math_member, negate_bool_expr, num_expr_i32, rt_member,
+    to_i32_bits,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -246,8 +247,9 @@ fn is_guaranteed_int_expr(expr: &Expr) -> bool {
     }
 }
 
-/// Returns `true` iff `expr` inside `arr[0 + expr]` / `arr[expr + 0]` is a numeric index expression
-/// (rejecting string/bool/object/call expressions where `0 + expr` would coerce differently).
+/// Returns `true` iff `expr` inside `arr[0 + expr]` / `arr[expr + 0]` (or `(0 + expr) >>> 0` /
+/// `(0 + expr) | 0`) is a numeric index expression (rejecting string/bool/object/arbitrary-call
+/// expressions where `0 + expr` would coerce differently).
 fn is_numeric_index_subexpr(expr: &Expr) -> bool {
     if is_guaranteed_int_expr(expr) {
         return true;
@@ -257,6 +259,11 @@ fn is_numeric_index_subexpr(expr: &Expr) -> bool {
         Expr::Unary(UnOp::Neg, inner) => is_numeric_index_subexpr(inner),
         Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, l, r) => {
             is_numeric_index_subexpr(l) && is_numeric_index_subexpr(r)
+        }
+        Expr::Call(callee, args) => {
+            math_member(callee).is_some()
+                || (args.len() == 1
+                    && matches!(callee.as_ref(), Expr::Member(_, m) if m == "charCodeAt"))
         }
         _ => false,
     }
@@ -387,52 +394,167 @@ fn fold_expr_children(expr: &mut Expr) -> bool {
     changed
 }
 
-/// Folds `({ k1: v1, k2: v2 }).k1` -> `v1`, `[e0, e1, ...][k]` -> `e_k` when discarded siblings
-/// are pure, and normalizes `arr[0 + idx]` / `arr[idx + 0]` -> `arr[idx]`.
+/// Whether a discarded sibling element in `[e0, e1, ...][k]` or `({ a: e0, b: e1 }).a` can be
+/// dropped without observable side effects. Extends `!expr_has_side_effect` with pure 2-arg
+/// `__rt.sfp(p, len)` slice-record construction (eliminating wasted `split_at` half allocations
+/// in `d3-hierarchy/$d`) while explicitly rejecting `Expr::Spread`.
+fn is_pure_discardable_elem(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Ident(_)
+        | Expr::Arrow(..) => true,
+        Expr::Member(obj, _) | Expr::Unary(_, obj) => is_pure_discardable_elem(obj),
+        Expr::Index(obj, idx) | Expr::Binary(_, obj, idx) => {
+            is_pure_discardable_elem(obj) && is_pure_discardable_elem(idx)
+        }
+        Expr::Cond(c, t, e) => {
+            is_pure_discardable_elem(c)
+                && is_pure_discardable_elem(t)
+                && is_pure_discardable_elem(e)
+        }
+        Expr::Array(items) | Expr::Seq(items) => items.iter().all(is_pure_discardable_elem),
+        Expr::Object(entries) => entries.iter().all(|(_, v)| is_pure_discardable_elem(v)),
+        Expr::Call(callee, args) => {
+            let pure_callee = is_pure_math_callee(callee)
+                || (args.len() == 2 && rt_member(callee) == Some("sfp"));
+            pure_callee && args.iter().all(is_pure_discardable_elem)
+        }
+        Expr::New(..)
+        | Expr::Assign(..)
+        | Expr::CompoundAssign(..)
+        | Expr::Spread(..)
+        | Expr::Raw(_) => false,
+    }
+}
+
+fn select_pure_array_elem(items: &[Expr], k: usize) -> Option<Expr> {
+    if k < items.len()
+        && !items.iter().any(|it| matches!(it, Expr::Spread(_)))
+        && items
+            .iter()
+            .enumerate()
+            .all(|(j, it)| j == k || is_pure_discardable_elem(it))
+    {
+        Some(items[k].clone())
+    } else {
+        None
+    }
+}
+
+/// Folds `"lit".length` -> UTF-16 code-unit length, `({ k1: v1, k2: v2 }).k1` -> `v1`,
+/// `[e0, e1, ...][k]` -> `e_k` when discarded siblings are pure (including `__rt.sfp`),
+/// and normalizes `arr[0 + idx]` / `arr[idx + 0]` -> `arr[idx]`.
 fn fold_member_or_index(expr: &mut Expr, changed: &mut bool) -> Option<Expr> {
     match expr {
-        Expr::Member(obj, prop) => {
-            let Expr::Object(entries) = obj.as_ref() else {
-                return None;
-            };
-            let mut found: Option<&Expr> = None;
-            for (k, v) in entries {
-                if k == prop {
-                    if found.is_some() {
+        Expr::Member(obj, prop) => match obj.as_ref() {
+            Expr::Str(s) if prop == "length" => Some(Expr::Num(s.encode_utf16().count() as f64)),
+            Expr::Object(entries) => {
+                let mut found: Option<&Expr> = None;
+                for (k, v) in entries {
+                    if k == prop {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(v);
+                    } else if !is_pure_discardable_elem(v) {
                         return None;
                     }
-                    found = Some(v);
-                } else if expr_has_side_effect(v) {
-                    return None;
                 }
+                found.cloned()
             }
-            found.cloned()
-        }
+            _ => None,
+        },
         Expr::Index(arr, idx) => {
             *changed |= strip_zero_add_index(idx);
-            let (Expr::Array(items), Some(k)) = (arr.as_ref(), exact_u32(idx)) else {
-                return None;
-            };
-            let k = k as usize;
-            if k < items.len()
-                && items
-                    .iter()
-                    .enumerate()
-                    .all(|(j, it)| j == k || !expr_has_side_effect(it))
-            {
-                Some(items[k].clone())
-            } else {
-                None
+            let k = exact_u32(idx)? as usize;
+            match arr.as_ref() {
+                Expr::Array(items) => select_pure_array_elem(items, k),
+                Expr::Seq(seq_items) if !seq_items.is_empty() => {
+                    let Expr::Array(items) = seq_items.last()? else {
+                        return None;
+                    };
+                    let selected = select_pure_array_elem(items, k)?;
+                    let mut out = seq_items[..seq_items.len() - 1].to_vec();
+                    out.push(selected);
+                    Some(jsast::seq(out))
+                }
+                _ => None,
             }
         }
         _ => None,
     }
 }
 
+fn strip_u32_or_i32_wrap(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Binary(BinOp::UShr | BinOp::BitOr, l, r) if exact_i32(r) == Some(0) => l.as_ref(),
+        other => other,
+    }
+}
+
+fn is_recv_length_minus_start(expr: &Expr, recv: &str, start: &Expr) -> bool {
+    let Expr::Binary(BinOp::Sub, lhs, rhs) = strip_u32_or_i32_wrap(expr) else {
+        return false;
+    };
+    matches!(
+        lhs.as_ref(),
+        Expr::Member(obj, prop) if prop == "length" && matches!(obj.as_ref(), Expr::Ident(id) if id == recv)
+    ) && rhs.as_ref() == start
+}
+
+fn is_full_tail_slice_end(end: &Expr, recv: &str, start: &Expr) -> bool {
+    if is_pos_zero(start) {
+        if let Expr::Binary(BinOp::UShr, l, r) = end {
+            if exact_i32(r) == Some(0)
+                && matches!(
+                    l.as_ref(),
+                    Expr::Member(obj, prop) if prop == "length" && matches!(obj.as_ref(), Expr::Ident(id) if id == recv)
+                )
+            {
+                return true;
+            }
+        }
+    }
+    let Expr::Binary(BinOp::Add, a, b) = strip_u32_or_i32_wrap(end) else {
+        return false;
+    };
+    (a.as_ref() == start && is_recv_length_minus_start(b, recv, start))
+        || (b.as_ref() == start && is_recv_length_minus_start(a, recv, start))
+}
+
 /// Folds `Math.imul(c1, c2)` -> exact i32 product, `Math.imul(x, 0)` / `Math.imul(0, x)` -> `0`
-/// when `x` is side-effect-free, `Math.imul(x, 1)` / `Math.imul(1, x)` -> `x | 0`, and
-/// `Math.imul(x, -1)` / `Math.imul(-1, x)` -> `-x | 0`.
+/// when `x` is side-effect-free, `Math.imul(x, 1)` / `Math.imul(1, x)` -> `x | 0`,
+/// `Math.imul(x, -1)` / `Math.imul(-1, x)` -> `-x | 0`, `"lit".charCodeAt(k)` -> constant UTF-16
+/// code unit, and `d.slice(k, k + (d.length - k >>> 0) >>> 0)` -> `d.slice(k)`.
 fn fold_call(callee: &Expr, args: &[Expr]) -> Option<Expr> {
+    if let Expr::Member(recv, method) = callee {
+        if method == "charCodeAt" && args.len() == 1 {
+            if let (Expr::Str(s), Some(idx)) = (recv.as_ref(), exact_u32(&args[0])) {
+                if let Some(cu) = s.encode_utf16().nth(idx as usize) {
+                    return Some(Expr::Num(f64::from(cu)));
+                }
+            }
+        }
+        if method == "slice" && args.len() == 2 {
+            if let Expr::Ident(recv_id) = recv.as_ref() {
+                if is_pure_index_expr(&args[0])
+                    && is_full_tail_slice_end(&args[1], recv_id, &args[0])
+                {
+                    return Some(jsast::method_call(
+                        Expr::Ident(recv_id.clone()),
+                        "slice",
+                        vec![args[0].clone()],
+                    ));
+                }
+            }
+        }
+    }
     if args.len() != 2 || math_member(callee) != Some("imul") {
         return None;
     }
@@ -546,6 +668,7 @@ fn fold_add_sub(op: BinOp, l: &Expr, r: &Expr) -> Option<Expr> {
                     None
                 }
             }
+            _ if is_pos_zero(r) && is_guaranteed_int_expr(l) => Some(l.clone()),
             _ => None,
         },
         _ => None,
@@ -556,6 +679,15 @@ fn fold_bit_or_zero(other: &Expr) -> Option<Expr> {
     if is_already_i32_expr(other) {
         return Some(other.clone());
     }
+    let wrap_i32 = |inner: &Expr| {
+        fold_bit_or_zero(inner).unwrap_or_else(|| {
+            Expr::Binary(
+                BinOp::BitOr,
+                Box::new(inner.clone()),
+                Box::new(Expr::Num(0.0)),
+            )
+        })
+    };
     match other {
         Expr::Binary(BinOp::UShr, inner, zero) if exact_i32(zero) == Some(0) => {
             Some(if is_already_i32_expr(inner) {
@@ -572,6 +704,17 @@ fn fold_bit_or_zero(other: &Expr) -> Option<Expr> {
                 Box::new(Expr::Unary(UnOp::Neg, rhs.clone())),
                 Box::new(Expr::Num(0.0)),
             ))
+        }
+        Expr::Binary(BinOp::Sub, lhs, zero) if is_pos_zero(zero) => Some(wrap_i32(lhs)),
+        Expr::Binary(BinOp::Add, zero, rhs)
+            if is_pos_zero(zero) && is_numeric_index_subexpr(rhs) =>
+        {
+            Some(wrap_i32(rhs))
+        }
+        Expr::Binary(BinOp::Add, lhs, zero)
+            if is_pos_zero(zero) && is_numeric_index_subexpr(lhs) =>
+        {
+            Some(wrap_i32(lhs))
         }
         _ => None,
     }
@@ -611,22 +754,46 @@ fn fold_ushr(l: &Expr, r: &Expr) -> Option<Expr> {
     {
         return Some(l.clone());
     }
-    if let Expr::Binary(BinOp::BitOr, inner, zero) = l {
-        return (exact_i32(zero) == Some(0))
-            .then(|| Expr::Binary(BinOp::UShr, inner.clone(), Box::new(Expr::Num(0.0))));
-    }
-    if let Expr::Binary(BinOp::Div, dl, dr) = l {
-        return match (exact_u32(dl), exact_u32(dr)) {
-            (Some(a), Some(b)) if b > 0 => Some(Expr::Num((a / b) as f64)),
-            (_, Some(c)) if c >= 2 && c.is_power_of_two() && is_proven_u32_int(dl) => {
-                Some(Expr::Binary(
-                    BinOp::UShr,
-                    Box::new(strip_zero_ushr(dl)),
-                    Box::new(Expr::Num(f64::from(c.trailing_zeros()))),
-                ))
-            }
-            _ => None,
-        };
+    let wrap_u32 = |inner: &Expr| {
+        fold_ushr(inner, r).unwrap_or_else(|| {
+            Expr::Binary(
+                BinOp::UShr,
+                Box::new(inner.clone()),
+                Box::new(Expr::Num(0.0)),
+            )
+        })
+    };
+    match l {
+        Expr::Binary(BinOp::BitOr, inner, zero) if exact_i32(zero) == Some(0) => {
+            return Some(wrap_u32(inner));
+        }
+        Expr::Binary(BinOp::Sub, lhs, zero) if is_pos_zero(zero) => {
+            return Some(wrap_u32(lhs));
+        }
+        Expr::Binary(BinOp::Add, zero, rhs)
+            if is_pos_zero(zero) && is_numeric_index_subexpr(rhs) =>
+        {
+            return Some(wrap_u32(rhs));
+        }
+        Expr::Binary(BinOp::Add, lhs, zero)
+            if is_pos_zero(zero) && is_numeric_index_subexpr(lhs) =>
+        {
+            return Some(wrap_u32(lhs));
+        }
+        Expr::Binary(BinOp::Div, dl, dr) => {
+            return match (exact_u32(dl), exact_u32(dr)) {
+                (Some(a), Some(b)) if b > 0 => Some(Expr::Num((a / b) as f64)),
+                (_, Some(c)) if c >= 2 && c.is_power_of_two() && is_proven_u32_int(dl) => {
+                    Some(Expr::Binary(
+                        BinOp::UShr,
+                        Box::new(strip_zero_ushr(dl)),
+                        Box::new(Expr::Num(f64::from(c.trailing_zeros()))),
+                    ))
+                }
+                _ => None,
+            };
+        }
+        _ => {}
     }
     None
 }
@@ -1060,5 +1227,116 @@ mod tests {
             )),
             "Number(BigInt.asUintN(32, f)) | 0"
         );
+    }
+
+    #[test]
+    fn folds_sfp_array_index_zero_add_sub_wraps_str_length_and_tail_slice() {
+        // 1. `[__rt.sfp(l, e), __rt.sfp(e === 0 ? l : { $b: l.$b, $o: l.$o + e }, J - e >>> 0)][0]`
+        let offset_l = jsast::cond(
+            jsast::binary(BinOp::StrictEq, jsast::id("e"), Expr::Num(0.0)),
+            jsast::id("l"),
+            jsast::object_of(vec![
+                ("$b", jsast::member(jsast::id("l"), "$b")),
+                (
+                    "$o",
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::member(jsast::id("l"), "$o"),
+                        jsast::id("e"),
+                    ),
+                ),
+            ]),
+        );
+        let mut sfp_idx = jsast::index(
+            jsast::array(vec![
+                jsast::rt_call("sfp", vec![jsast::id("l"), jsast::id("e")]),
+                jsast::rt_call(
+                    "sfp",
+                    vec![
+                        offset_l,
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Sub, jsast::id("J"), jsast::id("e")),
+                            Expr::Num(0.0),
+                        ),
+                    ],
+                ),
+            ]),
+            Expr::Num(0.0),
+        );
+        assert!(fold_expr(&mut sfp_idx));
+        assert_eq!(jsast::expr_to_string(&sfp_idx), "__rt.sfp(l, e)");
+
+        // Spread and impure siblings must NOT fold.
+        let mut spread_idx = jsast::index(
+            jsast::array(vec![Expr::Spread(Box::new(jsast::id("a"))), jsast::id("b")]),
+            Expr::Num(0.0),
+        );
+        assert!(!fold_expr(&mut spread_idx));
+        let mut impure_idx = jsast::index(
+            jsast::array(vec![
+                jsast::id("a"),
+                jsast::call(jsast::id("side_effect"), Vec::new()),
+            ]),
+            Expr::Num(0.0),
+        );
+        assert!(!fold_expr(&mut impure_idx));
+
+        // 2. `0 + x >>> 0`, `x - 0 >>> 0`, `0 + x | 0`, `x - 0 | 0`.
+        let mut add0_ushr = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("x")),
+            Expr::Num(0.0),
+        );
+        assert!(fold_expr(&mut add0_ushr));
+        assert_eq!(jsast::expr_to_string(&add0_ushr), "x >>> 0");
+
+        let mut sub0_ushr = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::Sub, jsast::id("x"), Expr::Num(0.0)),
+            Expr::Num(0.0),
+        );
+        assert!(fold_expr(&mut sub0_ushr));
+        assert_eq!(jsast::expr_to_string(&sub0_ushr), "x >>> 0");
+
+        let mut add0_or = jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("x")),
+            Expr::Num(0.0),
+        );
+        assert!(fold_expr(&mut add0_or));
+        assert_eq!(jsast::expr_to_string(&add0_or), "x | 0");
+
+        // 3. `"+".length` -> `1`, `"+".charCodeAt(0)` -> `43`.
+        let mut str_len = jsast::member(jsast::string("+"), "length");
+        assert!(fold_expr(&mut str_len));
+        assert_eq!(str_len, Expr::Num(1.0));
+
+        let mut str_cc = jsast::method_call(jsast::string("+"), "charCodeAt", vec![Expr::Num(0.0)]);
+        assert!(fold_expr(&mut str_cc));
+        assert_eq!(str_cc, Expr::Num(43.0));
+
+        // 4. `d.slice(k, k + (d.length - k >>> 0) >>> 0)` -> `d.slice(k)`.
+        let tail_end = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(
+                BinOp::Add,
+                jsast::id("k"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::Sub,
+                        jsast::member(jsast::id("d"), "length"),
+                        jsast::id("k"),
+                    ),
+                    Expr::Num(0.0),
+                ),
+            ),
+            Expr::Num(0.0),
+        );
+        let mut tail_slice =
+            jsast::method_call(jsast::id("d"), "slice", vec![jsast::id("k"), tail_end]);
+        assert!(fold_expr(&mut tail_slice));
+        assert_eq!(jsast::expr_to_string(&tail_slice), "d.slice(k)");
     }
 }

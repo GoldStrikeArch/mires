@@ -664,6 +664,9 @@ impl ShimElisionFlags {
         if !has("bstr_bytes") {
             null_flags.insert("_bsub_prop");
         }
+        if !has("detach_str_memo") {
+            null_flags.insert("_str_memo_tag");
+        }
 
         Self {
             elide_rc,
@@ -705,6 +708,9 @@ fn prepare_member_stmt(
         }
         "_blocks" if flags.elide_blocks => "globalThis.__rt._blocks = null;".to_owned(),
         "_blk_get" if flags.elide_blocks => "globalThis.__rt._blk_get = () => undefined;".to_owned(),
+        "_str_memo_tag" if flags.null_flags.contains("_str_memo_tag") => {
+            "globalThis.__rt._str_memo_tag = null;".to_owned()
+        }
         _ => {
             let mut stmt = index.members[name].clone();
             if flags.elide_boxes && name == "_put" {
@@ -1710,6 +1716,9 @@ fn render_shim(
             }
             "_blk_get" if flags.elide_blocks => {
                 PreparedMember::Direct("function $rt__blk_get() { return undefined; }".to_owned())
+            }
+            "_str_memo_tag" if flags.null_flags.contains("_str_memo_tag") => {
+                PreparedMember::Direct("const $rt__str_memo_tag = null;".to_owned())
             }
             _ => {
                 let empty_false_flags = BTreeSet::new();

@@ -6,11 +6,13 @@ use std::collections::{HashMap, HashSet};
 use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
 
 use super::super::ast_util::{
-    alloc_fresh_local, any_local_expr_in_stmts, collect_written_idents_expr,
-    collect_written_idents_stmt, collect_written_idents_stmts, count_ident_reads_expr,
-    count_ident_reads_stmts, expr_has_side_effect, rt_member, scan_local_rw_usage,
-    stmts_definitely_diverge, subst_ident_stmts, tally_ident_reads_stmts, visit_local_blocks_mut,
-    visit_local_writes_stmts, LocalWrite,
+    alloc_fresh_local, any_local_expr_in_stmts, any_local_stmt, collect_closure_captured,
+    collect_written_idents_expr, collect_written_idents_stmt, collect_written_idents_stmts,
+    count_ident_reads_expr, count_ident_reads_stmts, exact_i32, expr_has_side_effect,
+    expr_mentions_ident, expr_writes_ident, is_pure_atom, num_expr_i32, rt_member,
+    scan_local_rw_usage, stmt_may_exit_non_throw, stmts_definitely_diverge, subst_ident_stmts,
+    tally_ident_reads_stmts, visit_local_blocks_mut, visit_local_writes_stmts, ClosureShadowMode,
+    LocalWrite,
 };
 use super::fold::{fold_expr, fold_lvalue_expr, fold_stmt_list, is_pure_index_expr, SimpleLit};
 
@@ -123,7 +125,12 @@ pub(super) fn fold_constants_and_switches(
 ) {
     for _ in 0..3 {
         let mut changed = strip_redundant_read_array_slices(body, local_names);
+        if super::super::fn_opt::fold_const_bstr_of_stmts(body, local_names) {
+            changed = true;
+            changed |= super::super::fn_opt::cleanup_dead_local_buffers(body, local_names);
+        }
         changed |= fold_stmt_list(body, local_names);
+        changed |= fold_ord_cmp_if_chains(body, local_names);
         if !uninit_locals.is_empty() {
             let rw = scan_local_rw_usage(body, Some(uninit_locals));
             if !rw.has_raw {
@@ -142,6 +149,284 @@ pub(super) fn fold_constants_and_switches(
             break;
         }
     }
+}
+
+struct OrdCmpTernary {
+    lhs: Expr,
+    rhs: Expr,
+    rel_op: BinOp,
+    true_val: i32,
+    false_val: i32,
+}
+
+impl OrdCmpTernary {
+    fn fallback_cond(&self) -> Expr {
+        jsast::cond(
+            jsast::binary(self.rel_op, self.lhs.clone(), self.rhs.clone()),
+            num_expr_i32(self.true_val),
+            num_expr_i32(self.false_val),
+        )
+    }
+}
+
+fn is_pure_cmp_operand(expr: &Expr) -> bool {
+    is_pure_atom(expr)
+        || matches!(expr, Expr::Member(obj, _) if matches!(obj.as_ref(), Expr::Ident(_)))
+}
+
+fn match_strict_eq_pair(expr: &Expr, a: &Expr, b: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary(BinOp::StrictEq, l, r)
+            if (l.as_ref() == a && r.as_ref() == b) || (l.as_ref() == b && r.as_ref() == a)
+    )
+}
+
+/// Recognizes 3-way Rust `Ord::cmp` ternaries:
+/// - `l < m ? -1 : l === m ? 0 : 1` (or `l > m ? 1 : l === m ? 0 : -1`, etc.)
+/// - `l === m ? 0 : l < m ? -1 : 1`
+fn match_ord_cmp_ternary(expr: &Expr) -> Option<OrdCmpTernary> {
+    let Expr::Cond(c1, t1, e1) = expr else {
+        return None;
+    };
+    // Pattern 1: `(l <op> m) ? v_true : ((l === m) ? 0 : v_false)`
+    if let Expr::Binary(op @ (BinOp::Lt | BinOp::Gt), l, r) = c1.as_ref() {
+        if let (Some(v_true), Expr::Cond(c2, t2, e2)) = (exact_i32(t1), e1.as_ref()) {
+            if let (Some(0), Some(v_false)) = (exact_i32(t2), exact_i32(e2)) {
+                if v_true != 0
+                    && v_false != 0
+                    && v_true != v_false
+                    && is_pure_cmp_operand(l)
+                    && is_pure_cmp_operand(r)
+                    && match_strict_eq_pair(c2, l, r)
+                {
+                    return Some(OrdCmpTernary {
+                        lhs: (**l).clone(),
+                        rhs: (**r).clone(),
+                        rel_op: *op,
+                        true_val: v_true,
+                        false_val: v_false,
+                    });
+                }
+            }
+        }
+    }
+    // Pattern 2: `(l === m) ? 0 : ((l <op> m) ? v_true : v_false)`
+    if let Expr::Binary(BinOp::StrictEq, l, r) = c1.as_ref() {
+        if let (Some(0), Expr::Cond(c2, t2, e2)) = (exact_i32(t1), e1.as_ref()) {
+            if let (
+                Expr::Binary(op @ (BinOp::Lt | BinOp::Gt), l2, r2),
+                Some(v_true),
+                Some(v_false),
+            ) = (c2.as_ref(), exact_i32(t2), exact_i32(e2))
+            {
+                if v_true != 0
+                    && v_false != 0
+                    && v_true != v_false
+                    && is_pure_cmp_operand(l2)
+                    && is_pure_cmp_operand(r2)
+                    && ((l.as_ref() == l2.as_ref() && r.as_ref() == r2.as_ref())
+                        || (l.as_ref() == r2.as_ref() && r.as_ref() == l2.as_ref()))
+                {
+                    return Some(OrdCmpTernary {
+                        lhs: (**l2).clone(),
+                        rhs: (**r2).clone(),
+                        rel_op: *op,
+                        true_val: v_true,
+                        false_val: v_false,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn match_ident_cmp_zero(cond: &Expr, target: &str) -> Option<bool> {
+    let Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) = cond else {
+        return None;
+    };
+    let matches_target = (matches!(l.as_ref(), Expr::Ident(id) if id == target)
+        && exact_i32(r) == Some(0))
+        || (exact_i32(l) == Some(0) && matches!(r.as_ref(), Expr::Ident(id) if id == target));
+    matches_target.then_some(*op == BinOp::StrictEq)
+}
+
+fn collect_cmp_deps(cmp: &OrdCmpTernary) -> (HashSet<String>, HashSet<String>) {
+    let mut idents = HashSet::new();
+    let mut props = HashSet::new();
+    for operand in [&cmp.lhs, &cmp.rhs] {
+        collect_read_idents_expr(operand, &mut idents);
+        if let Expr::Member(_, prop) = operand {
+            props.insert(prop.clone());
+        }
+    }
+    (idents, props)
+}
+
+fn try_replace_sole_cmp_read(stmts: &mut [Stmt], target: &str, cmp: &OrdCmpTernary) -> bool {
+    let total_reads = count_ident_reads_stmts(stmts, target);
+    if total_reads == 0 {
+        return true;
+    }
+    if total_reads > 1 {
+        return false;
+    }
+    let Some(pos) = stmts
+        .iter()
+        .position(|s| count_ident_reads_stmts(std::slice::from_ref(s), target) > 0)
+    else {
+        return false;
+    };
+    let mut written_before = HashSet::new();
+    collect_written_idents_stmts(&stmts[..pos], &mut written_before);
+    if written_before.contains(target) {
+        return false;
+    }
+    let (dep_idents, dep_props) = collect_cmp_deps(cmp);
+    if stmts_clobber_slice_parts(&stmts[..pos], &dep_idents, &dep_props) {
+        return false;
+    }
+    let fallback = cmp.fallback_cond();
+    match &mut stmts[pos] {
+        Stmt::ExprStmt(Expr::Assign(lhs, rhs))
+            if matches!(lhs.as_ref(), Expr::Ident(_))
+                && matches!(rhs.as_ref(), Expr::Ident(id) if id == target) =>
+        {
+            **rhs = fallback;
+            true
+        }
+        Stmt::Return(Some(expr)) if matches!(&*expr, Expr::Ident(id) if id == target) => {
+            *expr = fallback;
+            true
+        }
+        other => {
+            let single = std::slice::from_ref(other);
+            if stmts_have_any_loop(single) {
+                return false;
+            }
+            let mut written_here = HashSet::new();
+            collect_written_idents_stmt(other, &mut written_here);
+            if written_here.contains(target)
+                || stmts_clobber_slice_parts(single, &dep_idents, &dep_props)
+            {
+                return false;
+            }
+            subst_ident_stmts(std::slice::from_mut(other), target, &fallback);
+            true
+        }
+    }
+}
+
+/// Folds `Ord::cmp` tie-break chains (`minisearch/$bk`):
+/// ```js
+/// n = l < m ? -1 : l === m ? 0 : 1;
+/// if (n === 0) { ... } else o = n;
+/// ```
+/// ->
+/// ```js
+/// if (l === m) { ... } else o = l < m ? -1 : 1;
+/// ```
+/// Preserves exact IEEE-754 `NaN` behavior while cutting equal-key comparisons from 3 to 1 and
+/// eliminating the temporary `n` write/read.
+fn fold_ord_cmp_if_chains(body: &mut Vec<Stmt>, local_names: &HashSet<String>) -> bool {
+    if any_local_stmt(body, |s| matches!(s, Stmt::Raw(_)))
+        || any_local_expr_in_stmts(body, |e| matches!(e, Expr::Raw(_)))
+    {
+        return false;
+    }
+    let closure_captured =
+        collect_closure_captured(body, local_names, ClosureShadowMode::Conservative);
+    let read_counts = tally_ident_reads_stmts(body);
+    let mut dirty: HashSet<String> = HashSet::new();
+    let mut changed = false;
+
+    visit_local_blocks_mut(body, false, |stmts| {
+        let mut i = 0usize;
+        while i + 1 < stmts.len() {
+            let matched = match &stmts[i] {
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match lhs.as_ref() {
+                    Expr::Ident(n)
+                        if local_names.contains(n)
+                            && !closure_captured.contains(n)
+                            && !dirty.contains(n) =>
+                    {
+                        match_ord_cmp_ternary(rhs).and_then(|cmp| {
+                            (!expr_mentions_ident(&cmp.lhs, n) && !expr_mentions_ident(&cmp.rhs, n))
+                                .then(|| (n.clone(), cmp))
+                        })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((n, cmp)) = matched else {
+                i += 1;
+                continue;
+            };
+            let total_reads = read_counts.get(&n).copied().unwrap_or(0);
+            if total_reads == 0 || count_ident_reads_stmts(&stmts[i + 1..=i + 1], &n) != total_reads
+            {
+                i += 1;
+                continue;
+            }
+            let Stmt::If(cond, then_b, else_b) = &mut stmts[i + 1] else {
+                i += 1;
+                continue;
+            };
+            let Some(eq_is_then) = match_ident_cmp_zero(cond, &n) else {
+                i += 1;
+                continue;
+            };
+            // Verify `eq` branch reads of `n` (if any) are never preceded by writes to `n`.
+            let (eq_branch, ne_branch) = if eq_is_then {
+                (Some(then_b.as_mut_slice()), else_b.as_deref_mut())
+            } else {
+                (else_b.as_deref_mut(), Some(then_b.as_mut_slice()))
+            };
+            let eq_ok = match &eq_branch {
+                None => true,
+                Some(eq_stmts) => {
+                    let eq_reads = count_ident_reads_stmts(eq_stmts, &n);
+                    if eq_reads == 0 {
+                        true
+                    } else {
+                        let mut w = HashSet::new();
+                        collect_written_idents_stmts(eq_stmts, &mut w);
+                        !w.contains(&n)
+                    }
+                }
+            };
+            if !eq_ok {
+                i += 1;
+                continue;
+            }
+            let ne_ok = match ne_branch {
+                None => true,
+                Some(ne_stmts) => try_replace_sole_cmp_read(ne_stmts, &n, &cmp),
+            };
+            if !ne_ok {
+                i += 1;
+                continue;
+            }
+            if let Some(eq_stmts) = eq_branch {
+                if count_ident_reads_stmts(eq_stmts, &n) > 0 {
+                    subst_ident_stmts(eq_stmts, &n, &Expr::Num(0.0));
+                }
+            }
+            let new_op = if eq_is_then {
+                BinOp::StrictEq
+            } else {
+                BinOp::StrictNe
+            };
+            collect_read_idents_expr(&cmp.lhs, &mut dirty);
+            collect_read_idents_expr(&cmp.rhs, &mut dirty);
+            *cond = jsast::binary(new_op, cmp.lhs, cmp.rhs);
+            stmts.remove(i);
+            changed = true;
+        }
+    });
+    changed
 }
 
 fn is_non_undefined_window_val(expr: &Expr) -> bool {
@@ -1575,6 +1860,393 @@ pub(super) fn sroa_straight_line_slice_lits(body: &mut Vec<Stmt>, local_names: &
             }
             stmts[i] = jsast::assign_stmt(Expr::Ident(var.clone()), b_expr);
             rewrite_slice_var_fields(&mut stmts[i + 1..last_read_excl], &var, &o_expr, &l_expr);
+            i += 1;
+        }
+    });
+    sroa_straight_line_single_field_lits(body, local_names);
+}
+
+fn single_field_expr_only_reads_key(expr: &Expr, var: &str, key: &str) -> bool {
+    struct Check<'a> {
+        var: &'a str,
+        key: &'a str,
+        invalid: bool,
+    }
+    impl Visit for Check<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.invalid {
+                return;
+            }
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                if count_ident_reads_stmts(std::slice::from_ref(stmt), self.var) > 0 {
+                    self.invalid = true;
+                }
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.invalid {
+                return;
+            }
+            match expr {
+                Expr::Arrow(..) => {
+                    if count_ident_reads_expr(expr, self.var) > 0 {
+                        self.invalid = true;
+                    }
+                }
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    if matches!(lhs.as_ref(), Expr::Ident(id) if id == self.var)
+                        || matches!(lhs.as_ref(), Expr::Member(o, _) if matches!(o.as_ref(), Expr::Ident(id) if id == self.var))
+                        || matches!(lhs.as_ref(), Expr::Index(o, _) if matches!(o.as_ref(), Expr::Ident(id) if id == self.var))
+                    {
+                        self.invalid = true;
+                        return;
+                    }
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                }
+                // Method calls `var.k(...)` bind `this = var` and must not be scalarized.
+                Expr::Call(callee, args) => {
+                    if matches!(
+                        callee.as_ref(),
+                        Expr::Member(obj, _) if matches!(obj.as_ref(), Expr::Ident(id) if id == self.var)
+                    ) {
+                        self.invalid = true;
+                        return;
+                    }
+                    self.visit_expr(callee);
+                    for arg in args {
+                        self.visit_expr(arg);
+                    }
+                }
+                Expr::Member(obj, prop) if matches!(obj.as_ref(), Expr::Ident(id) if id == self.var) => {
+                    if prop != self.key {
+                        self.invalid = true;
+                    }
+                }
+                Expr::Ident(id) if id == self.var => {
+                    self.invalid = true;
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut c = Check {
+        var,
+        key,
+        invalid: false,
+    };
+    c.visit_expr(expr);
+    !c.invalid
+}
+
+fn single_field_stmts_only_read_key(stmts: &[Stmt], var: &str, key: &str) -> bool {
+    struct StmtCheck<'a> {
+        var: &'a str,
+        key: &'a str,
+        invalid: bool,
+    }
+    impl Visit for StmtCheck<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.invalid {
+                return;
+            }
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                if count_ident_reads_stmts(std::slice::from_ref(stmt), self.var) > 0 {
+                    self.invalid = true;
+                }
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if !self.invalid && !single_field_expr_only_reads_key(expr, self.var, self.key) {
+                self.invalid = true;
+            }
+        }
+    }
+    let mut c = StmtCheck {
+        var,
+        key,
+        invalid: false,
+    };
+    for s in stmts {
+        c.visit_stmt(s);
+        if c.invalid {
+            return false;
+        }
+    }
+    true
+}
+
+fn replace_single_field_reads_expr(expr: &mut Expr, var: &str, key: &str, repl: &Expr) {
+    struct Replacer<'a> {
+        var: &'a str,
+        key: &'a str,
+        repl: &'a Expr,
+    }
+    impl VisitMut for Replacer<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Member(obj, prop) = expr {
+                if prop == self.key && matches!(obj.as_ref(), Expr::Ident(id) if id == self.var) {
+                    *expr = self.repl.clone();
+                    return;
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+    Replacer { var, key, repl }.visit_expr_mut(expr);
+}
+
+fn replace_single_field_reads_stmts(stmts: &mut [Stmt], var: &str, key: &str, repl: &Expr) {
+    struct Replacer<'a> {
+        var: &'a str,
+        key: &'a str,
+        repl: &'a Expr,
+    }
+    impl VisitMut for Replacer<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            replace_single_field_reads_expr(expr, self.var, self.key, self.repl);
+        }
+    }
+    let mut r = Replacer { var, key, repl };
+    for s in stmts {
+        r.visit_stmt_mut(s);
+    }
+}
+
+fn visit_blocks_tracking_try_mut(
+    stmts: &mut Vec<Stmt>,
+    in_try: bool,
+    f: &mut impl FnMut(&mut Vec<Stmt>, bool),
+) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::If(_, tb, eb) => {
+                visit_blocks_tracking_try_mut(tb, in_try, f);
+                if let Some(e) = eb {
+                    visit_blocks_tracking_try_mut(e, in_try, f);
+                }
+            }
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    visit_blocks_tracking_try_mut(&mut c.body, in_try, f);
+                }
+            }
+            Stmt::Labeled(_, inner) => {
+                let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
+                visit_blocks_tracking_try_mut(&mut tmp, in_try, f);
+                **inner = tmp.pop().expect("labeled inner");
+            }
+            Stmt::LoopForever(_, b) | Stmt::While(_, b) | Stmt::Block(b) => {
+                visit_blocks_tracking_try_mut(b, in_try, f);
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                visit_blocks_tracking_try_mut(body, true, f);
+                visit_blocks_tracking_try_mut(handler, in_try, f);
+            }
+            _ => {}
+        }
+    }
+    f(stmts, in_try);
+}
+
+fn is_pure_single_field_forward_val(expr: &Expr) -> bool {
+    is_pure_slice_part_expr(expr) || is_pure_atom(expr)
+}
+
+fn can_forward_single_field_into_stmt(
+    stmts: &[Stmt],
+    def_idx: usize,
+    read_idx: usize,
+    final_overwrite_reads_var: bool,
+    val_expr: &Expr,
+) -> bool {
+    if stmts_have_any_loop(&stmts[read_idx..=read_idx]) {
+        return false;
+    }
+    let mut idents = HashSet::new();
+    collect_read_idents_expr(val_expr, &mut idents);
+    let mut props = HashSet::new();
+    if let Expr::Member(_, prop) = val_expr {
+        props.insert(prop.clone());
+    }
+    if idents.is_empty() && props.is_empty() {
+        return true;
+    }
+    if stmts_clobber_slice_parts(&stmts[def_idx + 1..read_idx], &idents, &props) {
+        return false;
+    }
+    if final_overwrite_reads_var {
+        if let Stmt::ExprStmt(Expr::Assign(_, rhs)) = &stmts[read_idx] {
+            return !stmts_clobber_slice_parts(
+                &[Stmt::ExprStmt(rhs.as_ref().clone())],
+                &idents,
+                &props,
+            );
+        }
+        return false;
+    }
+    match &stmts[read_idx] {
+        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(_)) => {
+            !stmts_clobber_slice_parts(&[Stmt::ExprStmt(rhs.as_ref().clone())], &idents, &props)
+        }
+        _ => !stmts_clobber_slice_parts(&stmts[read_idx..=read_idx], &idents, &props),
+    }
+}
+
+/// Scalarizes non-escaping single-field fresh object literals (`a2 = { _0: h._0 }` in `regex/$e3`,
+/// newtype wrappers, etc.) when every use in the dominating window is strictly a non-callee
+/// property read `a2._0` and `a2` is either dead outside the window or unconditionally overwritten
+/// before any block exit. When `a2._0` is read once and `val` is a pure atom / `obj.prop`
+/// unclobbered at the use site (outside loops), forwards `val` directly and deletes `a2 = ...`;
+/// otherwise scalarizes `a2 = val;` in place so the wrapper allocation disappears unconditionally.
+fn sroa_straight_line_single_field_lits(body: &mut Vec<Stmt>, local_names: &HashSet<String>) {
+    if any_local_stmt(body, |s| matches!(s, Stmt::Raw(_)))
+        || any_local_expr_in_stmts(body, |e| matches!(e, Expr::Raw(_)))
+    {
+        return;
+    }
+    let closure_captured =
+        collect_closure_captured(body, local_names, ClosureShadowMode::Conservative);
+    let mut read_counts = tally_ident_reads_stmts(body);
+
+    visit_blocks_tracking_try_mut(body, false, &mut |stmts, in_try| {
+        let mut i = 0usize;
+        while i + 1 < stmts.len() {
+            let matched = match &stmts[i] {
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match (lhs.as_ref(), rhs.as_ref()) {
+                    (Expr::Ident(var), Expr::Object(entries))
+                        if local_names.contains(var)
+                            && !closure_captured.contains(var)
+                            && entries.len() == 1
+                            && entries[0].0 != "__proto__" =>
+                    {
+                        Some((var.clone(), entries[0].0.clone(), entries[0].1.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((var, key, val_expr)) = matched else {
+                i += 1;
+                continue;
+            };
+            let mut end_excl = i + 1;
+            let mut last_read_excl = i + 1;
+            let mut window_reads = 0usize;
+            let mut overwritten_at_end = false;
+            let mut final_overwrite_reads_var = false;
+            let mut has_non_throw_exit_before_end = false;
+            while end_excl < stmts.len() {
+                let mut written = HashSet::new();
+                collect_written_idents_stmt(&stmts[end_excl], &mut written);
+                if written.contains(&var) {
+                    if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = &stmts[end_excl] {
+                        if matches!(lhs.as_ref(), Expr::Ident(id) if id == &var)
+                            && !expr_writes_ident(rhs, &var)
+                        {
+                            let rhs_reads = count_ident_reads_expr(rhs, &var);
+                            if rhs_reads == 0 {
+                                overwritten_at_end = true;
+                            } else if single_field_expr_only_reads_key(rhs, &var, &key) {
+                                overwritten_at_end = true;
+                                final_overwrite_reads_var = true;
+                                window_reads += rhs_reads;
+                            }
+                        }
+                    }
+                    break;
+                }
+                let r = count_ident_reads_stmts(&stmts[end_excl..=end_excl], &var);
+                if r > 0 {
+                    window_reads += r;
+                    last_read_excl = end_excl + 1;
+                }
+                if stmt_may_exit_non_throw(&stmts[end_excl]) {
+                    has_non_throw_exit_before_end = true;
+                }
+                end_excl += 1;
+            }
+            let total_reads = read_counts.get(&var).copied().unwrap_or(0);
+            if window_reads == 0 {
+                i += 1;
+                continue;
+            }
+            let all_fn_reads_in_window = window_reads == total_reads;
+            let dead_at_overwrite = overwritten_at_end && !in_try && !has_non_throw_exit_before_end;
+            if (!all_fn_reads_in_window && !dead_at_overwrite)
+                || !single_field_stmts_only_read_key(&stmts[i + 1..last_read_excl], &var, &key)
+            {
+                i += 1;
+                continue;
+            }
+
+            if window_reads == 1
+                && !expr_mentions_ident(&val_expr, &var)
+                && is_pure_single_field_forward_val(&val_expr)
+            {
+                let read_idx = if final_overwrite_reads_var {
+                    end_excl
+                } else {
+                    last_read_excl - 1
+                };
+                if can_forward_single_field_into_stmt(
+                    stmts,
+                    i,
+                    read_idx,
+                    final_overwrite_reads_var,
+                    &val_expr,
+                ) {
+                    if final_overwrite_reads_var {
+                        if let Stmt::ExprStmt(Expr::Assign(_, rhs)) = &mut stmts[read_idx] {
+                            replace_single_field_reads_expr(rhs, &var, &key, &val_expr);
+                        }
+                    } else {
+                        replace_single_field_reads_stmts(
+                            &mut stmts[read_idx..=read_idx],
+                            &var,
+                            &key,
+                            &val_expr,
+                        );
+                    }
+                    if let Some(c) = read_counts.get_mut(&var) {
+                        *c = c.saturating_sub(1);
+                    }
+                    stmts.remove(i);
+                    continue;
+                }
+            }
+
+            let scalar_repl = Expr::Ident(var.clone());
+            stmts[i] = jsast::assign_stmt(Expr::Ident(var.clone()), val_expr);
+            replace_single_field_reads_stmts(
+                &mut stmts[i + 1..last_read_excl],
+                &var,
+                &key,
+                &scalar_repl,
+            );
+            if final_overwrite_reads_var {
+                if let Stmt::ExprStmt(Expr::Assign(_, rhs)) = &mut stmts[end_excl] {
+                    replace_single_field_reads_expr(rhs, &var, &key, &scalar_repl);
+                }
+            }
             i += 1;
         }
     });
@@ -5187,6 +5859,40 @@ fn cse_straight_line_expr_runs<F>(
                 i += 1;
                 continue;
             }
+            // If `stmts[i]` already binds `v = target` into a local `v` that isn't overwritten
+            // across `stmts[i + 1..=end_incl]`, reuse `v` directly instead of allocating a new
+            // temporary and emitting a redundant move (`d3-hierarchy` / `diff` frame pressure).
+            let existing_local = match &stmts[i] {
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if rhs.as_ref() == &target => {
+                    if let Expr::Ident(v) = lhs.as_ref() {
+                        if local_names.contains(v) && v != &base_var {
+                            let written_later = (i + 1..=end_incl).any(|k| {
+                                let mut w = HashSet::new();
+                                collect_written_idents_stmt(&stmts[k], &mut w);
+                                w.contains(v)
+                            });
+                            (!written_later).then(|| v.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(v) = existing_local {
+                let repl = Expr::Ident(v);
+                for st in &mut stmts[i + 1..=end_incl] {
+                    match st {
+                        Stmt::ExprStmt(e) => replace_expr_eq_in_expr(e, &target, &repl),
+                        Stmt::If(cond, _, _) => replace_expr_eq_in_expr(cond, &target, &repl),
+                        _ => {}
+                    }
+                }
+                i += 1;
+                continue;
+            }
             let tmp = alloc_fresh_local(local_names, extra_decls, prefix);
             let repl = Expr::Ident(tmp);
             for st in &mut stmts[i..=end_incl] {
@@ -5200,6 +5906,104 @@ fn cse_straight_line_expr_runs<F>(
             i += 2;
         }
     });
+}
+
+fn is_pure_ident_slice_call(expr: &Expr) -> bool {
+    let Expr::Call(callee, args) = expr else {
+        return false;
+    };
+    let Expr::Member(recv, method) = callee.as_ref() else {
+        return false;
+    };
+    method == "slice"
+        && matches!(recv.as_ref(), Expr::Ident(_))
+        && matches!(args.len(), 1 | 2)
+        && args.iter().all(is_pure_index_expr)
+}
+
+/// Eliminates duplicate `d.slice(a[, b])` + `d.slice(a[, b]).length` within the same call's
+/// argument list (e.g. `$am(d.slice(k), 0, d.slice(k).length, 16)` in `yaml-rust2`/`serde_json`),
+/// rewriting in-place to `$am(_sc0 = d.slice(k), 0, _sc0.length, 16)` while preserving exact
+/// left-to-right evaluation order.
+fn cse_call_arg_slice_len(
+    body: &mut [Stmt],
+    local_names: &mut HashSet<String>,
+    extra_decls: &mut Vec<(String, Option<Expr>)>,
+) {
+    struct CallSliceLenCse<'a> {
+        local_names: &'a mut HashSet<String>,
+        extra_decls: &'a mut Vec<(String, Option<Expr>)>,
+    }
+    impl VisitMut for CallSliceLenCse<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            jsast::walk_expr_mut(self, expr);
+            let Expr::Call(_, args) = expr else {
+                return;
+            };
+            if args.len() < 2 {
+                return;
+            }
+            let mut i = 0usize;
+            while i + 1 < args.len() {
+                if is_pure_ident_slice_call(&args[i]) {
+                    let mut len_positions = Vec::new();
+                    for (j, arg) in args.iter().enumerate().skip(i + 1) {
+                        if let Expr::Member(inner, prop) = arg {
+                            if prop == "length" && inner.as_ref() == &args[i] {
+                                len_positions.push(j);
+                                continue;
+                            }
+                        }
+                        if expr_has_side_effect(arg) || matches!(arg, Expr::Spread(_)) {
+                            break;
+                        }
+                    }
+                    if !len_positions.is_empty() {
+                        let tmp = alloc_fresh_local(self.local_names, self.extra_decls, "_sc");
+                        let orig = std::mem::replace(&mut args[i], Expr::Undefined);
+                        args[i] = jsast::assign(jsast::id(&tmp), orig);
+                        for pos in len_positions {
+                            args[pos] = jsast::member(jsast::id(&tmp), "length");
+                        }
+                    }
+                } else if let Expr::Member(inner, prop) = &args[i] {
+                    if prop == "length" && is_pure_ident_slice_call(inner) {
+                        let mut slice_pos = None;
+                        for (j, arg) in args.iter().enumerate().skip(i + 1) {
+                            if arg == inner.as_ref() {
+                                slice_pos = Some(j);
+                                break;
+                            }
+                            if expr_has_side_effect(arg) || matches!(arg, Expr::Spread(_)) {
+                                break;
+                            }
+                        }
+                        if let Some(pos) = slice_pos {
+                            let tmp = alloc_fresh_local(self.local_names, self.extra_decls, "_sc");
+                            let orig = std::mem::replace(&mut args[pos], jsast::id(&tmp));
+                            args[i] = jsast::member(jsast::assign(jsast::id(&tmp), orig), "length");
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    let mut pass = CallSliceLenCse {
+        local_names,
+        extra_decls,
+    };
+    for stmt in body.iter_mut() {
+        pass.visit_stmt_mut(stmt);
+    }
 }
 
 fn first_unconditional_ident_member(expr: &Expr) -> Option<(String, String)> {
@@ -5244,13 +6048,15 @@ fn first_unconditional_ident_member(expr: &Expr) -> Option<(String, String)> {
 }
 
 /// CSEs repeated straight-line closure-env `a[0]` loads (min 3 hits), repeated nested struct
-/// property loads `d.label` (min 3 hits, e.g. `minisearch/$S`), and fat-slice `v.$b`/`v.$o`/
-/// `v.$l` loads (min 2 hits) across pure statements and diverging bounds guards (`minisearch/$bo`).
+/// property loads `d.label` (min 3 hits, e.g. `minisearch/$S`), fat-slice `v.$b`/`v.$o`/
+/// `v.$l` loads (min 2 hits) across pure statements and diverging bounds guards (`minisearch/$bo`),
+/// and duplicate `d.slice(...)` + `d.slice(...).length` call arguments.
 pub(super) fn cse_straight_line_env_slice_loads(
     body: &mut Vec<Stmt>,
     local_names: &mut HashSet<String>,
     extra_decls: &mut Vec<(String, Option<Expr>)>,
 ) {
+    cse_call_arg_slice_len(body, local_names, extra_decls);
     cse_straight_line_expr_runs(body, local_names, extra_decls, "_e0", 3, |e| {
         first_unconditional_index0_ident(e).map(|a| {
             let target = jsast::index(jsast::id(&a), jsast::num(0.0));
@@ -5269,4 +6075,185 @@ pub(super) fn cse_straight_line_env_slice_loads(
             (v, target)
         })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalarizes_single_field_object_literals_and_guards_edges() {
+        let local_names: HashSet<String> = [
+            "a2", "bp", "A", "b", "y", "c", "r", "esc", "proto", "h", "a", "aq",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut body = vec![
+            // 1. Single-read forward + delete (`regex/$e3`):
+            //    `a2 = { _0: h._0 }; bp = a.classes._0; A = (a2._0 & 134217727) + bp[aq] >>> 0;`
+            jsast::assign_stmt(
+                jsast::id("a2"),
+                jsast::object_of(vec![("_0", jsast::member(jsast::id("h"), "_0"))]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("bp"),
+                jsast::member(jsast::member(jsast::id("a"), "classes"), "_0"),
+            ),
+            jsast::assign_stmt(
+                jsast::id("A"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::binary(
+                            BinOp::BitAnd,
+                            jsast::member(jsast::id("a2"), "_0"),
+                            Expr::Num(134217727.0),
+                        ),
+                        jsast::index(jsast::id("bp"), jsast::id("aq")),
+                    ),
+                    Expr::Num(0.0),
+                ),
+            ),
+            // 2. Multi-read / mutated-dep in-place scalarization:
+            //    `b = { _0: h._0 }; h._0 = 9; y = b._0 + b._0;`
+            jsast::assign_stmt(
+                jsast::id("b"),
+                jsast::object_of(vec![("_0", jsast::member(jsast::id("h"), "_0"))]),
+            ),
+            jsast::assign_stmt(jsast::member(jsast::id("h"), "_0"), Expr::Num(9.0)),
+            jsast::assign_stmt(
+                jsast::id("y"),
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::member(jsast::id("b"), "_0"),
+                    jsast::member(jsast::id("b"), "_0"),
+                ),
+            ),
+            // 3. Negative: method call `c.f()` binds `this = c` -> must NOT scalarize.
+            jsast::assign_stmt(
+                jsast::id("c"),
+                jsast::object_of(vec![("f", jsast::id("a"))]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("r"),
+                jsast::method_call(jsast::id("c"), "f", Vec::new()),
+            ),
+            // 4. Negative: `__proto__` key must NOT scalarize.
+            jsast::assign_stmt(
+                jsast::id("proto"),
+                jsast::object_of(vec![("__proto__", Expr::Null)]),
+            ),
+            // 5. Negative: escaping `esc` must NOT scalarize.
+            jsast::assign_stmt(
+                jsast::id("esc"),
+                jsast::object_of(vec![("_0", Expr::Num(1.0))]),
+            ),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("A"),
+                jsast::id("y"),
+                jsast::id("r"),
+                jsast::member(jsast::id("proto"), "__proto__"),
+                jsast::id("esc"),
+            ]))),
+        ];
+
+        sroa_straight_line_single_field_lits(&mut body, &local_names);
+        let printed = jsast::stmt_to_string(&Stmt::Block(body));
+        assert!(
+            !printed.contains("a2 =") && printed.contains("(h._0 & 134217727)"),
+            "expected single-read newtype forwarded & removed:\n{printed}"
+        );
+        assert!(
+            printed.contains("b = h._0;") && printed.contains("y = b + b;"),
+            "expected mutated-dep / multi-read newtype scalarized in place:\n{printed}"
+        );
+        assert!(
+            printed.contains("c = { f: a };") && printed.contains("c.f()"),
+            "method call receiver must not scalarize:\n{printed}"
+        );
+        assert!(
+            printed.contains("proto = { [\"__proto__\"]: null };"),
+            "__proto__ literal must not scalarize:\n{printed}"
+        );
+        assert!(
+            printed.contains("esc = { _0: 1 };"),
+            "escaping literal must not scalarize:\n{printed}"
+        );
+    }
+
+    #[test]
+    fn folds_ord_cmp_if_chains_and_cse_call_arg_slice_len() {
+        let mut local_names: HashSet<String> = ["n", "o", "r", "l", "m", "x", "v", "d", "k"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let cmp_rhs = jsast::cond(
+            jsast::binary(BinOp::Lt, jsast::id("l"), jsast::id("m")),
+            Expr::Unary(UnOp::Neg, Box::new(Expr::Num(1.0))),
+            jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::id("l"), jsast::id("m")),
+                Expr::Num(0.0),
+                Expr::Num(1.0),
+            ),
+        );
+        let mut body = vec![
+            jsast::assign_stmt(jsast::id("n"), cmp_rhs),
+            Stmt::If(
+                jsast::binary(BinOp::StrictEq, jsast::id("n"), Expr::Num(0.0)),
+                vec![jsast::assign_stmt(jsast::id("r"), Expr::Num(0.0))],
+                Some(vec![jsast::assign_stmt(jsast::id("o"), jsast::id("n"))]),
+            ),
+            // Duplicate `d.slice(k)` + `d.slice(k).length` in call args:
+            Stmt::ExprStmt(jsast::call(
+                jsast::id("$am"),
+                vec![
+                    jsast::method_call(jsast::id("d"), "slice", vec![jsast::id("k")]),
+                    Expr::Num(0.0),
+                    jsast::member(
+                        jsast::method_call(jsast::id("d"), "slice", vec![jsast::id("k")]),
+                        "length",
+                    ),
+                    Expr::Num(16.0),
+                ],
+            )),
+            // Straight-line `x = v.$b; r = v.$b[0];` should reuse `x` without allocating `_sp0`.
+            jsast::assign_stmt(
+                jsast::id("x"),
+                jsast::member(jsast::id("v"), rcgjs_object::ptr::BUF),
+            ),
+            jsast::assign_stmt(
+                jsast::id("r"),
+                jsast::index(
+                    jsast::member(jsast::id("v"), rcgjs_object::ptr::BUF),
+                    Expr::Num(0.0),
+                ),
+            ),
+        ];
+
+        assert!(fold_ord_cmp_if_chains(&mut body, &local_names));
+        let mut extra_decls = Vec::new();
+        cse_straight_line_env_slice_loads(&mut body, &mut local_names, &mut extra_decls);
+        let printed = jsast::stmt_to_string(&Stmt::Block(body));
+        assert!(
+            !printed.contains("n =")
+                && printed.contains("if (l === m)")
+                && printed.contains("o = l < m ? -1 : 1;"),
+            "expected Ord::cmp tie-break chain folded:\n{printed}"
+        );
+        assert_eq!(
+            printed.matches("d.slice(k)").count(),
+            1,
+            "expected duplicate d.slice(k) CSEd to 1 call:\n{printed}"
+        );
+        assert!(
+            printed.contains("_sc0 = d.slice(k)") && printed.contains("_sc0.length"),
+            "expected inline _sc0 slice-len CSE:\n{printed}"
+        );
+        assert!(
+            printed.contains("r = x[0];") && !printed.contains("_sp0"),
+            "expected existing local `x = v.$b` reused without allocating `_sp0`:\n{printed}"
+        );
+    }
 }

@@ -106,21 +106,18 @@ const SPEED_SMALL_SOLE_CALLER_CAP: u64 = 32_768;
 const SPEED_EXEMPT_GROWTH_CAP: u64 = 4_096;
 const SPEED_BUDGET_FLOOR: u64 = 24_576;
 
-/// Hard cap on full-function `measure_with_pool` (`lower_for_probe`) calls per medium/large caller.
-/// Returns `None` (unbounded) for small callers (`< 32` blocks and `< 4_096` B) so normal crate
-/// optimization quality is unaffected; batched inlining still admits dozens of sites per probe on
-/// larger callers while preventing quadratic probe cascades on giant parsers/dispatchers.
+/// Hard cap on full-function `measure_with_pool` (`lower_for_probe`) calls per giant caller.
+/// Returns `None` (unbounded) for normal and large-hot callers (`< 512` blocks and `< 32_768` B)
+/// so hot parsers/evaluators (`marked::tok_list`, scanners, algorithms) keep full v7 inlining
+/// quality; truly giant parsers/dispatchers (`sqlparser` 50–60 KB routines) still get probe caps
+/// to prevent quadratic probe cascades.
 fn caller_probe_budget(blocks: usize, bytes: u64) -> Option<u32> {
-    if blocks >= 256 || bytes >= 24_000 {
-        Some(3)
-    } else if blocks >= 128 || bytes >= 14_000 {
-        Some(4)
-    } else if blocks >= 64 || bytes >= 8_192 {
-        Some(5)
-    } else if blocks >= 32 || bytes >= 4_096 {
+    if blocks >= 1_024 || bytes >= 64_000 {
         Some(6)
-    } else if blocks >= 16 || bytes >= 2_500 {
-        Some(8)
+    } else if blocks >= 768 || bytes >= 48_000 {
+        Some(12)
+    } else if blocks >= 512 || bytes >= 32_768 {
+        Some(24)
     } else {
         None
     }
@@ -1040,7 +1037,15 @@ impl<'a> InlineCx<'a> {
                     continue;
                 }
                 let callee_interns = self.pool.interns_of(callee_meta);
-                if collector.is_protected_callee(callee, callee_func, callee_interns) {
+                if collector.is_protected_callee(callee, callee_func, callee_interns)
+                    || collector.is_protected_const_encode_utf8_site(
+                        func,
+                        block_index,
+                        callee.as_str(),
+                        callee_func,
+                        args,
+                    )
+                {
                     continue;
                 }
                 if has_param_carrier_mismatch(func, callee_func, args) {
@@ -3347,6 +3352,24 @@ impl CallerWorker<'_, '_> {
         {
             return Some(Criterion::SmallCallee);
         }
+        // Under `ReleaseSpeed` + `js-str=bytes`, inline leaf callees (up to the `#[inline(always)]`
+        // footprint, e.g. `Vec<u8>::extend_from_slice`) at sites passing a `&str`-derived `&[u8]`
+        // (`s.as_bytes()`), exposing `copy_nonoverlapping` to `ByteView` so `__rt.bstr_bytes(s)`
+        // collapses directly into `__rt.bstr_copy_to(s, ...)`. Cold literal `&[u8; N]` sites stay
+        // outlined.
+        if speed
+            && self.config.allow_std_post_repr
+            && !self.config.fat_str
+            && self.config.str_repr == crate::opts::StrRepr::Bytes
+            && callee_bytes <= SPEED_INLINE_ALWAYS_FOOTPRINT
+            && funcs
+                .get(callee)
+                .and_then(|res| res.as_ref().ok())
+                .is_some_and(callee_is_inline_leaf)
+            && site_has_str_derived_byte_slice_arg(func, table, site)
+        {
+            return Some(Criterion::InlineHint);
+        }
         None
     }
 }
@@ -3497,7 +3520,15 @@ impl SiteCollector<'_> {
         if callee_func.sig.abi.inline.is_never() {
             return Some(Err(InlineDecline::Never));
         }
-        if self.is_protected_callee(&callee, callee_func, callee_interns) {
+        if self.is_protected_callee(&callee, callee_func, callee_interns)
+            || self.is_protected_const_encode_utf8_site(
+                cx.func,
+                block_index,
+                callee.as_str(),
+                callee_func,
+                args,
+            )
+        {
             return Some(Err(InlineDecline::SemanticBoundary));
         }
         let is_sole_caller = (self.config.sole_referrer)(&callee, cx.caller);
@@ -3649,6 +3680,60 @@ impl SiteCollector<'_> {
         is_protected_drop_glue
             || is_pre_repr_map_callee
             || self.is_static_protected_standard_callee(callee_func, callee_interns)
+            || self.is_protected_core_slice_op(callee.as_str(), callee_func, callee_interns)
+    }
+
+    /// Protects authenticated `core` slice/pointer operations lowered directly by `lower/js/call/slice_ops.rs`
+    /// (`slice::reverse`, `slice::reverse::revswap`, `ptr::swap_nonoverlapping`, and non-`u8` primitive
+    /// `slice::cmp` / `SliceOrd::compare`) so bottom-up inlining does not splice their slow generic bodies
+    /// before direct lowering runs.
+    fn is_protected_core_slice_op(
+        &self,
+        callee_name: &str,
+        callee_func: &Func,
+        callee_interns: &Interns,
+    ) -> bool {
+        if callee_func.sig.abi.caller_location
+            || !self
+                .config
+                .items
+                .get(&callee_func.item)
+                .is_some_and(|e| e.is_core)
+        {
+            return false;
+        }
+        is_core_slice_reverse_link_name(callee_name)
+            || is_core_slice_revswap_link_name(callee_name)
+            || is_core_ptr_swap_nonoverlapping_link_name(callee_name)
+            || (is_core_slice_cmp_link_name(callee_name)
+                && is_protected_primitive_slice_cmp(callee_func, &callee_interns.types))
+    }
+
+    /// Keeps constant-char `core::char::methods::{encode_utf8_raw,encode_utf8}` sites intact under
+    /// `js-str=bytes` so `str_ops::try_lower_encode_utf8_raw` can fold and elide the `[0u8; 4]`
+    /// scratch buffer, while still allowing dynamic-char sites to inline normally.
+    fn is_protected_const_encode_utf8_site(
+        &self,
+        caller_func: &Func,
+        block_index: usize,
+        callee_name: &str,
+        callee_func: &Func,
+        args: &[ValueId],
+    ) -> bool {
+        if self.config.fat_str
+            || self.config.str_repr != crate::opts::StrRepr::Bytes
+            || callee_func.sig.abi.caller_location
+            || !self
+                .config
+                .items
+                .get(&callee_func.item)
+                .is_some_and(|e| e.is_core)
+            || !is_core_encode_utf8_const_link_name(callee_name)
+        {
+            return false;
+        }
+        args.first()
+            .is_some_and(|&ch| is_const_char_arg(caller_func, block_index, ch))
     }
 
     fn is_static_protected_standard_callee(
@@ -4433,6 +4518,10 @@ fn callee_invoke_safe(callee: &Func, interns: &Interns) -> bool {
                         || matches!(
                             interns.str(*name).unwrap_or(""),
                             "compare_bytes"
+                                | "three_way_compare"
+                                | "copy_nonoverlapping"
+                                | "copy"
+                                | "write_bytes"
                                 | "raw_eq"
                                 | "ptr_metadata"
                                 | "offset"
@@ -4584,6 +4673,264 @@ fn is_ta_vec_resize_receiver(interns: &Interns, recv_ty: TypeId) -> bool {
             pdesc.kind,
             TypeKind::Bool | TypeKind::Char | TypeKind::Float { .. } | TypeKind::Integer { .. }
         )
+}
+
+fn has_16_hex_hash_or_clone(s: &str) -> bool {
+    if s.len() < 16 || !s.as_bytes()[..16].iter().all(u8::is_ascii_hexdigit) {
+        return false;
+    }
+    let tail = &s[16..];
+    tail.is_empty()
+        || tail == "$fstr"
+        || tail
+            .strip_prefix("$n")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_impl_method_tail(rest: &str, suffix: &str) -> bool {
+    if let Some(hash) = rest.strip_prefix(suffix) {
+        return has_16_hex_hash_or_clone(hash);
+    }
+    let Some((digits, hash)) = rest.split_once(suffix) else {
+        return false;
+    };
+    let Some(digits) = digits.strip_suffix('_') else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && has_16_hex_hash_or_clone(hash)
+}
+
+fn is_core_slice_reverse_link_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("core$slice$impl_") else {
+        return false;
+    };
+    if let Some(hash) = rest.strip_prefix("reverse$h") {
+        return has_16_hex_hash_or_clone(hash);
+    }
+    for sep in ["_reverse$h", "$reverse$h"] {
+        if let Some((digits, hash)) = rest.split_once(sep) {
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && has_16_hex_hash_or_clone(hash)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_core_slice_revswap_link_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("core$slice$reverse$revswap$h") {
+        return has_16_hex_hash_or_clone(rest);
+    }
+    let Some(rest) = name.strip_prefix("core$slice$impl_") else {
+        return false;
+    };
+    is_impl_method_tail(rest, "reverse$revswap$h")
+}
+
+fn is_core_ptr_swap_nonoverlapping_link_name(name: &str) -> bool {
+    name.strip_prefix("core$ptr$swap_nonoverlapping$h")
+        .is_some_and(has_16_hex_hash_or_clone)
+}
+
+fn is_core_slice_cmp_link_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("core$slice$cmp$impl_") else {
+        return false;
+    };
+    is_impl_method_tail(rest, "cmp$h") || is_impl_method_tail(rest, "compare$h")
+}
+
+fn is_core_encode_utf8_const_link_name(name: &str) -> bool {
+    for prefix in [
+        "core$char$methods$encode_utf8_raw$h",
+        "core$char$encode_utf8_raw$h",
+        "core$char$methods$encode_utf8$h",
+    ] {
+        if name
+            .strip_prefix(prefix)
+            .is_some_and(has_16_hex_hash_or_clone)
+        {
+            return true;
+        }
+    }
+    name.strip_prefix("core$char$methods$impl_")
+        .is_some_and(|rest| is_impl_method_tail(rest, "encode_utf8$h"))
+}
+
+/// Whether `callee_func` is a non-`u8` primitive `slice::cmp` / `SliceOrd::compare` whose direct
+/// lowering in `slice_ops.rs` beats inlining `core`'s generic `chaining_impl` closure wrapper.
+fn is_protected_primitive_slice_cmp(callee_func: &Func, table: &TypeTable) -> bool {
+    let [a_ty, b_ty] = callee_func.sig.arguments.as_slice() else {
+        return false;
+    };
+    let slice_elem = |ty: TypeId| -> Option<TypeId> {
+        let TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } = &table.get(table.peeled(ty))?.kind
+        else {
+            return None;
+        };
+        match &table.get(table.peeled(*pointee))?.kind {
+            TypeKind::Slice(elem) => Some(*elem),
+            _ => None,
+        }
+    };
+    let (Some(elem_a), Some(elem_b)) = (slice_elem(*a_ty), slice_elem(*b_ty)) else {
+        return false;
+    };
+    // Never peel `elem_a`: a transparent newtype over a primitive integer may define custom `Ord`.
+    if elem_a != elem_b {
+        return false;
+    }
+    let Some(desc) = table.get(elem_a) else {
+        return false;
+    };
+    desc.layout.sized
+        && !desc.layout.zst
+        && !desc.js.is_indirect
+        && matches!(
+            desc.kind,
+            TypeKind::Char
+                | TypeKind::Integer {
+                    signed: true,
+                    bits: ..=32
+                }
+                | TypeKind::Integer {
+                    signed: false,
+                    bits: 16 | 32
+                }
+        )
+        && (!matches!(desc.kind, TypeKind::Integer { .. })
+            || desc
+                .js
+                .int
+                .is_some_and(|i| i.repr == crate::jir::types::IntRepr::Number))
+}
+
+fn find_value_def(func: &Func, hint_block: usize, target: ValueId) -> Option<&Op> {
+    if let Some(block) = func.blocks.get(RBlockId(hint_block as u32)) {
+        if let Some(op) = block.all_ops().find(|op| op.result == Some(target)) {
+            return Some(op);
+        }
+    }
+    func.blocks
+        .iter()
+        .flat_map(RBlock::all_ops)
+        .find(|op| op.result == Some(target))
+}
+
+fn is_const_char_arg(func: &Func, hint_block: usize, mut v: ValueId) -> bool {
+    for _ in 0..8 {
+        let Some(op) = find_value_def(func, hint_block, v) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind:
+                    crate::jir::semantic::CastKind::Subtype | crate::jir::semantic::CastKind::IntToInt,
+                v: src,
+                ..
+            } => v = *src,
+            OpKind::BorrowView {
+                root: crate::jir::repr::Root::Value(src),
+                path,
+                ..
+            } if path.is_empty() => v = *src,
+            OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }) => {
+                return u32::try_from(*bits).ok().and_then(char::from_u32).is_some();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_str_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
+            if matches!(
+                table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                Some(TypeKind::Str)
+            )
+    )
+}
+
+fn is_immut_byte_slice_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if matches!(
+            table.get(table.peeled(*pointee)).map(|d| &d.kind),
+            Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
+        )
+    )
+}
+
+fn traces_to_str_ptr(func: &Func, table: &TypeTable, hint_block: usize, mut v: ValueId) -> bool {
+    for _ in 0..8 {
+        if is_str_ptr_ty(table, func.values[v].ty) {
+            return true;
+        }
+        let Some(op) = find_value_def(func, hint_block, v) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind:
+                    crate::jir::semantic::CastKind::Transmute
+                    | crate::jir::semantic::CastKind::PointerCoercion
+                    | crate::jir::semantic::CastKind::PtrToPtr
+                    | crate::jir::semantic::CastKind::Subtype,
+                v: src,
+                ..
+            } => v = *src,
+            OpKind::BorrowView {
+                root: crate::jir::repr::Root::Value(src),
+                ..
+            }
+            | OpKind::RawView {
+                root: crate::jir::repr::Root::Value(src),
+                ..
+            } => v = *src,
+            OpKind::SliceView { ptr, .. } => v = *ptr,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Offset,
+                l: src,
+                ..
+            } => v = *src,
+            _ => return false,
+        }
+    }
+    is_str_ptr_ty(table, func.values[v].ty)
+}
+
+fn site_has_str_derived_byte_slice_arg(func: &Func, table: &TypeTable, site: &Site) -> bool {
+    let Some(op) = func
+        .blocks
+        .get(RBlockId(site.block as u32))
+        .and_then(|block| block.op(site.op))
+    else {
+        return false;
+    };
+    let OpKind::Call { args, .. } = &op.kind else {
+        return false;
+    };
+    args.iter().any(|&arg| {
+        is_immut_byte_slice_ref_ty(table, func.values[arg].ty)
+            && traces_to_str_ptr(func, table, site.block, arg)
+    })
 }
 
 /// Rewrites implicit `#[track_caller]` forwarding ops in `callee` to the call-site
@@ -5278,13 +5625,317 @@ mod v6_2d_tests {
         assert_eq!(size_cost.caller_limit(50_000), SIZE_CALLER_CAP);
         const { assert!(SIZE_CALLER_CAP <= 24_576) };
 
-        // Normal callers have unbounded probes; giant callers get progressively tighter probe caps.
+        // Normal and hot-parser callers have unbounded probes; giant callers get progressively tighter probe caps.
         assert_eq!(caller_probe_budget(12, 2_000), None);
-        assert_eq!(caller_probe_budget(16, 2_000), Some(8));
-        assert_eq!(caller_probe_budget(32, 4_000), Some(6));
-        assert_eq!(caller_probe_budget(64, 8_000), Some(5));
-        assert_eq!(caller_probe_budget(128, 8_000), Some(4));
-        assert_eq!(caller_probe_budget(256, 8_000), Some(3));
-        assert_eq!(caller_probe_budget(600, 60_000), Some(3));
+        assert_eq!(caller_probe_budget(256, 18_000), None);
+        assert_eq!(caller_probe_budget(512, 18_000), Some(24));
+        assert_eq!(caller_probe_budget(768, 18_000), Some(12));
+        assert_eq!(caller_probe_budget(1_024, 18_000), Some(6));
+        assert_eq!(caller_probe_budget(600, 64_000), Some(6));
+    }
+
+    #[test]
+    fn v8_invoke_safe_accepts_three_way_compare_and_mem_copy_intrinsics() {
+        let ty = TypeId(1);
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        };
+        for intrinsic in [
+            "three_way_compare",
+            "copy_nonoverlapping",
+            "copy",
+            "write_bytes",
+        ] {
+            let mut interns = Interns::new();
+            let sym = interns.intern_str(intrinsic);
+            let mut b = FuncBuilder::new(item, make_sig(2, ty));
+            let p0 = b.param(ty, OriginId(0));
+            let p1 = b.param(ty, OriginId(0));
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: sym,
+                    types: Vec::new(),
+                    args: vec![p0, p1],
+                    fallback: None,
+                    track_caller: CallerLocation::None,
+                },
+                ty,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            let func = b.finish();
+            assert!(
+                callee_invoke_safe(&func, &interns),
+                "expected `{intrinsic}` to be invoke-safe"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "self-contained TypeTable fixture covering protected slice ops and bstr tracing"
+    )]
+    fn v8_protected_core_slice_ops_and_str_derived_byte_slice_helpers() {
+        use crate::jir::repr::Root;
+        use crate::jir::semantic::CastKind;
+        use crate::jir::types::{
+            IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeMeta,
+        };
+
+        let mk_td = |id: u128, kind: TypeKind, size: u64| -> TypeDescriptor {
+            let tid = TypeId(id);
+            let int = match kind {
+                TypeKind::Integer { signed, bits } => Some(IntFacts {
+                    signed,
+                    bits,
+                    repr: IntRepr::Number,
+                }),
+                _ => None,
+            };
+            let is_indirect = matches!(kind, TypeKind::Array { .. });
+            let byte_element = matches!(kind, TypeKind::Integer { bits: 8, .. });
+            TypeDescriptor {
+                id: tid,
+                name: None,
+                kind,
+                layout: LayoutFacts {
+                    size: Some(size),
+                    align: Some(size.max(1)),
+                    sized: true,
+                    zst: size == 0,
+                    ..LayoutFacts::default()
+                },
+                js: JsFacts {
+                    int,
+                    is_indirect,
+                    needs_clone: false,
+                    peeled: tid,
+                    transparent: None,
+                    crosses_transparent_union: false,
+                    enum_repr: None,
+                    is_primitive_enum: false,
+                    unsized_tail: None,
+                    byte_element,
+                    pointer_form: None,
+                    fields: Vec::new(),
+                },
+                meta: TypeMeta::default(),
+            }
+        };
+
+        let mut table = TypeTable::new();
+        let (t_u8, t_u16, t_str, t_ref_str) = (TypeId(1), TypeId(2), TypeId(3), TypeId(4));
+        let (t_slice_u8, t_ref_slice_u8, t_slice_u16, t_ref_slice_u16) =
+            (TypeId(5), TypeId(6), TypeId(7), TypeId(8));
+        let (t_arr2, t_ref_arr2, t_newtype_u16, t_slice_nt, t_ref_slice_nt) =
+            (TypeId(9), TypeId(10), TypeId(11), TypeId(12), TypeId(13));
+        let t_unit = TypeId(14);
+        let t_char = TypeId(15);
+        table.insert(mk_td(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+        ));
+        table.insert(mk_td(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 16,
+            },
+            2,
+        ));
+        let mut str_d = mk_td(3, TypeKind::Str, 0);
+        str_d.layout.sized = false;
+        str_d.layout.size = None;
+        str_d.layout.zst = false;
+        table.insert(str_d);
+        table.insert(mk_td(
+            4,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            8,
+        ));
+        for (id, elem) in [(5, t_u8), (7, t_u16), (12, t_newtype_u16)] {
+            let mut sd = mk_td(id, TypeKind::Slice(elem), 0);
+            sd.layout.sized = false;
+            sd.layout.size = None;
+            sd.layout.zst = false;
+            table.insert(sd);
+        }
+        table.insert(mk_td(
+            6,
+            TypeKind::Reference {
+                pointee: t_slice_u8,
+                mutable: false,
+            },
+            8,
+        ));
+        table.insert(mk_td(
+            8,
+            TypeKind::Reference {
+                pointee: t_slice_u16,
+                mutable: false,
+            },
+            8,
+        ));
+        table.insert(mk_td(
+            9,
+            TypeKind::Array {
+                element: t_u8,
+                length: 2,
+            },
+            2,
+        ));
+        table.insert(mk_td(
+            10,
+            TypeKind::Reference {
+                pointee: t_arr2,
+                mutable: false,
+            },
+            4,
+        ));
+        let mut nt_d = mk_td(
+            11,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 1,
+                },
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: Vec::new(),
+                niche: None,
+            },
+            2,
+        );
+        nt_d.js.peeled = t_u16;
+        nt_d.js.transparent = Some(crate::jir::types::TransparentField {
+            field: 0,
+            ty: t_u16,
+        });
+        table.insert(nt_d);
+        table.insert(mk_td(
+            13,
+            TypeKind::Reference {
+                pointee: t_slice_nt,
+                mutable: false,
+            },
+            8,
+        ));
+        table.insert(mk_td(14, TypeKind::Tuple(Vec::new()), 0));
+        table.insert(mk_td(15, TypeKind::Char, 4));
+
+        // Protected slice::cmp: protects &[u16], does NOT protect &[u8] or newtype &[Rev(u16)].
+        let mk_cmp = |slice_ty: TypeId| {
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(item, make_sig(2, slice_ty));
+            let p0 = b.param(slice_ty, OriginId(0));
+            let _ = b.param(slice_ty, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p0)));
+            b.finish()
+        };
+        assert!(is_protected_primitive_slice_cmp(
+            &mk_cmp(t_ref_slice_u16),
+            &table
+        ));
+        assert!(!is_protected_primitive_slice_cmp(
+            &mk_cmp(t_ref_slice_u8),
+            &table
+        ));
+        assert!(!is_protected_primitive_slice_cmp(
+            &mk_cmp(t_ref_slice_nt),
+            &table
+        ));
+
+        // Link name helpers match real rustc manglings.
+        assert!(is_core_slice_reverse_link_name(
+            "core$slice$impl_0_reverse$h0123456789abcdef"
+        ));
+        assert!(is_core_slice_reverse_link_name(
+            "core$slice$impl_reverse$h0123456789abcdef"
+        ));
+        assert!(is_core_slice_cmp_link_name(
+            "core$slice$cmp$impl_0_compare$h0123456789abcdef"
+        ));
+        assert!(is_core_encode_utf8_const_link_name(
+            "core$char$methods$impl_encode_utf8$h0123456789abcdef"
+        ));
+        assert!(!is_core_encode_utf8_const_link_name(
+            "core$char$methods$encode_utf8_raw_unchecked$h0123456789abcdef"
+        ));
+
+        // `traces_to_str_ptr`: true for `&str` -> `&[u8]` transmute, false for `&[u8; 2]` coercion.
+        let caller_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let mut fb = FuncBuilder::new(caller_item, make_sig(2, t_unit));
+        let p_str = fb.param(t_ref_str, OriginId(0));
+        let p_arr = fb.param(t_ref_arr2, OriginId(0));
+        let bytes_from_str = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: p_str,
+                from: t_ref_str,
+                to: t_ref_slice_u8,
+            },
+            t_ref_slice_u8,
+            OriginId(0),
+        );
+        let bytes_from_arr = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_arr,
+                from: t_ref_arr2,
+                to: t_ref_slice_u8,
+            },
+            t_ref_slice_u8,
+            OriginId(0),
+        );
+        let reborrowed_str_bytes = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(bytes_from_str),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_slice_u8,
+            OriginId(0),
+        );
+        let ch_const = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 46, bytes: 4 }),
+            t_char,
+            OriginId(0),
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let caller = fb.finish();
+        assert!(traces_to_str_ptr(&caller, &table, 0, bytes_from_str));
+        assert!(traces_to_str_ptr(&caller, &table, 0, reborrowed_str_bytes));
+        assert!(!traces_to_str_ptr(&caller, &table, 0, bytes_from_arr));
+        assert!(is_const_char_arg(&caller, 0, ch_const));
+        assert!(!is_const_char_arg(&caller, 0, p_str));
     }
 }

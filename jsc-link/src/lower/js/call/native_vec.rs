@@ -1063,11 +1063,7 @@ impl JsCx<'_> {
             ));
             setup.push(jsast::assign_stmt(
                 jsast::member(v, "len"),
-                jsast::binary(
-                    jsast::BinOp::UShr,
-                    jsast::binary(jsast::BinOp::Add, l, jsast::num(1)),
-                    jsast::num(0),
-                ),
+                jsast::binary(jsast::BinOp::Add, l, jsast::num(1)),
             ));
             return if is_mut {
                 Ok(Some(Lowered::Value(setup, jsast::num(info.align as f64))))
@@ -1256,13 +1252,9 @@ impl JsCx<'_> {
             e
         } else {
             let (bl, l) = self.temp(jsast::binary(
-                jsast::BinOp::UShr,
-                jsast::binary(
-                    jsast::BinOp::Sub,
-                    jsast::member(v.clone(), "len"),
-                    jsast::num(1),
-                ),
-                jsast::num(0),
+                jsast::BinOp::Sub,
+                jsast::member(v.clone(), "len"),
+                jsast::num(1),
             ));
             some_body.push(bl);
             some_body.push(jsast::assign_stmt(
@@ -1271,15 +1263,16 @@ impl JsCx<'_> {
             ));
             if info.is_zst {
                 jsast::undefined()
-            } else {
-                let (be, e) = self.temp(jsast::index(jsast::member(v.clone(), "buf"), l.clone()));
+            } else if info.ta_kind.is_none() && info.needs_drop {
+                let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
+                some_body.push(bb);
+                let (be, e) = self.temp(jsast::index(b.clone(), l.clone()));
                 some_body.push(be);
-                if info.ta_kind.is_none() && info.needs_drop {
-                    some_body.push(jsast::assign_stmt(
-                        jsast::index(jsast::member(v.clone(), "buf"), l),
-                        jsast::undefined(),
-                    ));
-                }
+                some_body.push(jsast::assign_stmt(jsast::index(b, l), jsast::undefined()));
+                e
+            } else {
+                let (be, e) = self.temp(jsast::index(jsast::member(v.clone(), "buf"), l));
+                some_body.push(be);
                 e
             }
         };

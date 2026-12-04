@@ -804,6 +804,19 @@ impl ReachOutcome {
                 break;
             }
         }
+        if debug_enabled() && std::env::var("RCGJS_HEAP_DEBUG").is_ok_and(|v| v == "2") {
+            eprintln!(
+                "[heap.slot.dump] obs={:?} ref2raw={:?} raw_field_proj={} field_slot_keys={:?}",
+                self.box_acc.observed_slot_ptrs,
+                self.box_acc.ref_to_raw_slot_ptrs,
+                self.box_acc.raw_field_projected.boxed_defs.len(),
+                self.box_acc
+                    .field_slot_containers
+                    .iter()
+                    .map(|(k, v)| (*k, v.boxed_defs.len()))
+                    .collect::<Vec<_>>(),
+            );
+        }
         for (fkey, set) in std::mem::take(&mut self.box_acc.field_slot_containers) {
             if self.box_acc.observed_slot_ptrs.contains(&fkey)
                 && self.box_acc.ref_to_raw_slot_ptrs.contains(&fkey)
@@ -5779,6 +5792,116 @@ fn is_align_mask_or_null_check(func: &Func, val: ValueId) -> bool {
     saw_use
 }
 
+/// Returns `true` when `BorrowView`/`RawView` on `(root, path)` may produce a string-offset
+/// field slot `{ $b: container, $o: "field" }` (whose address resolution reads `__rt._boxes`).
+/// Local cells (`path = []`) and array/slice element projections ending in `Index`/`ConstantIndex`
+/// always produce numeric-offset slots `{ $b: buf, $o: idx }` and return `false`.
+fn path_may_yield_field_slot(func: &Func, table: &TypeTable, root: &Root, path: &[Proj]) -> bool {
+    let mut ty = match root {
+        Root::Cell(c) => match func.cells.get(*c) {
+            Some(cell) => cell.ty,
+            None => return true,
+        },
+        Root::Value(v) => match func.ty(*v) {
+            Some(t) => t,
+            None => return true,
+        },
+    };
+    let mut variant: Option<u32> = None;
+    let mut may_be_field_slot = false;
+    for proj in path {
+        match proj {
+            Proj::Downcast { variant: v } => {
+                variant = Some(*v);
+            }
+            Proj::Deref => {
+                let Some(pointee) = value::pointee_of(table, ty) else {
+                    return true;
+                };
+                may_be_field_slot = true;
+                ty = pointee;
+                variant = None;
+            }
+            Proj::Field {
+                field,
+                ty: field_ty,
+            } => {
+                let Some(desc) = table.field(ty, variant, *field) else {
+                    return true;
+                };
+                if !matches!(desc.key, rcgjs_object::jir::types::FieldKey::Transparent)
+                    && table.is_indirect(ty)
+                    && value::is_slot_pointee(table, ty)
+                {
+                    may_be_field_slot = true;
+                }
+                ty = *field_ty;
+                variant = None;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                let Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
+                    value::kind(table, ty)
+                else {
+                    return true;
+                };
+                may_be_field_slot = false;
+                ty = *element;
+                variant = None;
+            }
+            Proj::Subslice { .. } => {
+                may_be_field_slot = false;
+                variant = None;
+            }
+        }
+    }
+    may_be_field_slot
+}
+
+/// Returns `true` when reference `val` could originate from a string-offset field slot
+/// `{ $b: container, $o: "field" }` (failing closed on parameters, loads, calls, or cycles).
+fn ref_val_may_be_field_slot(
+    func: &Func,
+    table: &TypeTable,
+    val_defs: &[Option<&OpKind>],
+    mut val: ValueId,
+) -> bool {
+    for _ in 0..8 {
+        let Some(def) = val_defs.get(val.0 as usize).copied().flatten() else {
+            return true;
+        };
+        match def {
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                if !path_may_yield_field_slot(func, table, root, path) {
+                    return false;
+                }
+                // If `path` simply reborrows `Value(base)` via `[Deref]` (plus optional transparent
+                // wrapper projections), continue tracing `base`.
+                if let Root::Value(base) = root {
+                    let only_deref_and_transparent = path.first() == Some(&Proj::Deref)
+                        && path[1..].iter().all(|p| matches!(p, Proj::Downcast { .. }));
+                    if only_deref_and_transparent {
+                        val = *base;
+                        continue;
+                    }
+                }
+                return true;
+            }
+            OpKind::Copy(inner) | OpKind::Move(inner) => {
+                val = *inner;
+            }
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion | CastKind::PtrToPtr,
+                v,
+                ..
+            } => {
+                val = *v;
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
 /// Records indirect aggregate containers along a `BorrowView`/`RawView` path that projects a
 /// non-transparent field into a direct non-ZST slot pointee `F` (`{ $b: container, $o: "f" }`).
 fn record_field_slot_containers(
@@ -6312,7 +6435,12 @@ fn scan_func_for_boxes_with_tails(
                                     if let Some(tp) = to_pt {
                                         if is_direct_slot_pointee(table, from_pt) {
                                             let fk = field_slot_key_of(table, from_pt);
-                                            if from_is_ref && !to_is_ref {
+                                            if from_is_ref
+                                                && !to_is_ref
+                                                && ref_val_may_be_field_slot(
+                                                    func, table, &val_defs, *v,
+                                                )
+                                            {
                                                 acc.ref_to_raw_slot_ptrs.insert(fk);
                                             }
                                             if table.is_zst(tp) {
@@ -6428,7 +6556,10 @@ fn scan_func_for_boxes_with_tails(
                                 // WeakMap / ZST-pointer observation checks.
                                 if is_direct_slot_pointee(table, from_pt) {
                                     let fk = field_slot_key_of(table, from_pt);
-                                    if from_is_ref && !to_is_ref {
+                                    if from_is_ref
+                                        && !to_is_ref
+                                        && ref_val_may_be_field_slot(func, table, &val_defs, *v)
+                                    {
                                         acc.ref_to_raw_slot_ptrs.insert(fk);
                                     }
                                     if *kind == CastKind::PointerExposeProvenance {
@@ -6594,7 +6725,9 @@ fn scan_func_for_boxes_with_tails(
                         {
                             if table.is_zst(res_pt) {
                                 acc.ref_to_raw_zst_ptrs.insert(zst_key_of(table, res_pt));
-                            } else if is_direct_slot_pointee(table, res_pt) {
+                            } else if is_direct_slot_pointee(table, res_pt)
+                                && path_may_yield_field_slot(func, table, root, path)
+                            {
                                 acc.ref_to_raw_slot_ptrs
                                     .insert(field_slot_key_of(table, res_pt));
                             }
@@ -10813,5 +10946,207 @@ mod tests {
                 "{label} must be rejected by peeled_typed_array_kind"
             );
         }
+    }
+
+    #[test]
+    fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() {
+        let run_case = |cast_param_ref: bool| {
+            let mut interns = Interns::default();
+            let u8_ty = TypeId(1);
+            let slice_u8_ty = TypeId(2);
+            let ref_slice_u8_ty = TypeId(3);
+            let ref_u8_ty = TypeId(4);
+            let ptr_u8_ty = TypeId(5);
+            let usize_ty = TypeId(6);
+            let change_ty = TypeId(7);
+            let ref_change_ty = TypeId(8);
+            interns.types.insert(make_desc(
+                1,
+                TypeKind::Integer {
+                    signed: false,
+                    bits: 8,
+                },
+                1,
+                false,
+            ));
+            let mut slice_desc = make_desc(2, TypeKind::Slice(u8_ty), 0, true);
+            slice_desc.layout.size = None;
+            interns.types.insert(slice_desc);
+            interns
+                .types
+                .insert(make_ptr_desc(3, slice_u8_ty, false, false));
+            interns.types.insert(make_ptr_desc(4, u8_ty, false, false));
+            interns.types.insert(make_ptr_desc(5, u8_ty, true, false));
+            interns.types.insert(make_desc(
+                6,
+                TypeKind::Integer {
+                    signed: false,
+                    bits: 32,
+                },
+                4,
+                false,
+            ));
+            let change_def = DefinitionId {
+                crate_id: 90,
+                local_hash: 9001,
+            };
+            let c_name = interns.intern_str("Change");
+            let k_name = interns.intern_str("kind");
+            let cnt_name = interns.intern_str("count");
+            interns.types.insert(make_desc(
+                7,
+                TypeKind::Adt {
+                    def: change_def,
+                    form: NominalForm::Struct,
+                    args: vec![],
+                    variants: vec![VariantDescriptor {
+                        name: c_name,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(k_name),
+                                ty: u8_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(cnt_name),
+                                ty: usize_ty,
+                                offset: 4,
+                            },
+                        ],
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                8,
+                true,
+            ));
+            interns
+                .types
+                .insert(make_ptr_desc(8, change_ty, false, false));
+
+            let mk_op = |res: Option<u32>, kind: OpKind| Op {
+                result: res.map(ValueId),
+                origin: OriginId(0),
+                kind,
+            };
+            let mk_val = |ty: TypeId| ValueDef {
+                ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            };
+
+            let mut ops = vec![mk_op(
+                Some(3),
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: u8_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+            )];
+            let values = vec![
+                mk_val(ref_change_ty),
+                mk_val(ref_slice_u8_ty),
+                mk_val(ref_u8_ty),
+                mk_val(ref_u8_ty),
+                mk_val(ptr_u8_ty),
+                mk_val(usize_ty),
+            ];
+            if cast_param_ref {
+                ops.push(mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(2),
+                        from: ref_u8_ty,
+                        to: ptr_u8_ty,
+                    },
+                ));
+            } else {
+                ops.push(mk_op(
+                    Some(4),
+                    OpKind::RawView {
+                        root: Root::Value(ValueId(1)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::ConstantIndex {
+                                offset: 0,
+                                min_length: 1,
+                                from_end: false,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                ));
+            }
+            ops.push(mk_op(
+                Some(5),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(4),
+                    from: ptr_u8_ty,
+                    to: usize_ty,
+                },
+            ));
+            let mut root_func = empty_func(1, ops, values);
+            root_func.params = vec![ValueId(0), ValueId(1), ValueId(2)];
+            root_func.sig.arguments = vec![ref_change_ty, ref_slice_u8_ty, ref_u8_ty];
+            root_func.sig.result = usize_ty;
+            root_func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(5)));
+
+            let root_item = make_item(
+                "root",
+                "user::root",
+                ItemKind::Fn,
+                true,
+                AllocatorProvider::Default,
+                Some(interns),
+                BodySemantic::Ordinary,
+            );
+            let mut table = BTreeMap::new();
+            let mut funcs = BTreeMap::new();
+            table.insert(JsName::new("root".into()), root_item);
+            funcs.insert(JsName::new("root".into()), Ok(root_func));
+            let opts = Opts {
+                optimizer: OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                str_repr: crate::opts::StrRepr::Bytes,
+                ..Opts::default()
+            };
+            (
+                analyze_reachable_with_str_prov_ex(
+                    &table,
+                    &funcs,
+                    &BTreeMap::new(),
+                    &opts,
+                    ByteViewPlan {
+                        raw_byte_derefs: false,
+                        elide_scale_scalar: true,
+                    },
+                    false,
+                    false,
+                ),
+                change_def,
+            )
+        };
+
+        let (slice_only, change_def) = run_case(false);
+        assert!(
+            !slice_only.plan.boxed_defs.contains(&change_def),
+            "&raw const slice[0] address observation must NOT poison unrelated struct with a u8 field"
+        );
+        let (param_cast, change_def2) = run_case(true);
+        assert!(
+            param_cast.plan.boxed_defs.contains(&change_def2),
+            "opaque &u8 parameter cast to *const u8 and address-observed MUST keep struct boxed"
+        );
     }
 }

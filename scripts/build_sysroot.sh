@@ -281,6 +281,14 @@ if [ -n "${JSC_RUST_OPT_LEVEL:-}" ]; then
 	rust_opt_arg=" -Copt-level=$JSC_RUST_OPT_LEVEL"
 fi
 
+panic_fmt_mode=$(jsc_panic_fmt) || exit 2
+panic_fmt_rustflags=" --check-cfg=cfg(mires_panic_fmt_minimal)"
+panic_fmt_rustc_args=(--check-cfg='cfg(mires_panic_fmt_minimal)')
+if [ "$panic_fmt_mode" = minimal ]; then
+	panic_fmt_rustflags="$panic_fmt_rustflags --cfg mires_panic_fmt_minimal"
+	panic_fmt_rustc_args+=(--cfg mires_panic_fmt_minimal)
+fi
+
 rustflags="\
 -Zcodegen-backend=$dylib \
 -Zinline-mir \
@@ -289,7 +297,7 @@ $jsc_panic_flag \
 -Ccodegen-units=1 \
 -Coverflow-checks=off \
 -Cdebug-assertions=off \
--Cdebuginfo=0$backend_args$rust_opt_arg"
+-Cdebuginfo=0$backend_args$rust_opt_arg$panic_fmt_rustflags"
 if [ ${#jsc_unstable_args[@]} -gt 0 ]; then
 	rustflags="${jsc_unstable_args[*]} $rustflags"
 fi
@@ -402,6 +410,7 @@ if [ -f "$root/mires-std/src/lib.rs" ]; then
 		-Cmetadata="mires_std_$std_hash" \
 		-Cextra-filename="-$std_hash" \
 		--remap-path-prefix "$root/=" \
+		"${panic_fmt_rustc_args[@]}" \
 		"${std_backend_args[@]}" \
 		--out-dir "$install_lib" \
 		"$root/mires-std/src/lib.rs"
@@ -440,6 +449,7 @@ if [ -f "$root/mires-test/src/lib.rs" ]; then
 		-Cmetadata="mires_test_$test_hash" \
 		-Cextra-filename="-$test_hash" \
 		--remap-path-prefix "$root/=" \
+		"${panic_fmt_rustc_args[@]}" \
 		"${test_backend_args[@]}" \
 		--out-dir "$install_lib" \
 		"$root/mires-test/src/lib.rs"

@@ -19,7 +19,9 @@ use rcgjs_object::jsast::{Expr, Stmt};
 
 #[cfg(test)]
 pub(super) use misc::fuse_local_bytes_str;
-pub(super) use misc::fuse_local_bytes_str_with;
+pub(super) use misc::{
+    cleanup_dead_local_buffers, fold_const_bstr_of_stmts, fuse_local_bytes_str_with,
+};
 pub(crate) use misc::{fold_bstr_in_bytes_decl, fold_bstr_in_bytes_stmts};
 pub(super) use slice_cse::{cse_slice_loads, fold_zero_offset_arith};
 pub(super) use slot_fold::{fold_offset_slot_derefs, fold_sfp_deref_only};
@@ -79,6 +81,9 @@ pub(super) fn run_local_passes(
                 slice_cse::cse_slice_loads(body, declarations, local_names)
             });
         }
+        crate::profile::time("fn_opt.fold_const_bstr", || {
+            misc::fold_const_bstr_of_stmts(body, local_names);
+        });
         crate::profile::time("fn_opt.dead_writes", || {
             misc::eliminate_dead_local_writes(body, local_names)
         });
@@ -103,6 +108,9 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
     crate::profile::time("fn_opt.slot_derefs", || {
         slot_fold::fold_offset_slot_derefs(body, &uninit_locals)
     });
+    crate::profile::time("fn_opt.fold_const_bstr", || {
+        misc::fold_const_bstr_of_stmts(body, &local_names);
+    });
     crate::profile::time("fn_opt.dead_writes", || {
         misc::eliminate_dead_local_writes(body, &local_names)
     });
@@ -112,12 +120,19 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
     crate::profile::time("fn_opt.dead_writes", || {
         misc::eliminate_dead_local_writes(body, &local_names)
     });
+    crate::profile::time("fn_opt.unbox_slot_arr", || {
+        misc::unbox_single_slot_array_locals_in_body(body, params)
+    });
 }
 
-/// Runs final zero-offset and dead-write cleanup after `ReleaseSpeed` post-optimizations inside
-/// [`super::function::finish`].
+/// Runs final zero-offset, slot/sfp, constant-`bstr_of`, dead-write, and single-slot array
+/// unboxing cleanup after `ReleaseSpeed` post-optimizations inside [`super::function::finish`].
 pub(super) fn run_post_speed_cleanup(params: &[String], body: &mut Vec<Stmt>) {
     let (local_names, uninit_locals) = super::ast_util::collect_fn_locals(params, body);
     slice_cse::fold_zero_offset_arith(body, &uninit_locals);
+    slot_fold::fold_offset_slot_derefs(body, &uninit_locals);
+    slot_fold::fold_sfp_deref_only(body, &uninit_locals);
+    misc::fold_const_bstr_of_stmts(body, &local_names);
     misc::eliminate_dead_local_writes(body, &local_names);
+    misc::unbox_single_slot_array_locals_in_body(body, params);
 }

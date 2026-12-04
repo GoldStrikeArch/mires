@@ -3568,8 +3568,9 @@ fn track_7e_fflate_offset_bce_zero_offset_rebase_match_chain_and_bitmask_non_poi
     assert!(
         dflt_js.contains("idx1 = i + l | 0;")
             && dflt_js.contains("u1 = i + nl | 0;")
-            && dflt_js.contains("u2 = (i + nl | 0) - dif | 0;"),
-        "expected inner match-chain BCE and Smi narrowing on idx1/u1/u2:\n{dflt_js}"
+            && dflt_js.contains("const $bs_0 = i - dif | 0;")
+            && dflt_js.contains("u2 = $bs_0 + nl | 0;"),
+        "expected inner match-chain BCE, hoisted base $bs_0, and Smi narrowing on idx1/u1/u2:\n{dflt_js}"
     );
 
     // Execute dflt_like in Node across TypedArray $o=0, TypedArray subslice $o=4, AND plain Array $o=2!
@@ -3778,5 +3779,256 @@ fn fold_fresh_array_const_reads_invalidates_captured_ident_after_labeled_break()
     assert!(
         js.contains("arr = [x]") && js.contains("arr[0]"),
         "labeled block mutating `x` before `break L0` must prevent folding `arr[0]` to post-break `x`:\n{js}"
+    );
+}
+
+#[test]
+fn track_8_copy_within_matches_scale_guarded_small_loop_inline_copy_nonoverlapping() {
+    let mut decl = Stmt::FunctionDecl {
+        name: "trim_leading_zeros".to_owned(),
+        params: vec!["e".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("i".to_owned(), None),
+                ("B".to_owned(), None),
+                ("C".to_owned(), None),
+                ("g".to_owned(), None),
+                ("H".to_owned(), None),
+                ("t".to_owned(), None),
+                ("D".to_owned(), None),
+                ("p".to_owned(), None),
+                ("J".to_owned(), None),
+                ("A".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(1.0)),
+            jsast::assign_stmt(
+                jsast::id("B"),
+                Expr::Object(vec![
+                    ("$b".to_owned(), jsast::member(jsast::id("e"), "buf")),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$l".to_owned(), jsast::member(jsast::id("e"), "len")),
+                ]),
+            ),
+            jsast::assign_stmt(jsast::id("C"), jsast::member(jsast::id("B"), "$l")),
+            Stmt::If(
+                jsast::binary(BinOp::Gt, jsast::id("i"), jsast::id("C")),
+                vec![Stmt::Throw(jsast::call(
+                    jsast::id("core$panicking$panic_bounds_check$test"),
+                    vec![jsast::id("i"), jsast::id("C")],
+                ))],
+                Some(vec![
+                    jsast::assign_stmt(
+                        jsast::id("g"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Sub, jsast::id("C"), jsast::id("i")),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("H"),
+                        jsast::rt_call(
+                            "nv_with_cap_u8",
+                            vec![jsast::id("g"), Expr::Num(2147483647.0)],
+                        ),
+                    ),
+                    Stmt::If(
+                        jsast::binary(BinOp::Gt, jsast::id("g"), Expr::Num(0.0)),
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::id("t"),
+                                jsast::member(jsast::id("H"), "buf"),
+                            ),
+                            jsast::assign_stmt(
+                                jsast::id("D"),
+                                jsast::rt_call(
+                                    "sfp",
+                                    vec![
+                                        Expr::Cond(
+                                            Box::new(jsast::binary(
+                                                BinOp::StrictEq,
+                                                jsast::id("i"),
+                                                Expr::Num(0.0),
+                                            )),
+                                            Box::new(jsast::id("B")),
+                                            Box::new(Expr::Object(vec![
+                                                (
+                                                    "$b".to_owned(),
+                                                    jsast::member(jsast::id("B"), "$b"),
+                                                ),
+                                                (
+                                                    "$o".to_owned(),
+                                                    jsast::binary(
+                                                        BinOp::Add,
+                                                        jsast::member(jsast::id("B"), "$o"),
+                                                        jsast::id("i"),
+                                                    ),
+                                                ),
+                                            ])),
+                                        ),
+                                        jsast::id("g"),
+                                    ],
+                                ),
+                            ),
+                            Stmt::If(
+                                jsast::binary(BinOp::Gt, jsast::id("g"), Expr::Num(0.0)),
+                                vec![
+                                    jsast::assign_stmt(
+                                        jsast::id("p"),
+                                        jsast::member(jsast::id("D"), "$b"),
+                                    ),
+                                    jsast::assign_stmt(
+                                        jsast::id("J"),
+                                        jsast::member(jsast::id("D"), "$o"),
+                                    ),
+                                    Stmt::If(
+                                        jsast::binary(
+                                            BinOp::And,
+                                            jsast::binary(
+                                                BinOp::StrictEq,
+                                                jsast::member(jsast::id("D"), "$s"),
+                                                jsast::undefined(),
+                                            ),
+                                            jsast::binary(
+                                                BinOp::And,
+                                                jsast::method_call(
+                                                    jsast::id("ArrayBuffer"),
+                                                    "isView",
+                                                    vec![jsast::id("t")],
+                                                ),
+                                                jsast::binary(
+                                                    BinOp::Or,
+                                                    jsast::binary(
+                                                        BinOp::And,
+                                                        jsast::method_call(
+                                                            jsast::id("ArrayBuffer"),
+                                                            "isView",
+                                                            vec![jsast::id("p")],
+                                                        ),
+                                                        jsast::binary(
+                                                            BinOp::StrictEq,
+                                                            jsast::member(
+                                                                jsast::id("t"),
+                                                                "constructor",
+                                                            ),
+                                                            jsast::member(
+                                                                jsast::id("p"),
+                                                                "constructor",
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    jsast::binary(
+                                                        BinOp::And,
+                                                        jsast::binary(
+                                                            BinOp::Le,
+                                                            jsast::id("g"),
+                                                            Expr::Num(32.0),
+                                                        ),
+                                                        jsast::method_call(
+                                                            jsast::id("Array"),
+                                                            "isArray",
+                                                            vec![jsast::id("p")],
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        vec![Stmt::If(
+                                            jsast::binary(
+                                                BinOp::Le,
+                                                jsast::id("g"),
+                                                Expr::Num(32.0),
+                                            ),
+                                            vec![
+                                                jsast::assign_stmt(jsast::id("A"), Expr::Num(0.0)),
+                                                Stmt::While(
+                                                    jsast::binary(
+                                                        BinOp::Lt,
+                                                        jsast::id("A"),
+                                                        jsast::id("g"),
+                                                    ),
+                                                    vec![
+                                                        jsast::assign_stmt(
+                                                            jsast::index(
+                                                                jsast::id("t"),
+                                                                jsast::id("A"),
+                                                            ),
+                                                            jsast::index(
+                                                                jsast::id("p"),
+                                                                jsast::binary(
+                                                                    BinOp::Add,
+                                                                    jsast::id("J"),
+                                                                    jsast::id("A"),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        jsast::expr_stmt(jsast::compound_assign(
+                                                            rcgjs_object::jsast::CompoundOp::Add,
+                                                            jsast::id("A"),
+                                                            Expr::Num(1.0),
+                                                        )),
+                                                    ],
+                                                ),
+                                            ],
+                                            Some(vec![jsast::expr_stmt(jsast::method_call(
+                                                jsast::id("t"),
+                                                "set",
+                                                vec![
+                                                    jsast::method_call(
+                                                        jsast::id("p"),
+                                                        "subarray",
+                                                        vec![
+                                                            jsast::id("J"),
+                                                            jsast::binary(
+                                                                BinOp::Add,
+                                                                jsast::id("J"),
+                                                                jsast::id("g"),
+                                                            ),
+                                                        ],
+                                                    ),
+                                                    Expr::Num(0.0),
+                                                ],
+                                            ))]),
+                                        )],
+                                        Some(vec![jsast::expr_stmt(jsast::rt_call(
+                                            "copy_nonoverlapping",
+                                            vec![
+                                                Expr::Object(vec![
+                                                    ("$b".to_owned(), jsast::id("t")),
+                                                    ("$o".to_owned(), Expr::Num(0.0)),
+                                                ]),
+                                                jsast::id("D"),
+                                                jsast::id("g"),
+                                            ],
+                                        ))]),
+                                    ),
+                                ],
+                                None,
+                            ),
+                            jsast::assign_stmt(
+                                jsast::member(jsast::id("H"), "len"),
+                                jsast::id("g"),
+                            ),
+                        ],
+                        None,
+                    ),
+                    jsast::assign_stmt(
+                        jsast::member(jsast::id("e"), "buf"),
+                        jsast::member(jsast::id("H"), "buf"),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::member(jsast::id("e"), "len"),
+                        jsast::member(jsast::id("H"), "len"),
+                    ),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("e"))),
+        ],
+    };
+    run_speed_post_opts(&mut decl);
+    let js = jsast::stmt_to_string(&decl);
+    assert!(
+        js.contains("e.buf.copyWithin(0, 1, e.len)") && !js.contains("nv_with_cap_u8"),
+        "Track 8B scale-guarded inline copy_nonoverlapping must still rewrite dead self-slice clones to copyWithin:\n{js}"
     );
 }

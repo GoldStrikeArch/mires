@@ -18,6 +18,13 @@ use super::super::ast_util::{
 const MIN_PARENT_LOCALS: usize = 80;
 const MIN_SWITCH_CASES: usize = 4;
 const MIN_ARM_EXCLUSIVE_LOCALS: usize = 14;
+/// Minimum exclusive locals required to outline a `try/catch`-bearing switch arm outside a loop:
+/// prevents emitting a separate module-level arrow wrapper + argument list for tiny drop-cleanup
+/// arms that barely shrink the parent frame.
+const MIN_TRY_ARM_EXCLUSIVE_LOCALS: usize = 4;
+/// Higher exclusive-local bar for loop-nested switches (e.g. parser/renderer token loops): keeps
+/// small/medium hot arms inline on JSC/V8 while still outlining genuinely heavy cold arms.
+const MIN_LOOP_ARM_EXCLUSIVE_LOCALS: usize = 20;
 const MIN_CASES_FOR_TRY_OUTLINE: usize = 6;
 const MAX_OUTLINE_PARAMS: usize = 8;
 
@@ -61,7 +68,7 @@ pub(crate) fn outline_large_switch_arms(
         removed_from_parent: &mut removed_from_parent,
     };
 
-    visit_blocks_for_switches(body, None, &mut ctx);
+    visit_blocks_for_switches(body, None, false, &mut ctx);
 
     if !removed_from_parent.is_empty() {
         strip_removed_locals_from_decls(body, &removed_from_parent);
@@ -90,6 +97,7 @@ fn strip_removed_locals_from_decls(body: &mut Vec<Stmt>, removed: &HashSet<Strin
 fn visit_blocks_for_switches(
     stmts: &mut [Stmt],
     enclosing_label: Option<&str>,
+    in_loop: bool,
     ctx: &mut OutlineCtx<'_>,
 ) {
     for i in 0..stmts.len() {
@@ -99,31 +107,39 @@ fn visit_blocks_for_switches(
             _ => None,
         };
         if let Stmt::Switch(_, cases) = &mut stmts[i] {
-            outline_switch_cases(cases, enclosing_label, trailing_throw_var.as_deref(), ctx);
+            outline_switch_cases(
+                cases,
+                enclosing_label,
+                trailing_throw_var.as_deref(),
+                in_loop,
+                ctx,
+            );
             continue;
         }
         match &mut stmts[i] {
             Stmt::Labeled(lbl, inner) => {
                 let lbl_name = lbl.clone();
                 if let Stmt::Block(inner_stmts) = inner.as_mut() {
-                    visit_blocks_for_switches(inner_stmts, Some(&lbl_name), ctx);
+                    visit_blocks_for_switches(inner_stmts, Some(&lbl_name), in_loop, ctx);
                 } else if let Stmt::Switch(_, cases) = inner.as_mut() {
-                    outline_switch_cases(cases, Some(&lbl_name), None, ctx);
+                    outline_switch_cases(cases, Some(&lbl_name), None, in_loop, ctx);
+                } else if let Stmt::While(_, b) | Stmt::LoopForever(_, b) = inner.as_mut() {
+                    visit_blocks_for_switches(b, None, true, ctx);
                 }
             }
-            Stmt::Block(inner) => visit_blocks_for_switches(inner, None, ctx),
+            Stmt::Block(inner) => visit_blocks_for_switches(inner, None, in_loop, ctx),
             Stmt::If(_, tb, eb) => {
-                visit_blocks_for_switches(tb, None, ctx);
+                visit_blocks_for_switches(tb, None, in_loop, ctx);
                 if let Some(e) = eb {
-                    visit_blocks_for_switches(e, None, ctx);
+                    visit_blocks_for_switches(e, None, in_loop, ctx);
                 }
             }
             Stmt::While(_, b) | Stmt::LoopForever(_, b) => {
-                visit_blocks_for_switches(b, None, ctx);
+                visit_blocks_for_switches(b, None, true, ctx);
             }
             Stmt::TryCatch { body, handler, .. } => {
-                visit_blocks_for_switches(body, None, ctx);
-                visit_blocks_for_switches(handler, None, ctx);
+                visit_blocks_for_switches(body, None, in_loop, ctx);
+                visit_blocks_for_switches(handler, None, in_loop, ctx);
             }
             _ => {}
         }
@@ -427,6 +443,7 @@ fn outline_switch_cases(
     cases: &mut [jsast::SwitchCase],
     enclosing_label: Option<&str>,
     trailing_throw_var: Option<&str>,
+    in_loop: bool,
     ctx: &mut OutlineCtx<'_>,
 ) {
     let total_cases = cases.len();
@@ -476,8 +493,17 @@ fn outline_switch_cases(
                 exclusive_locals.insert(name.clone());
             }
         }
-        let heavy = exclusive_locals.len() >= MIN_ARM_EXCLUSIVE_LOCALS
-            || (total_cases >= MIN_CASES_FOR_TRY_OUTLINE && flow.has_try_catch);
+        let heavy = if in_loop {
+            exclusive_locals.len() >= MIN_LOOP_ARM_EXCLUSIVE_LOCALS
+                || (total_cases >= MIN_CASES_FOR_TRY_OUTLINE
+                    && flow.has_try_catch
+                    && exclusive_locals.len() >= MIN_ARM_EXCLUSIVE_LOCALS)
+        } else {
+            exclusive_locals.len() >= MIN_ARM_EXCLUSIVE_LOCALS
+                || (total_cases >= MIN_CASES_FOR_TRY_OUTLINE
+                    && flow.has_try_catch
+                    && exclusive_locals.len() >= MIN_TRY_ARM_EXCLUSIVE_LOCALS)
+        };
         if !heavy {
             continue;
         }
@@ -615,5 +641,116 @@ fn outline_switch_cases(
                 stmts
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgjs_object::jsast::BinOp;
+
+    fn mk_try_arm(excl_count: usize, start_idx: usize) -> Vec<Stmt> {
+        let mut try_body: Vec<Stmt> = (0..excl_count)
+            .map(|i| {
+                jsast::assign_stmt(
+                    jsast::id(format!("v{}", start_idx + i)),
+                    jsast::binary(BinOp::Add, jsast::id("x"), jsast::num(i as f64)),
+                )
+            })
+            .collect();
+        let sum = (0..excl_count).fold(jsast::num(0.0), |acc, i| {
+            jsast::binary(BinOp::Add, acc, jsast::id(format!("v{}", start_idx + i)))
+        });
+        try_body.push(jsast::assign_stmt(jsast::id("ret"), sum));
+        vec![
+            Stmt::TryCatch {
+                body: try_body,
+                binding: "err".to_owned(),
+                handler: vec![Stmt::Throw(jsast::id("err"))],
+            },
+            Stmt::Break(None),
+        ]
+    }
+
+    fn mk_switch_fn(wrap_in_loop: bool, case0_excl: usize, case1_excl: usize) -> Stmt {
+        let mut decls: Vec<(String, Option<Expr>)> =
+            (0..90).map(|i| (format!("v{i}"), None)).collect();
+        decls.push(("ret".to_owned(), None));
+        let mut cases = vec![
+            jsast::SwitchCase {
+                tests: vec![jsast::num(0.0)],
+                body: mk_try_arm(case0_excl, 0),
+            },
+            jsast::SwitchCase {
+                tests: vec![jsast::num(1.0)],
+                body: mk_try_arm(case1_excl, 30),
+            },
+        ];
+        for c in 2..6 {
+            cases.push(jsast::SwitchCase {
+                tests: vec![jsast::num(c as f64)],
+                body: vec![
+                    jsast::assign_stmt(jsast::id("ret"), jsast::num(c as f64)),
+                    Stmt::Break(None),
+                ],
+            });
+        }
+        let sw = Stmt::Switch(jsast::id("tag"), cases);
+        let core = if wrap_in_loop {
+            Stmt::While(jsast::id("cond"), vec![sw])
+        } else {
+            sw
+        };
+        Stmt::FunctionDecl {
+            name: "dispatch".to_owned(),
+            params: vec!["tag".to_owned(), "x".to_owned(), "cond".to_owned()],
+            body: vec![
+                jsast::lets(decls),
+                core,
+                Stmt::Return(Some(jsast::id("ret"))),
+            ],
+        }
+    }
+
+    #[test]
+    fn loop_nested_switch_skips_light_try_arms_but_outlines_heavy_arms() {
+        // Case 0 has only 6 exclusive locals (light hot loop arm with try/catch) -> stay inline.
+        // Case 1 has 14 exclusive locals + try/catch (genuinely heavy arm) -> outline.
+        let mut decl = mk_switch_fn(true, 6, 14);
+        let mut hoisted = BTreeMap::new();
+        outline_large_switch_arms(&mut decl, "dispatch", &mut hoisted);
+        assert_eq!(
+            hoisted.len(),
+            1,
+            "expected only the 14-local heavy loop arm to be outlined"
+        );
+        let js = jsast::stmt_to_string(&decl);
+        assert!(
+            js.contains("v5"),
+            "light 6-local arm must stay inline:\n{js}"
+        );
+        assert!(
+            !js.contains("v43") && js.contains("$ol_dispatch_0("),
+            "heavy 14-local arm must be outlined:\n{js}"
+        );
+    }
+
+    #[test]
+    fn top_level_switch_skips_zero_local_try_arm_and_outlines_nontrivial_try_arm() {
+        // Case 0 has 0 exclusive locals + try/catch -> skip (no frame benefit).
+        // Case 1 has 4 exclusive locals + try/catch (non-loop 6-case dispatcher) -> outline.
+        let mut decl = mk_switch_fn(false, 0, 4);
+        let mut hoisted = BTreeMap::new();
+        outline_large_switch_arms(&mut decl, "dispatch", &mut hoisted);
+        assert_eq!(
+            hoisted.len(),
+            1,
+            "expected only the 4-local try/catch arm to be outlined"
+        );
+        let js = jsast::stmt_to_string(&decl);
+        assert!(
+            !js.contains("v33") && js.contains("$ol_dispatch_0("),
+            "4-local non-loop try/catch arm must be outlined:\n{js}"
+        );
     }
 }

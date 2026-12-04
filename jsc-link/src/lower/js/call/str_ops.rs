@@ -1645,7 +1645,9 @@ impl JsCx<'_> {
                     v: src,
                     ..
                 } => v = *src,
-                OpKind::BorrowView { root, path, .. } if path.is_empty() => {
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
+                    if path.is_empty() =>
+                {
                     let ty = match root {
                         Root::Cell(c) => self.cell_ty(*c).ok()?,
                         Root::Value(x) => self.ty_of(*x).ok()?,
@@ -1683,6 +1685,11 @@ impl JsCx<'_> {
                     ..
                 } => v = *src,
                 OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    mutable: true,
+                }
+                | OpKind::RawView {
                     root: Root::Cell(cell),
                     path,
                     mutable: true,
@@ -2176,6 +2183,8 @@ impl JsCx<'_> {
                 StandardOperation::StrStartsWith
                 | StandardOperation::StrEndsWith
                 | StandardOperation::StrContains
+                | StandardOperation::StrFind
+                | StandardOperation::StrRFind
                 | StandardOperation::StrStripPrefix
                 | StandardOperation::StrStripSuffix => {
                     if !self.bstr_enabled()
@@ -2204,7 +2213,10 @@ impl JsCx<'_> {
                     }
                     if matches!(
                         operation,
-                        StandardOperation::StrStripPrefix | StandardOperation::StrStripSuffix
+                        StandardOperation::StrFind
+                            | StandardOperation::StrRFind
+                            | StandardOperation::StrStripPrefix
+                            | StandardOperation::StrStripSuffix
                     ) && self.option_variants(res).ok().flatten().is_none()
                     {
                         return false;
@@ -2371,6 +2383,11 @@ impl JsCx<'_> {
                         root: Root::Cell(c),
                         path,
                         mutable: true,
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path,
+                        mutable: true,
                     } if *c == cell => {
                         if !path.is_empty() {
                             return false;
@@ -2498,6 +2515,11 @@ impl JsCx<'_> {
                     root: Root::Value(src),
                     path,
                     mutable: true,
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: true,
                 } if path.is_empty() => {
                     arr_val = Some(*src);
                     break;
@@ -2541,6 +2563,11 @@ impl JsCx<'_> {
                             ..
                         } => tracked.contains(src),
                         OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            mutable: true,
+                        }
+                        | OpKind::RawView {
                             root: Root::Value(src),
                             path,
                             mutable: true,
@@ -3130,7 +3157,15 @@ fn is_readonly_utf8_fold_intrinsic(name: &str) -> bool {
 }
 
 fn has_16_hex_hash(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    if s.len() < 16 || !s.as_bytes()[..16].iter().all(u8::is_ascii_hexdigit) {
+        return false;
+    }
+    let tail = &s[16..];
+    tail.is_empty()
+        || tail == "$fstr"
+        || tail
+            .strip_prefix("$n")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_core_encode_utf8_raw_link_name(name: &str) -> bool {
@@ -3145,6 +3180,16 @@ fn is_core_encode_utf8_raw_link_name(name: &str) -> bool {
             if has_16_hex_hash(tail) {
                 return true;
             }
+        }
+    }
+    if let Some(rest) = name.strip_prefix("core$char$methods$impl_") {
+        if let Some(hash) = rest.strip_prefix("encode_utf8$h") {
+            return has_16_hex_hash(hash);
+        }
+        if let Some((digits, hash)) = rest.split_once("_encode_utf8$h") {
+            return !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && has_16_hex_hash(hash);
         }
     }
     false
@@ -3344,6 +3389,15 @@ mod tests {
         ));
         assert!(is_core_encode_utf8_raw_link_name(
             "core$char$methods$encode_utf8_raw_unchecked$hfedcba9876543210"
+        ));
+        assert!(is_core_encode_utf8_raw_link_name(
+            "core$char$methods$impl_encode_utf8$h0123456789abcdef"
+        ));
+        assert!(is_core_encode_utf8_raw_link_name(
+            "core$char$methods$impl_0_encode_utf8$h0123456789abcdef$n1"
+        ));
+        assert!(!is_core_encode_utf8_raw_link_name(
+            "core$char$methods$impl_0encode_utf8$h0123456789abcdef"
         ));
         assert!(!is_core_encode_utf8_raw_link_name(
             "user$char$methods$encode_utf8_raw$h0123456789abcdef"

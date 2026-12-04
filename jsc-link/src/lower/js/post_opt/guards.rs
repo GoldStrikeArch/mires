@@ -3,13 +3,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp};
+use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, Visit};
 
 use super::super::ast_util::{
     collect_written_idents_expr, collect_written_idents_stmt, collect_written_idents_stmts,
-    exact_f64_lit, exact_i32, exact_u32, expr_reads_ident, ident_member, is_pos_zero,
-    is_pure_math_callee, math_member, stmts_definitely_exit, tally_ident_reads_stmts,
-    visit_local_writes_expr_with, visit_local_writes_stmts, LocalWrite, WriteScanMode,
+    exact_f64_lit, exact_i32, exact_u32, expr_has_side_effect, expr_reads_ident, ident_member,
+    is_pos_zero, is_pure_math_callee, math_member, rt_call, stmts_definitely_exit,
+    tally_ident_reads_stmts, visit_local_writes_expr_with, visit_local_writes_stmts, LocalWrite,
+    WriteScanMode,
 };
 use super::fold::is_pure_index_expr;
 
@@ -46,11 +47,11 @@ impl NumKind {
         }
     }
 
-    fn is_exact_int32_or_u32(self) -> bool {
+    pub(super) fn is_exact_int32_or_u32(self) -> bool {
         matches!(self, Self::NonNegI31 | Self::U32 | Self::I32)
     }
 
-    fn is_nonneg_int(self) -> bool {
+    pub(super) fn is_nonneg_int(self) -> bool {
         matches!(self, Self::NonNegI31 | Self::U32)
     }
 }
@@ -58,6 +59,10 @@ impl NumKind {
 #[derive(Clone, Default)]
 pub(super) struct NumEnv {
     vars: HashMap<String, NumKind>,
+    /// Variables proven to hold `null` (niche `Option::None` arm).
+    known_null: HashSet<String>,
+    /// Variables proven to hold either `null` or `NumKind` (niche `Option<u8>` / `Option<u32>`).
+    nullable_vars: HashMap<String, NumKind>,
     /// `len_var -> str_var` when `len_var = str_var.length`.
     str_lens: HashMap<String, String>,
     /// Pairs `(idx_var, str_var)` proven `0 <= idx_var < str_var.length`.
@@ -69,6 +74,8 @@ pub(super) struct NumEnv {
 impl NumEnv {
     pub(super) fn invalidate(&mut self, var: &str) {
         self.vars.remove(var);
+        self.known_null.remove(var);
+        self.nullable_vars.remove(var);
         self.str_lens.remove(var);
         self.str_lens.retain(|_, s| s != var);
         self.in_bounds.retain(|(i, s)| i != var && s != var);
@@ -235,10 +242,25 @@ impl NumEnv {
 
     pub(super) fn update_assign(&mut self, dst: &str, rhs: &Expr) {
         let kind = self.classify_expr(rhs);
+        let is_null = matches!(rhs, Expr::Null)
+            || matches!(rhs, Expr::Ident(src) if self.known_null.contains(src));
+        let nullable_kind = match rhs {
+            Expr::Ident(src) => self.nullable_vars.get(src).copied(),
+            Expr::Cond(_, t, e) => match (self.classify_expr(t), self.classify_expr(e)) {
+                (Some(k), None) if matches!(e.as_ref(), Expr::Null) => Some(k),
+                (None, Some(k)) if matches!(t.as_ref(), Expr::Null) => Some(k),
+                _ => None,
+            },
+            _ => None,
+        };
         let str_len_src = ident_member(rhs, "length").map(str::to_owned);
         self.invalidate(dst);
         if let Some(k) = kind {
             self.vars.insert(dst.to_owned(), k);
+        } else if is_null {
+            self.known_null.insert(dst.to_owned());
+        } else if let Some(nk) = nullable_kind {
+            self.nullable_vars.insert(dst.to_owned(), nk);
         }
         if let Some(s) = str_len_src {
             if s != dst {
@@ -289,7 +311,13 @@ impl NumEnv {
         match op {
             BinOp::Lt => self.record_lt_str_len(l, r),
             BinOp::Gt => self.record_lt_str_len(r, l),
-            BinOp::StrictNe => self.record_ne_zero_str_len(l, r),
+            BinOp::StrictNe => {
+                self.record_ne_zero_str_len(l, r);
+                self.refine_null_check(l, r, false);
+            }
+            BinOp::StrictEq => {
+                self.refine_null_check(l, r, true);
+            }
             _ => {}
         }
     }
@@ -298,8 +326,31 @@ impl NumEnv {
         match op {
             BinOp::Ge => self.record_lt_str_len(l, r),
             BinOp::Le => self.record_lt_str_len(r, l),
-            BinOp::StrictEq => self.record_ne_zero_str_len(l, r),
+            BinOp::StrictEq => {
+                self.record_ne_zero_str_len(l, r);
+                self.refine_null_check(l, r, false);
+            }
+            BinOp::StrictNe => {
+                self.refine_null_check(l, r, true);
+            }
             _ => {}
+        }
+    }
+
+    fn refine_null_check(&mut self, l: &Expr, r: &Expr, is_null_branch: bool) {
+        let ident = match (l, r) {
+            (Expr::Ident(v), Expr::Null) | (Expr::Null, Expr::Ident(v)) => v,
+            _ => return,
+        };
+        if is_null_branch {
+            self.vars.remove(ident);
+            self.nullable_vars.remove(ident);
+            self.known_null.insert(ident.clone());
+        } else {
+            self.known_null.remove(ident);
+            if let Some(nk) = self.nullable_vars.remove(ident) {
+                self.vars.insert(ident.clone(), nk);
+            }
         }
     }
 
@@ -334,7 +385,48 @@ impl NumEnv {
                 next_vars.insert(k.clone(), v1.join(v2));
             }
         }
+        let next_null: HashSet<String> = self
+            .known_null
+            .intersection(&other.known_null)
+            .cloned()
+            .collect();
+        let mut next_nullable = HashMap::new();
+        let cand_keys: HashSet<&String> = self
+            .vars
+            .keys()
+            .chain(self.nullable_vars.keys())
+            .chain(other.vars.keys())
+            .chain(other.nullable_vars.keys())
+            .collect();
+        for k in cand_keys {
+            if next_vars.contains_key(k) {
+                continue;
+            }
+            let a_num = self
+                .vars
+                .get(k)
+                .copied()
+                .or_else(|| self.nullable_vars.get(k).copied());
+            let b_num = other
+                .vars
+                .get(k)
+                .copied()
+                .or_else(|| other.nullable_vars.get(k).copied());
+            let a_null = self.known_null.contains(k);
+            let b_null = other.known_null.contains(k);
+            let merged = match (a_num, a_null, b_num, b_null) {
+                (Some(ka), false, None, true) => Some(ka),
+                (None, true, Some(kb), false) => Some(kb),
+                (Some(ka), _, Some(kb), _) => Some(ka.join(kb)),
+                _ => None,
+            };
+            if let Some(mk) = merged {
+                next_nullable.insert(k.clone(), mk);
+            }
+        }
         self.vars = next_vars;
+        self.known_null = next_null;
+        self.nullable_vars = next_nullable;
         self.str_lens
             .retain(|k, v| other.str_lens.get(k) == Some(v));
         self.in_bounds.retain(|p| other.in_bounds.contains(p));
@@ -381,6 +473,8 @@ impl NumEnv {
         collect_written_idents_stmts(body, &mut written);
         let mut loop_env = self.clone();
         for w in &written {
+            loop_env.known_null.remove(w);
+            loop_env.nullable_vars.remove(w);
             loop_env.str_lens.remove(w);
             loop_env.str_lens.retain(|_, s| s != w);
             loop_env.in_bounds.retain(|(i, s)| i != w && s != w);
@@ -686,6 +780,14 @@ pub(super) trait NumEnvVisitor {
     ) -> Option<Stmt> {
         None
     }
+
+    /// Invoked when entering a `Stmt::Labeled(label, _)`; `tail_alias` is `Some(outer)` when this
+    /// labeled statement is in tail position of `outer` (so `break label` and `break outer` reach
+    /// the exact same continuation).
+    fn enter_labeled(&mut self, _label: &str, _tail_alias: Option<&str>) {}
+
+    /// Invoked when leaving a `Stmt::Labeled(label, _)`.
+    fn leave_labeled(&mut self, _label: &str) {}
 }
 
 /// Flow-sensitive [`NumEnv`] traversal over an expression, invoking `visitor` hooks.
@@ -775,6 +877,16 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
     env: &mut NumEnv,
     in_nested_fn: bool,
 ) {
+    walk_num_env_stmts_inner(visitor, stmts, env, in_nested_fn, None);
+}
+
+fn walk_num_env_stmts_inner<V: NumEnvVisitor>(
+    visitor: &mut V,
+    stmts: &mut Vec<Stmt>,
+    env: &mut NumEnv,
+    in_nested_fn: bool,
+    enclosing_tail_label: Option<&str>,
+) {
     let mut i = 0usize;
     while i < stmts.len() {
         if let Some((consumed, mut repl)) = visitor.rewrite_stmt_at(stmts, i, env, in_nested_fn) {
@@ -789,6 +901,12 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
             i += n;
             continue;
         }
+
+        let stmt_tail_lbl = if i + 1 == stmts.len() {
+            enclosing_tail_label
+        } else {
+            None
+        };
 
         match &mut stmts[i] {
             Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
@@ -820,12 +938,24 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
                 walk_num_env_expr(visitor, cond, env);
                 let mut then_env = env.clone();
                 then_env.apply_cond_facts(cond, true);
-                walk_num_env_stmts(visitor, then_b, &mut then_env, in_nested_fn);
+                walk_num_env_stmts_inner(
+                    visitor,
+                    then_b,
+                    &mut then_env,
+                    in_nested_fn,
+                    stmt_tail_lbl,
+                );
                 let then_exits = stmts_definitely_exit(then_b);
                 let else_result = else_b.as_mut().map(|eb| {
                     let mut else_env = env.clone();
                     else_env.apply_cond_facts(cond, false);
-                    walk_num_env_stmts(visitor, eb, &mut else_env, in_nested_fn);
+                    walk_num_env_stmts_inner(
+                        visitor,
+                        eb,
+                        &mut else_env,
+                        in_nested_fn,
+                        stmt_tail_lbl,
+                    );
                     let else_exits = stmts_definitely_exit(eb);
                     (else_env, else_exits)
                 });
@@ -840,7 +970,7 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
                         walk_num_env_expr(visitor, t, &mut te);
                     }
                     let mut ce = env.clone();
-                    walk_num_env_stmts(visitor, &mut c.body, &mut ce, in_nested_fn);
+                    walk_num_env_stmts_inner(visitor, &mut c.body, &mut ce, in_nested_fn, None);
                     collect_written_idents_stmts(&c.body, &mut written);
                 }
                 if let Some(rewritten) = visitor.rewrite_switch(disc, cases, env) {
@@ -850,14 +980,21 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
                     env.invalidate(&w);
                 }
             }
-            Stmt::Block(b) => walk_num_env_stmts(visitor, b, env, in_nested_fn),
-            Stmt::Labeled(_, inner) => {
+            Stmt::Block(b) => {
+                walk_num_env_stmts_inner(visitor, b, env, in_nested_fn, stmt_tail_lbl);
+            }
+            Stmt::Labeled(lbl, inner) => {
+                let lbl_name = lbl.clone();
                 let mut written = HashSet::new();
                 collect_written_idents_stmt(inner, &mut written);
                 let mut ie = env.clone();
                 let placeholder = Stmt::Block(Vec::new());
                 let mut tmp = vec![std::mem::replace(inner.as_mut(), placeholder)];
-                walk_num_env_stmts(visitor, &mut tmp, &mut ie, in_nested_fn);
+                let inner_is_non_loop = !matches!(tmp[0], Stmt::LoopForever(..) | Stmt::While(..));
+                let inner_tail = inner_is_non_loop.then_some(lbl_name.as_str());
+                visitor.enter_labeled(&lbl_name, stmt_tail_lbl);
+                walk_num_env_stmts_inner(visitor, &mut tmp, &mut ie, in_nested_fn, inner_tail);
+                visitor.leave_labeled(&lbl_name);
                 *inner.as_mut() = match <[Stmt; 1]>::try_from(tmp) {
                     Ok([single]) => single,
                     Err(stmts) => Stmt::Block(stmts),
@@ -868,7 +1005,7 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
             }
             Stmt::LoopForever(_, b) => {
                 let mut le = env.prepare_for_loop(None, b);
-                walk_num_env_stmts(visitor, b, &mut le, in_nested_fn);
+                walk_num_env_stmts_inner(visitor, b, &mut le, in_nested_fn, None);
                 env.invalidate_written_stmts(b);
             }
             Stmt::While(cond, b) => {
@@ -876,7 +1013,7 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
                 walk_num_env_expr(visitor, cond, &mut le);
                 let mut body_env = le.clone();
                 body_env.apply_cond_facts(cond, true);
-                walk_num_env_stmts(visitor, b, &mut body_env, in_nested_fn);
+                walk_num_env_stmts_inner(visitor, b, &mut body_env, in_nested_fn, None);
                 env.invalidate_written_expr(cond);
                 env.invalidate_written_stmts(b);
             }
@@ -890,17 +1027,17 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
                 collect_written_idents_stmts(handler, &mut written);
                 written.insert(binding.clone());
                 let mut be = env.clone();
-                walk_num_env_stmts(visitor, body, &mut be, in_nested_fn);
+                walk_num_env_stmts_inner(visitor, body, &mut be, in_nested_fn, None);
                 let mut he = env.clone();
                 for w in &written {
                     he.invalidate(w);
                     env.invalidate(w);
                 }
-                walk_num_env_stmts(visitor, handler, &mut he, in_nested_fn);
+                walk_num_env_stmts_inner(visitor, handler, &mut he, in_nested_fn, None);
             }
             Stmt::FunctionDecl { body, .. } => {
                 let mut inner = NumEnv::default();
-                walk_num_env_stmts(visitor, body, &mut inner, true);
+                walk_num_env_stmts_inner(visitor, body, &mut inner, true, None);
             }
             _ => {}
         }
@@ -1272,6 +1409,838 @@ pub(super) fn fold_unsigned_range_checks(body: &mut Vec<Stmt>, local_names: &Has
     };
     let mut env = NumEnv::default();
     walk_num_env_stmts(&mut folder, body, &mut env, false);
+    hoist_reserved_counted_vec_push_loops(body, local_names);
+}
+
+// =============================================================================================
+// Dominating-Reserve Counted `Vec::push` Hoisting (`while (o !== ag)` / `while (o < ag)`)
+// =============================================================================================
+
+#[derive(Clone, Default)]
+struct ReservePushEnv {
+    /// Vars proven to hold exact integers in `0..=4294967295`.
+    u32_vars: HashSet<String>,
+    /// Simple local copies `dst = src`.
+    copy_of: HashMap<String, String>,
+    /// `D -> T` when `D = T - 0 >>> 0` or `D = T >>> 0`.
+    sub0_of: HashMap<String, String>,
+    /// Vars currently equal to exact `0`.
+    const_zero: HashSet<String>,
+    /// `C -> a` when `C = a.len` (invalidated on any `.len` write or non-panic call).
+    vec_len_alias: HashMap<String, String>,
+    /// `vec_name -> set of canonical u32 root names` guaranteed `vec.len + root <= vec.buf.length`.
+    reserved: HashMap<String, HashSet<String>>,
+}
+
+impl ReservePushEnv {
+    fn invalidate_ident(&mut self, id: &str) {
+        self.u32_vars.remove(id);
+        self.copy_of.remove(id);
+        self.copy_of.retain(|_, s| s != id);
+        self.sub0_of.remove(id);
+        self.sub0_of.retain(|_, s| s != id);
+        self.const_zero.remove(id);
+        self.vec_len_alias.remove(id);
+        self.vec_len_alias.retain(|_, v| v != id);
+        self.reserved.remove(id);
+        for roots in self.reserved.values_mut() {
+            roots.remove(id);
+        }
+    }
+
+    fn invalidate_vec_heap(&mut self) {
+        self.vec_len_alias.clear();
+        self.reserved.clear();
+    }
+
+    fn root_u32_var(&self, name: &str) -> String {
+        let mut cur = name;
+        for _ in 0..6 {
+            if let Some(src) = self.copy_of.get(cur) {
+                cur = src.as_str();
+            } else if let Some(src) = self.sub0_of.get(cur) {
+                if self.u32_vars.contains(src) {
+                    cur = src.as_str();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        cur.to_owned()
+    }
+
+    fn is_u32_expr(&self, expr: &Expr) -> bool {
+        if exact_u32(expr).is_some() {
+            return true;
+        }
+        match expr {
+            Expr::Ident(id) => self.u32_vars.contains(id),
+            Expr::Binary(BinOp::UShr, _, _) => true,
+            Expr::Binary(BinOp::BitAnd, l, r) => {
+                exact_u32(l).is_some_and(|m| m <= i32::MAX as u32)
+                    || exact_u32(r).is_some_and(|m| m <= i32::MAX as u32)
+            }
+            Expr::Member(_, prop) => {
+                prop == "len" || prop == "length" || prop == rcgjs_object::ptr::LEN
+            }
+            _ => false,
+        }
+    }
+
+    fn record_assign(&mut self, dst: &str, rhs: &Expr) {
+        let is_u32 = self.is_u32_expr(rhs);
+        let is_zero = exact_u32(rhs) == Some(0);
+        let copy_src = match rhs {
+            Expr::Ident(s) if s != dst => Some(s.clone()),
+            _ => None,
+        };
+        let sub0_src = match rhs {
+            Expr::Binary(BinOp::UShr, l, r) if exact_u32(r) == Some(0) => match l.as_ref() {
+                Expr::Ident(s) if s != dst => Some(s.clone()),
+                Expr::Binary(BinOp::Sub, sl, sr)
+                    if exact_u32(sr) == Some(0)
+                        && matches!(sl.as_ref(), Expr::Ident(s) if s != dst) =>
+                {
+                    match sl.as_ref() {
+                        Expr::Ident(s) => Some(s.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let len_vec = ident_member(rhs, "len")
+            .filter(|&v| v != dst)
+            .map(str::to_owned);
+        if expr_has_non_pure_call(rhs) {
+            self.invalidate_vec_heap();
+        }
+        let mut rw = HashSet::new();
+        collect_written_idents_expr(rhs, &mut rw);
+        for w in rw {
+            self.invalidate_ident(&w);
+        }
+        self.invalidate_ident(dst);
+        if is_u32 {
+            self.u32_vars.insert(dst.to_owned());
+        }
+        if is_zero {
+            self.const_zero.insert(dst.to_owned());
+        }
+        if let Some(s) = copy_src {
+            self.copy_of.insert(dst.to_owned(), s);
+        }
+        if let Some(s) = sub0_src {
+            self.sub0_of.insert(dst.to_owned(), s);
+        }
+        if let Some(v) = len_vec {
+            self.vec_len_alias.insert(dst.to_owned(), v);
+        }
+    }
+
+    fn step_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Seq(items) => {
+                for item in items {
+                    self.step_expr(item);
+                }
+            }
+            Expr::Assign(lhs, rhs) => {
+                if let Expr::Ident(dst) = lhs.as_ref() {
+                    self.record_assign(dst, rhs);
+                } else {
+                    if expr_has_non_pure_call(lhs) || expr_has_non_pure_call(rhs) {
+                        self.invalidate_vec_heap();
+                    }
+                    if let Expr::Member(_, prop) = lhs.as_ref() {
+                        if prop == "len" || prop == "buf" {
+                            self.invalidate_vec_heap();
+                        }
+                    } else if let Expr::Index(_, key) = lhs.as_ref() {
+                        if matches!(key.as_ref(), Expr::Str(p) if p == "len" || p == "buf") {
+                            self.invalidate_vec_heap();
+                        }
+                    }
+                    let mut w = HashSet::new();
+                    collect_written_idents_expr(lhs, &mut w);
+                    collect_written_idents_expr(rhs, &mut w);
+                    for id in w {
+                        self.invalidate_ident(&id);
+                    }
+                }
+            }
+            other => {
+                if expr_has_non_pure_call(other) {
+                    self.invalidate_vec_heap();
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_expr(other, &mut w);
+                for id in w {
+                    self.invalidate_ident(&id);
+                }
+            }
+        }
+    }
+}
+
+fn expr_has_non_pure_call(expr: &Expr) -> bool {
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !self.0 && !matches!(stmt, Stmt::FunctionDecl { .. } | Stmt::Throw(_)) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.0 || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            match expr {
+                Expr::New(..) | Expr::Raw(_) => {
+                    self.0 = true;
+                }
+                Expr::Call(callee, args) => {
+                    if !is_pure_math_callee(callee) {
+                        self.0 = true;
+                        return;
+                    }
+                    for a in args {
+                        self.visit_expr(a);
+                    }
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut f = Finder(false);
+    f.visit_expr(expr);
+    f.0
+}
+
+fn is_vec_buf_length(expr: &Expr, vec_name: &str) -> bool {
+    matches!(
+        expr,
+        Expr::Member(buf, prop)
+            if prop == "length" && ident_member(buf, "buf") == Some(vec_name)
+    )
+}
+
+/// Matches `if (C + D > a.buf.length) __rt.nv_reserve_*(a, C, D, ...)` (when `C` is `a.len` or
+/// `vec_len_alias[C] == a`) and returns `(vec_name, add_ident)`.
+fn match_nv_reserve_guard<'a>(
+    cond: &'a Expr,
+    then_b: &'a [Stmt],
+    env: &ReservePushEnv,
+) -> Option<(&'a str, &'a str)> {
+    let [Stmt::ExprStmt(call_expr)] = then_b else {
+        return None;
+    };
+    let (method, args) = rt_call(call_expr)?;
+    if !method.starts_with("nv_reserve_") || args.len() < 3 {
+        return None;
+    }
+    let Expr::Ident(vec_name) = &args[0] else {
+        return None;
+    };
+    let used_ok = ident_member(&args[1], "len") == Some(vec_name.as_str())
+        || matches!(
+            &args[1],
+            Expr::Ident(c) if env.vec_len_alias.get(c).is_some_and(|v| v == vec_name)
+        );
+    if !used_ok {
+        return None;
+    }
+    let Expr::Ident(add_var) = &args[2] else {
+        return None;
+    };
+    let (sum_expr, buf_len_expr) = match cond {
+        Expr::Binary(BinOp::Gt, l, r) => (l.as_ref(), r.as_ref()),
+        Expr::Binary(BinOp::Lt, l, r) => (r.as_ref(), l.as_ref()),
+        _ => return None,
+    };
+    if !is_vec_buf_length(buf_len_expr, vec_name) {
+        return None;
+    }
+    let Expr::Binary(BinOp::Add, sl, sr) = sum_expr else {
+        return None;
+    };
+    let sum_matches = (sl.as_ref() == &args[1] && sr.as_ref() == &args[2])
+        || (sl.as_ref() == &args[2] && sr.as_ref() == &args[1]);
+    if !sum_matches {
+        return None;
+    }
+    Some((vec_name.as_str(), add_var.as_str()))
+}
+
+struct ReservedPushMatch {
+    vec_name: String,
+    iv_name: String,
+    bound_name: String,
+    push_start: usize,
+    push_end: usize,
+    s_var: String,
+    val_expr: Expr,
+}
+
+fn match_unit_inc_assign(expr: &Expr, iv: &str) -> bool {
+    let Expr::Assign(lhs, rhs) = expr else {
+        return false;
+    };
+    if !matches!(lhs.as_ref(), Expr::Ident(id) if id == iv) {
+        return false;
+    }
+    let inner = match rhs.as_ref() {
+        Expr::Binary(BinOp::UShr, l, r) if exact_u32(r) == Some(0) => l.as_ref(),
+        Expr::Binary(BinOp::BitOr, l, r) if exact_i32(r) == Some(0) => l.as_ref(),
+        other => other,
+    };
+    matches!(
+        inner,
+        Expr::Binary(BinOp::Add, l, r)
+            if (matches!(l.as_ref(), Expr::Ident(id) if id == iv) && exact_u32(r) == Some(1))
+                || (exact_u32(l) == Some(1) && matches!(r.as_ref(), Expr::Ident(id) if id == iv))
+    )
+}
+
+fn match_nv_grow_if(stmt: &Stmt, s_var: &str, vec_name: &str) -> bool {
+    let Stmt::If(cond, then_b, None) = stmt else {
+        return false;
+    };
+    let cond_ok = matches!(
+        cond,
+        Expr::Binary(BinOp::StrictEq, l, r)
+            if (matches!(l.as_ref(), Expr::Ident(id) if id == s_var)
+                && is_vec_buf_length(r, vec_name))
+                || (is_vec_buf_length(l, vec_name)
+                    && matches!(r.as_ref(), Expr::Ident(id) if id == s_var))
+    );
+    if !cond_ok {
+        return false;
+    }
+    let [Stmt::ExprStmt(call_expr)] = then_b.as_slice() else {
+        return false;
+    };
+    let Some((method, args)) = rt_call(call_expr) else {
+        return false;
+    };
+    method.starts_with("nv_grow_") && matches!(args.first(), Some(Expr::Ident(v)) if v == vec_name)
+}
+
+fn match_vec_store_and_len_inc(
+    stmts: &[Stmt],
+    idx: usize,
+    vec_name: &str,
+    s_var: &str,
+) -> Option<(usize, Expr)> {
+    fn is_buf_store<'a>(e: &'a Expr, vec_name: &str, s_var: &str) -> Option<&'a Expr> {
+        let Expr::Assign(lhs, rhs) = e else {
+            return None;
+        };
+        let Expr::Index(buf, idx_e) = lhs.as_ref() else {
+            return None;
+        };
+        if ident_member(buf, "buf") == Some(vec_name)
+            && matches!(idx_e.as_ref(), Expr::Ident(id) if id == s_var)
+        {
+            Some(rhs.as_ref())
+        } else {
+            None
+        }
+    }
+    let is_len_inc = |e: &Expr| -> bool {
+        let Expr::Assign(lhs, rhs) = e else {
+            return false;
+        };
+        if ident_member(lhs, "len") != Some(vec_name) {
+            return false;
+        }
+        let inner = match rhs.as_ref() {
+            Expr::Binary(BinOp::BitOr, l, r) if exact_i32(r) == Some(0) => l.as_ref(),
+            Expr::Binary(BinOp::UShr, l, r) if exact_u32(r) == Some(0) => l.as_ref(),
+            other => other,
+        };
+        matches!(
+            inner,
+            Expr::Binary(BinOp::Add, l, r)
+                if (matches!(l.as_ref(), Expr::Ident(id) if id == s_var)
+                    && exact_u32(r) == Some(1))
+                    || (exact_u32(l) == Some(1)
+                        && matches!(r.as_ref(), Expr::Ident(id) if id == s_var))
+        )
+    };
+
+    if let Some(Stmt::ExprStmt(Expr::Seq(items))) = stmts.get(idx) {
+        if items.len() == 2 {
+            if let Some(val) = is_buf_store(&items[0], vec_name, s_var) {
+                if is_len_inc(&items[1]) {
+                    return Some((idx + 1, val.clone()));
+                }
+            }
+        }
+    }
+    if let (Some(Stmt::ExprStmt(e0)), Some(Stmt::ExprStmt(e1))) =
+        (stmts.get(idx), stmts.get(idx + 1))
+    {
+        if let Some(val) = is_buf_store(e0, vec_name, s_var) {
+            if is_len_inc(e1) {
+                return Some((idx + 2, val.clone()));
+            }
+        }
+    }
+    None
+}
+
+fn expr_writes_vec_prop(expr: &Expr) -> bool {
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !self.0 && !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.0 || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
+                match lhs.as_ref() {
+                    Expr::Member(_, prop) if prop == "len" || prop == "buf" => {
+                        self.0 = true;
+                        return;
+                    }
+                    Expr::Index(_, key) if matches!(key.as_ref(), Expr::Str(p) if p == "len" || p == "buf") =>
+                    {
+                        self.0 = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut f = Finder(false);
+    f.visit_expr(expr);
+    f.0
+}
+
+fn stmt_slice_safe_for_reserved_push(
+    stmts: &[Stmt],
+    vec_name: &str,
+    iv_name: &str,
+    s_var: &str,
+    iv_inc_count: &mut usize,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::ExprStmt(e) => {
+                if expr_has_non_pure_call(e)
+                    || expr_reads_ident(e, vec_name)
+                    || expr_writes_vec_prop(e)
+                {
+                    return false;
+                }
+                if match_unit_inc_assign(e, iv_name) {
+                    *iv_inc_count += 1;
+                    continue;
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_expr(e, &mut w);
+                if w.contains(iv_name) || w.contains(vec_name) || w.contains(s_var) {
+                    return false;
+                }
+            }
+            Stmt::If(cond, a, b) => {
+                if expr_has_non_pure_call(cond)
+                    || expr_has_side_effect(cond)
+                    || expr_reads_ident(cond, vec_name)
+                {
+                    return false;
+                }
+                let mut a_inc = 0usize;
+                if !stmt_slice_safe_for_reserved_push(a, vec_name, iv_name, s_var, &mut a_inc)
+                    || a_inc != 0
+                {
+                    return false;
+                }
+                if let Some(eb) = b {
+                    let mut b_inc = 0usize;
+                    if !stmt_slice_safe_for_reserved_push(eb, vec_name, iv_name, s_var, &mut b_inc)
+                        || b_inc != 0
+                    {
+                        return false;
+                    }
+                }
+            }
+            Stmt::Block(b) => {
+                if !stmt_slice_safe_for_reserved_push(b, vec_name, iv_name, s_var, iv_inc_count) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn try_match_reserved_push_while(
+    cond: &Expr,
+    body: &[Stmt],
+    env: &ReservePushEnv,
+) -> Option<ReservedPushMatch> {
+    let (iv_name, bound_name) = match cond {
+        Expr::Binary(BinOp::StrictNe | BinOp::Lt, l, r) => match (l.as_ref(), r.as_ref()) {
+            (Expr::Ident(iv), Expr::Ident(b)) if env.const_zero.contains(iv) => (iv, b),
+            (Expr::Ident(b), Expr::Ident(iv))
+                if matches!(cond, Expr::Binary(BinOp::StrictNe, _, _))
+                    && env.const_zero.contains(iv) =>
+            {
+                (iv, b)
+            }
+            _ => return None,
+        },
+        Expr::Binary(BinOp::Gt, l, r) => match (l.as_ref(), r.as_ref()) {
+            (Expr::Ident(b), Expr::Ident(iv)) if env.const_zero.contains(iv) => (iv, b),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if iv_name == bound_name || !env.u32_vars.contains(bound_name) {
+        return None;
+    }
+    let mut written_in_body = HashSet::new();
+    collect_written_idents_stmts(body, &mut written_in_body);
+    if written_in_body.contains(bound_name) {
+        return None;
+    }
+    let bound_root = env.root_u32_var(bound_name);
+
+    // Find a reserved vector whose single push sequence appears unconditionally in `body`.
+    for (vec_name, roots) in &env.reserved {
+        if written_in_body.contains(vec_name)
+            || (!roots.contains(&bound_root) && !roots.contains(bound_name))
+        {
+            continue;
+        }
+        for p in 0..body.len() {
+            let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = &body[p] else {
+                continue;
+            };
+            let Expr::Ident(s_var) = lhs.as_ref() else {
+                continue;
+            };
+            if s_var == vec_name
+                || s_var == iv_name
+                || s_var == bound_name
+                || ident_member(rhs, "len") != Some(vec_name.as_str())
+            {
+                continue;
+            }
+            let Some(grow_stmt) = body.get(p + 1) else {
+                continue;
+            };
+            if !match_nv_grow_if(grow_stmt, s_var, vec_name) {
+                continue;
+            }
+            let Some((push_end, val_expr)) =
+                match_vec_store_and_len_inc(body, p + 2, vec_name, s_var)
+            else {
+                continue;
+            };
+            if expr_has_non_pure_call(&val_expr)
+                || expr_has_side_effect(&val_expr)
+                || expr_reads_ident(&val_expr, vec_name)
+                || expr_reads_ident(&val_expr, s_var)
+            {
+                continue;
+            }
+            let mut iv_inc = 0usize;
+            let before_ok = stmt_slice_safe_for_reserved_push(
+                &body[..p],
+                vec_name,
+                iv_name,
+                s_var,
+                &mut iv_inc,
+            );
+            let after_ok = stmt_slice_safe_for_reserved_push(
+                &body[push_end..],
+                vec_name,
+                iv_name,
+                s_var,
+                &mut iv_inc,
+            );
+            if before_ok && after_ok && iv_inc == 1 {
+                return Some(ReservedPushMatch {
+                    vec_name: vec_name.clone(),
+                    iv_name: iv_name.clone(),
+                    bound_name: bound_name.clone(),
+                    push_start: p,
+                    push_end,
+                    s_var: s_var.clone(),
+                    val_expr,
+                });
+            }
+        }
+    }
+    None
+}
+
+struct ReservedPushCtx<'a> {
+    used_names: HashSet<String>,
+    read_counts: &'a HashMap<String, usize>,
+    next_id: usize,
+}
+
+impl ReservedPushCtx<'_> {
+    fn alloc_pair(&mut self) -> (String, String) {
+        loop {
+            let b = format!("$vb_{}", self.next_id);
+            let l = format!("$vl_{}", self.next_id);
+            self.next_id += 1;
+            if !self.used_names.contains(&b) && !self.used_names.contains(&l) {
+                self.used_names.insert(b.clone());
+                self.used_names.insert(l.clone());
+                return (b, l);
+            }
+        }
+    }
+}
+
+fn rewrite_reserved_push_in_vec(
+    stmts: &mut Vec<Stmt>,
+    env: &mut ReservePushEnv,
+    ctx: &mut ReservedPushCtx<'_>,
+) {
+    let mut i = 0usize;
+    while i < stmts.len() {
+        let matched = if let Stmt::While(cond, body) = &stmts[i] {
+            try_match_reserved_push_while(cond, body, env)
+        } else {
+            None
+        };
+        if let Some(m) = matched {
+            let (vb, vl) = ctx.alloc_pair();
+            let s_only_in_push = ctx.read_counts.get(&m.s_var).copied().unwrap_or(0) == 3;
+            let mut push_repl = Vec::new();
+            if !s_only_in_push {
+                push_repl.push(jsast::assign_stmt(jsast::id(&m.s_var), jsast::id(&vl)));
+            }
+            push_repl.push(jsast::assign_stmt(
+                Expr::Index(Box::new(jsast::id(&vb)), Box::new(jsast::id(&vl))),
+                m.val_expr,
+            ));
+            push_repl.push(jsast::assign_stmt(
+                jsast::id(&vl),
+                jsast::binary(BinOp::Add, jsast::id(&vl), Expr::Num(1.0)),
+            ));
+            if let Stmt::While(cond, body) = &mut stmts[i] {
+                *cond = jsast::binary(BinOp::Lt, jsast::id(&m.iv_name), jsast::id(&m.bound_name));
+                body.splice(m.push_start..m.push_end, push_repl);
+            }
+            let pre = vec![
+                Stmt::Const(vb, jsast::member(jsast::id(&m.vec_name), "buf")),
+                Stmt::Let(
+                    vl.clone(),
+                    Some(jsast::member(jsast::id(&m.vec_name), "len")),
+                ),
+            ];
+            let post =
+                jsast::assign_stmt(jsast::member(jsast::id(&m.vec_name), "len"), jsast::id(vl));
+            stmts.splice(i..i, pre);
+            stmts.insert(i + 3, post);
+            env.invalidate_ident(&m.iv_name);
+            env.invalidate_ident(&m.s_var);
+            env.invalidate_vec_heap();
+            i += 4;
+            continue;
+        }
+
+        match &mut stmts[i] {
+            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => env.step_expr(e),
+            Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
+                env.record_assign(n, e);
+            }
+            Stmt::Let(n, None) => env.invalidate_ident(n),
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if let Some(e) = init {
+                        env.record_assign(n, e);
+                    } else {
+                        env.invalidate_ident(n);
+                    }
+                }
+            }
+            Stmt::If(cond, then_b, None) => {
+                if let Some((vec_name, add_var)) = match_nv_reserve_guard(cond, then_b, env) {
+                    let vec_owned = vec_name.to_owned();
+                    let add_owned = add_var.to_owned();
+                    let add_root = env.root_u32_var(&add_owned);
+                    let entry = env.reserved.entry(vec_owned).or_default();
+                    entry.insert(add_owned);
+                    entry.insert(add_root);
+                    i += 1;
+                    continue;
+                }
+                if expr_has_non_pure_call(cond) {
+                    env.invalidate_vec_heap();
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_expr(cond, &mut w);
+                for id in &w {
+                    env.invalidate_ident(id);
+                }
+                let mut te = env.clone();
+                rewrite_reserved_push_in_vec(then_b, &mut te, ctx);
+                collect_written_idents_stmts(then_b, &mut w);
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_vec_heap();
+            }
+            Stmt::If(cond, then_b, Some(else_b)) => {
+                if expr_has_non_pure_call(cond) {
+                    env.invalidate_vec_heap();
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_expr(cond, &mut w);
+                for id in &w {
+                    env.invalidate_ident(id);
+                }
+                let mut te = env.clone();
+                rewrite_reserved_push_in_vec(then_b, &mut te, ctx);
+                let mut ee = env.clone();
+                rewrite_reserved_push_in_vec(else_b, &mut ee, ctx);
+                collect_written_idents_stmts(then_b, &mut w);
+                collect_written_idents_stmts(else_b, &mut w);
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_vec_heap();
+            }
+            Stmt::Block(b) => rewrite_reserved_push_in_vec(b, env, ctx),
+            Stmt::Labeled(_, inner) => {
+                if let Stmt::Block(b) = inner.as_mut() {
+                    let mut be = env.clone();
+                    rewrite_reserved_push_in_vec(b, &mut be, ctx);
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_stmt(inner, &mut w);
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_vec_heap();
+            }
+            Stmt::While(cond, b) => {
+                let mut w = HashSet::new();
+                collect_written_idents_expr(cond, &mut w);
+                collect_written_idents_stmts(b, &mut w);
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_vec_heap();
+                let mut be = env.clone();
+                rewrite_reserved_push_in_vec(b, &mut be, ctx);
+            }
+            Stmt::LoopForever(_, b) => {
+                let mut w = HashSet::new();
+                collect_written_idents_stmts(b, &mut w);
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_vec_heap();
+                let mut be = env.clone();
+                rewrite_reserved_push_in_vec(b, &mut be, ctx);
+            }
+            Stmt::Switch(disc, cases) => {
+                let mut w = HashSet::new();
+                collect_written_idents_expr(disc, &mut w);
+                for id in &w {
+                    env.invalidate_ident(id);
+                }
+                env.invalidate_vec_heap();
+                for c in cases {
+                    let mut ce = env.clone();
+                    rewrite_reserved_push_in_vec(&mut c.body, &mut ce, ctx);
+                    collect_written_idents_stmts(&c.body, &mut w);
+                }
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+            }
+            _ => {
+                env.invalidate_vec_heap();
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Hoists `nv_grow_*` checks, `a.buf` loads, and `a.len` updates out of counted `while (o !== ag)`
+/// / `while (o < ag)` push loops when a dominating `if (C + D > a.buf.length) __rt.nv_reserve_*(a,
+/// C, D, ...)` already guarantees capacity for all `ag` iterations (zero loop duplication).
+fn hoist_reserved_counted_vec_push_loops(body: &mut Vec<Stmt>, local_names: &HashSet<String>) {
+    // Quick bail unless the function contains both `nv_reserve_` and `nv_grow_`.
+    struct QuickScan {
+        has_reserve: bool,
+        has_grow: bool,
+        has_raw: bool,
+    }
+    impl Visit for QuickScan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Raw(_) => self.has_raw = true,
+                _ => {
+                    if let Some((method, _)) = rt_call(expr) {
+                        if method.starts_with("nv_reserve_") {
+                            self.has_reserve = true;
+                        } else if method.starts_with("nv_grow_") {
+                            self.has_grow = true;
+                        }
+                    }
+                    jsast::walk_expr(self, expr);
+                }
+            }
+        }
+    }
+    let mut scan = QuickScan {
+        has_reserve: false,
+        has_grow: false,
+        has_raw: false,
+    };
+    scan.visit_stmts(body);
+    if !scan.has_reserve || !scan.has_grow || scan.has_raw {
+        return;
+    }
+
+    let mut used_names: HashSet<String> = local_names.clone();
+    let mut env = ReservePushEnv::default();
+    let u32_int_params =
+        super::super::function::with_current_lowering_facts(|f| f.u32_int_params.clone());
+    env.u32_vars.extend(u32_int_params);
+    for s in body.iter() {
+        jsast::visit_idents(s, &mut |id| {
+            used_names.insert(id.to_owned());
+            if id.ends_with("$len") && !local_names.contains(id) {
+                env.u32_vars.insert(id.to_owned());
+            }
+        });
+    }
+    let read_counts = tally_ident_reads_stmts(body);
+    let mut ctx = ReservedPushCtx {
+        used_names,
+        read_counts: &read_counts,
+        next_id: 0,
+    };
+    rewrite_reserved_push_in_vec(body, &mut env, &mut ctx);
 }
 
 #[cfg(test)]
@@ -1508,6 +2477,242 @@ mod tests {
         assert!(
             p_nan.contains("y = !(f < 10) && b === 2;") && !p_nan.contains("f >= 10"),
             "must negate potentially-NaN relational cond with `!`: {p_nan}"
+        );
+    }
+
+    #[test]
+    fn minisearch_reserved_counted_vec_push_hoists_grow_without_duplication() {
+        // Include > 64 locals (matching `minisearch` `$U`, where `dce_copy`'s duplicating push
+        // hoister skips due to the 64-local size cap) so `run_speed_post_opts` exercises our
+        // non-duplicating reserve-proven push hoister + downstream `smi_ize_counted_loop_steps`.
+        let mut decls: Vec<(String, Option<Expr>)> =
+            ["u", "T", "C", "D", "ag", "o", "X", "Z", "k", "Q", "s"]
+                .into_iter()
+                .map(|n| (n.to_owned(), None))
+                .collect();
+        for idx in 0..60 {
+            decls.push((format!("pad_{idx}"), None));
+        }
+        let mut func = Stmt::FunctionDecl {
+            name: "lower_u16".to_owned(),
+            params: vec!["a".to_owned(), "b".to_owned()],
+            body: vec![
+                jsast::lets(decls),
+                jsast::assign_stmt(jsast::member(jsast::id("a"), "len"), Expr::Num(0.0)),
+                jsast::assign_stmt(
+                    jsast::id("u"),
+                    jsast::member(jsast::id("b"), rcgjs_object::ptr::LEN),
+                ),
+                jsast::assign_stmt(jsast::id("T"), jsast::id("u")),
+                jsast::assign_stmt(jsast::id("C"), jsast::member(jsast::id("a"), "len")),
+                jsast::assign_stmt(
+                    jsast::id("D"),
+                    jsast::binary(
+                        BinOp::UShr,
+                        jsast::binary(BinOp::Sub, jsast::id("T"), Expr::Num(0.0)),
+                        Expr::Num(0.0),
+                    ),
+                ),
+                Stmt::If(
+                    jsast::binary(
+                        BinOp::Gt,
+                        jsast::binary(BinOp::Add, jsast::id("C"), jsast::id("D")),
+                        jsast::member(jsast::member(jsast::id("a"), "buf"), "length"),
+                    ),
+                    vec![Stmt::ExprStmt(jsast::rt_call(
+                        "nv_reserve_u16",
+                        vec![
+                            jsast::id("a"),
+                            jsast::id("C"),
+                            jsast::id("D"),
+                            Expr::Num(4.0),
+                            Expr::Bool(false),
+                            Expr::Num(1073741823.0),
+                        ],
+                    ))],
+                    None,
+                ),
+                jsast::assign_stmt(jsast::id("ag"), jsast::id("T")),
+                jsast::assign_stmt(jsast::id("o"), Expr::Num(0.0)),
+                jsast::assign_stmt(
+                    jsast::id("X"),
+                    jsast::member(jsast::id("b"), rcgjs_object::ptr::BUF),
+                ),
+                jsast::assign_stmt(
+                    jsast::id("Z"),
+                    jsast::member(jsast::id("b"), rcgjs_object::ptr::OFF),
+                ),
+                Stmt::While(
+                    jsast::binary(BinOp::StrictNe, jsast::id("o"), jsast::id("ag")),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::id("k"),
+                            Expr::Index(
+                                Box::new(jsast::id("X")),
+                                Box::new(jsast::binary(BinOp::Add, jsast::id("Z"), jsast::id("o"))),
+                            ),
+                        ),
+                        jsast::assign_stmt(jsast::id("Q"), jsast::id("k")),
+                        jsast::assign_stmt(jsast::id("s"), jsast::member(jsast::id("a"), "len")),
+                        Stmt::If(
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::id("s"),
+                                jsast::member(jsast::member(jsast::id("a"), "buf"), "length"),
+                            ),
+                            vec![Stmt::ExprStmt(jsast::rt_call(
+                                "nv_grow_u16",
+                                vec![jsast::id("a"), Expr::Num(4.0), Expr::Num(1073741823.0)],
+                            ))],
+                            None,
+                        ),
+                        jsast::assign_stmt(
+                            Expr::Index(
+                                Box::new(jsast::member(jsast::id("a"), "buf")),
+                                Box::new(jsast::id("s")),
+                            ),
+                            jsast::id("Q"),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::member(jsast::id("a"), "len"),
+                            jsast::binary(BinOp::Add, jsast::id("s"), Expr::Num(1.0)),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::id("o"),
+                            jsast::binary(
+                                BinOp::UShr,
+                                jsast::binary(BinOp::Add, jsast::id("o"), Expr::Num(1.0)),
+                                Expr::Num(0.0),
+                            ),
+                        ),
+                    ],
+                ),
+            ],
+        };
+        run_speed_post_opts(&mut func);
+        let js = jsast::stmt_to_string(&func);
+        assert!(
+            !js.contains("nv_grow_u16")
+                && js.contains("const $vb_0 = a.buf;")
+                && js.contains("let $vl_0 = a.len;")
+                && js.contains("while (o < ")
+                && js.contains("o = o + 1 | 0;")
+                && js.contains("a.len = $vl_0;"),
+            "expected reserved counted Vec::push hoisting + Smi step without duplication:\n{js}"
+        );
+
+        // Negative soundness: if `a.len` is mutated between reserve and loop, do NOT hoist.
+        let mut neg_body = vec![
+            jsast::assign_stmt(
+                jsast::id("u"),
+                jsast::member(jsast::id("b"), rcgjs_object::ptr::LEN),
+            ),
+            jsast::assign_stmt(jsast::id("C"), jsast::member(jsast::id("a"), "len")),
+            jsast::assign_stmt(jsast::id("D"), jsast::id("u")),
+            Stmt::If(
+                jsast::binary(
+                    BinOp::Gt,
+                    jsast::binary(BinOp::Add, jsast::id("C"), jsast::id("D")),
+                    jsast::member(jsast::member(jsast::id("a"), "buf"), "length"),
+                ),
+                vec![Stmt::ExprStmt(jsast::rt_call(
+                    "nv_reserve_u16",
+                    vec![
+                        jsast::id("a"),
+                        jsast::id("C"),
+                        jsast::id("D"),
+                        Expr::Num(4.0),
+                        Expr::Bool(false),
+                        Expr::Num(1073741823.0),
+                    ],
+                ))],
+                None,
+            ),
+            jsast::assign_stmt(jsast::member(jsast::id("a"), "len"), Expr::Num(99.0)),
+            jsast::assign_stmt(jsast::id("o"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::StrictNe, jsast::id("o"), jsast::id("u")),
+                vec![
+                    jsast::assign_stmt(jsast::id("s"), jsast::member(jsast::id("a"), "len")),
+                    Stmt::If(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::id("s"),
+                            jsast::member(jsast::member(jsast::id("a"), "buf"), "length"),
+                        ),
+                        vec![Stmt::ExprStmt(jsast::rt_call(
+                            "nv_grow_u16",
+                            vec![jsast::id("a"), Expr::Num(4.0), Expr::Num(1073741823.0)],
+                        ))],
+                        None,
+                    ),
+                    jsast::assign_stmt(
+                        Expr::Index(
+                            Box::new(jsast::member(jsast::id("a"), "buf")),
+                            Box::new(jsast::id("s")),
+                        ),
+                        jsast::id("o"),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::member(jsast::id("a"), "len"),
+                        jsast::binary(BinOp::Add, jsast::id("s"), Expr::Num(1.0)),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("o"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("o"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                ],
+            ),
+        ];
+        let locals: HashSet<String> = ["u", "C", "D", "o", "s"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        fold_unsigned_range_checks(&mut neg_body, &locals);
+        let neg_js = jsast::stmt_to_string(&jsast::function(
+            "mut_after_reserve",
+            vec!["a".into(), "b".into()],
+            neg_body,
+        ));
+        assert!(
+            neg_js.contains("nv_grow_u16"),
+            "mutated a.len after reserve must NOT drop nv_grow_u16:\n{neg_js}"
+        );
+    }
+
+    #[test]
+    fn nullable_num_env_refines_option_u8_after_not_null_check() {
+        let mut env = NumEnv::default();
+        env.update_assign(
+            "g",
+            &jsast::binary(BinOp::UShr, jsast::id("a"), Expr::Num(0.0)),
+        );
+        let mut then_env = env.clone();
+        then_env.update_assign("e", &Expr::Null);
+        let mut else_env = env.clone();
+        else_env.update_assign(
+            "e",
+            &jsast::binary(BinOp::BitAnd, jsast::id("g"), Expr::Num(255.0)),
+        );
+        env.merge_if_branches(
+            &jsast::binary(BinOp::Gt, jsast::id("g"), Expr::Num(255.0)),
+            then_env,
+            false,
+            Some((else_env, false)),
+        );
+        assert!(env.classify_expr(&jsast::id("e")).is_none());
+        let mut non_null_env = env.clone();
+        non_null_env.apply_cond_facts(
+            &jsast::binary(BinOp::StrictNe, jsast::id("e"), Expr::Null),
+            true,
+        );
+        assert_eq!(
+            non_null_env.classify_expr(&jsast::id("e")),
+            Some(NumKind::NonNegI31)
         );
     }
 }

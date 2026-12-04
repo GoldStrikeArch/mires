@@ -166,7 +166,7 @@ fn run_impl(
     if !any && !aligned_candidate {
         return RangeStats::default();
     }
-    let analysis = Analysis::of(func, table, interns, arena_facts, effects);
+    let mut analysis = Analysis::of(func, table, interns, arena_facts, effects);
     let mut stats = RangeStats::default();
 
     // A fixed-size chunk prefix is the largest multiple of `chunk` no greater than the slice
@@ -211,6 +211,7 @@ fn run_impl(
         effects,
     };
     let mut deleted: BTreeSet<(u32, usize)> = BTreeSet::new();
+    let mut candidates: Vec<(RBlockId, usize, ValueId, ValueId, ValueId)> = Vec::new();
     for &block in &analysis.doms.rpo {
         for (index, op) in func.blocks[block].all_ops().enumerate() {
             let OpKind::Assert {
@@ -222,21 +223,47 @@ fn run_impl(
             else {
                 continue;
             };
-            let Some(fact) = analysis.prove(ctx, *cond, block, index, &deleted) else {
-                continue;
-            };
-            witnesses.push(Witness::BoundsRemoved {
-                block,
-                index: *idx,
-                length: *length,
-                fact,
-            });
-            deleted.insert((block.0, index));
+            if analysis.prove(ctx, *cond, block, index, &deleted).is_some() {
+                deleted.insert((block.0, index));
+                candidates.push((block, index, *cond, *idx, *length));
+            }
         }
     }
     if deleted.is_empty() {
         return stats;
     }
+
+    // Re-verify every scheduled bounds-check deletion against facts and intervals derived strictly
+    // from surviving (non-deleted) asserts and branch edges so a deleted `BoundsCheck` assert can
+    // never circularly justify itself (or another deletion) through loop-interval widening.
+    let mut verified_witnesses: Vec<Witness> = Vec::new();
+    loop {
+        analysis.recompute_facts_without(ctx, &deleted);
+        let mut kept: BTreeSet<(u32, usize)> = BTreeSet::new();
+        verified_witnesses.clear();
+        for &(block, index, cond, idx, length) in &candidates {
+            if !deleted.contains(&(block.0, index)) {
+                continue;
+            }
+            if let Some(fact) = analysis.prove(ctx, cond, block, index, &deleted) {
+                kept.insert((block.0, index));
+                verified_witnesses.push(Witness::BoundsRemoved {
+                    block,
+                    index: idx,
+                    length,
+                    fact,
+                });
+            }
+        }
+        if kept.len() == deleted.len() {
+            break;
+        }
+        deleted = kept;
+        if deleted.is_empty() {
+            return stats;
+        }
+    }
+    witnesses.extend(verified_witnesses);
 
     for block in &mut func.blocks {
         let b = block.id.0;
@@ -503,8 +530,9 @@ impl Analysis {
             arena_val_origin: BTreeMap::new(),
             ret_vec_elem_len: BTreeMap::new(),
         };
+        let no_excluded = BTreeSet::new();
         analysis.number_values(ctx);
-        analysis.collect_facts(func, table, interns);
+        analysis.collect_facts(func, table, interns, &no_excluded);
         analysis.scope_facts(func);
         analysis.compute_intervals(ctx);
         analysis.compute_downward_bounds(func, table);
@@ -513,6 +541,26 @@ impl Analysis {
             analysis.compute_arena_origins(func, table, interns, af);
         }
         analysis
+    }
+
+    /// Recomputes guard facts, intervals, and downward-loop bounds while excluding any scheduled
+    /// `Assert` deletions in `excluded`, guaranteeing non-circular proofs grounded solely in
+    /// surviving asserts and branch edges.
+    fn recompute_facts_without(&mut self, ctx: RangeInputs<'_>, excluded: &BTreeSet<(u32, usize)>) {
+        self.facts.clear();
+        self.ne_facts.clear();
+        for f in &mut self.entry_facts {
+            f.clear();
+        }
+        for f in &mut self.entry_ne_facts {
+            f.clear();
+        }
+        self.intervals.fill(None);
+        self.downward_bounds.clear();
+        self.collect_facts(ctx.func, ctx.table, ctx.interns, excluded);
+        self.scope_facts(ctx.func);
+        self.compute_intervals(ctx);
+        self.compute_downward_bounds(ctx.func, ctx.table);
     }
 
     fn canon(&self, v: ValueId) -> ValueId {
@@ -626,7 +674,13 @@ impl Analysis {
 
     /// Collects the known-true comparisons: decided switch edges and executed asserts, plus
     /// `!= const` disequalities for interval refinement and sentinel guards.
-    fn collect_facts(&mut self, func: &Func, table: &TypeTable, _interns: Option<&Interns>) {
+    fn collect_facts(
+        &mut self,
+        func: &Func,
+        table: &TypeTable,
+        _interns: Option<&Interns>,
+        excluded_asserts: &BTreeSet<(u32, usize)>,
+    ) {
         let mut facts = Vec::new();
         let mut ne_facts = Vec::new();
         let const_val = |v: ValueId| -> Option<u128> {
@@ -685,6 +739,9 @@ impl Analysis {
 
         for block in &func.blocks {
             for (index, op) in block.all_ops().enumerate() {
+                if excluded_asserts.contains(&(block.id.0, index)) {
+                    continue;
+                }
                 if let OpKind::Assert { cond, expected, .. } = &op.kind {
                     normalize(
                         *cond,

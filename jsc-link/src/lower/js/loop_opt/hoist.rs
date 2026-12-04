@@ -143,16 +143,24 @@ fn hoist_props_in_block(stmts: &mut Vec<Stmt>, cx: &mut HoistPropsCx<'_>, state:
     }
 }
 
+fn static_prop_access(expr: &Expr) -> Option<(&Expr, &str)> {
+    match expr {
+        Expr::Member(obj, prop) => Some((obj.as_ref(), prop.as_str())),
+        Expr::Index(obj, key) => match key.as_ref() {
+            Expr::Str(prop) => Some((obj.as_ref(), prop.as_str())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn record_binding_init(name: &str, init: Option<&Expr>, state: &mut LicmState) {
     if let Some(rhs) = init {
         state.record_unconditional_expr(rhs);
-        let alias = match rhs {
-            Expr::Member(base, prop) => match base.as_ref() {
-                Expr::Ident(b) => Some((b.clone(), prop.clone())),
-                _ => None,
-            },
+        let alias = static_prop_access(rhs).and_then(|(base, prop)| match base {
+            Expr::Ident(b) => Some((b.clone(), prop.to_owned())),
             _ => None,
-        };
+        });
         let guaranteed_nn = is_guaranteed_non_null_rhs_in(rhs, state);
         state.invalidate_ident(name);
         if guaranteed_nn {
@@ -179,13 +187,10 @@ fn step_expr_licm_state(expr: &Expr, state: &mut LicmState) {
             state.record_unconditional_expr(rhs);
             if let Expr::Ident(dst) = lhs.as_ref() {
                 let dst_clone = dst.clone();
-                let alias = match rhs.as_ref() {
-                    Expr::Member(base, prop) => match base.as_ref() {
-                        Expr::Ident(b) => Some((b.clone(), prop.clone())),
-                        _ => None,
-                    },
+                let alias = static_prop_access(rhs.as_ref()).and_then(|(base, prop)| match base {
+                    Expr::Ident(b) => Some((b.clone(), prop.to_owned())),
                     _ => None,
-                };
+                });
                 let guaranteed_nn = is_guaranteed_non_null_rhs_in(rhs, state);
                 state.invalidate_ident(&dst_clone);
                 if guaranteed_nn {
@@ -540,69 +545,81 @@ fn hoist_loop_field_props(
     let has_nested_loop = loop_stmt
         .as_loop()
         .is_some_and(|lp| stmts_have_loop(lp.body));
-    let mut field_cands: Vec<(String, String)> = analysis
-        .field_prop_reads
-        .drain()
-        .filter_map(|((obj, prop), count)| {
-            let allow_single =
-                has_nested_loop || state.non_null_props.contains(&(obj.clone(), prop.clone()));
-            if (count < 2 && !allow_single)
-                || matches!(
-                    obj.as_str(),
-                    "__rt"
-                        | "Math"
-                        | "BigInt"
-                        | "Object"
-                        | "Array"
-                        | "String"
-                        | "Number"
-                        | "Reflect"
-                )
-                || analysis.assigned_in_loop.contains(&obj)
-                || analysis.any_prop_name_written.contains(&prop)
-                || !analysis.loop_non_null.contains(&obj)
-            {
-                return None;
+    for round in 0..2 {
+        if round > 0 {
+            if let Some(lp) = loop_stmt.as_loop() {
+                if let Some(c) = lp.cond {
+                    collect_field_prop_reads_expr(c, &mut analysis.field_prop_reads);
+                }
+                collect_field_prop_reads_stmts(lp.body, &mut analysis.field_prop_reads);
             }
-            Some((obj, prop))
-        })
-        .collect();
-    field_cands.sort();
-    let hoisted_any = !field_cands.is_empty();
-    if hoisted_any {
-        let mut f_subst: HashMap<(String, String), String> = HashMap::new();
-        for (obj, prop) in field_cands {
-            let tmp = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hp_");
-            // `$hp_*` is loaded from an object field (`obj.prop`), so it aliases whatever
-            // mutable container lives at `obj.prop` (e.g. `self.entries` in `Slab::shrink_to_fit`).
-            // Marking it escaped prevents Round 2 from hoisting mutable `.len`/`.buf`/`.off`
-            // properties across writes through another alias (`c.len = f`) or calls.
-            cx.escaped_locals.insert(tmp.clone());
-            pre_hoisted_stmts.push(jsast::assign_stmt(
-                jsast::id(&tmp),
-                Expr::Member(Box::new(Expr::Ident(obj.clone())), prop.clone()),
-            ));
-            if state.non_null_props.contains(&(obj.clone(), prop.clone())) {
-                analysis.loop_non_null.insert(tmp.clone());
-            }
-            f_subst.insert((obj, prop), tmp);
         }
-        replace_hoisted_props_stmt(loop_stmt, &f_subst);
-    }
-    if let Some(lp) = loop_stmt.as_loop_mut() {
-        let mut aliases = HashMap::new();
-        propagate_loop_slice_aliases_stmts(lp.body, &analysis.assigned_in_loop, &mut aliases);
-    }
-    // Refresh per-(ident, prop) writes after Round 1 rewrites (e.g. `a.entries.len = f` ->
-    // `$hp_0.len = f`) so Round 2 observes direct writes to hoisted temps too.
-    if hoisted_any {
-        if let Some(lp) = loop_stmt.as_loop() {
-            if let Some(c) = lp.cond {
-                collect_prop_writes_expr(c, &mut analysis.props_written_in_loop);
-                collect_any_prop_name_writes_expr(c, &mut analysis.any_prop_name_written);
+        let mut field_cands: Vec<(String, String)> = analysis
+            .field_prop_reads
+            .drain()
+            .filter_map(|((obj, prop), count)| {
+                let allow_single =
+                    has_nested_loop || state.non_null_props.contains(&(obj.clone(), prop.clone()));
+                if (count < 2 && !allow_single)
+                    || matches!(
+                        obj.as_str(),
+                        "__rt"
+                            | "Math"
+                            | "BigInt"
+                            | "Object"
+                            | "Array"
+                            | "String"
+                            | "Number"
+                            | "Reflect"
+                    )
+                    || analysis.assigned_in_loop.contains(&obj)
+                    || analysis.any_prop_name_written.contains(&prop)
+                    || !analysis.loop_non_null.contains(&obj)
+                {
+                    return None;
+                }
+                Some((obj, prop))
+            })
+            .collect();
+        field_cands.sort();
+        let hoisted_any = !field_cands.is_empty();
+        if hoisted_any {
+            let mut f_subst: HashMap<(String, String), String> = HashMap::new();
+            for (obj, prop) in field_cands {
+                let tmp = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hp_");
+                // `$hp_*` is loaded from an object field (`obj.prop`), so it aliases whatever
+                // mutable container lives at `obj.prop` (e.g. `self.entries` in `Slab::shrink_to_fit`).
+                // Marking it escaped prevents Round 2 from hoisting mutable `.len`/`.buf`/`.off`
+                // properties across writes through another alias (`c.len = f`) or calls.
+                cx.escaped_locals.insert(tmp.clone());
+                pre_hoisted_stmts.push(jsast::assign_stmt(
+                    jsast::id(&tmp),
+                    Expr::Member(Box::new(Expr::Ident(obj.clone())), prop.clone()),
+                ));
+                if state.non_null_props.contains(&(obj.clone(), prop.clone())) {
+                    analysis.loop_non_null.insert(tmp.clone());
+                }
+                f_subst.insert((obj, prop), tmp);
             }
-            collect_prop_writes_stmts(lp.body, &mut analysis.props_written_in_loop);
-            collect_any_prop_name_writes_stmts(lp.body, &mut analysis.any_prop_name_written);
+            replace_hoisted_props_stmt(loop_stmt, &f_subst);
+        }
+        if let Some(lp) = loop_stmt.as_loop_mut() {
+            let mut aliases = HashMap::new();
+            propagate_loop_slice_aliases_stmts(lp.body, &analysis.assigned_in_loop, &mut aliases);
+        }
+        // Refresh per-(ident, prop) writes after Round 1 rewrites (e.g. `a.entries.len = f` ->
+        // `$hp_0.len = f`) so Round 2 observes direct writes to hoisted temps too.
+        if hoisted_any {
+            if let Some(lp) = loop_stmt.as_loop() {
+                if let Some(c) = lp.cond {
+                    collect_prop_writes_expr(c, &mut analysis.props_written_in_loop);
+                    collect_any_prop_name_writes_expr(c, &mut analysis.any_prop_name_written);
+                }
+                collect_prop_writes_stmts(lp.body, &mut analysis.props_written_in_loop);
+                collect_any_prop_name_writes_stmts(lp.body, &mut analysis.any_prop_name_written);
+            }
+        } else {
+            break;
         }
     }
 }
@@ -800,12 +817,12 @@ fn is_non_null_rt_method(name: &str) -> bool {
 }
 
 fn is_guaranteed_non_null_rhs_in(expr: &Expr, state: &LicmState) -> bool {
+    if let Some((Expr::Ident(b), prop)) = static_prop_access(expr) {
+        return state.non_null_props.contains(&(b.clone(), prop.to_owned()));
+    }
     match expr {
         Expr::Object(_) | Expr::Array(_) | Expr::New(..) => true,
         Expr::Ident(src) => state.non_null.contains(src),
-        Expr::Member(obj, prop) => {
-            matches!(obj.as_ref(), Expr::Ident(b) if state.non_null_props.contains(&(b.clone(), prop.clone())))
-        }
         Expr::Cond(_, t, e) => {
             is_guaranteed_non_null_rhs_in(t, state) && is_guaranteed_non_null_rhs_in(e, state)
         }
@@ -836,23 +853,23 @@ struct UncondPropVisitor<'a> {
 
 impl Visit for UncondPropVisitor<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Member(obj, _) => {
-                match obj.as_ref() {
-                    Expr::Ident(id) => {
-                        self.bases.insert(id.clone());
-                    }
-                    Expr::Member(inner_obj, inner_prop) => {
+        if let Some((obj, _)) = static_prop_access(expr) {
+            match obj {
+                Expr::Ident(id) => {
+                    self.bases.insert(id.clone());
+                }
+                other => {
+                    if let Some((Expr::Ident(id), inner_prop)) = static_prop_access(other) {
                         if let Some(nested) = self.nested.as_deref_mut() {
-                            if let Expr::Ident(id) = inner_obj.as_ref() {
-                                nested.insert((id.clone(), inner_prop.clone()));
-                            }
+                            nested.insert((id.clone(), inner_prop.to_owned()));
                         }
                     }
-                    _ => {}
                 }
-                self.visit_expr(obj);
             }
+            self.visit_expr(obj);
+            return;
+        }
+        match expr {
             Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
                 self.visit_expr(r);
                 if !matches!(l.as_ref(), Expr::Ident(_)) {
@@ -921,16 +938,19 @@ impl Visit for PropReadCollector<'_> {
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Arrow(..) => {}
-            Expr::Member(obj, prop) if (self.pred)(prop) => {
-                if let Expr::Ident(id) = obj.as_ref() {
-                    *self.out.entry((id.clone(), prop.clone())).or_default() += 1;
+        if let Some((obj, prop)) = static_prop_access(expr) {
+            if (self.pred)(prop) {
+                if let Expr::Ident(id) = obj {
+                    *self.out.entry((id.clone(), prop.to_owned())).or_default() += 1;
                 }
                 self.visit_expr(obj);
+                return;
             }
+        }
+        match expr {
+            Expr::Arrow(..) => {}
             Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Expr::Member(base, _) = lhs.as_ref() {
+                if let Some((base, _)) = static_prop_access(lhs.as_ref()) {
                     self.visit_expr(base);
                 } else {
                     self.visit_expr(lhs);
@@ -980,8 +1000,8 @@ fn propagate_loop_slice_aliases_expr(expr: &mut Expr, aliases: &HashMap<String, 
     struct Rewriter<'a>(&'a HashMap<String, String>);
     impl VisitMut for Rewriter<'_> {
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
-            if let Expr::Member(obj, prop) = expr {
-                if is_slice_prop(prop) {
+            match expr {
+                Expr::Member(obj, prop) if is_slice_prop(prop) => {
                     if let Expr::Ident(id) = obj.as_mut() {
                         if let Some(inv) = self.0.get(id) {
                             *id = inv.clone();
@@ -989,12 +1009,27 @@ fn propagate_loop_slice_aliases_expr(expr: &mut Expr, aliases: &HashMap<String, 
                         }
                     }
                 }
+                Expr::Index(obj, key) if matches!(key.as_ref(), Expr::Str(prop) if is_slice_prop(prop)) => {
+                    if let Expr::Ident(id) = obj.as_mut() {
+                        if let Some(inv) = self.0.get(id) {
+                            *id = inv.clone();
+                            return;
+                        }
+                    }
+                }
+                _ => {}
             }
             match expr {
                 Expr::Arrow(..) => {}
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                     if let Expr::Member(base, _) = lhs.as_mut() {
                         self.visit_expr_mut(base);
+                    } else if let Expr::Index(base, key) = lhs.as_mut() {
+                        if matches!(key.as_ref(), Expr::Str(_)) {
+                            self.visit_expr_mut(base);
+                        } else {
+                            self.visit_expr_mut(lhs);
+                        }
                     } else {
                         self.visit_expr_mut(lhs);
                     }
@@ -1031,6 +1066,12 @@ fn propagate_loop_slice_aliases_assign(
             } else {
                 if let Expr::Member(base, _) = lhs.as_mut() {
                     propagate_loop_slice_aliases_expr(base, aliases);
+                } else if let Expr::Index(base, key) = lhs.as_mut() {
+                    if matches!(key.as_ref(), Expr::Str(_)) {
+                        propagate_loop_slice_aliases_expr(base, aliases);
+                    } else {
+                        propagate_loop_slice_aliases_expr(lhs, aliases);
+                    }
                 } else {
                     propagate_loop_slice_aliases_expr(lhs, aliases);
                 }
@@ -1169,6 +1210,17 @@ fn collect_first_eval_prop_bases_expr(
             if !collect_first_eval_prop_bases_expr(obj, local_names, out) {
                 return false;
             }
+            if matches!(idx.as_ref(), Expr::Str(_)) {
+                if let Expr::Ident(id) = obj.as_ref() {
+                    if local_names.contains(id) {
+                        if out.contains(id) {
+                            return true;
+                        }
+                        out.insert(id.clone());
+                    }
+                }
+                return false;
+            }
             collect_first_eval_prop_bases_expr(idx, local_names, out);
             false
         }
@@ -1303,9 +1355,12 @@ fn collect_escaped_idents_stmts(
             }
         }
         fn visit_expr(&mut self, expr: &Expr) {
+            if let Some((Expr::Ident(_), prop)) = static_prop_access(expr) {
+                if is_slice_prop(prop) {
+                    return;
+                }
+            }
             match expr {
-                Expr::Member(obj, prop)
-                    if is_slice_prop(prop) && matches!(obj.as_ref(), Expr::Ident(_)) => {}
                 Expr::Ident(id) => {
                     self.escaped.insert(id.clone());
                 }
@@ -1315,7 +1370,7 @@ fn collect_escaped_idents_stmts(
                     } else {
                         self.visit_expr(l);
                     }
-                    if !matches!(r.as_ref(), Expr::Member(o, p) if is_slice_prop(p) && matches!(o.as_ref(), Expr::Ident(_)))
+                    if !matches!(static_prop_access(r.as_ref()), Some((Expr::Ident(_), p)) if is_slice_prop(p))
                     {
                         self.visit_expr(r);
                     }
@@ -1410,12 +1465,10 @@ fn replace_hoisted_props_stmt(stmt: &mut Stmt, subst: &HashMap<(String, String),
             }
         }
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
-            if let Expr::Member(obj, prop) = expr {
-                if let Expr::Ident(id) = obj.as_ref() {
-                    if let Some(tmp) = self.0.get(&(id.clone(), prop.clone())) {
-                        *expr = Expr::Ident(tmp.clone());
-                        return;
-                    }
+            if let Some((Expr::Ident(id), prop)) = static_prop_access(expr) {
+                if let Some(tmp) = self.0.get(&(id.clone(), prop.to_owned())) {
+                    *expr = Expr::Ident(tmp.clone());
+                    return;
                 }
             }
             match expr {
@@ -1423,6 +1476,12 @@ fn replace_hoisted_props_stmt(stmt: &mut Stmt, subst: &HashMap<(String, String),
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                     if let Expr::Member(base, _) = lhs.as_mut() {
                         self.visit_expr_mut(base);
+                    } else if let Expr::Index(base, key) = lhs.as_mut() {
+                        if matches!(key.as_ref(), Expr::Str(_)) {
+                            self.visit_expr_mut(base);
+                        } else {
+                            self.visit_expr_mut(lhs);
+                        }
                     } else {
                         self.visit_expr_mut(lhs);
                     }
@@ -3097,6 +3156,124 @@ mod v6_2d_tests {
         assert!(
             pos_false < pos_true,
             "had_errors = false must stay BEFORE inner loop's had_errors = true:\n{js}"
+        );
+    }
+
+    #[test]
+    fn bracket_string_two_level_slice_prop_licm() {
+        // Mirrors `minisearch` `$8` prefix-compare loop: `Y = i["label"].$l; ... while (c < _)
+        // { ... i["label"].$b[i["label"].$o + c] ... }`.
+        let label = || Expr::Index(Box::new(jsast::id("i")), Box::new(jsast::string("label")));
+        let mut body = vec![
+            jsast::assign_stmt(
+                jsast::id("Y"),
+                jsast::member(label(), rcgjs_object::ptr::LEN),
+            ),
+            jsast::assign_stmt(jsast::id("c"), Expr::Num(1.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("c"), jsast::id("lim")),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("ap"),
+                        Expr::Index(
+                            Box::new(jsast::member(jsast::id("b"), rcgjs_object::ptr::BUF)),
+                            Box::new(jsast::binary(
+                                BinOp::Add,
+                                jsast::member(jsast::id("b"), rcgjs_object::ptr::OFF),
+                                jsast::id("c"),
+                            )),
+                        ),
+                    ),
+                    Stmt::If(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::id("ap"),
+                            Expr::Index(
+                                Box::new(jsast::member(label(), rcgjs_object::ptr::BUF)),
+                                Box::new(jsast::binary(
+                                    BinOp::Add,
+                                    jsast::member(label(), rcgjs_object::ptr::OFF),
+                                    jsast::id("c"),
+                                )),
+                            ),
+                        ),
+                        vec![jsast::assign_stmt(
+                            jsast::id("c"),
+                            jsast::binary(
+                                BinOp::UShr,
+                                jsast::binary(BinOp::Add, jsast::id("c"), Expr::Num(1.0)),
+                                Expr::Num(0.0),
+                            ),
+                        )],
+                        Some(vec![Stmt::Break(None)]),
+                    ),
+                ],
+            ),
+        ];
+        let mut locals: HashSet<String> = ["Y", "c", "ap", "lim"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut extra_decls = Vec::new();
+        hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+        let js = jsast::stmt_to_string(&jsast::function(
+            "prefix_cmp",
+            vec!["i".into(), "b".into()],
+            body,
+        ));
+        assert!(
+            js.contains("$hp_0 = i.label;")
+                && js.contains("$hb_0 = $hp_0.$b;")
+                && js.contains("$ho_0 = $hp_0.$o;"),
+            "expected 2-level LICM for i[\"label\"].$b/$o:\n{js}"
+        );
+        let while_pos = js.find("while (c < lim)").expect("while preserved");
+        assert!(
+            !js[while_pos..].contains("label"),
+            "loop body must not reload i[\"label\"]:\n{js}"
+        );
+    }
+
+    #[test]
+    fn bracket_string_prop_write_blocks_two_level_licm() {
+        let label = || Expr::Index(Box::new(jsast::id("i")), Box::new(jsast::string("label")));
+        let mut body = vec![
+            jsast::assign_stmt(
+                jsast::id("Y"),
+                jsast::member(label(), rcgjs_object::ptr::LEN),
+            ),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("c"), jsast::id("lim")),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("x"),
+                        Expr::Index(
+                            Box::new(jsast::member(label(), rcgjs_object::ptr::BUF)),
+                            Box::new(jsast::id("c")),
+                        ),
+                    ),
+                    jsast::assign_stmt(label(), jsast::id("other")),
+                    jsast::assign_stmt(
+                        jsast::id("c"),
+                        jsast::binary(BinOp::Add, jsast::id("c"), Expr::Num(1.0)),
+                    ),
+                ],
+            ),
+        ];
+        let mut locals: HashSet<String> = ["Y", "c", "x", "lim"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut extra_decls = Vec::new();
+        hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+        let js = jsast::stmt_to_string(&jsast::function(
+            "mut_label",
+            vec!["i".into(), "other".into()],
+            body,
+        ));
+        assert!(
+            !js.contains("$hp_") && !js.contains("$hb_"),
+            "mutated i[\"label\"] must NOT be hoisted:\n{js}"
         );
     }
 }

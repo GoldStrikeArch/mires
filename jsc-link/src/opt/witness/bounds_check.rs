@@ -129,30 +129,56 @@ fn const_unsigned_int(cx: &WitnessCheckCx<'_>, table: &TypeTable, v: ValueId) ->
 /// *after* the deleted check do not trigger false-positive intervening-effect failures.
 fn estimate_site_pos(func: &Func, intervals: &WitnessIntervals, site: BoundsSite) -> Option<usize> {
     let blk = func.blocks.get(site.block)?;
-    let idx_c = intervals.canon(site.index);
-    let len_c = intervals.canon(site.length);
 
-    let mut lt_after: Option<usize> = None;
+    let mut surviving_bounds_conds: BTreeSet<ValueId> = BTreeSet::new();
+    for op in blk.all_ops() {
+        if let OpKind::Assert {
+            cond,
+            expected: true,
+            msg: rcgjs_object::jir::repr::RAssertMessage::BoundsCheck { .. },
+            ..
+        } = &op.kind
+        {
+            surviving_bounds_conds.insert(*cond);
+        }
+    }
+
+    let mut orphan_exact_lt_after: Option<usize> = None;
+    let mut orphan_lt_after: Option<usize> = None;
+    let mut any_lt_after: Option<usize> = None;
     let mut index_use_at: Option<usize> = None;
     let mut def_after: usize = 0;
 
     for (pos, op) in blk.all_ops().enumerate() {
         if let Some(res) = op.result {
-            let rc = intervals.canon(res);
-            if rc == idx_c || rc == len_c || res == site.index || res == site.length {
+            if res == site.index || res == site.length {
                 def_after = def_after.max(pos + 1);
             }
         }
-        if lt_after.is_none() {
-            if let OpKind::Binary {
-                op: BinaryOp::Lt,
-                l,
-                r,
-                ..
-            } = &op.kind
+        if let OpKind::Binary {
+            op: BinaryOp::Lt,
+            l,
+            r,
+            ..
+        } = &op.kind
+        {
+            let exact_match = *l == site.index && *r == site.length;
+            if exact_match
+                || (intervals.same_term(*l, site.index) && intervals.same_term(*r, site.length))
             {
-                if intervals.same_term(*l, site.index) && intervals.same_term(*r, site.length) {
-                    lt_after = Some(pos + 1);
+                let is_orphan = op
+                    .result
+                    .is_some_and(|res| !surviving_bounds_conds.contains(&res));
+                if is_orphan {
+                    if exact_match && orphan_exact_lt_after.is_none() {
+                        orphan_exact_lt_after = Some(pos + 1);
+                    }
+                    if orphan_lt_after.is_none() {
+                        orphan_lt_after = Some(pos + 1);
+                    }
+                }
+                if any_lt_after.is_none() {
+                    any_lt_after = Some(pos + 1);
                 }
             }
         }
@@ -179,7 +205,7 @@ fn estimate_site_pos(func: &Func, intervals: &WitnessIntervals, site: BoundsSite
         }
     }
 
-    if let Some(pos) = lt_after {
+    if let Some(pos) = orphan_exact_lt_after.or(orphan_lt_after).or(any_lt_after) {
         return Some(pos.max(def_after));
     }
     if let Some(pos) = index_use_at {
@@ -296,7 +322,7 @@ fn check_bounds_dominating(
     let mut matched_relation = false;
     let mut blocked_by_effect = false;
 
-    for fact in established {
+    for fact in &established {
         if fact.rel != expected_rel {
             continue;
         }

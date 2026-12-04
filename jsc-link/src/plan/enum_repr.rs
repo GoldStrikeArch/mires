@@ -382,6 +382,7 @@ pub fn specialize_table(
         excluded_enums,
         host_boundary_types,
         newtype_excluded,
+        vtable_concretes,
         cast_pairs,
         mutated_enums,
         unsafe_cell_types,
@@ -397,6 +398,7 @@ pub fn specialize_table(
             scanner.excluded_enums,
             scanner.host_boundary_types,
             scanner.newtype_excluded,
+            scanner.vtable_concretes,
             scanner.cast_pairs,
             scanner.mutated_enums,
             scanner.unsafe_cell_types,
@@ -422,6 +424,7 @@ pub fn specialize_table(
         &global_types,
         &excluded_enums,
         &host_boundary_types,
+        &vtable_concretes,
         &mutated_enums,
         &unsafe_cell_types,
         opts,
@@ -452,6 +455,7 @@ struct EnumBoundaryScanner<'a> {
     excluded_enums: BTreeSet<TypeId>,
     host_boundary_types: BTreeSet<TypeId>,
     newtype_excluded: BTreeSet<TypeId>,
+    vtable_concretes: BTreeSet<TypeId>,
     cast_pairs: Vec<(TypeId, TypeId)>,
     mutated_enums: BTreeSet<TypeId>,
     unsafe_cell_types: BTreeSet<TypeId>,
@@ -545,6 +549,7 @@ impl<'a> EnumBoundaryScanner<'a> {
             excluded_enums,
             host_boundary_types: BTreeSet::new(),
             newtype_excluded,
+            vtable_concretes: BTreeSet::new(),
             cast_pairs: Vec::new(),
             mutated_enums: BTreeSet::new(),
             unsafe_cell_types: BTreeSet::new(),
@@ -778,9 +783,11 @@ impl<'a> EnumBoundaryScanner<'a> {
                 }
             }
             BodyKind::Vtable { concrete, .. } => {
+                let peeled = peel_global(*concrete, self.global_types);
                 self.newtype_excluded.insert(*concrete);
-                self.newtype_excluded
-                    .insert(peel_global(*concrete, self.global_types));
+                self.newtype_excluded.insert(peeled);
+                self.vtable_concretes.insert(*concrete);
+                self.vtable_concretes.insert(peeled);
             }
             BodyKind::Function { .. } => {}
         }
@@ -1617,6 +1624,9 @@ impl<'a> EnumBoundaryScanner<'a> {
                 concrete,
                 vtable,
             } => {
+                let peeled = peel_global(*concrete, self.global_types);
+                self.vtable_concretes.insert(*concrete);
+                self.vtable_concretes.insert(peeled);
                 if let ConstTree::Reference(inner) = data.as_ref() {
                     self.scan_const_tree(inner, *concrete, local, interns, depth + 1);
                 } else {
@@ -2024,6 +2034,7 @@ fn select_enum_reprs(
     global_types: &BTreeMap<TypeId, TypeDescriptor>,
     excluded_enums: &BTreeSet<TypeId>,
     host_boundary_types: &BTreeSet<TypeId>,
+    vtable_concretes: &BTreeSet<TypeId>,
     mutated_enums: &BTreeSet<TypeId>,
     unsafe_cell_types: &BTreeSet<TypeId>,
     opts: &Opts,
@@ -2176,6 +2187,7 @@ fn select_enum_reprs(
         .flatten();
     niche_candidates.sort_by_key(|c| (c.depth, c.id));
     for cand in niche_candidates {
+        let is_vtable_concrete = vtable_concretes.contains(&cand.id);
         if cand.some_field == 0
             && !may_inhabit_null(
                 cand.payload_ty,
@@ -2183,6 +2195,8 @@ fn select_enum_reprs(
                 host_boundary_types,
                 &plan.decisions,
             )
+            && (!is_vtable_concrete
+                || payload_is_non_object_primitive(cand.payload_ty, global_types, &plan.decisions))
         {
             plan.decisions.insert(
                 cand.id,
@@ -2192,7 +2206,8 @@ fn select_enum_reprs(
                 },
             );
             plan.null_niche_count += 1;
-        } else if sentinel_candidate.is_some()
+        } else if !is_vtable_concrete
+            && sentinel_candidate.is_some()
             && !may_inhabit_sentinel_none(cand.payload_ty, global_types, &plan.decisions)
         {
             plan.decisions.insert(
@@ -2835,6 +2850,55 @@ fn may_inhabit_null(
         return false;
     }
     true
+}
+
+/// Whether every runtime value of `ty` is a JS non-object primitive (`typeof v !== "object"`),
+/// so `place.rs::tail_place_dynamic` always classifies a `NullNiche` enum over `ty` as direct
+/// (`v === null || typeof v !== "object"`).
+fn payload_is_non_object_primitive(
+    mut ty: TypeId,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    decisions: &BTreeMap<TypeId, EnumRepr>,
+) -> bool {
+    for _ in 0..16 {
+        let Some(desc) = global.get(&ty) else {
+            return false;
+        };
+        if let Some(inner) = desc.js.transparent {
+            if inner.ty != ty {
+                ty = inner.ty;
+                continue;
+            }
+        }
+        if let TypeKind::Pattern(base) = desc.kind {
+            if base != ty {
+                ty = base;
+                continue;
+            }
+        }
+        if matches!(
+            decisions.get(&ty).copied().or(desc.js.enum_repr),
+            Some(
+                EnumRepr::Number { .. }
+                    | EnumRepr::Tag { fieldless: true }
+                    | EnumRepr::IntTag { fieldless: true }
+            )
+        ) {
+            return true;
+        }
+        return !desc.js.is_indirect
+            && matches!(
+                desc.kind,
+                TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer { .. }
+                    | TypeKind::Float { .. }
+                    | TypeKind::Never
+                    | TypeKind::FnDef { .. }
+                    | TypeKind::FnPtr { .. }
+            );
+    }
+    false
 }
 
 /// Whether our private module-scope sentinel (`const $sn = {};`) could ever be a valid runtime
