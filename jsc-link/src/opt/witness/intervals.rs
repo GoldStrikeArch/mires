@@ -1775,6 +1775,10 @@ impl WitnessIntervals {
         self.metadata_interval_inner(cx, pointer, bits, 4)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "mirrors opt/range metadata_interval_at slice-length provenance cases"
+    )]
     fn metadata_interval_inner(
         &self,
         cx: BuildCx<'_>,
@@ -1852,17 +1856,38 @@ impl WitnessIntervals {
                     iv.hi = iv.hi.saturating_sub(trim);
                     return iv;
                 }
+                Some(OpKind::Intrinsic { name, args, .. })
+                    if args.len() == 1
+                        && cx.interns.is_some_and(|i| {
+                            matches!(i.str(*name), Some("transmute" | "transmute_unchecked"))
+                        })
+                        && same_slice_or_str_ptr(cx.table, ptr_ty, cx.func.values[args[0]].ty) =>
+                {
+                    pointer = self.canon(args[0]);
+                }
                 Some(OpKind::Field {
                     base,
-                    variant: None,
+                    variant,
                     field,
-                }) => {
+                }) if is_slice_ptr(cx.table, ptr_ty) => {
                     let b = self.canon(*base);
-                    if let Some(OpKind::Aggregate { fields, .. }) = cx.def_use.def_kind(cx.func, b)
+                    if let Some(OpKind::Aggregate {
+                        variant: agg_v,
+                        active_field: None,
+                        fields,
+                        ..
+                    }) = cx.def_use.def_kind(cx.func, b)
                     {
-                        if let Some(&elem) = fields.get(*field as usize) {
-                            pointer = self.canon(elem);
-                            continue;
+                        if variant.unwrap_or(0) == *agg_v
+                            && !self.aggregate_base_is_mutated(cx.func, b)
+                        {
+                            if let Some(&elem) = fields.get(*field as usize) {
+                                if same_slice_or_str_ptr(cx.table, ptr_ty, cx.func.values[elem].ty)
+                                {
+                                    pointer = self.canon(elem);
+                                    continue;
+                                }
+                            }
                         }
                     }
                     break;
@@ -1947,11 +1972,22 @@ impl WitnessIntervals {
                     _ => break,
                 },
                 Some(OpKind::Cast {
-                    kind:
-                        CastKind::PtrToPtr
-                        | CastKind::PointerCoercion
-                        | CastKind::Subtype
-                        | CastKind::Transmute,
+                    kind: CastKind::PointerCoercion,
+                    v: source,
+                    from,
+                    to,
+                }) if is_slice_ptr(cx.table, *to) => {
+                    if let Some(arr_len) = array_pointer_length(cx.table, *from) {
+                        return WIv::point(u128::from(arr_len).saturating_sub(trim).min(max));
+                    }
+                    if same_slice_or_str_ptr(cx.table, *to, *from) {
+                        pointer = self.canon(*source);
+                        continue;
+                    }
+                    break;
+                }
+                Some(OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::Transmute,
                     v: source,
                     from,
                     to,
@@ -2027,6 +2063,31 @@ impl WitnessIntervals {
         iv.lo = iv.lo.saturating_sub(trim);
         iv.hi = iv.hi.saturating_sub(trim);
         iv
+    }
+
+    fn aggregate_base_is_mutated(&self, func: &Func, base_canon: ValueId) -> bool {
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::SetField { base, .. } if self.canon(*base) == base_canon => {
+                        return true;
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        mutable: true,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        ..
+                    } if self.canon(*v) == base_canon => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 }
 
@@ -2319,6 +2380,14 @@ fn slice_elem(table: &TypeTable, ty: TypeId) -> Option<Option<TypeId>> {
 
 fn is_slice_ptr(table: &TypeTable, ty: TypeId) -> bool {
     slice_elem(table, ty).is_some()
+}
+
+fn array_pointer_length(table: &TypeTable, ty: TypeId) -> Option<u64> {
+    let pointee = table.pointee(ty)?;
+    match table.get(table.peeled(pointee)).map(|d| &d.kind) {
+        Some(TypeKind::Array { length, .. }) => Some(*length),
+        _ => None,
+    }
 }
 
 fn same_slice_ptr(table: &TypeTable, a: TypeId, b: TypeId) -> bool {

@@ -366,12 +366,26 @@ pub fn collect_item_signature_types(
 }
 
 /// Specializes internal enums across all live items' `TypeTable`s under `OptimizerMode::On`.
+#[cfg(test)]
 pub fn specialize_table(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     offered: &[JsName],
     extra_excluded: &BTreeSet<TypeId>,
     opts: &Opts,
+) -> EnumReprPlan {
+    specialize_table_with_body_undo(table, reachable, offered, extra_excluded, opts, None)
+}
+
+/// Like [`specialize_table`], optionally recording original `Body`s for items whose `ConstTree`
+/// constants are rewritten in place by newtype erasure so Phase A/C retries can restore them.
+pub fn specialize_table_with_body_undo(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    offered: &[JsName],
+    extra_excluded: &BTreeSet<TypeId>,
+    opts: &Opts,
+    body_undo: Option<&mut Vec<(JsName, Body)>>,
 ) -> EnumReprPlan {
     if !opts.is_optimized() {
         return EnumReprPlan::default();
@@ -437,7 +451,7 @@ pub fn specialize_table(
         || !plan.newtype_erasures.is_empty()
         || !plan.immutable_int_tag_enums.is_empty()
     {
-        rewrite_shared_interns(table, reachable, &plan);
+        rewrite_shared_interns(table, reachable, &plan, body_undo);
     }
     plan
 }
@@ -2378,6 +2392,7 @@ fn rewrite_shared_interns(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     plan: &EnumReprPlan,
+    mut body_undo: Option<&mut Vec<(JsName, Body)>>,
 ) {
     let mut mutated_interns: BTreeMap<usize, Arc<Interns>> = BTreeMap::new();
     let mut rewritten_arcs: BTreeSet<usize> = BTreeSet::new();
@@ -2418,13 +2433,19 @@ fn rewrite_shared_interns(
         }
         if !plan.newtype_erasures.is_empty() {
             if let Some(body) = item.jir.body.as_mut() {
-                rewrite_body_const_trees(body, &shared.types, &plan.newtype_erasures);
+                rewrite_body_const_trees_recorded(
+                    name,
+                    body,
+                    &shared.types,
+                    &plan.newtype_erasures,
+                    body_undo.as_deref_mut(),
+                );
             }
         }
     }
     // Keep non-reachable items sharing any rewritten `Interns` allocation on the same `Arc` so no
     // downstream table scan can ever observe a pre-specialization `TypeTable`.
-    for item in table.values_mut() {
+    for (name, item) in table.iter_mut() {
         let Some(orig_interns) = item.jir.interns() else {
             continue;
         };
@@ -2438,7 +2459,13 @@ fn rewrite_shared_interns(
             }
             if !plan.newtype_erasures.is_empty() {
                 if let Some(body) = item.jir.body.as_mut() {
-                    rewrite_body_const_trees(body, &shared.types, &plan.newtype_erasures);
+                    rewrite_body_const_trees_recorded(
+                        name,
+                        body,
+                        &shared.types,
+                        &plan.newtype_erasures,
+                        body_undo.as_deref_mut(),
+                    );
                 }
             }
         }
@@ -2446,25 +2473,100 @@ fn rewrite_shared_interns(
     drop(pinned_orig);
 }
 
+fn const_tree_has_aggregate(tree: &ConstTree) -> bool {
+    match tree {
+        ConstTree::Aggregate(_) => true,
+        ConstTree::Variant { fields, .. } | ConstTree::Slice(fields) => {
+            fields.iter().any(const_tree_has_aggregate)
+        }
+        ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
+            const_tree_has_aggregate(inner)
+        }
+        _ => false,
+    }
+}
+
+fn body_has_aggregate_const(body: &Body) -> bool {
+    match &body.kind {
+        BodyKind::Static { init, .. } => const_tree_has_aggregate(init),
+        BodyKind::Vtable { .. } => false,
+        BodyKind::Function { blocks, .. } => {
+            let op_has_agg = |op: &Operand| match &op.kind {
+                OperandKind::Constant(Constant::Memory(tree)) => const_tree_has_aggregate(tree),
+                _ => false,
+            };
+            blocks.iter().any(|block| {
+                block.statements.iter().any(|stmt| match &stmt.kind {
+                    StatementKind::Assign { value, .. } => match value {
+                        Rvalue::Use(op)
+                        | Rvalue::Repeat { value: op, .. }
+                        | Rvalue::Cast { value: op, .. }
+                        | Rvalue::Unary { value: op, .. }
+                        | Rvalue::WrapUnsafeBinder(op) => op_has_agg(op),
+                        Rvalue::Binary { left, right, .. } => op_has_agg(left) || op_has_agg(right),
+                        Rvalue::Aggregate { operands, .. } => operands.iter().any(op_has_agg),
+                        _ => false,
+                    },
+                    StatementKind::Assume(op) => op_has_agg(op),
+                    StatementKind::CopyNonOverlapping {
+                        source,
+                        destination,
+                        count,
+                    } => op_has_agg(source) || op_has_agg(destination) || op_has_agg(count),
+                    _ => false,
+                }) || match &block.terminator {
+                    Terminator::Switch { discriminant, .. } => op_has_agg(discriminant),
+                    Terminator::Assert { condition, .. } => op_has_agg(condition),
+                    Terminator::Call(call) => {
+                        op_has_agg(&call.function) || call.arguments.iter().any(op_has_agg)
+                    }
+                    _ => false,
+                }
+            })
+        }
+    }
+}
+
+fn rewrite_body_const_trees_recorded(
+    name: &JsName,
+    body: &mut Body,
+    types: &TypeTable,
+    erasures: &BTreeMap<TypeId, TransparentField>,
+    body_undo: Option<&mut Vec<(JsName, Body)>>,
+) {
+    if !body_has_aggregate_const(body) {
+        return;
+    }
+    let Some(undo) = body_undo else {
+        let _ = rewrite_body_const_trees(body, types, erasures);
+        return;
+    };
+    let snapshot = body.clone();
+    if rewrite_body_const_trees(body, types, erasures) {
+        undo.push((name.clone(), snapshot));
+    }
+}
+
 /// Unwraps `ConstTree::Aggregate` wrappers for structs newly erased in `erasures` (without
 /// stripping wrappers that were already transparent in the backend) so every downstream pass
 /// (`const_fold`, `const_i64_pair`, `partial_escape`, `range`, `witness`, `constant.rs`) sees
-/// canonical peeled constants.
+/// canonical peeled constants. Returns `true` if at least one `ConstTree::Aggregate` was stripped.
 fn rewrite_body_const_trees(
     body: &mut Body,
     types: &TypeTable,
     erasures: &BTreeMap<TypeId, TransparentField>,
-) {
+) -> bool {
     let result_ty = body.signature.result;
+    let mut changed = false;
     match &mut body.kind {
         BodyKind::Static { init, .. } => {
-            rewrite_const_tree(init, result_ty, types, erasures, 0);
+            changed |= rewrite_const_tree(init, result_ty, types, erasures, 0);
         }
         BodyKind::Vtable { .. } => {}
         BodyKind::Function { blocks, .. } => {
-            let rewrite_op = |op: &mut Operand| {
+            let mut rewrite_op = |op: &mut Operand| {
                 if let OperandKind::Constant(Constant::Memory(tree)) = &mut op.kind {
-                    rewrite_const_tree(tree, op.ty, types, erasures, 0);
+                    changed |= rewrite_const_tree(tree, op.ty, types, erasures, 0);
                 }
             };
             for block in blocks {
@@ -2528,6 +2630,7 @@ fn rewrite_body_const_trees(
             }
         }
     }
+    changed
 }
 
 fn rewrite_const_tree(
@@ -2536,14 +2639,15 @@ fn rewrite_const_tree(
     types: &TypeTable,
     erasures: &BTreeMap<TypeId, TransparentField>,
     depth: u32,
-) {
+) -> bool {
     if depth > 256 {
-        return;
+        return false;
     }
     let Some(desc) = types.get(ty) else {
-        return;
+        return false;
     };
     if let Some(&tf) = erasures.get(&ty) {
+        let mut changed = false;
         if let ConstTree::Aggregate(fields) = tree {
             if let TypeKind::Adt {
                 form: NominalForm::Struct,
@@ -2556,51 +2660,53 @@ fn rewrite_const_tree(
                     if fields.len() == variant.fields.len() && idx < fields.len() {
                         let inner = std::mem::replace(&mut fields[idx], ConstTree::Unit);
                         *tree = inner;
+                        changed = true;
                     }
                 }
             }
         }
-        rewrite_const_tree(tree, tf.ty, types, erasures, depth + 1);
-        return;
+        changed |= rewrite_const_tree(tree, tf.ty, types, erasures, depth + 1);
+        return changed;
     }
     // Pre-existing backend-transparent wrappers and pattern types were already peeled by
     // `backend/src/jir/encode/constant.rs::const_tree`, so do NOT strip `ConstTree::Aggregate`.
     if let Some(tf) = desc.js.transparent {
         if tf.ty != ty {
-            rewrite_const_tree(tree, tf.ty, types, erasures, depth + 1);
+            return rewrite_const_tree(tree, tf.ty, types, erasures, depth + 1);
         }
-        return;
+        return false;
     }
     if let TypeKind::Pattern(base) = desc.kind {
         if base != ty {
-            rewrite_const_tree(tree, base, types, erasures, depth + 1);
+            return rewrite_const_tree(tree, base, types, erasures, depth + 1);
         }
-        return;
+        return false;
     }
 
+    let mut changed = false;
     match tree {
         ConstTree::Aggregate(fields) => match &desc.kind {
             TypeKind::Adt { variants, .. } => {
                 if let Some(v) = variants.first() {
                     for (sub, fd) in fields.iter_mut().zip(&v.fields) {
-                        rewrite_const_tree(sub, fd.ty, types, erasures, depth + 1);
+                        changed |= rewrite_const_tree(sub, fd.ty, types, erasures, depth + 1);
                     }
                 }
             }
             TypeKind::Tuple(elems) => {
                 for (sub, &e_ty) in fields.iter_mut().zip(elems) {
-                    rewrite_const_tree(sub, e_ty, types, erasures, depth + 1);
+                    changed |= rewrite_const_tree(sub, e_ty, types, erasures, depth + 1);
                 }
             }
             TypeKind::Array { element, .. } => {
                 let elem = *element;
                 for sub in fields.iter_mut() {
-                    rewrite_const_tree(sub, elem, types, erasures, depth + 1);
+                    changed |= rewrite_const_tree(sub, elem, types, erasures, depth + 1);
                 }
             }
             TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
                 for (sub, &u_ty) in fields.iter_mut().zip(upvars) {
-                    rewrite_const_tree(sub, u_ty, types, erasures, depth + 1);
+                    changed |= rewrite_const_tree(sub, u_ty, types, erasures, depth + 1);
                 }
             }
             _ => {}
@@ -2609,13 +2715,13 @@ fn rewrite_const_tree(
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                 let pt = *pointee;
                 for sub in fields.iter_mut() {
-                    rewrite_const_tree(sub, pt, types, erasures, depth + 1);
+                    changed |= rewrite_const_tree(sub, pt, types, erasures, depth + 1);
                 }
             }
             TypeKind::Adt { variants, .. } => {
                 if let Some(v) = variants.get(*variant as usize) {
                     for (sub, fd) in fields.iter_mut().zip(&v.fields) {
-                        rewrite_const_tree(sub, fd.ty, types, erasures, depth + 1);
+                        changed |= rewrite_const_tree(sub, fd.ty, types, erasures, depth + 1);
                     }
                 }
             }
@@ -2625,7 +2731,7 @@ fn rewrite_const_tree(
             if let TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } =
                 desc.kind
             {
-                rewrite_const_tree(inner, pointee, types, erasures, depth + 1);
+                changed |= rewrite_const_tree(inner, pointee, types, erasures, depth + 1);
             }
         }
         ConstTree::Slice(elems) => {
@@ -2641,16 +2747,16 @@ fn rewrite_const_tree(
             };
             if let Some(e) = elem_ty {
                 for sub in elems.iter_mut() {
-                    rewrite_const_tree(sub, e, types, erasures, depth + 1);
+                    changed |= rewrite_const_tree(sub, e, types, erasures, depth + 1);
                 }
             }
         }
         ConstTree::Dyn { data, concrete, .. } => {
             let concrete_ty = *concrete;
             if let ConstTree::Reference(inner) = data.as_mut() {
-                rewrite_const_tree(inner, concrete_ty, types, erasures, depth + 1);
+                changed |= rewrite_const_tree(inner, concrete_ty, types, erasures, depth + 1);
             } else {
-                rewrite_const_tree(data, concrete_ty, types, erasures, depth + 1);
+                changed |= rewrite_const_tree(data, concrete_ty, types, erasures, depth + 1);
             }
         }
         ConstTree::Unit
@@ -2662,6 +2768,7 @@ fn rewrite_const_tree(
         | ConstTree::StaticField { .. }
         | ConstTree::StaticSlice { .. } => {}
     }
+    changed
 }
 
 fn build_global_type_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<TypeId, TypeDescriptor> {

@@ -243,6 +243,7 @@ impl TableUndoLog {
 /// Outputs of Phase A (enum specialization and initial JIR-R build).
 struct StageA {
     unspec_shells: Option<JirShellSnapshot>,
+    enum_body_undo: Vec<(JsName, crate::jir::semantic::Body)>,
     enum_excluded: BTreeSet<rcgjs_object::jir::semantic::TypeId>,
     enum_plan: EnumReprPlan,
     pristine_shells: Option<JirShellSnapshot>,
@@ -484,14 +485,16 @@ impl<'a> LaneDriver<'a> {
             (self.opts.is_optimized() && allow_enum_repr)
                 .then(|| JirShellSnapshot::capture(self.table))
         });
+        let mut enum_body_undo: Vec<(JsName, crate::jir::semantic::Body)> = Vec::new();
         let mut enum_plan = if allow_enum_repr {
             crate::profile::time("lane.A.enum_repr", || {
-                crate::plan::enum_repr::specialize_table(
+                crate::plan::enum_repr::specialize_table_with_body_undo(
                     self.table,
                     self.reachable,
                     &self.original_names,
                     &enum_excluded,
                     self.opts,
+                    unspec_shells.is_some().then_some(&mut enum_body_undo),
                 )
             })
         } else {
@@ -531,12 +534,18 @@ impl<'a> LaneDriver<'a> {
                             self.defined.remove(old_sentinel);
                             self.live.remove(old_sentinel);
                         }
-                        enum_plan = crate::plan::enum_repr::specialize_table(
+                        for (name, body) in enum_body_undo.drain(..) {
+                            if let Some(item) = self.table.get_mut(&name) {
+                                item.jir.body = Some(body);
+                            }
+                        }
+                        enum_plan = crate::plan::enum_repr::specialize_table_with_body_undo(
                             self.table,
                             self.reachable,
                             &self.original_names,
                             &enum_excluded,
                             self.opts,
+                            Some(&mut enum_body_undo),
                         );
                         self.install_enum_sentinels(&enum_plan);
                         let ctx = self.indexes.default_analysis_ctx(&default_heap);
@@ -590,6 +599,7 @@ impl<'a> LaneDriver<'a> {
         (
             StageA {
                 unspec_shells,
+                enum_body_undo,
                 enum_excluded,
                 enum_plan,
                 pristine_shells,
@@ -2039,17 +2049,23 @@ impl<'a> LaneDriver<'a> {
                     self.live.remove(old_sentinel);
                 }
                 unspec.restore(self.table);
+                for (name, body) in stage_a.enum_body_undo.drain(..) {
+                    if let Some(item) = self.table.get_mut(&name) {
+                        item.jir.body = Some(body);
+                    }
+                }
                 crate::plan::enum_repr::collect_item_signature_types(
                     self.table,
                     enum_conflict_items,
                     &mut stage_a.enum_excluded,
                 );
-                stage_a.enum_plan = crate::plan::enum_repr::specialize_table(
+                stage_a.enum_plan = crate::plan::enum_repr::specialize_table_with_body_undo(
                     self.table,
                     self.reachable,
                     &self.original_names,
                     &stage_a.enum_excluded,
                     self.opts,
+                    Some(&mut stage_a.enum_body_undo),
                 );
                 self.install_enum_sentinels(&stage_a.enum_plan);
                 stage_a.pristine_shells = Some(JirShellSnapshot::capture(self.table));
