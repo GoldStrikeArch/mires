@@ -597,6 +597,7 @@ fn lower_retargeted(
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     match function::lower(&input, func, plan, region) {
         Ok(item) => jsast::stmt_to_string(&item.decl),
@@ -1841,6 +1842,7 @@ fn a_hoisting_lowering_names_its_bigint_constants_and_widens_constant_shift_amou
             heap: None,
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         match function::lower(&input, &func, &plan, straight(&func)) {
             Ok(item) => item,
@@ -2297,6 +2299,7 @@ fn if_and_while_regions_spell_tests_and_loops() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let lowered = function::lower(&input, &func, &plan, region()).expect("lowers with maps");
     let (mapped, mappings) =
@@ -2584,6 +2587,7 @@ fn cells_slots_and_direct_calls_match_the_14_pointers_entry() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let err = function::lower(&input, &func, &plan, straight(&func))
         .err()
@@ -3545,6 +3549,7 @@ fn asserts_call_the_panic_lang_item_with_a_location() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let lowered = function::lower(&input, &func, &plan, straight(&func)).expect("lowers");
     assert_eq!(
@@ -3589,6 +3594,7 @@ fn statics_and_vtables() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let lowered = super::super::lower_item(&input).expect("static lowers");
     assert_eq!(jsast::stmt_to_string(&lowered.decl), "let S = [5];\n");
@@ -3638,6 +3644,7 @@ fn statics_and_vtables() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let lowered = super::super::lower_item(&input).expect("vtable lowers");
     assert_eq!(
@@ -3690,6 +3697,7 @@ fn a_dyn_drop_calls_vtable_slot_zero_when_it_is_not_null() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let lowered = function::lower(&input, &func, &plan, straight(&func)).expect("lowers");
     assert_eq!(
@@ -3733,6 +3741,7 @@ fn unsupported_ops_decline_with_a_class() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let err = function::lower(&input, &func, &plan, straight(&func))
         .err()
@@ -3801,6 +3810,7 @@ fn lower_with(
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     match function::lower(&input, func, plan, region) {
         Ok(item) => jsast::stmt_to_string(&item.decl),
@@ -5432,6 +5442,7 @@ fn flat_abi_i64_pair_param_with_param_cell_declares_box_instead_of_rebinding_mis
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let lowered = function::lower(&input, &func, &plan, straight(&func)).expect("lowers");
     let js = jsast::stmt_to_string(&lowered.decl);
@@ -5847,6 +5858,7 @@ fn fuse_local_bytes_str_eliminates_roundtrip_local() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let lowered = function::lower(&input, &func, &plan, straight(&func)).expect("lowers");
     let js = jsast::stmt_to_string(&lowered.decl);
@@ -6463,6 +6475,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let js1 = jsast::stmt_to_string(
         &function::lower(&input1, &f1, &p1, straight(&f1))
@@ -6604,6 +6617,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let js3 = jsast::stmt_to_string(
         &function::lower(&input3, &f3, &p3, straight(&f3))
@@ -8133,6 +8147,7 @@ fn const_static_field_lowers_direct_indirect_raw_nested_and_dyn_projections() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     assert!(
         function::lower(&bad_input, &func, &plan, straight(&func)).is_err(),
@@ -8649,6 +8664,7 @@ fn float_nan_payload_constants_preserve_bits_and_keep_canonical_nan_compact() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let res = function::lower(&input, &f, &p, straight(&f));
     assert!(res.is_err(), "expected f16 constant lowering to decline");
@@ -10016,6 +10032,7 @@ fn release_speed_inlines_f2i_strips_int32_only_wraps_and_uses_typed_array_repeat
             heap: None,
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         jsast::stmt_to_string(
             &function::lower(&input, func, plan, region)
@@ -10235,6 +10252,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
                 heap: Some(heap),
                 nested_clone: crate::lower::NestedClone::default(),
                 fat_str: false,
+                track_panic_unwind: false,
             };
             jsast::stmt_to_string(
                 &function::lower(&input, func, plan, region)
@@ -10544,6 +10562,7 @@ fn phase4_inline_overwrite_copy_one_and_sfp_len() {
             heap: Some(&tier_a),
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         jsast::stmt_to_string(
             &function::lower(&input, func, plan, region)
@@ -10835,6 +10854,7 @@ fn smi_u32_struct_fields_store_and_compare_signed_i32_and_cast_back_to_u32() {
         heap: Some(&heap),
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let lowered = super::function::lower(&input, &f, &fuse_plan, structured.region).unwrap();
     let js = jsast::stmt_to_string(&lowered.decl);
@@ -11044,6 +11064,7 @@ fn pow2_unsigned_div_rem_shifts_and_masks_while_signed_keeps_div_rem() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let js_u = jsast::stmt_to_string(
         &super::function::lower(&input_u, &f_u, &fuse_u, struct_u.region)
@@ -11134,6 +11155,7 @@ fn pow2_unsigned_div_rem_shifts_and_masks_while_signed_keeps_div_rem() {
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let js_s = jsast::stmt_to_string(
         &super::function::lower(&input_s, &f_s, &fuse_s, struct_s.region)
@@ -11617,6 +11639,7 @@ fn optimized_inline_overwrite_without_typed_heap_and_array_literal() {
             heap: Some(&no_tier_a),
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         jsast::stmt_to_string(
             &function::lower(&input, func, plan, straight(func))
@@ -11831,6 +11854,7 @@ fn inline_read_array_window_folds_from_le_bytes_when_clean() {
             heap: Some(heap),
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         jsast::stmt_to_string(
             &function::lower(&input, func, plan, straight(func))
@@ -12124,6 +12148,7 @@ fn direct_plain_store_under_raw_alloc_respects_box_tracking_and_proto_guard() {
             heap: Some(&raw_alloc_heap),
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         jsast::stmt_to_string(
             &function::lower(&input, func, plan, straight(func))
@@ -12436,6 +12461,7 @@ fn deref_through_double_mut_ref_overwrites_pointee_in_place() {
         heap: Some(&raw_alloc_heap),
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let js = jsast::stmt_to_string(
         &function::lower(&input, &f, &pl, straight(&f))

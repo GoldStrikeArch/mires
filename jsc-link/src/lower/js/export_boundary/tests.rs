@@ -2690,6 +2690,7 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
         heap: Some(&heap),
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
         final_lowering: true,
     };
     let lowered = crate::lower::lower_item(&input).expect("JsExportOut lowers cleanly");
@@ -4367,6 +4368,7 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
             heap: Some(&heap),
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
             final_lowering: true,
         };
         crate::lower::lower_item(&input).expect("marshal intrinsic lowers cleanly")
@@ -5762,6 +5764,7 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
                 heap: Some(&heap),
                 nested_clone: crate::lower::NestedClone::default(),
                 fat_str: false,
+                track_panic_unwind: false,
                 final_lowering: true,
             };
             crate::lower::lower_item(&input).expect("codec item lowers cleanly")

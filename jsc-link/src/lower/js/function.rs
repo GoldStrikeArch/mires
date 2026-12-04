@@ -393,6 +393,7 @@ fn build_js_cx<'a>(
             ascii,
             fat_str: input.fat_str,
             track_alloc_origins: input.final_lowering && input.opts.needs_lane_telemetry(),
+            track_panic_unwind: input.track_panic_unwind,
         },
     )
 }
@@ -1802,6 +1803,7 @@ fn finish(
         }
         let cfg = super::verify_ast::VerifyConfig {
             spills: input.spills,
+            spills_exact: input.abi.is_some() || !input.spills.is_empty(),
             known_globals,
         };
         if let Err(errors) = super::verify_ast::verify_decl(&decl, &cfg) {
@@ -2172,6 +2174,7 @@ mod tests {
                 heap: None,
                 nested_clone: NestedClone::default(),
                 fat_str: false,
+                track_panic_unwind: false,
             };
             let lowered = try_lower_slice_sort(&input, &func, None)
                 .expect("lowering succeeds")
@@ -2663,6 +2666,7 @@ mod tests {
                 heap: None,
                 nested_clone: NestedClone::default(),
                 fat_str: false,
+                track_panic_unwind: false,
             };
             let lowered = try_lower_slice_sort(&input, &func, None)
                 .expect("lowering succeeds")

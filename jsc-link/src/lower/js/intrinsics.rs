@@ -4663,6 +4663,7 @@ mod tests {
                 heap: Some(&heap),
                 nested_clone: NestedClone::default(),
                 fat_str: false,
+                track_panic_unwind: false,
             };
             jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
         };
@@ -4935,6 +4936,7 @@ mod tests {
                 heap: None,
                 nested_clone: NestedClone::default(),
                 fat_str: false,
+                track_panic_unwind: false,
             };
             jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
         };
@@ -5262,6 +5264,7 @@ mod tests {
                 heap: None,
                 nested_clone: NestedClone::default(),
                 fat_str: false,
+                track_panic_unwind: false,
             };
             jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
         };
@@ -5510,6 +5513,7 @@ mod tests {
             heap: None,
             nested_clone: NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         jsast::stmt_to_string(&crate::lower::lower_func(&input, &func).expect("lower").decl)
     }
@@ -5893,6 +5897,7 @@ mod tests {
                 heap: None,
                 nested_clone: NestedClone::default(),
                 fat_str: false,
+                track_panic_unwind: false,
             };
             jsast::stmt_to_string(&crate::lower::lower_func(&input, &func).expect("lower").decl)
         };

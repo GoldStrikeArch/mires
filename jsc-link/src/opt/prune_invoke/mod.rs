@@ -296,6 +296,41 @@ pub(crate) fn program_has_unwinding_panic(
     })
 }
 
+/// Whether any reachable function in the program directly invokes `__rt.js_panic_error`
+/// (either via `mires-std`'s `#[panic_handler]` or via `std::rt::begin_panic` / `resume_unwind`).
+/// When `true`, emitted Rust cleanup landing pads bracket their `Drop` paths with
+/// `__rt.unwind_enter` / `__rt.unwind_exit` so `std::thread::panicking()` and double-panic
+/// detection stay exact across both `catch_unwind` and uncaught JS boundary exits.
+pub(crate) fn program_uses_js_panic_error(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+) -> bool {
+    funcs.iter().any(|(name, res)| {
+        let Ok(func) = res else {
+            return false;
+        };
+        let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
+            return false;
+        };
+        func.blocks.iter().any(|block| {
+            block.all_ops().any(|op| {
+                let OpKind::Call { callee, .. } = &op.kind else {
+                    return false;
+                };
+                match callee {
+                    Callee::Runtime { member, .. } => {
+                        interns.str(*member) == Some("js_panic_error")
+                    }
+                    Callee::Foreign { symbol, .. } => {
+                        interns.str(*symbol) == Some("js_panic_error")
+                    }
+                    _ => false,
+                }
+            })
+        })
+    })
+}
+
 pub(crate) fn is_panic_impl_item(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,

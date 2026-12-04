@@ -25,6 +25,8 @@ unsafe extern "C-unwind" {
     fn js_epoch_ms() -> f64;
     fn js_getrandom_bytes(ptr: *mut u8, len: usize) -> u32;
     fn js_catch_unwind(f: extern "C-unwind" fn(*mut u8) -> i32, arg: *mut u8) -> JsCatchResult;
+    fn js_unwind_depth() -> usize;
+    fn js_set_unwind_depth(depth: usize);
 }
 
 #[inline]
@@ -134,4 +136,16 @@ pub(crate) fn catch_unwind_raw(
     // SAFETY: `__rt.js_catch_unwind` invokes `f(arg)` inside JS `try/catch`,
     // rethrowing abort errors and returning `{ ok: true, value }` or `{ ok: false, error }`.
     unsafe { js_catch_unwind(f, arg) }
+}
+
+#[inline]
+pub(crate) fn unwind_depth() -> usize {
+    // SAFETY: `__rt.js_unwind_depth` reads the host unwind landing-pad depth counter.
+    unsafe { js_unwind_depth() }
+}
+
+#[inline]
+pub(crate) fn set_unwind_depth(depth: usize) {
+    // SAFETY: `__rt.js_set_unwind_depth` restores the host unwind landing-pad depth counter.
+    unsafe { js_set_unwind_depth(depth) }
 }

@@ -343,8 +343,8 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mj
 | `js-extern-macro/`, `js-macro/` | Proc macros for `#[js_export]`, `#[js_opaque]`, `#[js_extern]` bindings, and inline `js!{}` blocks |
 | `runtime/` | Canonical runtime shim (`runtime/shim.js`), trimmed per build |
 | `patches/` | Small `core`/`alloc` patches (scalar `memchr`/`memrchr`, non-formatting panic stubs, native string/vec/rc markers, unwind personality) |
-| [`oracle/`](oracle/README.md) | Continuous differential oracle (`coretests`, `alloctests`, `rustc-ui`, 59 `crates.io` suites, 64 unmodified upstream crate suites, and multi-engine JS↔Rust FFI) |
-| `scripts/`, `examples/` | Build drivers, test suites, differential fuzzer, and standalone examples |
+| [`oracle/`](oracle/README.md) | Continuous differential oracle (`coretests`, `alloctests`, `alloc-internal`, `std-tests`, `rustc-ui`, 1,069 pinned upstream `rustc-ui`/`miri-pass` tests, 95 `crates.io` suites, 101 unmodified upstream crate suites, 58 multi-engine adversarial safe-Rust stress tests, and multi-engine JS↔Rust FFI) |
+| `scripts/`, `examples/` | Build drivers, test suites, differential AST/CFG fuzzers + structural shrinker (`scripts/fuzz/`), pass bisector (`scripts/bisect-pass.mjs`), standalone examples, and 4 multi-crate composed stress apps (`examples/apps/`) |
 | [`experiments/`](experiments/README.md) | OSS benchmarks, 9-compiler library matrix, and comparator ports |
 | `experiments-pro/` | Local-only private benchmarks (ignored by Git) |
 
@@ -358,11 +358,14 @@ SKIP_BUILD=1 npm run test:cleanup
 
 # Continuous differential oracle (native rustc vs mires, RCGJS_WITNESS_CHECK=1)
 node oracle/run-oracle.mjs --tier fast
+node oracle/run-rustc-ui-upstream.mjs --tier fast
 node oracle/run-upstream-crates.mjs --tier fast
+node oracle/run-adversarial-safe.mjs --profiles dev,release-size,release-speed --engines node,bun,deno --polluted-proto
 node oracle/run-js-ffi.mjs --tier fast --require-tsc
+bash scripts/apps-e2e.sh
 ```
 
-`scripts/check.sh` runs formatting checks, Clippy (`-D warnings`), workspace unit and property tests with `RCGJS_WITNESS_CHECK=1`, runtime shim tests, sysroot cache-key checks, landing-pad pruning tests, and multi-chunk linking tests. See [`oracle/README.md`](oracle/README.md) for the full differential oracle suites (**8,247** 3-profile `coretests`/`alloctests`/`rustc-ui`/59-crate differential tests, **15,254** unmodified upstream crate tests across 64 crates with 0 release skips, and **207** multi-engine Node/Bun/Deno JS↔Rust FFI runs + strict `tsc`).
+`scripts/check.sh` runs formatting checks, Clippy (`-D warnings`), workspace unit, property, and JIR-R translation-validation tests with `RCGJS_WITNESS_CHECK=1`, runtime shim tests, sysroot cache-key checks, landing-pad pruning tests, and multi-chunk linking tests. See [`oracle/README.md`](oracle/README.md) for the full differential oracle suites (`coretests`/`alloctests`/`alloc-internal`/`std-tests`/`rustc-ui`, **1,069** pinned upstream `rustc/tests/ui` + `miri/tests/pass` tests, **95** `crates.io` suites, **101** unmodified upstream crate suites across `dev`/`release-size`/`release-speed`, **1,044** multi-engine adversarial safe-Rust executions, and **207** multi-engine Node/Bun/Deno JS↔Rust FFI runs + strict `tsc`) and [`examples/apps/README.md`](examples/apps/README.md) for the 4 multi-crate composed stress apps.
 
 ## Documentation
 

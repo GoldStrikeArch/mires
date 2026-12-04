@@ -87,6 +87,10 @@ impl fmt::Display for AstVerifyError {
 pub struct VerifyConfig<'a> {
     /// Flat-ABI spill register names allocated for this program (e.g. `$r1`, `$r2`).
     pub spills: &'a [JsName],
+    /// When `true`, `spills` is the exact authoritative spill register set from `AbiPlan` and
+    /// default `$r1..$rN` identifiers outside `spills` (such as user-exported statics or
+    /// functions colliding with `$r1`) are not treated as spill registers.
+    pub spills_exact: bool,
     /// Known module-level global bindings (e.g. hoisted consts or `defined` items).
     pub known_globals: BTreeSet<&'a str>,
 }
@@ -340,6 +344,7 @@ impl ScratchState {
 struct AstVerifier<'a> {
     known_globals: BTreeSet<&'a str>,
     spill_names: BTreeSet<String>,
+    spills_exact: bool,
     scopes: Vec<BTreeMap<String, BindingKind>>,
     controls: Vec<ControlFrame>,
     errors: Vec<AstVerifyError>,
@@ -356,6 +361,7 @@ impl<'a> AstVerifier<'a> {
         Self {
             known_globals: cfg.known_globals.clone(),
             spill_names,
+            spills_exact: cfg.spills_exact,
             scopes: Vec::new(),
             controls: Vec::new(),
             errors: Vec::new(),
@@ -407,7 +413,7 @@ impl<'a> AstVerifier<'a> {
         if self.is_lexically_bound(name) {
             return false;
         }
-        self.spill_names.contains(name) || is_default_spill_name(name)
+        self.spill_names.contains(name) || (!self.spills_exact && is_default_spill_name(name))
     }
 
     fn is_i64_scratch(&self, name: &str) -> Option<usize> {
@@ -1648,6 +1654,7 @@ mod tests {
         let spills = [JsName::new("$r1".to_owned()), JsName::new("$r6".to_owned())];
         let cfg = VerifyConfig {
             spills: &spills,
+            spills_exact: true,
             known_globals: BTreeSet::new(),
         };
         // Matches ES2018 hoisted-BigInt unpacking of a primary `u64` return before reading
@@ -1763,5 +1770,41 @@ mod tests {
         assert!(mixed.contains("post_opt"));
         assert!(mixed.contains("i64_pair"));
         assert!(!mixed.contains("sroa"));
+    }
+
+    #[test]
+    fn exact_spill_set_ignores_user_globals_named_dollar_r() {
+        let spills = [JsName::new("$r1_1".to_owned())];
+        let cfg = VerifyConfig {
+            spills: &spills,
+            spills_exact: true,
+            known_globals: BTreeSet::from(["$r1", "$r2", "$r1_1"]),
+        };
+        let ok_decl = jsast::function(
+            "user_named_r1_and_r2",
+            vec![],
+            vec![
+                jsast::let_("seed", jsast::id("$r1")),
+                jsast::let_("v", jsast::call(jsast::id("$r2"), vec![jsast::id("seed")])),
+                jsast::let_("out", jsast::id("$r1_1")),
+                jsast::ret(Expr::Binary(
+                    BinOp::Add,
+                    Box::new(jsast::id("v")),
+                    Box::new(jsast::id("out")),
+                )),
+            ],
+        );
+        verify_decl(&ok_decl, &cfg).expect("user $r1/$r2 must not be flagged as spills");
+
+        let bad_decl = jsast::function(
+            "unsafe_renamed_spill",
+            vec![],
+            vec![jsast::ret(jsast::id("$r1_1"))],
+        );
+        let errs = verify_decl(&bad_decl, &cfg).expect_err("renamed spill $r1_1 must be checked");
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1_1"
+        )));
     }
 }

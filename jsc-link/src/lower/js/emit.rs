@@ -1024,17 +1024,22 @@ impl<'a> JsCx<'a> {
                 self.mark(&mut body, &mut None, self.op_loc(op));
                 body.append(&mut stmts);
                 body.push(jsast::assign_stmt(jsast::id(success), jsast::num(1.0)));
+                let mut handler = vec![jsast::if_(
+                    jsast::rt_call("is_abort", vec![jsast::id(binding)]),
+                    vec![jsast::throw(jsast::id(binding))],
+                )];
+                if self.track_panic_unwind {
+                    handler.push(jsast::expr_stmt(jsast::rt_call(
+                        "unwind_enter",
+                        vec![jsast::id(binding)],
+                    )));
+                }
+                handler.push(jsast::assign_stmt(jsast::id(exception), jsast::id(binding)));
+                handler.push(jsast::assign_stmt(jsast::id(success), jsast::num(0.0)));
                 stmts.push(Stmt::TryCatch {
                     body,
                     binding: binding.clone(),
-                    handler: vec![
-                        jsast::if_(
-                            jsast::rt_call("is_abort", vec![jsast::id(binding)]),
-                            vec![jsast::throw(jsast::id(binding))],
-                        ),
-                        jsast::assign_stmt(jsast::id(exception), jsast::id(binding)),
-                        jsast::assign_stmt(jsast::id(success), jsast::num(0.0)),
-                    ],
+                    handler,
                 });
             }
             if stmts.is_empty() {
@@ -1322,7 +1327,15 @@ impl<'a> JsCx<'a> {
             RTerm::Throw(Some(v)) => Ok(vec![jsast::throw(self.expr_of(*v)?)]),
             RTerm::Throw(None) => {
                 if let Some(name) = self.plan.exception_name.as_ref() {
-                    Ok(vec![jsast::throw(jsast::id(name))])
+                    let mut stmts = Vec::with_capacity(2);
+                    if self.track_panic_unwind {
+                        stmts.push(jsast::expr_stmt(jsast::rt_call(
+                            "unwind_exit",
+                            vec![jsast::id(name)],
+                        )));
+                    }
+                    stmts.push(jsast::throw(jsast::id(name)));
+                    Ok(stmts)
                 } else {
                     Ok(Vec::new())
                 }

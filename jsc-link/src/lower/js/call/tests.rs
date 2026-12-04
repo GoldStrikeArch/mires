@@ -140,6 +140,7 @@ fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
         heap: Some(heap),
         nested_clone: NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
 }
@@ -682,6 +683,7 @@ fn lower_func_bstr(
         heap: Some(heap),
         nested_clone: NestedClone::default(),
         fat_str: false,
+        track_panic_unwind: false,
     };
     let func_ascii = ascii.map(|a| a.for_item(&js_name));
     jsast::stmt_to_string(

@@ -65,7 +65,6 @@ fn shuffle_choose_and_zero_config_os_csprng() {
 }
 
 #[test]
-#[ignore = "Compiler bug (MIRES-ECO-004): StdRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes triggers WeakMap.set invalid key in __rt.box"]
 fn std_rng_chacha_seeded() {
     let mut std_rng = StdRng::seed_from_u64(0x1234_5678_9abc_def0);
     let a: u64 = std_rng.random();

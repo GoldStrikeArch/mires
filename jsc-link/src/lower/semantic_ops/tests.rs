@@ -1372,6 +1372,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
             heap: Some(&heap),
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         let lowered = lower_func(&input, func)
             .unwrap_or_else(|d| panic!("universal fmt_kernel declined `{name}`: {d}"));
@@ -2637,6 +2638,7 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
             heap: Some(&heap),
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         let lowered = lower_func(&input, func)
             .unwrap_or_else(|d| panic!("MIR-inlined fmt_kernel declined `{name}`: {d}"));

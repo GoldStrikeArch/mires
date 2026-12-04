@@ -551,6 +551,7 @@ function runCrateProfile({
 
     const skipKeys = [
       ...Object.keys(crateCfg.skippedTests ?? {}),
+      ...(profile === "dev" ? Object.keys(crateCfg.devSkippedTests ?? {}) : []),
       ...(profile !== "dev" ? Object.keys(crateCfg.releaseSkippedTests ?? {}) : []),
     ];
     if (skipKeys.length > 0) {

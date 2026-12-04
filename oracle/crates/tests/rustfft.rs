@@ -1,8 +1,3 @@
-// Compiler bug (MIRES-ECO-007): jsc-link overflows its stack when optimizing rustfft in
-// release-size and release-speed profiles (`fatal runtime error: stack overflow, aborting`).
-// Verified 100% passing in dev profile; gated on `cfg(debug_assertions)` until fixed.
-#![cfg(debug_assertions)]
-
 use rustfft::{num_complex::Complex, FftPlanner};
 
 #[test]

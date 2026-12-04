@@ -84,6 +84,7 @@ struct LaneIndexes<'a> {
     plain_box_only: bool,
     fat_str: bool,
     str_prov_string_obs: bool,
+    track_panic_unwind: bool,
 }
 
 impl<'a> LaneIndexes<'a> {
@@ -96,6 +97,7 @@ impl<'a> LaneIndexes<'a> {
             byte_views: self.byte_views,
             heap: &self.heap,
             fat_str: self.fat_str,
+            track_panic_unwind: self.track_panic_unwind,
         }
     }
 
@@ -124,6 +126,7 @@ impl<'a> LaneIndexes<'a> {
             byte_views: ByteViewPlan::default(),
             heap: default_heap,
             fat_str: false,
+            track_panic_unwind: self.track_panic_unwind,
         }
     }
 }
@@ -282,6 +285,7 @@ impl<'a> LaneDriver<'a> {
                 plain_box_only: false,
                 fat_str: false,
                 str_prov_string_obs: false,
+                track_panic_unwind: false,
             },
             original_names,
             names,
@@ -290,6 +294,8 @@ impl<'a> LaneDriver<'a> {
 
     fn execute(mut self) -> LaneRun {
         let (mut stage_a, initial_funcs) = self.specialize_enums_and_build_a();
+        self.indexes.track_panic_unwind =
+            crate::opt::prune_invoke::program_uses_js_panic_error(self.table, &initial_funcs);
         let mut stage_b1 = self.run_pre_repr_o_and_b1(&stage_a, initial_funcs);
         let mut stage_b2 = self.plan_and_price_abi(&mut stage_b1);
         let synth = self.prepare_synthetic_names(
@@ -2439,6 +2445,7 @@ pub(super) struct Ctx<'a> {
     pub(super) byte_views: ByteViewPlan,
     pub(super) heap: &'a HeapPlan,
     pub(super) fat_str: bool,
+    pub(super) track_panic_unwind: bool,
 }
 
 /// The names the lane offers to the lowerer, sorted and deduplicated.
@@ -2520,6 +2527,7 @@ fn lower_input_with_retargets<'a>(
         heap: Some(ctx.heap),
         nested_clone: crate::lower::NestedClone::default(),
         fat_str: ctx.fat_str,
+        track_panic_unwind: ctx.track_panic_unwind,
     })
 }
 
@@ -3684,6 +3692,7 @@ fn prepare_apply(
         }
         let cfg = crate::lower::js::verify_ast::VerifyConfig {
             spills,
+            spills_exact: true,
             known_globals,
         };
         if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&lowered.decl, &cfg) {

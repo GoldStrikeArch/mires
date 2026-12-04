@@ -2348,6 +2348,7 @@ mod type_id_tests {
             heap: None,
             nested_clone: crate::lower::NestedClone::default(),
             fat_str: false,
+            track_panic_unwind: false,
         };
         let lowered = function::lower(&input, func, &plan, region).expect("lowering failed");
         assert!(

@@ -61,10 +61,11 @@
         "tests"
       ],
       "notes": "Lib tests require rstest/rstest_reuse; tests/encode.rs and rand-driven tests/tests.rs run via zero-config getrandom.",
-      "skippedTests": {
-        "roundtrip_random_": "Uses rand 0.8 thread_rng/rand_chacha (blocked by MIRES-ECO-004: zerocopy/ppv-lite86 WeakMap.set in __rt.box)."
-      },
-      "enableGetrandom02Custom": true
+      "skippedTests": {},
+      "enableGetrandom02Custom": true,
+      "devSkippedTests": {
+        "roundtrip_random_": "Runs 100k random roundtrip iterations through unoptimized dev Proxy byte-views, exceeding Node's 4 GiB V8 heap limit in dev (passes 13/13 with 0 skips in release-size and release-speed)."
+      }
     },
     {
       "name": "bincode",
@@ -137,82 +138,7 @@
       },
       "features": [
         "serde"
-      ],
-      "releaseSkippedTests": {
-        "box_bytes::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "box_bytes::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "box_bytes::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "box_bytes::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "box_bytes::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "box_bytes::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes_mut::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes_mut::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes_mut::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes_mut::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes_mut::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "bytes_mut::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_f64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_f64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_f64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_i64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_i64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_i64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_u64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_u64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_u64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_limited_slices::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_f64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_f64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_f64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_i64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_i64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_i64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_u64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_u64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_u64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_small_big_u8_slice::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_u8_slice::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_u8_slice::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_u8_slice::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_u8_slice::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_u8_slice::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "chain_u8_slice::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "cursor::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "cursor::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "cursor::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "cursor::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "cursor::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "cursor::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "try_get_int_sign_extends": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "u8_slice::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "u8_slice::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "u8_slice::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "u8_slice::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "u8_slice::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "u8_slice::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "vec_deque::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "vec_deque::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "vec_deque::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "vec_deque::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "vec_deque::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
-        "vec_deque::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev)."
-      }
+      ]
     },
     {
       "name": "chacha20",
@@ -367,15 +293,7 @@
       "tier": "full",
       "lib": true,
       "tests": [],
-      "skippedTests": {},
-      "releaseSkippedTests": {
-        "tests::test_decode_bomful_invalid_utf8_as_utf_8_to_cow": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
-        "tests::test_decode_bomful_invalid_utf8_as_windows_1257_to_cow": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
-        "tests::test_decode_bomful_invalid_utf8_to_cow_without_bom_handling": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
-        "tests::test_decode_invalid_windows_1257_to_cow": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
-        "tests::test_decode_invalid_windows_1257_to_cow_with_bom_removal": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
-        "tests::test_decode_invalid_windows_1257_to_cow_without_bom_handling": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev)."
-      }
+      "skippedTests": {}
     },
     {
       "name": "euclid",
@@ -701,9 +619,7 @@
         "yoke"
       ],
       "notes": "Lib unit tests unlocked via zero-config rand/getrandom; tests/rkyv.rs requires rkyv.",
-      "skippedTests": {
-        "serde::test::test_deserialize_capacity": "Uses rand::rng() -> rand_chacha/ppv-lite86 (blocked by MIRES-ECO-004: WeakMap.set invalid key in __rt.box)."
-      }
+      "skippedTests": {}
     },
     {
       "name": "lyon_geom",
@@ -1027,17 +943,6 @@
         "encoder::tests::exper_error_on_huge_chunk": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
         "encoder::tests::exper_error_on_non_u32_chunk": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
         "adam7::tests::regression_overflow_adam7_bitfill": "Gated on #[cfg(target_pointer_width = \"32\")] (absent on 64-bit native host)."
-      },
-      "releaseSkippedTests": {
-        "decoder::stream::tests::test_iccp_roundtrip": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
-        "decoder::stream::tests::test_streaming_input_and_decoding_via_next_frame": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
-        "decoder::stream::tests::test_streaming_input_and_decoding_via_next_row": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
-        "encoder::tests::all_filters_roundtrip": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
-        "encoder::tests::issue_307_stream_validation": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
-        "encoder::tests::stream_filtering": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
-        "encoder::tests::stream_flushing_with_balanced_compression": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
-        "encoder::tests::stream_flushing_with_high_compression": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
-        "encoder::tests::stream_flushing_with_no_compression": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev)."
       }
     },
     {
@@ -1140,11 +1045,6 @@
         "small_rng"
       ],
       "skippedTests": {
-        "rngs::reseeding::": "Uses StdRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
-        "rngs::std::test::test_stdrng_construction": "Uses StdRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
-        "rngs::thread::": "Uses ThreadRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
-        "test::test_random": "Uses ThreadRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
-        "test::test_range": "Uses ThreadRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
         "rngs::xoshiro128plusplus::": "SmallRng selects Xoshiro128++ on 32-bit mires32-unwind vs Xoshiro256++ on 64-bit host.",
         "rngs::xoshiro256plusplus::": "SmallRng selects Xoshiro256++ on 64-bit host vs Xoshiro128++ on 32-bit mires32-unwind."
       }
@@ -1186,13 +1086,6 @@
       "skippedTests": {
         "ast::tests::no_stack_overflow_on_drop": "Gated on #[cfg(any(unix, windows))] (uses std::thread::Builder::stack_size).",
         "hir::tests::no_stack_overflow_on_drop": "Gated on #[cfg(any(unix, windows))] (uses std::thread::Builder::stack_size)."
-      },
-      "releaseSkippedTests": {
-        "hir::tests::class_intersect_bytes": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev).",
-        "hir::tests::class_intersect_unicode": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev).",
-        "hir::translate::tests::class_bracketed_intersect": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev).",
-        "hir::translate::tests::class_bracketed_intersect_negate": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev).",
-        "hir::translate::tests::class_bracketed_symmetric_difference": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev)."
       }
     },
     {
@@ -1208,15 +1101,7 @@
         "encode_derive"
       ],
       "notes": "Lib + decode/encode integration suites unlocked via serde_bytes; tests/round.rs requires rmpv.",
-      "skippedTests": {},
-      "releaseSkippedTests": {
-        "fail_u32_from_u64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
-        "pass_f64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
-        "pass_i64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
-        "pass_u64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
-        "pass_u8_from_64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
-        "test_deserialize_numeric": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev)."
-      }
+      "skippedTests": {}
     },
     {
       "name": "roaring",
@@ -1251,57 +1136,7 @@
       ],
       "enableGetrandom02Custom": true,
       "skippedTests": {},
-      "notes": "Lib + 4 integration suites; tests/crlf.rs pulls in rand_chacha 0.3.1 (blocked by MIRES-ECO-019).",
-      "releaseSkippedTests": {
-        "iter::tests::chars_at_sliced_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::chars_at_sliced_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::chars_at_sliced_reverse_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::chars_exact_size_iter_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::chars_reverse_exact_size_iter_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::chars_sliced_reverse_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_12": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_21": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_at_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_exact_size_iter_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_exact_size_iter_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_reverse_exact_size_iter_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_reverse_exact_size_iter_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_sliced_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "iter::tests::lines_sliced_reverse_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "rope::tests::from_rope_slice_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "rope::tests::from_rope_slice_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "rope::tests::from_rope_slice_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "rope::tests::line_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "rope::tests::line_06": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::byte_to_char_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::byte_to_line_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::char_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::char_to_byte_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::char_to_line_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::char_to_line_05": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::char_to_utf16_cu_07": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::chunk_at_byte": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::chunk_at_char": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::chunk_at_line_break": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::len_chars_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::len_lines_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::len_lines_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::len_lines_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::len_utf16_cu_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::line_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::line_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::line_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::line_06": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::line_to_byte_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::line_to_char_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::line_to_char_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::slice_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::slice_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::slice_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::slice_05": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
-        "slice::tests::utf16_cu_to_char_07": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev)."
-      }
+      "notes": "Lib + 4 integration suites; tests/crlf.rs pulls in rand_chacha 0.3.1 (blocked by MIRES-ECO-019)."
     },
     {
       "name": "roxmltree",
@@ -1470,14 +1305,13 @@
       "notes": "release-size & release-speed skipped due to MIRES-ECO-025 (infinite loop miscompile in slab@0.4.12 even without serde; passes 100% in dev).",
       "skippedTests": {
         "double_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch.",
-        "invalid_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch.",
-        "key_of_zst": "Compiler bug: Slab::key_of(&slab[second]) on ZST T=() loses slot offset in Entry::Occupied(()), panicking outside slab."
+        "invalid_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch."
       },
-      "skipProfiles": [
-        "release-size",
-        "release-speed"
-      ],
-      "skipProfilesReason": "Compiler bug (MIRES-ECO-025): slab@0.4.12 enters an infinite loop in release-size and release-speed (--lib --test slab); passes 100% in dev."
+      "releaseSkippedTests": {
+        "reserve_does_panic_with_capacity_overflow": "Native-value Vec helper nv_reserve_arr calls uncatchable js_abort(\"capacity overflow\") in release profiles, which mires-test intentionally does not treat as a catchable #[should_panic] (passes in dev).",
+        "reserve_does_panic_with_capacity_overflow_bytes": "Native-value Vec helper nv_reserve_arr calls uncatchable js_abort(\"capacity overflow\") in release profiles, which mires-test intentionally does not treat as a catchable #[should_panic] (passes in dev).",
+        "reserve_exact_does_panic_with_capacity_overflow": "Native-value Vec helper nv_reserve_arr calls uncatchable js_abort(\"capacity overflow\") in release profiles, which mires-test intentionally does not treat as a catchable #[should_panic] (passes in dev)."
+      }
     },
     {
       "name": "smallvec",
@@ -1563,23 +1397,7 @@
         "serde"
       ],
       "notes": "Lib unit tests unlocked via zero-config rand/getrandom + serde integration suite.",
-      "skippedTests": {},
-      "releaseSkippedTests": {
-        "test_roundtrip8": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_is_ascii_alphabetic": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_is_ascii_alphabetic_lowercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_is_ascii_alphabetic_titlecase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_is_ascii_alphabetic_uppercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_is_ascii_alphanumeric": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_is_ascii_lowercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_is_ascii_numeric": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_is_ascii_titlecase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_is_ascii_uppercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_to_ascii_lowercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_to_ascii_titlecase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "ascii::test::test_to_ascii_uppercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
-        "macros::tests::test_macro_construction": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev)."
-      }
+      "skippedTests": {}
     },
     {
       "name": "tinytemplate",

@@ -143,6 +143,10 @@ pub struct LowerInput<'a> {
     /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
     /// slices (`analysis::str_provenance`).
     pub fat_str: bool,
+    /// Whether this program links an unwinding panic runtime (`__rt.js_panic_error`), requiring
+    /// emitted cleanup landing pads to bracket `Drop` execution with `__rt.unwind_enter` /
+    /// `__rt.unwind_exit`.
+    pub track_panic_unwind: bool,
 }
 
 /// One lowered item, as an AST plus what the printer needs around it.

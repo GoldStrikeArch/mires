@@ -218,6 +218,7 @@ pub struct ProgramPlans<'a> {
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
     pub fat_str: bool,
     pub track_alloc_origins: bool,
+    pub track_panic_unwind: bool,
 }
 
 impl Default for ProgramPlans<'_> {
@@ -239,6 +240,7 @@ impl Default for ProgramPlans<'_> {
             ascii: None,
             fat_str: false,
             track_alloc_origins: false,
+            track_panic_unwind: false,
         }
     }
 }
@@ -294,6 +296,9 @@ pub struct LowerEnv<'a> {
     /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
     /// slices (`analysis::str_provenance`).
     pub fat_str: bool,
+    /// Whether emitted cleanup landing pads bracket `Drop` execution with `__rt.unwind_enter` /
+    /// `__rt.unwind_exit` (`mires-std` unwinding panic tracking).
+    pub track_panic_unwind: bool,
     track_alloc_origins: bool,
     /// The defining op of every value an op defines: `(block, index)`, indexed O(1) by
     /// [`ValueId`].
@@ -1374,6 +1379,7 @@ impl<'a> JsCx<'a> {
                 ascii: plans.ascii,
                 fat_str: plans.fat_str,
                 track_alloc_origins: plans.track_alloc_origins,
+                track_panic_unwind: plans.track_panic_unwind,
                 defs,
                 carried_pairs,
                 int32_only,

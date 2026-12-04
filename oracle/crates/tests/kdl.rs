@@ -1,8 +1,3 @@
-// Compiler bug (MIRES-ECO-010): kdl activates `fat_str = true` and in release-size/release-speed
-// breaks mires-std test harness string formatting (empty output / ERR_INVALID_ARG_TYPE in bstr_bytes).
-// Verified 100% passing in dev profile; gated on `cfg(debug_assertions)` until fixed.
-#![cfg(debug_assertions)]
-
 use kdl::{KdlDocument, KdlValue};
 
 const SAMPLE_KDL: &str = r#"

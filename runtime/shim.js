@@ -22,6 +22,8 @@ globalThis.__rt = {
   js_log_bool: (x) => console.log(x),
   js_log_str: (s) => console.log(s),
   js_abort: (msg) => {
+    const ukey = Symbol.for("rustc_codegen_js.unwind-state.v1");
+    if (globalThis[ukey]) globalThis[ukey].d = 0;
     throw __rt.abort_error(new Error("rust abort: " + msg));
   },
 };
@@ -10351,13 +10353,19 @@ globalThis.__rt.sb_new = () => {
 };
 
 // sb_push(h, s): appends a `&str`, which is already a JavaScript string.
+// Also handles reuse of a handle after `sb_take(h)` cleared its slot.
 globalThis.__rt.sb_push = (h, s) => {
-  globalThis.__rt._sinks[h] += s;
+  const sinks = globalThis.__rt._sinks;
+  const cur = sinks[h];
+  sinks[h] = cur === undefined ? s : cur + s;
 };
 
 // sb_push_char(h, c): appends a `char`, which is a code point number.
 globalThis.__rt.sb_push_char = (h, c) => {
-  globalThis.__rt._sinks[h] += String.fromCodePoint(c);
+  const sinks = globalThis.__rt._sinks;
+  const cur = sinks[h];
+  const ch = String.fromCodePoint(c);
+  sinks[h] = cur === undefined ? ch : cur + ch;
 };
 
 // sb_take(h) -> string: the finished string, and the handle is spent.
@@ -10604,6 +10612,9 @@ globalThis.__rt.host_future_promise = (future, poll, drop) =>
       if (state.done || state.polling) return;
       state.scheduled = false;
       state.polling = true;
+      const ukey = Symbol.for("rustc_codegen_js.unwind-state.v1");
+      const ust = globalThis[ukey];
+      const savedUnwind = ust ? ust.d : 0;
       try {
         const settled = poll(state, waker);
         if (settled.TAG !== "Ready") return;
@@ -10611,16 +10622,19 @@ globalThis.__rt.host_future_promise = (future, poll, drop) =>
         finish();
         (result.TAG === "Ok" ? resolve : reject)(result._0);
       } catch (error) {
+        if (ust) ust.d = savedUnwind;
         // Promise executors turn throws into rejections, but first release the Rust future. This
         // keeps captured values from leaking and preserves drop-before-settle ordering.
         try {
           finish();
         } catch (dropError) {
+          if (ust) ust.d = savedUnwind;
           reject(dropError);
           return;
         }
         reject(error);
       } finally {
+        if (ust) ust.d = savedUnwind;
         state.polling = false;
       }
     };
@@ -11542,9 +11556,30 @@ globalThis.__rt.nv_reserve_f64 = (v, used, add, minCap, exact, maxElems) => {
 
 // Std-support helpers. Append below, do not reorder.
 globalThis.__rt.js_eprint_str = (s) => console.error(s);
-globalThis.__rt.js_panic_error = (msg) => {
+globalThis.__rt._panic_errors = () => {
   const key = Symbol.for("rustc_codegen_js.panic-errors.v1");
-  const set = globalThis[key] || (globalThis[key] = new WeakSet());
+  return globalThis[key] || (globalThis[key] = new WeakSet());
+};
+globalThis.__rt.is_panic = (error) => __rt._panic_errors().has(error);
+globalThis.__rt._unwind_state = () => {
+  const key = Symbol.for("rustc_codegen_js.unwind-state.v1");
+  return globalThis[key] || (globalThis[key] = { d: 0 });
+};
+globalThis.__rt.unwind_enter = (error) => {
+  if (__rt.is_panic(error)) __rt._unwind_state().d++;
+};
+globalThis.__rt.unwind_exit = (error) => {
+  if (__rt.is_panic(error)) {
+    const st = __rt._unwind_state();
+    if (st.d > 0) st.d--;
+  }
+};
+globalThis.__rt.js_unwind_depth = () => __rt._unwind_state().d;
+globalThis.__rt.js_set_unwind_depth = (d) => {
+  __rt._unwind_state().d = d;
+};
+globalThis.__rt.js_panic_error = (msg) => {
+  const set = __rt._panic_errors();
   const error = new Error("rust panic: " + msg);
   set.add(error);
   throw error;
@@ -11552,7 +11587,17 @@ globalThis.__rt.js_panic_error = (msg) => {
 globalThis.__rt.js_throw_error = (msg) => { throw new Error(msg); };
 globalThis.__rt.js_now_ms = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
 globalThis.__rt.js_epoch_ms = () => Date.now();
-globalThis.__rt.js_catch_unwind = (fn, arg) => { try { return { ok: true, value: fn(arg) }; } catch (e) { if (__rt.is_abort(e)) throw e; return { ok: false, error: e }; } };
+globalThis.__rt.js_catch_unwind = (fn, arg) => {
+  const st = __rt._unwind_state();
+  const saved = st.d;
+  try {
+    return { ok: true, value: fn(arg) };
+  } catch (e) {
+    st.d = saved;
+    if (__rt.is_abort(e)) throw e;
+    return { ok: false, error: e };
+  }
+};
 
 // Wave 2: Unified closure bridge, HostBox direct GC handles, and class FinalizationRegistry.
 // Append below, do not reorder.

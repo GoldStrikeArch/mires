@@ -1648,6 +1648,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: &heap,
         fat_str: false,
+        track_panic_unwind: false,
     };
     let names = vec![
         JsName::new("caller$h1".to_owned()),

@@ -2888,6 +2888,21 @@ test("Wave 1A: _sinks recycles/shrinks handles and str_to_lowercase/str_to_upper
   assert.equal(rt._sinks.length, 0);
   assert.equal(rt._sinks_free.length, 0);
 
+  // 2b. Reusing the same handle after sb_take (JsStr::take contract in 23_format.rs)
+  // must start from empty string (not "undefined...") and must not alias a fresh sb_new().
+  const hr = rt.sb_new();
+  rt.sb_push(hr, "first");
+  assert.equal(rt.sb_take(hr), "first");
+  rt.sb_push(hr, "(8, 9)");
+  rt.sb_push_char(hr, 33);
+  const hOther = rt.sb_new();
+  assert.notEqual(hOther, hr, "sb_new must not reuse a slot reactivated by sb_push");
+  rt.sb_push(hOther, "other");
+  assert.equal(rt.sb_take(hr), "(8, 9)!");
+  assert.equal(rt.sb_take(hOther), "other");
+  assert.equal(rt._sinks.length, 0);
+  assert.equal(rt._sinks_free.length, 0);
+
   // 3. str_to_lowercase / str_to_uppercase work with ASCII, Unicode, surrogate pairs, lone surrogates, and minimalShim.
   assert.equal(rt.str_to_lowercase("Hello WORLD 123"), "hello world 123");
   assert.equal(rt.str_to_uppercase("Hello world 123"), "HELLO WORLD 123");

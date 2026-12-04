@@ -1,48 +1,59 @@
 {
   "schemaVersion": 1,
   "discoveredOnCommit": "93d864777b9c0e53b62b8200b965416d54eb75dd",
-  "reverifiedOnCommit": "40abcf43",
+  "reverifiedOnCommit": "e08a9cd9",
   "summary": "Compiler, runtime, optimizer, and mires-std bugs surfaced by Wave 2C ecosystem crate onboarding (36 new crates.io integration suites in oracle/crates/tests/, 64 -> 101 upstream suites in oracle/upstream-crates/manifest.json).",
   "bugs": [
     {
       "id": "MIRES-ECO-001",
-      "status": "open",
+      "status": "fixed",
       "crate": "bytes",
       "version": "1.12.2",
       "alsoAffects": [
         "rmp-serde@1.3.1 (tests/decode.rs: fail_u32_from_u64, pass_f64, pass_i64, pass_u64, pass_u8_from_64, test_deserialize_numeric)"
       ],
       "test": "tests/test_buf.rs (73 64-bit integer/float read tests: get_int_*, get_uint_*, get_u64_*, get_i64_*, get_f64_*, try_get_int_sign_extends)",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "assertion `left == right` failed (64-bit byte-slice integer/float reads return 0 or truncated values in release profiles; pass 100% in dev)",
-      "mitigation": "Explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for bytes (73 tests) and rmp-serde (6 tests)."
+      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: byte-splat mutation/borrow/Move-alias soundness check in jsc-link/src/lower/js/rvalue.rs::extract_byte_splat_source). Removed all 73 releaseSkippedTests on bytes@1.12.2 (verified 1,076/1,075/1,075 passing across dev/release-size/release-speed) and all 6 releaseSkippedTests on rmp-serde@1.3.1 (121/121/121 passing, 0 skips, RCGJS_WITNESS_CHECK=1).",
+      "fixedOnCommit": "eca3e163"
     },
     {
       "id": "MIRES-ECO-002",
-      "status": "open",
+      "status": "fixed",
       "crate": "encoding_rs",
       "version": "0.8.44",
       "test": "lib (tests::test_decode_{gb18030,gbk,iso_2022_jp,shift_jis,utf_16be,utf_16le}_to_cow)",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "assertion failed: had_errors (6 multibyte decode_to_cow tests fail in release profiles; pass 100% in dev)",
-      "mitigation": "Explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for encoding_rs."
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: added missing WAW check written_between.contains(dst) in jsc-link/src/lower/js/loop_opt/hoist.rs::sink_in_loop_block). Removed all 6 releaseSkippedTests on encoding_rs@0.8.44 (verified 151/150/150 passing across dev/release-size/release-speed, 0 skips, RCGJS_WITNESS_CHECK=1).",
+      "fixedOnCommit": "e08a9cd9"
     },
     {
       "id": "MIRES-ECO-003",
-      "status": "open",
+      "status": "fixed",
       "crate": "regex-syntax",
       "version": "0.8.12",
       "test": "lib (hir::tests::class_intersect_{bytes,unicode}, hir::translate::tests::class_bracketed_{intersect,intersect_negate,symmetric_difference})",
-      "profiles": ["release-speed"],
+      "profiles": [
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "HIR character-class intersection and symmetric-difference tests panic in release-speed (pass 100% in dev)",
-      "mitigation": "Explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for regex-syntax."
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: changed alias_edges in jsc-link/src/lower/js/loop_opt/guards.rs::fold_fresh_array_const_reads to Vec<(String, String)> + Stmt::Labeled invalidation). Removed all 5 releaseSkippedTests on regex-syntax@0.8.12 (verified 147/147/147 passing across dev/release-size/release-speed, RCGJS_WITNESS_CHECK=1).",
+      "fixedOnCommit": "e08a9cd9"
     },
     {
       "id": "MIRES-ECO-004",
-      "status": "open",
+      "status": "fixed",
       "crate": "zerocopy",
       "version": "0.8.66",
       "alsoAffects": [
@@ -54,10 +65,15 @@
         "base64@0.22.1 (tests::roundtrip_random_config_short)"
       ],
       "test": "zerocopy::FromBytes::read_from_bytes / rand::rngs::StdRng::seed_from_u64",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "runtime_crash",
       "error": "TypeError: Invalid value used as weak map key in WeakMap.set inside __rt.box via zerocopy::FromBytes::read_from_bytes -> Unalign::into_inner -> zerocopy::util::transmute_unchecked -> ManuallyDrop::into_inner",
-      "mitigation": "Ignored in oracle/crates/tests/{rand.rs,zerocopy.rs} and skipped in manifest.json for rand/flate2/litemap/base64."
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: union field punning lowering in jsc-link/src/lower/js/{emit,unsize}.rs::try_emit_union_field_pun for zerocopy::util::transmute_unchecked). Un-ignored oracle/crates/tests/{rand.rs,zerocopy.rs} (verified 3/3 and 2/2 passing) and removed all MIRES-ECO-004 skips across rand@0.9.5 (89/89 across all 3 profiles), litemap@0.8.3 (27/27, 0 skips), and base64@0.22.1 (13/13 in release-size/release-speed; roundtrip_random_ dev-only V8 4 GiB heap limit kept as devSkippedTests).",
+      "fixedOnCommit": "e08a9cd9"
     },
     {
       "id": "MIRES-ECO-005",
@@ -68,7 +84,9 @@
         "handlebars@6.4.4 (tests/helper_macro.rs)"
       ],
       "test": "<time::Time as Display/Debug>::fmt -> time::num_fmt::truncated_subsecond_from_nanos / time::formatting::fmt_subsecond",
-      "profiles": ["dev"],
+      "profiles": [
+        "dev"
+      ],
       "kind": "compile_refusal",
       "error": "core/src/ptr/const_ptr.rs:49:9: rustc_codegen_js cannot cast a pointer to time::num_fmt::truncated_subsecond_from_nanos::Digits into a pointer to [std::mem::MaybeUninit<u8>; 9]",
       "mitigation": "oracle/crates/tests/time.rs avoids instantiating Time::fmt_into_buffer in dev (assert!(a == b)); handlebars tests/helper_macro.rs excluded in manifest.json."
@@ -88,21 +106,28 @@
         "wasmparser@0.244.0 (binary_reader::read_{header_version,u32,u64})"
       ],
       "test": "miniz_oxide::{deflate::core::read_unaligned_{u32,u64}, inflate::core::read_u16_le}, foldhash::fast::write, serde_json::read::skip_to_escape, wasmparser::binary_reader",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "compile_refusal",
       "error": "JIR lowering failed (Some(Lower(Other { op: Region, detail: \"opt/sroa: JIR-R deref: v... has type cfb1622e7734f8af272d8d182905dc25, expected ...\" })))",
       "mitigation": "Fixed in Wave 3A (b5457980, slice_sink.rs); un-gated oracle/crates/tests/wasmparser.rs and verified 1/1 passing across dev, release-size, and release-speed on 40abcf43 with RCGJS_WITNESS_CHECK=1."
     },
     {
       "id": "MIRES-ECO-007",
-      "status": "open",
+      "status": "fixed",
       "crate": "rustfft",
       "version": "6.4.1",
       "test": "oracle/crates/tests/rustfft.rs (FftPlanner::plan_fft_forward / radix butterflies)",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "compiler_crash",
       "error": "jsc-link host stack overflow (fatal runtime error: stack overflow, aborting) during release optimization of rustfft butterfly kernels",
-      "mitigation": "oracle/crates/tests/rustfft.rs gated with #![cfg(debug_assertions)] (passes 100% in dev)."
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: iterative straight-line Goto lowering in structurizer/src/emit.rs::compile_block_no_loop + 8 MiB worker thread stacks in jsc-link/src/par.rs). Un-gated oracle/crates/tests/rustfft.rs and verified 2/2 passing across dev, release-size, and release-speed with RCGJS_WITNESS_CHECK=1.",
+      "fixedOnCommit": "e08a9cd9"
     },
     {
       "id": "MIRES-ECO-008",
@@ -111,7 +136,10 @@
       "crate": "sqlparser",
       "version": "0.64.0",
       "test": "lib + oracle/crates/tests/sqlparser.rs",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "compile_refusal",
       "error": "core/src/array/iter.rs:74:50: `transmute` between these types is not supported by rustc_codegen_js",
       "mitigation": "Fixed in Wave 3B (4bdf7ae1, merged in 7d75c583: 1-element array transmute in unsize.rs + 15x large-crate link speedup). Un-gated oracle/crates/tests/sqlparser.rs (1/1 across dev, release-size, release-speed) and removed skipProfiles from oracle/upstream-crates/manifest.json (verified 152/152 passing across all 3 profiles = 456/456, 0 skips, RCGJS_WITNESS_CHECK=1 on 40abcf43)."
@@ -126,21 +154,29 @@
         "geo@0.34.0 (BooleanOps -> i_tree::key::pool::reserve)"
       ],
       "test": "bytemuck::Zeroable::zeroed / core::mem::zeroed (bytemuck offset_of_tests, doc_tests, array_tests; geo BooleanOps)",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "compile_refusal",
       "error": "JIR lowering of core$mem$zeroed$... failed (Some(Lower(Other { op: Intrinsic, detail: \"`assert_zero_valid` needs rustc's validity query\" })))",
       "mitigation": "Fixed in Wave 1B (7e3647f7, merged in 7075c567: assert_zero_valid intrinsic). Added Zeroable::zeroed()/zeroed_box()/zeroed_vec() tests to oracle/crates/tests/bytemuck.rs (2/2) and BooleanOps (union/intersection/difference/xor) tests to oracle/crates/tests/geo.rs (3/3), verified passing across dev, release-size, and release-speed on 40abcf43 with RCGJS_WITNESS_CHECK=1."
     },
     {
       "id": "MIRES-ECO-010",
-      "status": "open",
+      "status": "fixed",
       "crate": "kdl",
       "version": "6.7.1",
       "test": "oracle/crates/tests/kdl.rs",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "runtime_crash",
       "error": "fat_str = true release miscompilation: &str literals print empty in mires-std test harness and throw TypeError [ERR_INVALID_ARG_TYPE] in __rt.bstr_bytes (fat-slice object passed to Buffer.from)",
-      "mitigation": "oracle/crates/tests/kdl.rs gated with #![cfg(debug_assertions)] (passes 100% in dev)."
+      "mitigation": "Fixed across Wave 3A (c34e53ed transitive !R closure) and Wave 3C-2 (9bf1ef83, merged in e08a9cd9: transitive static-initializer closure in jsc-link/src/analysis/str_provenance.rs). Un-gated oracle/crates/tests/kdl.rs and verified 2/2 passing across dev, release-size, and release-speed with RCGJS_WITNESS_CHECK=1.",
+      "fixedOnCommit": "e08a9cd9"
     },
     {
       "id": "MIRES-ECO-011",
@@ -148,7 +184,10 @@
       "crate": "lyon_geom",
       "version": "1.0.20",
       "test": "lib (cubic_bezier::{x,y}_extrema_for_simple_cubic_segment; quadratic_bezier::{local_{x,y}_extremum_for_simple_segment, minimum_bounding_box_for_quadratic_bezier_segment, {x,y}_{maximum,minimum}_t_for_simple_segment}) + oracle/crates/tests/lyon.rs",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "Bezier extrema and bounding_box return wrong floating-point coordinates in release profiles (e.g., Box2D((0.0,0.0),(2.0,0.5)) vs Box2D((0.0,0.0),(2.0,0.0)); passes 100% in dev)",
       "mitigation": "Re-verified still reproducing on 40abcf43 in release-size and release-speed (lyon_geom_quad_bounding_box panics while passing in dev). Kept ignored in oracle/crates/tests/lyon.rs and as 9 explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for lyon_geom."
@@ -160,7 +199,10 @@
       "crate": "similar",
       "version": "3.2.1",
       "test": "oracle/crates/tests/similar.rs (TextDiff::{from_lines,from_words} with Myers, Patience, Lcs)",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "runtime_crash",
       "error": "TypeError: Invalid value used as weak map key in WeakMap.set inside __rt.box in release profiles (passes 100% in dev)",
       "mitigation": "Fixed in Wave 3A (c34e53ed enum_repr.rs + 4a733212 emit.rs, merged in b5457980). Un-gated oracle/crates/tests/similar.rs and verified 4/4 passing across dev, release-size, and release-speed on 40abcf43 with RCGJS_WITNESS_CHECK=1."
@@ -171,7 +213,9 @@
       "crate": "zerocopy",
       "version": "0.8.66",
       "test": "oracle/crates/tests/zerocopy.rs (PacketHeader::ref_from_bytes)",
-      "profiles": ["dev"],
+      "profiles": [
+        "dev"
+      ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: this pointer does not name a valid offset field of the target aggregate (passes 100% in release-size & release-speed)",
       "mitigation": "oracle/crates/tests/zerocopy.rs gated with #![cfg(not(debug_assertions))]."
@@ -182,7 +226,10 @@
       "crate": "bytemuck",
       "version": "1.25.2",
       "test": "bytemuck::bytes_of(&Vertex) on 12-byte #[repr(C)] struct",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: cannot view 12-byte non-scalar elements as a byte slice",
       "mitigation": "oracle/crates/tests/bytemuck.rs tests scalar POD slices/casts and unaligned reads; struct bytes_of documented as blocked."
@@ -193,7 +240,11 @@
       "crate": "nalgebra",
       "version": "0.34.2",
       "test": "Matrix / DMatrix / SVD instantiation",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "compile_refusal",
       "error": "rustc_codegen_js cannot cast MaybeUninit<f64> -> [[f64; N]; M] (default_allocator.rs:58) and type_id-guarded Matrix<Dyn,Dyn> -> Matrix<Const<2>,Const<2>> / SVD pointer casts (linalg/svd.rs:132-140)",
       "mitigation": "Documented as compile-blocked candidate in oracle/CRATES-FINDINGS.md §2.1; glam, euclid, kurbo, geo, lyon, spade onboarded instead."
@@ -204,7 +255,11 @@
       "crate": "bumpalo",
       "version": "3.20.4",
       "test": "bumpalo::Bump::new() / alloc",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "compile_refusal",
       "error": "bumpalo-3.20.4/src/lib.rs:436: JIR encoding declined: a pointer into part of a static is not encoded in a constant (type *const u8)",
       "mitigation": "Documented as compile-blocked candidate in oracle/CRATES-FINDINGS.md §2.1."
@@ -212,17 +267,21 @@
     {
       "id": "MIRES-ECO-017",
       "status": "fixed",
-      "fixedIn": "wave3c-3-stdlib-oracle-polish",
       "crate": "jiff",
       "version": "0.2.46",
       "alsoAffects": [
         "lazy_static@1.5.1 (blocks hashbrown lib unit tests)"
       ],
       "test": "jiff with default std feature; lazy_static::lazy_static!",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "stdlib_gap",
       "error": "mires-std/src/ffi/os_str.rs missing impl Clone for Box<OsStr> and impl From<&OsStr> for Box<OsStr>; mires-std::sync missing pub const ONCE_INIT: Once",
-      "mitigation": "Fixed in mires-std: implemented OsStr::into_os_string, Clone/Default/From<&OsStr>/From<&mut OsStr>/From<Cow<'_, OsStr>>/From<OsString>/From<Box<OsStr>> in mires-std/src/ffi/os_str.rs (plus matching Box<Path> impls in mires-std/src/path.rs) and pub const ONCE_INIT: Once in mires-std/src/sync/{once_lock,mod}.rs; verified warning-free (-D warnings) across all 4 panic x mires_panic_fmt_minimal cfg combinations."
+      "mitigation": "Fixed in Wave 3C-3 (3c7083af, merged in b69b6a82): implemented OsStr::into_os_string, Clone/Default/From impls for Box<OsStr> and Box<Path> in mires-std/src/{ffi/os_str,path}.rs and pub const ONCE_INIT: Once in mires-std/src/sync/{once_lock,mod}.rs.",
+      "fixedOnCommit": "b69b6a82"
     },
     {
       "id": "MIRES-ECO-018",
@@ -230,7 +289,11 @@
       "crate": "hashbrown",
       "version": "0.15.5",
       "test": "tests/serde.rs::map_serde_tokens_empty",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: this pointer is not a byte view of 8-byte elements, so it cannot be cast back to one",
       "mitigation": "Explicit skippedTests entry in oracle/upstream-crates/manifest.json for hashbrown."
@@ -246,7 +309,11 @@
         "ropey@1.6.1 (tests/crlf.rs)"
       ],
       "test": "rand_chacha::chacha::ChaChaCore::generate (rand_chacha-0.3.1/src/chacha.rs:92:27)",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "compile_refusal",
       "error": "rand_chacha-0.3.1/src/chacha.rs:92:27: rustc_codegen_js cannot cast a pointer to u32 into a pointer to [u8; 256]",
       "mitigation": "Excluded tests/canonical.rs (ciborium) and tests/crlf.rs (ropey) in manifest.json; curve25519-dalek covered via oracle/crates/tests/curve25519_dalek.rs."
@@ -257,7 +324,11 @@
       "crate": "lyon_geom",
       "version": "1.0.20",
       "test": "lib (12 cubic_bezier_intersections::* tests)",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "runtime_crash",
       "error": "False-positive UB panic: runtime error: unsafe precondition(s) violated: ptr::copy_nonoverlapping requires that both pointer arguments are aligned and non-null and the specified memory ranges do not overlap",
       "mitigation": "Explicit skippedTests in oracle/upstream-crates/manifest.json for lyon_geom."
@@ -268,7 +339,11 @@
       "crate": "glam",
       "version": "0.30.10",
       "test": "lib (features::impl_serde::{f32,f64}::test_affine{2,3}_serde)",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "Affine2/Affine3 serde roundtrip tests panic under Mires (all 48 other glam serde/math tests pass across dev and release)",
       "mitigation": "4 explicit skippedTests in oracle/upstream-crates/manifest.json for glam."
@@ -279,7 +354,11 @@
       "crate": "lyon_tessellation",
       "version": "1.0.23",
       "test": "lib (7 fill/stroke tests producing NaN in vertex attributes)",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "assertion failed: !p0.half_width.is_nan() / !attributes.position().x.is_nan() (184/191 tests pass across dev and release)",
       "mitigation": "7 explicit skippedTests in oracle/upstream-crates/manifest.json for lyon_tessellation."
@@ -290,7 +369,11 @@
       "crate": "zeroize",
       "version": "1.9.2",
       "test": "tests/zeroize.rs::zeroizing_dyn_trait",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: cannot view 8-byte non-scalar elements as a byte slice",
       "mitigation": "Explicit skippedTests entry in oracle/upstream-crates/manifest.json for zeroize."
@@ -301,21 +384,29 @@
       "crate": "roaring",
       "version": "0.11.5",
       "test": "tests/clone.rs::{bitmap,bitmaps}",
-      "profiles": ["dev", "release-size", "release-speed"],
+      "profiles": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "RoaringBitmap container clone_from panics under Mires (37 other roaring tests pass across dev and release)",
       "mitigation": "Excluded tests/clone.rs in oracle/upstream-crates/manifest.json for roaring."
     },
     {
       "id": "MIRES-ECO-025",
-      "status": "open",
+      "status": "fixed",
       "crate": "slab",
       "version": "0.4.12",
       "test": "--lib --test slab (and with --features serde --test serde)",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "infinite_loop",
       "error": "Generated slab-*.wasm.mjs enters an infinite loop (99% CPU) in both release-size and release-speed even without serde (reproduces on --lib --test slab on 93d86477 and 4a733212; passes in dev)",
-      "mitigation": "Added skipProfiles: [\"release-size\", \"release-speed\"] on slab in oracle/upstream-crates/manifest.json (tests/serde.rs also kept excluded pending fix)."
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: escaped Round-1 hoisted field aliases & non-fresh locals in jsc-link/src/lower/js/loop_opt/hoist.rs + demand-driven field-slot container boxing in jsc-link/src/analysis/heap.rs). Removed skipProfiles and key_of_zst skip on slab@0.4.12 (verified 45/45 in dev and 42/42 in release-size & release-speed; only the 3 nv_reserve_arr js_abort capacity_overflow #[should_panic] tests remain in releaseSkippedTests).",
+      "fixedOnCommit": "e08a9cd9"
     },
     {
       "id": "MIRES-ECO-026",
@@ -324,7 +415,9 @@
       "crate": "rmp-serde",
       "version": "1.3.1",
       "test": "tests/encode_derive.rs::pass_newtype_variant_1",
-      "profiles": ["release-size"],
+      "profiles": [
+        "release-size"
+      ],
       "kind": "compile_refusal",
       "error": "JIR lowering of encode_derive$pass_newtype_variant_1 failed (Some(Lower(Other { op: Place, detail: \"the address of a direct value that is not in a cell (the place has no container to be the buf of)\" })))",
       "mitigation": "Verified fixed on Wave 3A (b5457980): rmp-serde now compiles and passes 115/121 tests in release-size (6 remaining failures are MIRES-ECO-001)."
@@ -336,54 +429,71 @@
       "crate": "nom",
       "version": "8.0.0",
       "test": "tests/json.rs::json_string",
-      "profiles": ["release-size"],
+      "profiles": [
+        "release-size"
+      ],
       "kind": "differential_mismatch",
       "error": "nom::tests::json::json_string panicked in release-size on 93d86477 (passed in dev)",
       "mitigation": "Verified fixed on Wave 3A (b5457980): nom@8.0.0 now passes 38/38 (0 skips) in release-size."
     },
     {
       "id": "MIRES-ECO-028",
-      "status": "open",
+      "status": "fixed",
       "crate": "ropey",
       "version": "1.6.1",
       "test": "lib (48 iter::tests::*, rope::tests::*, slice::tests::* tests)",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "Rope slice and iterator indexing across chunk boundaries returns wrong char/line/byte offsets in release profiles (320/368 pass in release-size; 370/370 pass in dev)",
-      "mitigation": "48 explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for ropey."
+      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: invalidated non-local spill/module globals across calls in jsc-link/src/lower/js/i64_pair.rs::BigIntElideEnv). Removed all 48 releaseSkippedTests on ropey@1.6.1 (verified 370/368/368 passing across dev/release-size/release-speed, 0 skips, RCGJS_WITNESS_CHECK=1).",
+      "fixedOnCommit": "eca3e163"
     },
     {
       "id": "MIRES-ECO-029",
-      "status": "open",
+      "status": "fixed",
       "crate": "tinystr",
       "version": "0.8.5",
       "test": "lib + tests/serde.rs (14 tests: test_roundtrip8, ascii::test::*, macros::tests::test_macro_construction)",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "TinyAsciiStr packed byte/integer operations return empty strings or inverted ASCII predicates in release profiles (10/24 pass in release-size; 24/24 pass in dev)",
-      "mitigation": "14 explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for tinystr."
+      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: byte-splat mutation soundness in jsc-link/src/lower/js/rvalue.rs). Removed all 14 releaseSkippedTests on tinystr@0.8.5 (verified 24/24/24 passing across dev/release-size/release-speed, 0 skips, RCGJS_WITNESS_CHECK=1).",
+      "fixedOnCommit": "eca3e163"
     },
     {
       "id": "MIRES-ECO-030",
-      "status": "open",
+      "status": "fixed",
       "crate": "png",
       "version": "0.18.1",
       "test": "lib (9 streaming/compression tests: decoder::stream::tests::{test_iccp_roundtrip,test_streaming_input_and_decoding_via_next_{frame,row}}, encoder::tests::{all_filters_roundtrip,issue_307_stream_validation,stream_filtering,stream_flushing_with_{balanced,high,no}_compression})",
-      "profiles": ["release-size", "release-speed"],
+      "profiles": [
+        "release-size",
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "Streaming PNG deflate/inflate returns CorruptFlateStream { err: BadZlibHeader | InvalidUncompressedBlockLength | InsufficientInput } in release-size (64/73 pass in release-size; 73/73 pass in dev)",
-      "mitigation": "9 explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for png."
+      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: byte-splat mutation soundness in jsc-link/src/lower/js/rvalue.rs). Removed all 9 releaseSkippedTests on png@0.18.1 (verified 73/73/73 passing across dev/release-size/release-speed, 0 release skips, RCGJS_WITNESS_CHECK=1).",
+      "fixedOnCommit": "eca3e163"
     },
     {
       "id": "MIRES-ECO-031",
-      "status": "open",
+      "status": "fixed",
       "crate": "brotli",
       "version": "8.0.4",
       "test": "oracle/crates/tests/brotli.rs::brotli_compress_decompress_roundtrip",
-      "profiles": ["release-speed"],
+      "profiles": [
+        "release-speed"
+      ],
       "kind": "differential_mismatch",
       "error": "called Result::unwrap() on an Err value: Custom { kind: InvalidData, error: \"Invalid Data\" } in release-speed on b5457980/4a733212 (passes in dev)",
-      "mitigation": "Pre-existing oracle/crates/tests/brotli.rs test left unskipped to flag compiler regression on main."
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: loop_opt/guards.rs multi-branch alias_edges + Stmt::Labeled invalidation). Verified oracle/crates/tests/brotli.rs passing 1/1 across dev, release-size, and release-speed with RCGJS_WITNESS_CHECK=1.",
+      "fixedOnCommit": "e08a9cd9"
     }
   ]
 }
