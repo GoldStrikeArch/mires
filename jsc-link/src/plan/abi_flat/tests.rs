@@ -5432,3 +5432,353 @@ fn track_b_tagged_shape_extends_to_six_variants_with_slot_reuse_and_rejects_seve
         "7-variant enum must fail closed"
     );
 }
+
+#[test]
+fn v9_audit_opaque_native_types_and_merged_tagged_lane_object_flag() {
+    use crate::jir::types::{
+        BoundaryKind, IntFacts, IntRepr, JsFacts, RepresentationCandidate, VariantDescriptor,
+    };
+
+    let mut interns = Interns::new();
+    let t_u32 = TypeId(10);
+    let t_str_obj = TypeId(11);
+    let t_res = TypeId(12);
+    let t_opt_res = TypeId(13);
+    let t_hashmap = TypeId(14);
+    let t_opt_hashmap = TypeId(15);
+    let t_map_iter = TypeId(16);
+
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+
+    let mk_base_facts = |id: TypeId, is_indirect: bool| JsFacts {
+        peeled: id,
+        crosses_transparent_union: false,
+        is_indirect,
+        needs_clone: false,
+        int: None,
+        transparent: None,
+        unsized_tail: None,
+        enum_repr: None,
+        is_primitive_enum: false,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        },
+        layout: LayoutFacts {
+            size: Some(4),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: mk_base_facts(t_u32, false),
+    };
+    u32_d.js.int = Some(IntFacts {
+        signed: false,
+        bits: 32,
+        repr: IntRepr::Number,
+    });
+    interns.types.insert(u32_d);
+
+    let mut obj_d = TypeDescriptor {
+        id: t_str_obj,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 111,
+            },
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: Vec::new(),
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(12),
+            align: Some(4),
+            sized: true,
+            needs_drop: true,
+            ..Default::default()
+        },
+        meta: TypeMeta {
+            candidate: RepresentationCandidate::String,
+            boundary_kind: BoundaryKind::String,
+            ..TypeMeta::default()
+        },
+        js: mk_base_facts(t_str_obj, true),
+    };
+    obj_d.js.fields = vec![FieldDescriptor {
+        key: FieldKey::Name(s_f0),
+        ty: t_u32,
+        offset: 0,
+    }];
+    interns.types.insert(obj_d);
+
+    // `Result<u32, String>` where Ok(u32) comes before Err(String) on shared FieldKey `_0`.
+    let mut res_d = TypeDescriptor {
+        id: t_res,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 112,
+            },
+            args: vec![t_u32, t_str_obj],
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: s_ok,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_u32,
+                        offset: 0,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: true,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_err,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_str_obj,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(16),
+            align: Some(4),
+            sized: true,
+            needs_drop: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: mk_base_facts(t_res, true),
+    };
+    res_d.js.enum_repr = Some(EnumRepr::IntTag { fieldless: false });
+    interns.types.insert(res_d);
+
+    let mut opt_res_d = TypeDescriptor {
+        id: t_opt_res,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 113,
+            },
+            args: vec![t_res],
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: s_none,
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_some,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_res,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(16),
+            align: Some(4),
+            sized: true,
+            needs_drop: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: mk_base_facts(t_opt_res, true),
+    };
+    opt_res_d.js.enum_repr = Some(EnumRepr::NullNiche {
+        none_variant: 0,
+        some_variant: 1,
+    });
+    interns.types.insert(opt_res_d);
+
+    let shape = niche_product_result_shape(&interns.types, t_opt_res)
+        .expect("Option<Result<u32, String>> must produce NicheProduct(Tagged)");
+    let flags =
+        crate::lower::js::value::niche_payload_lane_may_hold_object(&interns.types, &shape.payload);
+    assert_eq!(
+        flags,
+        vec![false, true],
+        "merged Ok(u32)/Err(String) lane must report may_hold_object=true to prevent spill GC leak"
+    );
+
+    // `StdHashMap` with `candidate == None` and `boundary_kind == StdHashMap` must NOT expand in
+    // `Option<StdHashMap>`.
+    let mut hm_d = TypeDescriptor {
+        id: t_hashmap,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 114,
+            },
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: Vec::new(),
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(16),
+            align: Some(4),
+            sized: true,
+            needs_drop: true,
+            ..Default::default()
+        },
+        meta: TypeMeta {
+            boundary_kind: BoundaryKind::StdHashMap,
+            ..TypeMeta::default()
+        },
+        js: mk_base_facts(t_hashmap, true),
+    };
+    hm_d.js.fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: t_u32,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(s_ok),
+            ty: t_u32,
+            offset: 4,
+        },
+    ];
+    interns.types.insert(hm_d);
+
+    let mut opt_hm_d = TypeDescriptor {
+        id: t_opt_hashmap,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 115,
+            },
+            args: vec![t_hashmap],
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: s_none,
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_some,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_hashmap,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(16),
+            align: Some(4),
+            sized: true,
+            needs_drop: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: mk_base_facts(t_opt_hashmap, true),
+    };
+    opt_hm_d.js.enum_repr = Some(EnumRepr::NullNiche {
+        none_variant: 0,
+        some_variant: 1,
+    });
+    interns.types.insert(opt_hm_d);
+
+    assert_eq!(
+        niche_product_result_shape(&interns.types, t_opt_hashmap),
+        None,
+        "Option<StdHashMap> must never expand HashMap's internal Rust fields"
+    );
+
+    // `MapIter` (`needs_drop == false`, `candidate == MapIter`) must never expand in `product_node`.
+    let mut iter_d = TypeDescriptor {
+        id: t_map_iter,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 116,
+            },
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: Vec::new(),
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(8),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta {
+            candidate: RepresentationCandidate::MapIter,
+            ..TypeMeta::default()
+        },
+        js: mk_base_facts(t_map_iter, true),
+    };
+    iter_d.js.fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: t_u32,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(s_ok),
+            ty: t_u32,
+            offset: 4,
+        },
+    ];
+    interns.types.insert(iter_d);
+
+    assert_eq!(
+        product_node(&interns.types, t_map_iter, 0),
+        None,
+        "MapIter must never expand baseline fields in product_node"
+    );
+}

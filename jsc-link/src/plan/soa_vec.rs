@@ -2649,6 +2649,7 @@ fn audit_const_tree_with(
     to_disqualify: &mut BTreeSet<TypeId>,
 ) {
     if depth > 64 {
+        collect_soa_container_or_ptr_mentions(types, ty, candidates, to_disqualify);
         return;
     }
     if matches!(tree, ConstTree::Unit) && types.crosses_transparent_union(ty) {

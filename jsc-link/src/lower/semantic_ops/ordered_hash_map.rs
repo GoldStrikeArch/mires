@@ -52,6 +52,12 @@ pub(crate) struct OrderedMapHelpers {
     /// Module-scope `const <name> = Symbol();` names for fieldless variants of a `StructuralEqEnum`
     /// key beyond the first (`null`) variant.
     pub symbol_names: Vec<JsName>,
+    /// Module-scope `const <name> = Symbol();` keys for lazy side `Map` properties on `map_expr`
+    /// (immune to `Object.prototype` / `Map.prototype` string-property pollution).
+    pub side_symbols: Vec<JsName>,
+    /// Module-scope `const <name> = Symbol();` key for the lazy complex-key bucket array on
+    /// `map_expr` (immune to `Object.prototype` / `Map.prototype` string-property pollution).
+    pub complex_symbol: Option<JsName>,
 }
 
 /// Up-front key analysis returned to `plan::native_types` so it can resolve `K::eq` and allocate
@@ -60,6 +66,8 @@ pub(crate) struct OrderedMapHelpers {
 pub(crate) struct OrderedKeyRequirements {
     pub needs_key_eq: bool,
     pub symbol_count: usize,
+    pub side_symbol_count: usize,
+    pub needs_complex_symbol: bool,
 }
 
 /// Supported operations on `hashlink::linked_hash_map::LinkedHashMap<K, V, DefaultHashBuilder>`.
@@ -649,12 +657,16 @@ pub(crate) fn analyze_ordered_key(
         OrderedKeyPlan::StructuralEnum(plan) => Ok(OrderedKeyRequirements {
             needs_key_eq: plan.has_complex,
             symbol_count: plan.symbol_count,
+            side_symbol_count: plan.side_slots,
+            needs_complex_symbol: plan.has_complex,
         }),
         OrderedKeyPlan::Primitive { .. }
         | OrderedKeyPlan::StrRef { .. }
         | OrderedKeyPlan::OwnedString { .. } => Ok(OrderedKeyRequirements {
             needs_key_eq: false,
             symbol_count: 0,
+            side_symbol_count: 0,
+            needs_complex_symbol: false,
         }),
     }
 }
@@ -753,8 +765,31 @@ fn emit_enum_prim(
     }
 }
 
-fn side_map_prop(slot: usize) -> String {
-    format!("$s{slot}")
+fn side_map_expr(
+    map_expr: &Expr,
+    slot: usize,
+    ord_helpers: &OrderedMapHelpers,
+    refs: &mut BTreeSet<JsName>,
+) -> Result<Expr, SemanticDecline> {
+    let sym = ord_helpers
+        .side_symbols
+        .get(slot)
+        .ok_or(SemanticDecline::UnknownLayout)?;
+    refs.insert(sym.clone());
+    Ok(jsast::index(map_expr.clone(), jsast::id(sym.as_str())))
+}
+
+fn complex_bucket_expr(
+    map_expr: &Expr,
+    ord_helpers: &OrderedMapHelpers,
+    refs: &mut BTreeSet<JsName>,
+) -> Result<Expr, SemanticDecline> {
+    let sym = ord_helpers
+        .complex_symbol
+        .as_ref()
+        .ok_or(SemanticDecline::UnknownLayout)?;
+    refs.insert(sym.clone());
+    Ok(jsast::index(map_expr.clone(), jsast::id(sym.as_str())))
 }
 
 /// Validates `&Q` lookup argument at `SignatureSlot::Argument(1)` and returns how to extract the
@@ -969,6 +1004,10 @@ fn emit_upsert_key_stmts(
 /// Emits statements binding `out_var` to the JS `Map` key corresponding to an ALREADY-STORED
 /// `orig_k_expr` (used for `IndexMap`/`IndexSet` reindexing and `pop`). Never calls `K::eq` — for
 /// complex variants, matches stored key reference identity (`===`) in `map_expr.$c`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "stored key token recovery threads context, key plan, map/key exprs, helpers, and output sets"
+)]
 fn emit_stored_key_token_stmts(
     cx: &LowerCx<'_>,
     k_plan: &OrderedKeyPlan,
@@ -977,6 +1016,7 @@ fn emit_stored_key_token_stmts(
     ord_helpers: &OrderedMapHelpers,
     out_var: &str,
     helpers: &mut BTreeSet<&'static str>,
+    refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     match k_plan {
         OrderedKeyPlan::Primitive { .. } => Ok(vec![jsast::const_(out_var, orig_k_expr.clone())]),
@@ -995,7 +1035,8 @@ fn emit_stored_key_token_stmts(
         OrderedKeyPlan::StructuralEnum(plan) => {
             let mut stmts = vec![jsast::let_uninit(out_var)];
             let emit_domain_stored = |domain: &VariantDomain,
-                                      helpers: &mut BTreeSet<&'static str>|
+                                      helpers: &mut BTreeSet<&'static str>,
+                                      refs: &mut BTreeSet<JsName>|
              -> Result<Vec<Stmt>, SemanticDecline> {
                 Ok(match domain {
                     VariantDomain::Null => {
@@ -1006,6 +1047,7 @@ fn emit_stored_key_token_stmts(
                             .symbol_names
                             .get(*sym_idx)
                             .ok_or(SemanticDecline::UnknownLayout)?;
+                        refs.insert(sym_name.clone());
                         vec![jsast::assign_stmt(
                             jsast::id(out_var),
                             jsast::id(sym_name.as_str()),
@@ -1021,53 +1063,56 @@ fn emit_stored_key_token_stmts(
                         prim,
                     } => {
                         let p = emit_enum_prim(orig_k_expr.clone(), field_name, prim, helpers);
+                        let sm_expr = side_map_expr(map_expr, *slot, ord_helpers, refs)?;
                         vec![jsast::assign_stmt(
                             jsast::id(out_var),
-                            jsast::method_call(
-                                jsast::member(map_expr.clone(), side_map_prop(*slot)),
-                                "get",
-                                vec![p],
-                            ),
+                            jsast::method_call(sm_expr, "get", vec![p]),
                         )]
                     }
-                    VariantDomain::Complex => vec![Stmt::Block(vec![
-                        jsast::const_("$cb", jsast::member(map_expr.clone(), "$c")),
-                        jsast::let_("$ci", jsast::num(0)),
-                        jsast::while_(
-                            jsast::binary(
-                                BinOp::Lt,
-                                jsast::id("$ci"),
-                                jsast::member(jsast::id("$cb"), "length"),
-                            ),
-                            vec![
-                                jsast::if_(
-                                    jsast::binary(
-                                        BinOp::StrictEq,
-                                        jsast::index(
-                                            jsast::index(jsast::id("$cb"), jsast::id("$ci")),
-                                            jsast::num(1),
-                                        ),
-                                        orig_k_expr.clone(),
-                                    ),
-                                    vec![
-                                        jsast::assign_stmt(
-                                            jsast::id(out_var),
+                    VariantDomain::Complex => {
+                        let cb_expr = complex_bucket_expr(map_expr, ord_helpers, refs)?;
+                        vec![Stmt::Block(vec![
+                            jsast::const_("$cb", cb_expr),
+                            jsast::let_("$ci", jsast::num(0)),
+                            jsast::while_(
+                                jsast::binary(
+                                    BinOp::Lt,
+                                    jsast::id("$ci"),
+                                    jsast::member(jsast::id("$cb"), "length"),
+                                ),
+                                vec![
+                                    jsast::if_(
+                                        jsast::binary(
+                                            BinOp::StrictEq,
                                             jsast::index(
                                                 jsast::index(jsast::id("$cb"), jsast::id("$ci")),
-                                                jsast::num(0),
+                                                jsast::num(1),
                                             ),
+                                            orig_k_expr.clone(),
                                         ),
-                                        Stmt::Break(None),
-                                    ],
-                                ),
-                                jsast::expr_stmt(jsast::compound_assign(
-                                    CompoundOp::Add,
-                                    jsast::id("$ci"),
-                                    jsast::num(1),
-                                )),
-                            ],
-                        ),
-                    ])],
+                                        vec![
+                                            jsast::assign_stmt(
+                                                jsast::id(out_var),
+                                                jsast::index(
+                                                    jsast::index(
+                                                        jsast::id("$cb"),
+                                                        jsast::id("$ci"),
+                                                    ),
+                                                    jsast::num(0),
+                                                ),
+                                            ),
+                                            Stmt::Break(None),
+                                        ],
+                                    ),
+                                    jsast::expr_stmt(jsast::compound_assign(
+                                        CompoundOp::Add,
+                                        jsast::id("$ci"),
+                                        jsast::num(1),
+                                    )),
+                                ],
+                            ),
+                        ])]
+                    }
                 })
             };
 
@@ -1076,7 +1121,7 @@ fn emit_stored_key_token_stmts(
                     none_expr,
                     some_domain,
                 } => {
-                    let some_body = emit_domain_stored(some_domain, helpers)?;
+                    let some_body = emit_domain_stored(some_domain, helpers, refs)?;
                     stmts.push(jsast::if_else(
                         jsast::binary(BinOp::StrictEq, orig_k_expr.clone(), none_expr.clone()),
                         vec![jsast::assign_stmt(jsast::id(out_var), jsast::null())],
@@ -1096,12 +1141,12 @@ fn emit_stored_key_token_stmts(
                             cx.table, cx.interns, plan.k_ty, *v_idx,
                         )
                         .ok_or(SemanticDecline::UnknownLayout)?;
-                        let mut body = emit_domain_stored(domain, helpers)?;
+                        let mut body = emit_domain_stored(domain, helpers, refs)?;
                         body.push(Stmt::Break(None));
                         cases.push(jsast::case(vec![tag], body));
                     }
                     if has_complex_case {
-                        let mut body = emit_domain_stored(&VariantDomain::Complex, helpers)?;
+                        let mut body = emit_domain_stored(&VariantDomain::Complex, helpers, refs)?;
                         body.push(Stmt::Break(None));
                         cases.push(jsast::default_case(body));
                     }
@@ -1157,8 +1202,9 @@ fn emit_enum_lookup_key(
                 prim,
             } => {
                 let p = emit_enum_prim(k_val.clone(), field_name, prim, helpers);
+                let sm_expr = side_map_expr(map_expr, *slot, ord_helpers, refs)?;
                 vec![Stmt::Block(vec![
-                    jsast::const_("$sm", jsast::member(map_expr.clone(), side_map_prop(*slot))),
+                    jsast::const_("$sm", sm_expr),
                     jsast::if_(jsast::not(jsast::id("$sm")), on_miss.clone()),
                     jsast::assign_stmt(
                         jsast::id("$nmk"),
@@ -1176,6 +1222,7 @@ fn emit_enum_lookup_key(
                     .as_ref()
                     .ok_or(SemanticDecline::WrongArgumentType(1))?;
                 refs.insert(eq_fn.clone());
+                let cb_expr = complex_bucket_expr(map_expr, ord_helpers, refs)?;
                 let stored_k = jsast::index(
                     jsast::index(jsast::id("$cb"), jsast::id("$ci")),
                     jsast::num(1),
@@ -1189,7 +1236,7 @@ fn emit_enum_lookup_key(
                     )
                 };
                 vec![Stmt::Block(vec![
-                    jsast::const_("$cb", jsast::member(map_expr.clone(), "$c")),
+                    jsast::const_("$cb", cb_expr),
                     jsast::if_(jsast::not(jsast::id("$cb")), on_miss.clone()),
                     jsast::let_("$ci", jsast::num(0)),
                     jsast::while_(
@@ -1311,19 +1358,16 @@ fn emit_enum_upsert_key(
                 field_name,
                 prim,
             } => {
-                let prop = side_map_prop(*slot);
+                let sm_expr = side_map_expr(map_expr, *slot, ord_helpers, refs)?;
                 let p = emit_enum_prim(k_expr.clone(), field_name, prim, helpers);
                 vec![Stmt::Block(vec![
                     jsast::const_("$sp", p),
-                    jsast::let_("$sm", jsast::member(map_expr.clone(), prop.clone())),
+                    jsast::let_("$sm", sm_expr.clone()),
                     jsast::if_(
                         jsast::not(jsast::id("$sm")),
                         vec![jsast::assign_stmt(
                             jsast::id("$sm"),
-                            jsast::assign(
-                                jsast::member(map_expr.clone(), prop),
-                                jsast::new(jsast::id("Map"), vec![]),
-                            ),
+                            jsast::assign(sm_expr, jsast::new(jsast::id("Map"), vec![])),
                         )],
                     ),
                     jsast::assign_stmt(
@@ -1349,6 +1393,7 @@ fn emit_enum_upsert_key(
                     .as_ref()
                     .ok_or(SemanticDecline::WrongArgumentType(1))?;
                 refs.insert(eq_fn.clone());
+                let cb_expr = complex_bucket_expr(map_expr, ord_helpers, refs)?;
                 let k_arg = if plan.k_indirect {
                     k_expr.clone()
                 } else {
@@ -1366,7 +1411,7 @@ fn emit_enum_upsert_key(
                     )
                 };
                 vec![Stmt::Block(vec![
-                    jsast::let_("$cb", jsast::member(map_expr.clone(), "$c")),
+                    jsast::let_("$cb", cb_expr.clone()),
                     jsast::if_(
                         jsast::id("$cb"),
                         vec![
@@ -1413,10 +1458,7 @@ fn emit_enum_upsert_key(
                                 jsast::not(jsast::id("$cb")),
                                 vec![jsast::assign_stmt(
                                     jsast::id("$cb"),
-                                    jsast::assign(
-                                        jsast::member(map_expr.clone(), "$c"),
-                                        jsast::array(vec![]),
-                                    ),
+                                    jsast::assign(cb_expr, jsast::array(vec![])),
                                 )],
                             ),
                             jsast::assign_stmt(jsast::id("$nmk"), jsast::object(vec![])),
@@ -1473,13 +1515,19 @@ fn emit_enum_upsert_key(
 
 /// Emits statements removing `token_expr` / `orig_k_expr` from lazy side maps (`$sN` / `$c`)
 /// after deleting `token_expr` from the main JS `Map`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "side-entry deletion threads context, key plan, map/key/token exprs, helpers, and output sets"
+)]
 fn emit_delete_side_entry_stmts(
     cx: &LowerCx<'_>,
     k_plan: &OrderedKeyPlan,
     map_expr: &Expr,
     orig_k_expr: &Expr,
     token_expr: &Expr,
+    ord_helpers: &OrderedMapHelpers,
     helpers: &mut BTreeSet<&'static str>,
+    refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     let OrderedKeyPlan::StructuralEnum(plan) = k_plan else {
         return Ok(Vec::new());
@@ -1487,9 +1535,10 @@ fn emit_delete_side_entry_stmts(
     if plan.side_slots == 0 && !plan.has_complex {
         return Ok(Vec::new());
     }
-    let complex_delete = || {
-        Stmt::Block(vec![
-            jsast::const_("$cb", jsast::member(map_expr.clone(), "$c")),
+    let complex_delete = |refs: &mut BTreeSet<JsName>| -> Result<Stmt, SemanticDecline> {
+        let cb_expr = complex_bucket_expr(map_expr, ord_helpers, refs)?;
+        Ok(Stmt::Block(vec![
+            jsast::const_("$cb", cb_expr),
             jsast::if_(
                 jsast::id("$cb"),
                 vec![
@@ -1538,7 +1587,7 @@ fn emit_delete_side_entry_stmts(
                     ),
                 ],
             ),
-        ])
+        ]))
     };
 
     match &plan.shape {
@@ -1549,7 +1598,7 @@ fn emit_delete_side_entry_stmts(
             if matches!(some_domain, VariantDomain::Complex) {
                 Ok(vec![jsast::if_(
                     jsast::binary(BinOp::StrictNe, orig_k_expr.clone(), none_expr.clone()),
-                    vec![complex_delete()],
+                    vec![complex_delete(refs)?],
                 )])
             } else {
                 Ok(Vec::new())
@@ -1571,12 +1620,12 @@ fn emit_delete_side_entry_stmts(
                         )
                         .ok_or(SemanticDecline::UnknownLayout)?;
                         let p = emit_enum_prim(orig_k_expr.clone(), field_name, prim, helpers);
-                        let prop = side_map_prop(*slot);
+                        let sm_expr = side_map_expr(map_expr, *slot, ord_helpers, refs)?;
                         cases.push(jsast::case(
                             vec![tag],
                             vec![
                                 Stmt::Block(vec![
-                                    jsast::const_("$sm", jsast::member(map_expr.clone(), prop)),
+                                    jsast::const_("$sm", sm_expr),
                                     jsast::if_(
                                         jsast::id("$sm"),
                                         vec![jsast::expr_stmt(jsast::method_call(
@@ -1603,7 +1652,7 @@ fn emit_delete_side_entry_stmts(
             if !complex_tags.is_empty() {
                 cases.push(jsast::case(
                     complex_tags,
-                    vec![complex_delete(), Stmt::Break(None)],
+                    vec![complex_delete(refs)?, Stmt::Break(None)],
                 ));
             }
             if cases.is_empty() {
@@ -1615,21 +1664,26 @@ fn emit_delete_side_entry_stmts(
     }
 }
 
-/// Clears any lazy side maps (`$sN` / `$c`) attached to `map_expr`.
-fn emit_clear_side_maps_stmts(k_plan: &OrderedKeyPlan, map_expr: &Expr) -> Vec<Stmt> {
+/// Clears any lazy symbol-keyed side maps / complex bucket attached to `map_expr`.
+fn emit_clear_side_maps_stmts(
+    k_plan: &OrderedKeyPlan,
+    map_expr: &Expr,
+    ord_helpers: &OrderedMapHelpers,
+    refs: &mut BTreeSet<JsName>,
+) -> Result<Vec<Stmt>, SemanticDecline> {
     let OrderedKeyPlan::StructuralEnum(plan) = k_plan else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut stmts = Vec::new();
     for slot in 0..plan.side_slots {
-        let m = jsast::member(map_expr.clone(), side_map_prop(slot));
+        let m = side_map_expr(map_expr, slot, ord_helpers, refs)?;
         stmts.push(jsast::if_(
             m.clone(),
             vec![jsast::expr_stmt(jsast::method_call(m, "clear", vec![]))],
         ));
     }
     if plan.has_complex {
-        let cb = jsast::member(map_expr.clone(), "$c");
+        let cb = complex_bucket_expr(map_expr, ord_helpers, refs)?;
         stmts.push(jsast::if_(
             cb.clone(),
             vec![jsast::assign_stmt(
@@ -1638,7 +1692,96 @@ fn emit_clear_side_maps_stmts(k_plan: &OrderedKeyPlan, map_expr: &Expr) -> Vec<S
             )],
         ));
     }
-    stmts
+    Ok(stmts)
+}
+
+/// Drops `key_expr` with `kg`; when `val_drop` is present, protects an unreturned owned value
+/// `old_val_expr` from leaking if `kg` panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "unwind-safe key drop needs key/value descriptors, glue names, and output sets"
+)]
+fn drop_key_protecting_val_stmt(
+    key_expr: Expr,
+    k_desc: &TypeDescriptor,
+    kg: &JsName,
+    old_val_expr: Expr,
+    v_desc: &TypeDescriptor,
+    val_drop: Option<&JsName>,
+    helpers: &mut BTreeSet<&'static str>,
+    refs: &mut BTreeSet<JsName>,
+) -> Stmt {
+    let key_drop = drop_owned_stmt(key_expr, k_desc, kg, refs);
+    let Some(vg) = val_drop else {
+        return key_drop;
+    };
+    helpers.insert("js_abort");
+    Stmt::TryCatch {
+        body: vec![key_drop],
+        binding: "$kde".to_owned(),
+        handler: vec![
+            Stmt::TryCatch {
+                body: vec![drop_owned_stmt(old_val_expr, v_desc, vg, refs)],
+                binding: "$kde2".to_owned(),
+                handler: vec![jsast::expr_stmt(jsast::rt_call(
+                    "js_abort",
+                    vec![jsast::string("panic in a destructor during cleanup")],
+                ))],
+            },
+            jsast::throw(jsast::id("$kde")),
+        ],
+    }
+}
+
+/// Wraps `stmts` (a clone-loop `upsert` + store into the fresh map/set) so a panic inside `K::eq`
+/// on a complex `StructuralEqEnum` key drops freshly cloned `$ck` (and optional `$cv`) before
+/// rethrowing to the outer clone cleanup handler.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "clone upsert cleanup needs key plan, descriptors, helpers, and output sets"
+)]
+fn wrap_clone_upsert_cleanup(
+    k_plan: &OrderedKeyPlan,
+    stmts: Vec<Stmt>,
+    k_desc: &TypeDescriptor,
+    v_desc: Option<&TypeDescriptor>,
+    ord_helpers: &OrderedMapHelpers,
+    helpers: &mut BTreeSet<&'static str>,
+    refs: &mut BTreeSet<JsName>,
+) -> Vec<Stmt> {
+    let has_complex = matches!(k_plan, OrderedKeyPlan::StructuralEnum(p) if p.has_complex);
+    let has_val_drop = v_desc.is_some() && ord_helpers.val_drop.is_some();
+    if !has_complex || (ord_helpers.key_drop.is_none() && !has_val_drop) {
+        return stmts;
+    }
+    helpers.insert("js_abort");
+    let mut handler = Vec::new();
+    if let (Some(vd), Some(vg)) = (v_desc, &ord_helpers.val_drop) {
+        handler.push(Stmt::TryCatch {
+            body: vec![drop_owned_stmt(jsast::id("$cv"), vd, vg, refs)],
+            binding: "$ucev".to_owned(),
+            handler: vec![jsast::expr_stmt(jsast::rt_call(
+                "js_abort",
+                vec![jsast::string("panic in a destructor during cleanup")],
+            ))],
+        });
+    }
+    if let Some(kg) = &ord_helpers.key_drop {
+        handler.push(Stmt::TryCatch {
+            body: vec![drop_owned_stmt(jsast::id("$ck"), k_desc, kg, refs)],
+            binding: "$ucek".to_owned(),
+            handler: vec![jsast::expr_stmt(jsast::rt_call(
+                "js_abort",
+                vec![jsast::string("panic in a destructor during cleanup")],
+            ))],
+        });
+    }
+    handler.push(jsast::throw(jsast::id("$uce")));
+    vec![Stmt::TryCatch {
+        body: stmts,
+        binding: "$uce".to_owned(),
+        handler,
+    }]
 }
 
 fn entry_key_ref(entry: Expr, k_desc: &TypeDescriptor) -> Expr {
@@ -2233,7 +2376,12 @@ pub(crate) fn rewrite_linked_map(
                 "clear",
                 vec![],
             )));
-            stmts.extend(emit_clear_side_maps_stmts(&k_plan, &map_expr));
+            stmts.extend(emit_clear_side_maps_stmts(
+                &k_plan,
+                &map_expr,
+                ord_helpers,
+                &mut refs,
+            )?);
             if needs_drop {
                 stmts.extend(emit_array_drop_loop(
                     jsast::id("$nma"),
@@ -2357,10 +2505,14 @@ pub(crate) fn rewrite_linked_map(
                 jsast::id("$native2"),
             ));
             if let Some(kg) = &ord_helpers.key_drop {
-                stmts.push(drop_owned_stmt(
+                stmts.push(drop_key_protecting_val_stmt(
                     jsast::id("$native1"),
                     k_desc,
                     kg,
+                    jsast::id("$nmo"),
+                    v_desc,
+                    ord_helpers.val_drop.as_ref(),
+                    &mut helpers,
                     &mut refs,
                 ));
             }
@@ -2515,14 +2667,20 @@ pub(crate) fn rewrite_linked_map(
                 &map_expr,
                 &jsast::index(jsast::id("$nme"), jsast::num(0)),
                 &jsast::id("$nmk"),
+                ord_helpers,
                 &mut helpers,
+                &mut refs,
             )?);
             let payload = if op == LinkedMapOp::Remove {
                 if let Some(kg) = &ord_helpers.key_drop {
-                    stmts.push(drop_owned_stmt(
+                    stmts.push(drop_key_protecting_val_stmt(
                         jsast::index(jsast::id("$nme"), jsast::num(0)),
                         k_desc,
                         kg,
+                        jsast::index(jsast::id("$nme"), jsast::num(1)),
+                        v_desc,
+                        ord_helpers.val_drop.as_ref(),
+                        &mut helpers,
                         &mut refs,
                     ));
                 }
@@ -2638,7 +2796,9 @@ pub(crate) fn rewrite_linked_map(
                 &map_expr,
                 &jsast::index(jsast::id("$nme"), jsast::num(0)),
                 &jsast::id("$nmk"),
+                ord_helpers,
                 &mut helpers,
+                &mut refs,
             )?);
             stmts.push(jsast::ret(some_expr(
                 cx,
@@ -2698,7 +2858,9 @@ pub(crate) fn rewrite_linked_map(
                 &map_expr,
                 &jsast::index(jsast::id("$nme"), jsast::num(0)),
                 &jsast::id("$nmk"),
+                ord_helpers,
                 &mut helpers,
+                &mut refs,
             )?);
             stmts.push(jsast::ret(some_expr(
                 cx,
@@ -2771,7 +2933,7 @@ pub(crate) fn rewrite_linked_map(
             };
             body.push(jsast::let_uninit("$cv"));
             body.push(val_stmt);
-            body.extend(emit_upsert_key_stmts(
+            let mut upsert_stmts = emit_upsert_key_stmts(
                 cx,
                 &k_plan,
                 &jsast::id("$nm"),
@@ -2779,8 +2941,8 @@ pub(crate) fn rewrite_linked_map(
                 ord_helpers,
                 &mut helpers,
                 &mut refs,
-            )?);
-            body.push(jsast::expr_stmt(jsast::method_call(
+            )?;
+            upsert_stmts.push(jsast::expr_stmt(jsast::method_call(
                 jsast::id("$nm"),
                 "set",
                 vec![
@@ -2788,6 +2950,15 @@ pub(crate) fn rewrite_linked_map(
                     jsast::array(vec![jsast::id("$ck"), jsast::id("$cv")]),
                 ],
             )));
+            body.extend(wrap_clone_upsert_cleanup(
+                &k_plan,
+                upsert_stmts,
+                k_desc,
+                Some(v_desc),
+                ord_helpers,
+                &mut helpers,
+                &mut refs,
+            ));
             let clone_loop = jsast::while_(
                 jsast::not(jsast::member(
                     jsast::assign(
@@ -3060,7 +3231,12 @@ pub(crate) fn rewrite_index_map(
                     "clear",
                     vec![],
                 )));
-                stmts.extend(emit_clear_side_maps_stmts(&k_plan, &m_expr));
+                stmts.extend(emit_clear_side_maps_stmts(
+                    &k_plan,
+                    &m_expr,
+                    ord_helpers,
+                    &mut refs,
+                )?);
                 stmts.extend(emit_array_drop_loop(
                     jsast::id("$nma"),
                     jsast::num(0),
@@ -3080,7 +3256,12 @@ pub(crate) fn rewrite_index_map(
                     "clear",
                     vec![],
                 )));
-                stmts.extend(emit_clear_side_maps_stmts(&k_plan, &m_expr));
+                stmts.extend(emit_clear_side_maps_stmts(
+                    &k_plan,
+                    &m_expr,
+                    ord_helpers,
+                    &mut refs,
+                )?);
                 stmts.push(jsast::assign_stmt(
                     jsast::member(a_expr, "length"),
                     jsast::num(0),
@@ -3187,10 +3368,14 @@ pub(crate) fn rewrite_index_map(
                 jsast::id("$native2"),
             ));
             if let Some(kg) = &ord_helpers.key_drop {
-                stmts.push(drop_owned_stmt(
+                stmts.push(drop_key_protecting_val_stmt(
                     jsast::id("$native1"),
                     k_desc,
                     kg,
+                    jsast::id("$nmo"),
+                    v_desc,
+                    ord_helpers.val_drop.as_ref(),
+                    &mut helpers,
                     &mut refs,
                 ));
             }
@@ -3416,6 +3601,7 @@ pub(crate) fn rewrite_index_map(
                 ord_helpers,
                 "$nmk",
                 &mut helpers,
+                &mut refs,
             )?);
             stmts.push(jsast::expr_stmt(jsast::method_call(
                 m_expr.clone(),
@@ -3428,7 +3614,9 @@ pub(crate) fn rewrite_index_map(
                 &m_expr,
                 &jsast::index(jsast::id("$ne"), jsast::num(0)),
                 &jsast::id("$nmk"),
+                ord_helpers,
                 &mut helpers,
+                &mut refs,
             )?);
             stmts.push(jsast::ret(some_expr(
                 cx,
@@ -3504,6 +3692,7 @@ pub(crate) fn rewrite_index_map(
                     ord_helpers,
                     "$nmk",
                     &mut helpers,
+                    &mut refs,
                 )?);
             } else {
                 let form = validate_lookup_arg(cx, &k_plan)?;
@@ -3542,7 +3731,9 @@ pub(crate) fn rewrite_index_map(
                 &m_expr,
                 &jsast::index(jsast::id("$ne"), jsast::num(0)),
                 &jsast::id("$nmk"),
+                ord_helpers,
                 &mut helpers,
+                &mut refs,
             )?);
             if is_shift {
                 stmts.push(jsast::expr_stmt(jsast::method_call(
@@ -3561,6 +3752,7 @@ pub(crate) fn rewrite_index_map(
                     ord_helpers,
                     "$nrk",
                     &mut helpers,
+                    &mut refs,
                 )?;
                 reindex_body.push(jsast::expr_stmt(jsast::method_call(
                     m_expr,
@@ -3598,6 +3790,7 @@ pub(crate) fn rewrite_index_map(
                     ord_helpers,
                     "$nrk",
                     &mut helpers,
+                    &mut refs,
                 )?);
                 swap_body.push(jsast::expr_stmt(jsast::method_call(
                     m_expr,
@@ -3616,10 +3809,14 @@ pub(crate) fn rewrite_index_map(
             let payload = match op {
                 IndexMapOp::SwapRemove | IndexMapOp::ShiftRemove => {
                     if let Some(kg) = &ord_helpers.key_drop {
-                        stmts.push(drop_owned_stmt(
+                        stmts.push(drop_key_protecting_val_stmt(
                             jsast::index(jsast::id("$ne"), jsast::num(0)),
                             k_desc,
                             kg,
+                            jsast::index(jsast::id("$ne"), jsast::num(1)),
+                            v_desc,
+                            ord_helpers.val_drop.as_ref(),
+                            &mut helpers,
                             &mut refs,
                         ));
                     }
@@ -3695,7 +3892,7 @@ pub(crate) fn rewrite_index_map(
                 jsast::assign_stmt(jsast::id("$cv"), cloned_v)
             };
             body.push(val_stmt);
-            body.extend(emit_upsert_key_stmts(
+            let mut upsert_stmts = emit_upsert_key_stmts(
                 cx,
                 &k_plan,
                 &jsast::id("$nm"),
@@ -3703,17 +3900,26 @@ pub(crate) fn rewrite_index_map(
                 ord_helpers,
                 &mut helpers,
                 &mut refs,
-            )?);
-            body.push(jsast::expr_stmt(jsast::method_call(
+            )?;
+            upsert_stmts.push(jsast::expr_stmt(jsast::method_call(
                 jsast::id("$nm"),
                 "set",
                 vec![jsast::id("$nmk"), jsast::member(jsast::id("$na"), "length")],
             )));
-            body.push(jsast::expr_stmt(jsast::method_call(
+            upsert_stmts.push(jsast::expr_stmt(jsast::method_call(
                 jsast::id("$na"),
                 "push",
                 vec![jsast::array(vec![jsast::id("$ck"), jsast::id("$cv")])],
             )));
+            body.extend(wrap_clone_upsert_cleanup(
+                &k_plan,
+                upsert_stmts,
+                k_desc,
+                Some(v_desc),
+                ord_helpers,
+                &mut helpers,
+                &mut refs,
+            ));
             body.push(jsast::expr_stmt(jsast::compound_assign(
                 CompoundOp::Add,
                 jsast::id("$nj"),
@@ -3985,7 +4191,12 @@ pub(crate) fn rewrite_index_set(
                     "clear",
                     vec![],
                 )));
-                stmts.extend(emit_clear_side_maps_stmts(&k_plan, &m_expr));
+                stmts.extend(emit_clear_side_maps_stmts(
+                    &k_plan,
+                    &m_expr,
+                    ord_helpers,
+                    &mut refs,
+                )?);
                 stmts.extend(emit_array_drop_loop(
                     jsast::id("$nma"),
                     jsast::num(0),
@@ -4005,7 +4216,12 @@ pub(crate) fn rewrite_index_set(
                     "clear",
                     vec![],
                 )));
-                stmts.extend(emit_clear_side_maps_stmts(&k_plan, &m_expr));
+                stmts.extend(emit_clear_side_maps_stmts(
+                    &k_plan,
+                    &m_expr,
+                    ord_helpers,
+                    &mut refs,
+                )?);
                 stmts.push(jsast::assign_stmt(
                     jsast::member(a_expr, "length"),
                     jsast::num(0),
@@ -4264,6 +4480,7 @@ pub(crate) fn rewrite_index_set(
                 ord_helpers,
                 "$nmk",
                 &mut helpers,
+                &mut refs,
             )?);
             stmts.push(jsast::expr_stmt(jsast::method_call(
                 m_expr.clone(),
@@ -4276,7 +4493,9 @@ pub(crate) fn rewrite_index_set(
                 &m_expr,
                 &jsast::id("$ne"),
                 &jsast::id("$nmk"),
+                ord_helpers,
                 &mut helpers,
+                &mut refs,
             )?);
             stmts.push(jsast::ret(some_expr(
                 cx,
@@ -4353,6 +4572,7 @@ pub(crate) fn rewrite_index_set(
                     ord_helpers,
                     "$nmk",
                     &mut helpers,
+                    &mut refs,
                 )?);
             } else {
                 let form = validate_lookup_arg(cx, &k_plan)?;
@@ -4391,7 +4611,9 @@ pub(crate) fn rewrite_index_set(
                 &m_expr,
                 &jsast::id("$ne"),
                 &jsast::id("$nmk"),
+                ord_helpers,
                 &mut helpers,
+                &mut refs,
             )?);
             if is_shift {
                 stmts.push(jsast::expr_stmt(jsast::method_call(
@@ -4407,6 +4629,7 @@ pub(crate) fn rewrite_index_set(
                     ord_helpers,
                     "$nrk",
                     &mut helpers,
+                    &mut refs,
                 )?;
                 reindex_body.push(jsast::expr_stmt(jsast::method_call(
                     m_expr,
@@ -4444,6 +4667,7 @@ pub(crate) fn rewrite_index_set(
                     ord_helpers,
                     "$nrk",
                     &mut helpers,
+                    &mut refs,
                 )?);
                 swap_body.push(jsast::expr_stmt(jsast::method_call(
                     m_expr,
@@ -4500,7 +4724,7 @@ pub(crate) fn rewrite_index_set(
                 &mut refs,
             )?;
             let mut body = vec![jsast::const_("$ck", cloned_k)];
-            body.extend(emit_upsert_key_stmts(
+            let mut upsert_stmts = emit_upsert_key_stmts(
                 cx,
                 &k_plan,
                 &jsast::id("$nm"),
@@ -4508,17 +4732,26 @@ pub(crate) fn rewrite_index_set(
                 ord_helpers,
                 &mut helpers,
                 &mut refs,
-            )?);
-            body.push(jsast::expr_stmt(jsast::method_call(
+            )?;
+            upsert_stmts.push(jsast::expr_stmt(jsast::method_call(
                 jsast::id("$nm"),
                 "set",
                 vec![jsast::id("$nmk"), jsast::member(jsast::id("$na"), "length")],
             )));
-            body.push(jsast::expr_stmt(jsast::method_call(
+            upsert_stmts.push(jsast::expr_stmt(jsast::method_call(
                 jsast::id("$na"),
                 "push",
                 vec![jsast::id("$ck")],
             )));
+            body.extend(wrap_clone_upsert_cleanup(
+                &k_plan,
+                upsert_stmts,
+                k_desc,
+                None,
+                ord_helpers,
+                &mut helpers,
+                &mut refs,
+            ));
             body.push(jsast::expr_stmt(jsast::compound_assign(
                 CompoundOp::Add,
                 jsast::id("$nj"),
@@ -4792,11 +5025,13 @@ pub(crate) fn rewrite_ordered_iter(
                         jsast::num(1),
                     ),
                 ));
-                stmts.push(jsast::assign_stmt(
-                    jsast::member(recv.clone(), "e"),
-                    jsast::id("$ni"),
-                ));
                 if needs_drop {
+                    // Exclude only the skipped tail `($ni + 1..$de)` before running drops so
+                    // element `$ni` remains owned by the iterator if a skipped drop panics.
+                    stmts.push(jsast::assign_stmt(
+                        jsast::member(recv.clone(), "e"),
+                        jsast::binary(BinOp::Add, jsast::id("$ni"), jsast::num(1)),
+                    ));
                     stmts.push(jsast::if_(
                         jsast::binary(BinOp::Gt, jsast::id("$skip"), jsast::num(0)),
                         emit_array_drop_loop(
@@ -4814,17 +5049,23 @@ pub(crate) fn rewrite_ordered_iter(
                         ),
                     ));
                 }
+                stmts.push(jsast::assign_stmt(
+                    jsast::member(recv.clone(), "e"),
+                    jsast::id("$ni"),
+                ));
             } else {
                 stmts.push(jsast::const_("$ds", jsast::member(recv.clone(), "i")));
                 stmts.push(jsast::const_(
                     "$ni",
                     jsast::binary(BinOp::Add, jsast::id("$ds"), jsast::id("$skip")),
                 ));
-                stmts.push(jsast::assign_stmt(
-                    jsast::member(recv.clone(), "i"),
-                    jsast::binary(BinOp::Add, jsast::id("$ni"), jsast::num(1)),
-                ));
                 if needs_drop {
+                    // Advance past only the skipped prefix `[$ds..$ni)` before running drops so
+                    // element `$ni` remains owned by the iterator if a skipped drop panics.
+                    stmts.push(jsast::assign_stmt(
+                        jsast::member(recv.clone(), "i"),
+                        jsast::id("$ni"),
+                    ));
                     stmts.push(jsast::if_(
                         jsast::binary(BinOp::Gt, jsast::id("$skip"), jsast::num(0)),
                         emit_array_drop_loop(
@@ -4842,6 +5083,10 @@ pub(crate) fn rewrite_ordered_iter(
                         ),
                     ));
                 }
+                stmts.push(jsast::assign_stmt(
+                    jsast::member(recv.clone(), "i"),
+                    jsast::binary(BinOp::Add, jsast::id("$ni"), jsast::num(1)),
+                ));
             }
             if iter_kind != OrderedIterKind::SetIter {
                 stmts.push(jsast::const_(
@@ -5359,6 +5604,8 @@ mod tests {
             .expect("StructuralEqEnum key must be accepted");
         assert!(req.needs_key_eq, "Array variant requires K::eq");
         assert_eq!(req.symbol_count, 1, "Null->null, BadValue->$ym0");
+        assert_eq!(req.side_symbol_count, 1, "Real side-map symbol");
+        assert!(req.needs_complex_symbol, "Array complex-bucket symbol");
 
         let helpers = OrderedMapHelpers {
             key_eq: Some(JsName::new("yaml_eq".to_owned())),
@@ -5367,6 +5614,8 @@ mod tests {
             key_drop: None,
             val_drop: None,
             symbol_names: vec![JsName::new("$ym0".to_owned())],
+            side_symbols: vec![JsName::new("$ym1".to_owned())],
+            complex_symbol: Some(JsName::new("$ym2".to_owned())),
         };
 
         let rw = |op: LinkedMapOp, sig: Signature| {
@@ -5486,7 +5735,13 @@ mod tests {
         let script = format!(
             r#"
 const assert = require("assert");
+Object.prototype.$s0 = 123;
+Object.prototype.$c = 456;
+Map.prototype.$s0 = 789;
+Map.prototype.$c = 999;
 const $ym0 = Symbol();
+const $ym1 = Symbol();
+const $ym2 = Symbol();
 function yaml_eq(a, b) {{
     if (a.TAG !== b.TAG) return false;
     switch (a.TAG) {{
@@ -5560,21 +5815,21 @@ tb.$b[tb.$o] = 22;
 assert.strictEqual(lm_back(m)[0], origRealKey);
 assert.equal(lm_back(m)[1].$b[lm_back(m)[1].$o], 22);
 
-// Clone independence (side map $s0 and complex bucket $c must be independent)
+// Clone independence (symbol-keyed side map $ym1 and complex bucket $ym2 must be independent)
 const m2 = lm_clone(m);
 assert.equal(m2.size, 8);
 assert.deepEqual(lm_remove(m2, yArr([1, 2])), {{ TAG: "Some", _0: 80 }});
-assert.equal(m2.$c.length, 0);
+assert.equal(m2[$ym2].length, 0);
 assert.equal(lm_get(m, yArr([1, 2])).$b[lm_get(m, yArr([1, 2])).$o], 80); // original intact!
 assert.deepEqual(lm_remove(m2, yReal("1")), {{ TAG: "Some", _0: 22 }});
-assert.equal(m2.$s0.size, 0);
+assert.equal(m2[$ym1].size, 0);
 assert.equal(lm_get(m, yReal("1")).$b[lm_get(m, yReal("1")).$o], 22); // original intact!
 
-// pop_back cleans up $s0; pop_front works; clear cleans up $s0 and $c
+// pop_back cleans up $ym1; pop_front works; clear cleans up $ym1 and $ym2
 const pb = lm_pop_back(m);
 assert.strictEqual(pb[0], origRealKey);
 assert.equal(pb[1], 22);
-assert.equal(m.$s0.size, 0);
+assert.equal(m[$ym1].size, 0);
 assert.equal(lm_get(m, yReal("1")), null);
 
 // Iterator forward + backward order check
@@ -5587,8 +5842,10 @@ assert.strictEqual(last[0], origStrKey);
 // Clear cleans side structures and allows clean reuse
 lm_clear(m);
 assert.equal(m.size, 0);
-assert.equal(m.$s0.size, 0);
-assert.equal(m.$c.length, 0);
+assert.equal(m[$ym1].size, 0);
+assert.equal(m[$ym2].length, 0);
+assert.equal(Object.prototype.$s0, 123);
+assert.equal(Object.prototype.$c, 456);
 assert.equal(lm_get(m, yArr([1, 2])), null);
 assert.deepEqual(lm_insert(m, yArr([1, 2]), 99), {{ TAG: "None" }});
 assert.equal(lm_get(m, yArr([1, 2])).$b[lm_get(m, yArr([1, 2])).$o], 99);

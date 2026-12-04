@@ -8,7 +8,7 @@
 //! rules.
 
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::repr::{Proj, Root};
+use rcgjs_object::jir::repr::{Op, OpKind, Proj, Root, ValueId};
 use rcgjs_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt};
 use rcgjs_object::ptr::{self, BUF, META, OFF, PTR};
@@ -153,6 +153,76 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Whether `v` is an inlined `BorrowView`/`RawView` whose place walk lands inside an SoA
+    /// element (`JsPlace::SoaElem`). Used to unfold chained `&mut vec[i].sub` -> `&mut s.field`
+    /// views in `walk_place` without materializing a forbidden sub-aggregate reference.
+    fn is_inline_soa_view(&self, mut v: ValueId) -> bool {
+        if self.soa.is_none_or(|s| s.layouts.is_empty()) {
+            return false;
+        }
+        for _ in 0..8 {
+            if !self.is_inline(v) {
+                return false;
+            }
+            let Some(Op {
+                kind: OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
+                ..
+            }) = self.def_of(v)
+            else {
+                return false;
+            };
+            if let Root::Value(inner_v) = root {
+                if self.state.soa_sub_refs.contains_key(inner_v)
+                    || self.state.soa_refs.contains_key(inner_v)
+                {
+                    return true;
+                }
+            }
+            if let Some(mut cur_ty) = self.func.root_ty(*root) {
+                for step in path {
+                    let peeled = self.table.peeled(cur_ty);
+                    match step {
+                        Proj::Deref => {
+                            if let Some(pointee) = value::pointee_of(self.table, cur_ty) {
+                                if self.soa_layout(pointee).is_some() {
+                                    return true;
+                                }
+                                cur_ty = pointee;
+                            } else {
+                                break;
+                            }
+                        }
+                        Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                            if let Some(
+                                TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. },
+                            ) = self.table.get(peeled).map(|d| &d.kind)
+                            {
+                                if self.soa_layout(*elem).is_some() {
+                                    return true;
+                                }
+                                cur_ty = *elem;
+                            } else {
+                                break;
+                            }
+                        }
+                        Proj::Field { ty, .. } => {
+                            if self.soa_layout(*ty).is_some() {
+                                return true;
+                            }
+                            cur_ty = *ty;
+                        }
+                        Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+                    }
+                }
+            }
+            match (root, path.first()) {
+                (Root::Value(inner_v), Some(Proj::Deref)) => v = *inner_v,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The place walk (`place.rs::walk_place`).
     pub fn walk_place(&mut self, root: &Root, path: &[Proj]) -> Res<Walk> {
         // `js-str=bytes`: one byte of a byte view held as its string (or `{ buf, off, len }`
@@ -193,6 +263,27 @@ impl<'a> JsCx<'a> {
                     false,
                     1usize,
                 )
+            }
+            (Root::Value(v), Some(Proj::Deref)) if self.is_inline_soa_view(*v) => {
+                let Some(Op {
+                    kind:
+                        OpKind::BorrowView {
+                            root: inner_root,
+                            path: inner_path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: inner_root,
+                            path: inner_path,
+                            ..
+                        },
+                    ..
+                }) = self.def_of(*v)
+                else {
+                    unreachable!("checked by is_inline_soa_view")
+                };
+                let inner = self.walk_place(inner_root, inner_path)?;
+                (inner.place, inner.ty, inner.object, 1usize)
             }
             _ => {
                 let (current, ty) = self.root_place(root)?;

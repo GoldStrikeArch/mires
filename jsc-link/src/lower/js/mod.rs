@@ -1214,7 +1214,11 @@ impl<'a> LowerEnv<'a> {
             let Some(def) = self.func.values.get(res) else {
                 continue;
             };
-            if def.ty == shape.ty && def.carrier == Carrier::Baseline && has_slot_or_inline(res) {
+            if def.ty == shape.ty
+                && def.carrier == Carrier::Baseline
+                && has_slot_or_inline(res)
+                && self.byte_view(res).is_none()
+            {
                 cands.insert(res, (shape, SentinelCandKind::Call));
             }
         }
@@ -1232,6 +1236,7 @@ impl<'a> LowerEnv<'a> {
                 if def.carrier == Carrier::Baseline
                     && !self.plan.physical_slices.contains(&param)
                     && !self.plan.physical_slots.contains(&param)
+                    && self.byte_view(param).is_none()
                     && self.name_of(param).is_some()
                 {
                     cands.insert(param, (shape, SentinelCandKind::Phi));
@@ -1241,7 +1246,10 @@ impl<'a> LowerEnv<'a> {
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
-                if cands.contains_key(&res) || !has_slot_or_inline(res) {
+                if cands.contains_key(&res)
+                    || !has_slot_or_inline(res)
+                    || self.byte_view(res).is_some()
+                {
                     continue;
                 }
                 let Some(def) = self.func.values.get(res) else {
@@ -1260,7 +1268,8 @@ impl<'a> LowerEnv<'a> {
                         active_field: None,
                         fields,
                     } if *ty == shape.ty
-                        && sentinel_variant_valid(shape, *variant, fields.len()) =>
+                        && sentinel_variant_valid(shape, *variant, fields.len())
+                        && fields.iter().all(|&f| self.byte_view(f).is_none()) =>
                     {
                         cands.insert(res, (shape, SentinelCandKind::Construct));
                     }
@@ -1326,7 +1335,9 @@ impl<'a> LowerEnv<'a> {
                 variant,
                 field,
             } if *base == u => {
-                if self.resolves_to_inline_sentinel_construct(u, cands) {
+                if self.resolves_to_inline_sentinel_construct(u, cands)
+                    || op.result.is_some_and(|r| self.byte_view(r).is_some())
+                {
                     return false;
                 }
                 let vi = variant.unwrap_or(0);
@@ -1576,7 +1587,11 @@ impl<'a> LowerEnv<'a> {
             let Some(def) = self.func.values.get(res) else {
                 continue;
             };
-            if def.ty == shape.ty && def.carrier == Carrier::Baseline && has_slot_or_inline(res) {
+            if def.ty == shape.ty
+                && def.carrier == Carrier::Baseline
+                && has_slot_or_inline(res)
+                && self.byte_view(res).is_none()
+            {
                 cands.insert(res, (shape, SentinelCandKind::Call));
             }
         }
@@ -1594,6 +1609,7 @@ impl<'a> LowerEnv<'a> {
                 if def.carrier == Carrier::Baseline
                     && !self.plan.physical_slices.contains(&param)
                     && !self.plan.physical_slots.contains(&param)
+                    && self.byte_view(param).is_none()
                     && self.name_of(param).is_some()
                 {
                     cands.insert(param, (shape.clone(), SentinelCandKind::Phi));
@@ -1603,7 +1619,10 @@ impl<'a> LowerEnv<'a> {
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
-                if cands.contains_key(&res) || !has_slot_or_inline(res) {
+                if cands.contains_key(&res)
+                    || !has_slot_or_inline(res)
+                    || self.byte_view(res).is_some()
+                {
                     continue;
                 }
                 let Some(def) = self.func.values.get(res) else {
@@ -1621,7 +1640,10 @@ impl<'a> LowerEnv<'a> {
                         variant,
                         active_field: None,
                         fields,
-                    } if *ty == shape.ty && niche_variant_valid(shape, *variant, fields.len()) => {
+                    } if *ty == shape.ty
+                        && niche_variant_valid(shape, *variant, fields.len())
+                        && fields.iter().all(|&f| self.byte_view(f).is_none()) =>
+                    {
                         cands.insert(res, (shape.clone(), SentinelCandKind::Construct));
                     }
                     OpKind::Const(ConstTree::Variant { variant, fields })
@@ -1683,7 +1705,9 @@ impl<'a> LowerEnv<'a> {
                 variant,
                 field,
             } if *base == u => {
-                if self.resolves_to_inline_niche_construct(u, cands) {
+                if self.resolves_to_inline_niche_construct(u, cands)
+                    || op.result.is_some_and(|r| self.byte_view(r).is_some())
+                {
                     return false;
                 }
                 let vi = variant.unwrap_or(0);
@@ -1918,6 +1942,7 @@ impl<'a> LowerEnv<'a> {
                 if self.is_inline(x)
                     || self.plan.physical_slices.contains(&x)
                     || self.plan.physical_slots.contains(&x)
+                    || self.byte_view(x).is_some()
                     || self.name_of(x).is_none()
                 {
                     continue;
@@ -1965,7 +1990,11 @@ impl<'a> LowerEnv<'a> {
                             };
                             if propagates {
                                 if let Some(res) = use_op.result {
-                                    aliases.insert(res);
+                                    if self.byte_view(res).is_some() {
+                                        ok = false;
+                                    } else {
+                                        aliases.insert(res);
+                                    }
                                 } else {
                                     ok = false;
                                 }

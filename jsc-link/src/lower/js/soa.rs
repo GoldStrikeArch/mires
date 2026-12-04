@@ -300,8 +300,13 @@ impl<'a> JsCx<'a> {
                 .iter()
                 .find(|(k, _)| k == OFF)
                 .map(|(_, v)| v.clone());
-            if let (Some(b), Some(o)) = (b, o) {
-                return (sequenced_vec(pre, b), o);
+            let others_droppable = entries
+                .iter()
+                .all(|(k, v)| k == BUF || k == OFF || jsast::is_droppable(v));
+            if others_droppable {
+                if let (Some(b), Some(o)) = (b, o) {
+                    return (sequenced_vec(pre, b), o);
+                }
             }
         }
         let rebuilt = sequenced_vec(pre, tail);
@@ -331,8 +336,17 @@ impl<'a> JsCx<'a> {
                 .iter()
                 .find(|(k, _)| k == OFF)
                 .map(|(_, v)| v.clone());
-            if let (Some(b), Some(o)) = (b, o) {
-                (b, o)
+            let others_droppable = entries
+                .iter()
+                .all(|(k, v)| k == BUF || k == OFF || jsast::is_droppable(v));
+            if others_droppable {
+                if let (Some(b), Some(o)) = (b, o) {
+                    (b, o)
+                } else {
+                    let (bind, s) = self.temp(tail);
+                    stmts.push(bind);
+                    (ptr::slot_buf(s.clone()), ptr::slot_off(s))
+                }
             } else {
                 let (bind, s) = self.temp(tail);
                 stmts.push(bind);

@@ -6786,6 +6786,7 @@ fn duplicable(value: &Expr, reads: &[&str]) -> bool {
                 && reads
                     .iter()
                     .all(|name| jsast::folds_property(entries, name))
+                && (reads.len() == 1 || entries.iter().all(|(_, v)| jsast::is_droppable(v)))
         }
         Expr::Array(items) => {
             !reads.is_empty()
@@ -8925,6 +8926,27 @@ mod tests {
         assert!(
             !rendered.contains("dst._z"),
             "must skip ZST field: {rendered}"
+        );
+    }
+
+    #[test]
+    fn duplicable_rejects_repeated_key_with_effectful_object_property() {
+        let effect_obj = jsast::object_of(vec![
+            ("a", jsast::call(jsast::id("side_effect"), vec![])),
+            ("z", jsast::num(1)),
+        ]);
+        assert!(
+            duplicable(&effect_obj, &["a"]),
+            "single read of effectful property with droppable siblings may fold"
+        );
+        assert!(
+            !duplicable(&effect_obj, &["a", "a"]),
+            "repeated read of effectful property must not duplicate side_effect()"
+        );
+        let pure_obj = jsast::object_of(vec![("a", jsast::id("x")), ("z", jsast::num(1))]);
+        assert!(
+            duplicable(&pure_obj, &["a", "a"]),
+            "repeated read of droppable property stays duplicable"
         );
     }
 }

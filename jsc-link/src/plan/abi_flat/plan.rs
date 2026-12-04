@@ -23,9 +23,10 @@ use crate::plan::names::{synthesized_static_item, NamePool};
 
 use super::rewrite::{rewrite_callee_with, rewrite_calls, unbox_scalar_ref_cells};
 use super::shapes::{
-    flat_param_with, flat_result_with, niche_payload_needs_clone, niche_product_result_shape,
-    recursive_shape, scalar_leaf_op, scalar_leaf_result, sentinel_result_shape, shape_agrees,
-    signature_shape, slice_param, slice_result_shape, tagged_shape, FlatParam, FlatParamKind,
+    flat_param_with_opaque, flat_result_with_opaque, niche_payload_needs_clone,
+    niche_product_result_shape_with_opaque, recursive_shape_with_opaque, scalar_leaf_op,
+    scalar_leaf_result, sentinel_result_shape, shape_agrees_with_opaque, signature_shape,
+    slice_param, slice_result_shape, tagged_shape_with_opaque, FlatParam, FlatParamKind,
     FlatResult, FlatResultKind, FlatSig, LaneComponent, NicheProductResultShape, ParamAccess,
     ProductNode, SentinelResultShape,
 };
@@ -1063,11 +1064,12 @@ pub fn plan_excluding(
     opts: &Opts,
     excluded: &BTreeSet<ItemId>,
 ) -> AbiPlan {
-    plan_excluding_with_fat_str(table, funcs, opts, excluded, false, None)
+    plan_excluding_with_fat_str(table, funcs, opts, excluded, false, None, None)
 }
 
 /// Plans the flat ABI while retaining the baseline signature of `excluded` items and respecting
-/// selective fat-slice `&str` promotion (`fat_str`) and active native heap lowering (`heap`).
+/// selective fat-slice `&str` promotion (`fat_str`), active native heap lowering (`heap`), and
+/// committed opaque native types (`opaque_types`, e.g. native maps and their iterators).
 pub fn plan_excluding_with_fat_str(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
@@ -1075,6 +1077,7 @@ pub fn plan_excluding_with_fat_str(
     excluded: &BTreeSet<ItemId>,
     fat_str: bool,
     heap: Option<&crate::analysis::heap::HeapPlan>,
+    opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> AbiPlan {
     let mut plan = AbiPlan::default();
     if !opts.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
@@ -1084,9 +1087,17 @@ pub fn plan_excluding_with_fat_str(
     let chunked = crate::link::is_chunked(opts, table);
     let allow_sentinel = optimized && !chunked;
 
-    record_physical_summaries(table, funcs, allow_sentinel, heap, fat_str, &mut plan);
+    record_physical_summaries(
+        table,
+        funcs,
+        allow_sentinel,
+        heap,
+        fat_str,
+        opaque_types,
+        &mut plan,
+    );
     let call_scan = scan_program_refs_and_callers(table, funcs, excluded, &mut plan);
-    let potential_params = build_potential_params(table, funcs);
+    let potential_params = build_potential_params(table, funcs, opaque_types);
     let effects = compute_program_effects(table, funcs);
 
     let mut candidates = build_candidates(
@@ -1098,6 +1109,7 @@ pub fn plan_excluding_with_fat_str(
             allow_sentinel,
             fat_str,
             heap,
+            opaque_types,
             call_scan: &call_scan,
             potential_params: &potential_params,
             effects: &effects,
@@ -1106,7 +1118,8 @@ pub fn plan_excluding_with_fat_str(
     );
     prune_isolated_tagged(&mut candidates, optimized);
 
-    let flat = solve_params_and_written_masks(table, &call_scan.callers, &mut candidates);
+    let flat =
+        solve_params_and_written_masks(table, &call_scan.callers, opaque_types, &mut candidates);
     let mut pool = NamePool::from_table(table);
     materialize_flat_candidates(
         candidates,
@@ -1196,6 +1209,7 @@ fn record_physical_summaries(
     allow_sentinel: bool,
     heap: Option<&crate::analysis::heap::HeapPlan>,
     fat_str: bool,
+    opaque_types: Option<&BTreeSet<TypeId>>,
     plan: &mut AbiPlan,
 ) {
     for (name, func) in funcs {
@@ -1215,11 +1229,13 @@ fn record_physical_summaries(
                 func.params.iter().any(|param| {
                     let ty = func.values[*param].ty;
                     slice_param(func, types, *param, ty).is_some()
-                        || flat_param_with(Some(func), types, ty, true).is_some()
-                }) || flat_result_with(
+                        || flat_param_with_opaque(Some(func), types, ty, true, opaque_types)
+                            .is_some()
+                }) || flat_result_with_opaque(
                     types,
                     func.sig.result,
                     allow_sentinel && !item_intercepted_standard,
+                    opaque_types,
                 )
                 .is_some()
             })
@@ -1329,6 +1345,7 @@ fn scan_program_refs_and_callers(
 fn build_potential_params(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> BTreeMap<ItemId, Vec<Option<FlatParam>>> {
     funcs
         .iter()
@@ -1343,8 +1360,9 @@ fn build_potential_params(
                         return None;
                     }
                     let ty = func.values[*param].ty;
-                    slice_param(func, types, *param, ty)
-                        .or_else(|| flat_param_with(Some(func), types, ty, true))
+                    slice_param(func, types, *param, ty).or_else(|| {
+                        flat_param_with_opaque(Some(func), types, ty, true, opaque_types)
+                    })
                 })
                 .collect();
             Some((func.item, shapes))
@@ -1381,6 +1399,7 @@ struct CandidateBuildCx<'a> {
     allow_sentinel: bool,
     fat_str: bool,
     heap: Option<&'a crate::analysis::heap::HeapPlan>,
+    opaque_types: Option<&'a BTreeSet<TypeId>>,
     call_scan: &'a ProgramCallScan,
     potential_params: &'a BTreeMap<ItemId, Vec<Option<FlatParam>>>,
     effects: &'a Summaries,
@@ -1399,7 +1418,9 @@ fn evaluate_result_candidate(
         hot_forward: false,
         reason: None,
     };
-    let Some(candidate) = flat_result_with(types, func.sig.result, allow_sentinel) else {
+    let Some(candidate) =
+        flat_result_with_opaque(types, func.sig.result, allow_sentinel, cx.opaque_types)
+    else {
         return out;
     };
     if !returns_baseline(func, candidate.ty) {
@@ -1435,6 +1456,7 @@ fn evaluate_result_candidate(
             func.item,
             &candidate,
             cx.potential_params,
+            cx.opaque_types,
         ) {
             CallerResultStatus::Unboxed(observed) => {
                 accepted_callers += 1;
@@ -1475,6 +1497,7 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
         allow_sentinel,
         fat_str,
         heap,
+        opaque_types,
         call_scan,
         potential_params,
         effects,
@@ -1685,7 +1708,7 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
             .get(&func.item)
             .into_iter()
             .flatten()
-            .all(|caller| caller_agrees_initial(table, caller, &shapes, &uses))
+            .all(|caller| caller_agrees_initial(table, caller, &shapes, &uses, opaque_types))
         {
             plan.decline(
                 name.clone(),
@@ -2163,6 +2186,7 @@ fn caller_agrees_initial(
     caller: &JsName,
     shapes: &[Option<FlatParam>],
     uses: &[ParamUse],
+    opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> bool {
     let Some(types) = type_table(table, caller) else {
         return false;
@@ -2176,7 +2200,7 @@ fn caller_agrees_initial(
                 ..
             }
         ) && !use_.whole_forwards.is_empty();
-        shape_agrees(types, shape, !defer_copy_back)
+        shape_agrees_with_opaque(types, shape, !defer_copy_back, opaque_types)
     })
 }
 
@@ -2185,6 +2209,7 @@ fn caller_agrees_initial(
 fn solve_params_and_written_masks(
     table: &BTreeMap<JsName, LinkItem>,
     callers: &BTreeMap<ItemId, BTreeSet<JsName>>,
+    opaque_types: Option<&BTreeSet<TypeId>>,
     candidates: &mut BTreeMap<ItemId, Candidate>,
 ) -> BTreeMap<ItemId, Vec<bool>> {
     loop {
@@ -2213,7 +2238,9 @@ fn solve_params_and_written_masks(
                     continue;
                 }
                 let ok = item_callers.iter().all(|caller| {
-                    type_table(table, caller).is_some_and(|types| shape_agrees(types, shape, true))
+                    type_table(table, caller).is_some_and(|types| {
+                        shape_agrees_with_opaque(types, shape, true, opaque_types)
+                    })
                 });
                 if !ok {
                     dropped.push((item, pos));
@@ -2362,6 +2389,7 @@ fn caller_accepts_result(
     callee: ItemId,
     result: &FlatResult,
     potential_params: &BTreeMap<ItemId, Vec<Option<FlatParam>>>,
+    opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> CallerResultStatus {
     let Some(types) = type_table(table, caller) else {
         return CallerResultStatus::Incompatible;
@@ -2453,11 +2481,15 @@ fn caller_accepts_result(
             return CallerResultStatus::Unboxed(use_);
         }
         FlatResultKind::NicheProduct(niche) => {
-            if niche_product_result_shape(types, result.ty).as_ref() != Some(niche) {
+            if niche_product_result_shape_with_opaque(types, result.ty, opaque_types).as_ref()
+                != Some(niche)
+            {
                 return CallerResultStatus::Incompatible;
             }
             let caller_returns_same_niche = func.sig.result == result.ty
-                && niche_product_result_shape(types, func.sig.result).as_ref() == Some(niche)
+                && niche_product_result_shape_with_opaque(types, func.sig.result, opaque_types)
+                    .as_ref()
+                    == Some(niche)
                 && !table.get(caller).is_some_and(|item| item.linkage.exported);
             let mut use_ = ResultUse::default();
             for block in &func.blocks {
@@ -2502,17 +2534,21 @@ fn caller_accepts_result(
             }
         }
         FlatResultKind::Tagged(tagged) => {
-            if tagged_shape(types, result.ty).as_ref() != Some(tagged) {
+            if tagged_shape_with_opaque(types, result.ty, opaque_types).as_ref() != Some(tagged) {
                 return CallerResultStatus::Incompatible;
             }
         }
         FlatResultKind::Recursive(recursive) => {
-            if recursive_shape(types, result.ty).as_ref() != Some(recursive) {
+            if recursive_shape_with_opaque(types, result.ty, opaque_types).as_ref()
+                != Some(recursive)
+            {
                 return CallerResultStatus::Incompatible;
             }
         }
         FlatResultKind::Aggregate { field_tys, .. } => {
-            let agrees = candidates::shape(types, result.ty, 0).as_deref()
+            let agrees = !opaque_types.is_some_and(|set| {
+                set.contains(&result.ty) || set.contains(&types.peeled(result.ty))
+            }) && candidates::shape(types, result.ty, 0).as_deref()
                 == Some(field_tys.as_slice())
                 && candidates::field_reads_resolve(types, result.ty, 0, field_tys.len());
             if !agrees {

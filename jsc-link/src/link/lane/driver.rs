@@ -1530,6 +1530,18 @@ impl<'a> LaneDriver<'a> {
                     .map(|func| func.item)
             })
             .collect();
+        // Synthetic `NativeBody` ASTs (e.g. ordered map `key_clone`/`val_clone`/`key_eq`/drop
+        // helpers) call referenced Rust items using the baseline calling convention, so those
+        // callees must never be rewritten in place to a flat ABI.
+        for body in stage_b1.repr.bodies.values() {
+            for stmt in &body.statements {
+                crate::jsast::visit_idents(stmt, &mut |ident| {
+                    if let Some(Ok(func)) = stage_b1.funcs.get(ident) {
+                        abi_excluded.insert(func.item);
+                    }
+                });
+            }
+        }
         abi_excluded.extend(stage_b1.fat_region.abi_excluded_ids.iter().copied());
         let mut plan = if crate::lower::js::pass_disabled("abi_flat") {
             AbiPlan::default()
@@ -1542,6 +1554,7 @@ impl<'a> LaneDriver<'a> {
                     &abi_excluded,
                     self.indexes.fat_str,
                     Some(&self.indexes.heap),
+                    Some(&stage_b1.repr.committed_native_types),
                 )
             })
         };

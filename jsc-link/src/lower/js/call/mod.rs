@@ -580,7 +580,7 @@ impl JsCx<'_> {
             |tagged| tagged.fields(),
         );
         let may_hold_obj = match (tagged, recursive.as_ref()) {
-            (Some(tagged), None) => value::tagged_lane_may_hold_object(self.table, tagged),
+            (Some(tagged), None) => value::tagged_lane_may_hold_object(tagged),
             (None, Some(recursive)) => {
                 value::product_node_lane_may_hold_object(self.table, &recursive.root)
             }

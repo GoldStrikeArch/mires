@@ -577,12 +577,11 @@ pub fn product_node_lane_may_hold_object(table: &TypeTable, node: &ProductNode) 
 
 /// Per-lane flags (tag lane 0 first, then payload slots) indicating whether each physical lane of
 /// `shape` may hold a JS heap object.
-pub fn tagged_lane_may_hold_object(table: &TypeTable, shape: &TaggedShape) -> Vec<bool> {
+pub fn tagged_lane_may_hold_object(shape: &TaggedShape) -> Vec<bool> {
     let mut out = vec![false; shape.fields() as usize];
     for lane in &shape.lanes {
-        let sub = product_node_lane_may_hold_object(table, &lane.node);
         let start = 1 + lane.slot_offset as usize;
-        for (k, may_hold) in sub.into_iter().enumerate() {
+        for (k, &may_hold) in lane.may_hold_object.iter().enumerate() {
             if let Some(slot) = out.get_mut(start + k) {
                 *slot |= may_hold;
             }
@@ -598,7 +597,7 @@ pub fn niche_payload_lane_may_hold_object(
 ) -> Vec<bool> {
     match payload {
         NichePayloadShape::Product(node) => product_node_lane_may_hold_object(table, node),
-        NichePayloadShape::Tagged(tagged) => tagged_lane_may_hold_object(table, tagged),
+        NichePayloadShape::Tagged(tagged) => tagged_lane_may_hold_object(tagged),
     }
 }
 

@@ -19,7 +19,9 @@
 //! [`TypeDescriptor`]: crate::jir::types::TypeDescriptor
 
 use crate::jir::semantic::TypeId;
-use crate::jir::types::{EnumRepr, NominalAbi, NominalForm, PinnedBoundary, TypeKind, TypeTable};
+use crate::jir::types::{
+    BoundaryKind, EnumRepr, NominalAbi, NominalForm, PinnedBoundary, TypeKind, TypeTable,
+};
 
 /// The most fields a scalarized aggregate may have. Above it the per-field block parameters at a
 /// merge cost more than the object they replace.
@@ -67,7 +69,11 @@ pub fn variant_shape(table: &TypeTable, ty: TypeId, variant: u32) -> Option<Vec<
     if !layout.sized || layout.zst || layout.needs_drop {
         return None;
     }
-    if descriptor.meta.abi == NominalAbi::C || descriptor.meta.boundary != PinnedBoundary::None {
+    if descriptor.meta.abi == NominalAbi::C
+        || descriptor.meta.boundary != PinnedBoundary::None
+        || descriptor.meta.candidate.is_special_repr()
+        || descriptor.meta.boundary_kind != BoundaryKind::None
+    {
         return None;
     }
     if descriptor.js.transparent.is_some() || descriptor.js.unsized_tail.is_some() {
@@ -138,7 +144,11 @@ pub fn enum_shape(table: &TypeTable, ty: TypeId) -> Option<EnumShape> {
     if !layout.sized || layout.zst || layout.needs_drop {
         return None;
     }
-    if descriptor.meta.abi == NominalAbi::C || descriptor.meta.boundary != PinnedBoundary::None {
+    if descriptor.meta.abi == NominalAbi::C
+        || descriptor.meta.boundary != PinnedBoundary::None
+        || descriptor.meta.candidate.is_special_repr()
+        || descriptor.meta.boundary_kind != BoundaryKind::None
+    {
         return None;
     }
     if descriptor.js.transparent.is_some() || descriptor.js.unsized_tail.is_some() {

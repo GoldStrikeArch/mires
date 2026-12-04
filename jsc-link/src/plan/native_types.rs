@@ -76,6 +76,10 @@ pub(crate) struct ReprOutcome {
     /// committed to native JS lowering, so nested struct copies in `value::clone_expr_with` and
     /// `ptr::try_inline_overwrite` guard against native map carriers.
     pub has_native_map: bool,
+    /// Every collection and iterator `TypeId` whose runtime representation was committed to a
+    /// native JS carrier (e.g. `Map`, `Set`, `{ m, a }`, `{ a, i, e }`), so Phase B2 `abi_flat`
+    /// never expands their baseline Rust struct fields.
+    pub committed_native_types: BTreeSet<TypeId>,
 }
 
 impl ReprOutcome {
@@ -107,6 +111,7 @@ impl ReprOutcome {
             bodies: BTreeMap::new(),
             synth_consts: BTreeMap::new(),
             has_native_map: false,
+            committed_native_types: BTreeSet::new(),
         }
     }
 }
@@ -211,9 +216,20 @@ impl CollectionItemOp {
         matches!(
             self,
             Self::LinkedMap(
-                LinkedMapOp::Clear | LinkedMapOp::Insert | LinkedMapOp::Replace | LinkedMapOp::Drop
+                LinkedMapOp::Clear
+                    | LinkedMapOp::Insert
+                    | LinkedMapOp::Replace
+                    | LinkedMapOp::Remove
+                    | LinkedMapOp::Clone
+                    | LinkedMapOp::Drop
             ) | Self::IndexMap(
-                IndexMapOp::Clear | IndexMapOp::Insert | IndexMapOp::InsertFull | IndexMapOp::Drop
+                IndexMapOp::Clear
+                    | IndexMapOp::Insert
+                    | IndexMapOp::InsertFull
+                    | IndexMapOp::SwapRemove
+                    | IndexMapOp::ShiftRemove
+                    | IndexMapOp::Clone
+                    | IndexMapOp::Drop
             ) | Self::IndexSet(
                 IndexSetOp::Clear
                     | IndexSetOp::Insert
@@ -224,6 +240,7 @@ impl CollectionItemOp {
                     | IndexSetOp::ShiftRemove
                     | IndexSetOp::ShiftRemoveFull
                     | IndexSetOp::ShiftRemoveIndex
+                    | IndexSetOp::Clone
                     | IndexSetOp::Drop
             ) | Self::OrderedIter(
                 OrderedIterKind::MapIntoIter | OrderedIterKind::SetIntoIter,
@@ -484,7 +501,8 @@ fn index_eq_and_clone_fns(
 
         if sig.arguments.len() == 2
             && sig.abi.parameters == 2
-            && path.ends_with("PartialEq>::eq")
+            && (path.ends_with(" as core::cmp::PartialEq>::eq")
+                || path.ends_with(" as std::cmp::PartialEq>::eq"))
             && types
                 .get(types.peeled(sig.result))
                 .is_some_and(|d| d.kind == TypeKind::Bool)
@@ -525,7 +543,8 @@ fn index_eq_and_clone_fns(
             }
         } else if sig.arguments.len() == 1
             && sig.abi.parameters == 1
-            && path.ends_with("Clone>::clone")
+            && (path.ends_with(" as core::clone::Clone>::clone")
+                || path.ends_with(" as std::clone::Clone>::clone"))
         {
             let p0 = match types.get(types.peeled(sig.arguments[0])).map(|d| &d.kind) {
                 Some(TypeKind::Reference {
@@ -797,6 +816,15 @@ pub(crate) fn plan_and_commit(
                 });
             let symbol_names =
                 allocate_symbol_const_names(table, &mut next_symbol_id, key_req.symbol_count);
+            let side_symbols =
+                allocate_symbol_const_names(table, &mut next_symbol_id, key_req.side_symbol_count);
+            let complex_symbol = if key_req.needs_complex_symbol {
+                allocate_symbol_const_names(table, &mut next_symbol_id, 1)
+                    .into_iter()
+                    .next()
+            } else {
+                None
+            };
             ordered_helpers.insert(
                 map_ty,
                 OrderedMapHelpers {
@@ -806,6 +834,8 @@ pub(crate) fn plan_and_commit(
                     key_drop,
                     val_drop,
                     symbol_names,
+                    side_symbols,
+                    complex_symbol,
                 },
             );
             active_maps.insert(map_ty);
@@ -939,6 +969,7 @@ pub(crate) fn plan_and_commit(
     // 4. Commit surviving collection -> JS `Map` / `Set` plans and record decisions.
     commit_collections(
         &index.all_seen_maps,
+        &index.iter_to_map,
         &final_map_items,
         &index.supported_map_items,
         &active_maps,
@@ -2281,6 +2312,13 @@ fn audit_reachable_items(
         }
     }
 
+    let core_crate_id = table.values().find_map(|item| {
+        let body = item.jir.body.as_ref()?;
+        let interns = item.jir.interns()?;
+        let (crate_name, _) = semantic_ops::item_origin_info(item, interns);
+        (crate_name == "core").then_some(body.item.definition.crate_id)
+    });
+
     for name in reachable {
         let Some(item) = table.get(name) else {
             continue;
@@ -2430,6 +2468,7 @@ fn audit_reachable_items(
             func,
             types,
             interns,
+            core_crate_id,
             box_internal,
             supported_map_items,
             active_maps,
@@ -2738,11 +2777,20 @@ fn is_audited_dyn_coercion(
         || audited_vtables.contains(&(types.peeled(*src_pt), *principal))
 }
 
-fn is_fmt_argument_type(types: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+fn is_fmt_argument_type(
+    types: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    core_crate_id: Option<u64>,
+) -> bool {
+    let Some(expected_core_crate) = core_crate_id else {
+        return false;
+    };
     let Some(desc) = types.get(types.peeled(ty)) else {
         return false;
     };
     let TypeKind::Adt {
+        def,
         form: NominalForm::Enum,
         variants,
         ..
@@ -2750,7 +2798,7 @@ fn is_fmt_argument_type(types: &TypeTable, interns: &Interns, ty: TypeId) -> boo
     else {
         return false;
     };
-    if variants.len() != 2 {
+    if def.crate_id != expected_core_crate || variants.len() != 2 {
         return false;
     }
     let v0 = &variants[0];
@@ -2774,14 +2822,35 @@ fn is_fmt_argument_type(types: &TypeTable, interns: &Interns, ty: TypeId) -> boo
         )
 }
 
+fn ptr_or_non_null_pointee(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let peeled = types.peeled(ty);
+    match types.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            Some(types.peeled(*pointee))
+        }
+        _ => None,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "formatter validation checks link table, core crate id, pointee type, and audited status"
+)]
 fn formatter_is_audited_fn(
+    table: &BTreeMap<JsName, LinkItem>,
     func: &Func,
     types: &TypeTable,
     interns: &Interns,
+    core_crate_id: Option<u64>,
+    expected_pointee: Option<TypeId>,
     def_map: &[Option<&OpKind>],
     mut cur: ValueId,
     is_audited_fn: &dyn Fn(&str) -> bool,
 ) -> bool {
+    let (Some(expected_core_crate), Some(expected_pointee)) = (core_crate_id, expected_pointee)
+    else {
+        return false;
+    };
     for _ in 0..16 {
         if let Some(ty) = func.values.get(cur).map(|d| types.peeled(d.ty)) {
             if let Some(TypeKind::FnDef {
@@ -2789,7 +2858,43 @@ fn formatter_is_audited_fn(
                 ..
             }) = types.get(ty).map(|d| &d.kind)
             {
-                return interns.str(fn_ref.link_name).is_some_and(is_audited_fn);
+                let Some(link_name) = interns.str(fn_ref.link_name) else {
+                    return false;
+                };
+                if !is_audited_fn(link_name) {
+                    return false;
+                }
+                let Some(fmt_item) = table.get(link_name) else {
+                    return false;
+                };
+                let (Some(fmt_body), Some(fmt_interns)) =
+                    (&fmt_item.jir.body, fmt_item.jir.interns())
+                else {
+                    return false;
+                };
+                let sig = &fmt_body.signature;
+                if sig.arguments.len() != 2 {
+                    return false;
+                }
+                let fmt_types = &fmt_interns.types;
+                let arg0_matches = matches!(
+                    fmt_types.get(fmt_types.peeled(sig.arguments[0])).map(|d| &d.kind),
+                    Some(TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    }) if fmt_types.peeled(*pointee) == expected_pointee
+                );
+                let arg1_is_core_formatter = matches!(
+                    fmt_types.get(fmt_types.peeled(sig.arguments[1])).map(|d| &d.kind),
+                    Some(TypeKind::Reference {
+                        pointee,
+                        mutable: true,
+                    }) if matches!(
+                        fmt_types.get(fmt_types.peeled(*pointee)).map(|d| &d.kind),
+                        Some(TypeKind::Adt { def, .. }) if def.crate_id == expected_core_crate
+                    )
+                );
+                return arg0_matches && arg1_is_core_formatter;
             }
         }
         match def_map.get(cur.0 as usize).copied().flatten() {
@@ -2813,12 +2918,15 @@ fn formatter_is_audited_fn(
 /// concrete formatter `FnDef` (e.g. `format!("{yaml:?}")`), never escaping or being dereferenced.
 #[allow(
     clippy::too_many_arguments,
-    reason = "escape analysis needs func, type table, interns, uses, defs, and callable audit"
+    reason = "escape analysis needs link table, func, type table, interns, uses, defs, and callable audit"
 )]
 fn raw_ptr_only_feeds_fmt_placeholder(
+    table: &BTreeMap<JsName, LinkItem>,
     func: &Func,
     types: &TypeTable,
     interns: &Interns,
+    core_crate_id: Option<u64>,
+    expected_pointee: Option<TypeId>,
     uses: &FuncUses<'_>,
     def_map: &[Option<&OpKind>],
     root_val: ValueId,
@@ -2914,16 +3022,19 @@ fn raw_ptr_only_feeds_fmt_placeholder(
                     variant: 0,
                     fields,
                     ..
-                } if is_fmt_argument_type(types, interns, *ty)
+                } if is_fmt_argument_type(types, interns, *ty, core_crate_id)
                     && fields.len() == 3
                     && fields[0] == v
                     && fields[1] != v
                     && fields[2] != v =>
                 {
                     if !formatter_is_audited_fn(
+                        table,
                         func,
                         types,
                         interns,
+                        core_crate_id,
+                        expected_pointee,
                         def_map,
                         fields[1],
                         is_audited_fn,
@@ -3044,6 +3155,7 @@ fn audit_func(
     func: &Func,
     types: &TypeTable,
     interns: &Interns,
+    core_crate_id: Option<u64>,
     box_internal: bool,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
@@ -3117,7 +3229,7 @@ fn audit_func(
     };
 
     for block in &func.blocks {
-        for op in block.all_ops() {
+        for (op_idx, op) in block.all_ops().enumerate() {
             let before_op = if repr_debug() {
                 audit.disqualified_maps.clone()
             } else {
@@ -3282,16 +3394,22 @@ fn audit_func(
                     // `ptr::try_inline_overwrite` / `__rt.overwrite` cannot overwrite a JS `Map`
                     // or `Set` directly, and writing through `&mut Iter` would overwrite baseline
                     // fields. Storing a collection into a struct field or array slot (`s.map = m`,
-                    // `arr[i] = m`) is safe because it assigns the property/index directly.
+                    // `arr[i] = m`) is safe ONLY when `fuse.rs::inline_adjacent_place_views` is
+                    // guaranteed to inline `ptr` (immediately preceding single-use `BorrowView` in
+                    // the same block) AND the final projection writes a real non-transparent
+                    // property/index (not an erased newtype or niche enum payload).
                     if let Some(v_ty) = val_ty(*v) {
-                        let is_member_store = matches!(
-                            def_map.get(ptr.0 as usize).copied().flatten(),
-                            Some(OpKind::BorrowView { path, .. })
-                                if matches!(
-                                    path.last(),
-                                    Some(Proj::Field { .. } | Proj::Index(_) | Proj::ConstantIndex { .. })
-                                )
-                        );
+                        let is_direct_map_or_iter_store = map::collection_kind_of(types, v_ty)
+                            .is_some()
+                            || contains_iter_map(types, v_ty, active_iter_types);
+                        let is_member_store = if !is_direct_map_or_iter_store {
+                            true
+                        } else {
+                            let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                            is_inlined_non_transparent_member_store(
+                                func, types, block, op_idx, *ptr, uses,
+                            )
+                        };
                         if !is_member_store {
                             if let Some((_, map_ty)) = map::collection_kind_of(types, v_ty) {
                                 audit.disqualified_maps.insert(map_ty);
@@ -3321,9 +3439,12 @@ fn audit_func(
                         && op.result.is_some_and(|res| {
                             let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
                             raw_ptr_only_feeds_fmt_placeholder(
+                                table,
                                 func,
                                 types,
                                 interns,
+                                core_crate_id,
+                                res_ty.and_then(|t| ptr_or_non_null_pointee(types, t)),
                                 uses,
                                 &def_map,
                                 res,
@@ -3393,9 +3514,12 @@ fn audit_func(
                         && op.result.is_some_and(|res| {
                             let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
                             raw_ptr_only_feeds_fmt_placeholder(
+                                table,
                                 func,
                                 types,
                                 interns,
+                                core_crate_id,
+                                val_ty(*v).and_then(|s| ptr_or_non_null_pointee(types, s)),
                                 uses,
                                 &def_map,
                                 res,
@@ -3711,6 +3835,134 @@ fn unpeeled_pointee_or_self(types: &TypeTable, ty: TypeId) -> TypeId {
         }
         _ => ty,
     }
+}
+
+/// Checks whether `StoreThrough { ptr, .. }` at `op_idx` is guaranteed to be fused by
+/// `fuse.rs::inline_adjacent_place_views` into a direct JS property or array-index assignment
+/// (never materializing `ptr` into `__rt.overwrite` and never landing on a transparent/erased
+/// newtype or niche-enum payload).
+fn is_inlined_non_transparent_member_store(
+    func: &Func,
+    types: &TypeTable,
+    block: &rcgjs_object::jir::repr::RBlock,
+    op_idx: usize,
+    ptr: ValueId,
+    uses: &FuncUses<'_>,
+) -> bool {
+    if op_idx == 0 || op_idx >= block.plain_ops.len() {
+        return false;
+    }
+    let prev = &block.plain_ops[op_idx - 1];
+    if prev.result != Some(ptr) {
+        return false;
+    }
+    let OpKind::BorrowView { root, path, .. } = &prev.kind else {
+        return false;
+    };
+    let single_use = uses
+        .op_uses
+        .get(ptr.0 as usize)
+        .is_some_and(|u| u.len() == 1)
+        && uses.term_uses.get(ptr.0 as usize).is_none_or(Vec::is_empty);
+    if !single_use {
+        return false;
+    }
+    let Some((last, prefix)) = path.split_last() else {
+        return false;
+    };
+    let Some(mut cur_ty) = func.root_ty(*root) else {
+        return false;
+    };
+    for step in prefix {
+        match step {
+            Proj::Field { ty: field_ty, .. } => {
+                cur_ty = *field_ty;
+            }
+            Proj::Downcast { .. } => {}
+            Proj::Deref => {
+                let peeled = types.peeled(cur_ty);
+                let Some(desc) = types.get(peeled) else {
+                    return false;
+                };
+                match &desc.kind {
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                        cur_ty = *pointee;
+                    }
+                    TypeKind::Adt { args, .. }
+                        if desc.meta.candidate == RepresentationCandidate::Box =>
+                    {
+                        let Some(&pointee) = args.first() else {
+                            return false;
+                        };
+                        cur_ty = pointee;
+                    }
+                    _ => return false,
+                }
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. } => {
+                let peeled = types.peeled(cur_ty);
+                match types.get(peeled).map(|d| &d.kind) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                        cur_ty = *element;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    match last {
+        Proj::Field { .. } => {
+            // Must inspect unpeeled `cur_ty`: a transparent/erased newtype or niche enum payload
+            // projects in-place with no JS property, causing `StoreThrough` to call
+            // `__rt.overwrite` on the collection itself.
+            let Some(desc) = types.get(cur_ty) else {
+                return false;
+            };
+            if desc.js.transparent.is_some() {
+                return false;
+            }
+            match &desc.kind {
+                TypeKind::Tuple(_) | TypeKind::Closure { .. } => true,
+                TypeKind::Adt {
+                    form: NominalForm::Struct,
+                    ..
+                } => true,
+                TypeKind::Adt {
+                    form: NominalForm::Enum,
+                    ..
+                } => !matches!(
+                    desc.js.enum_repr,
+                    Some(
+                        rcgjs_object::jir::types::EnumRepr::NullNiche { .. }
+                            | rcgjs_object::jir::types::EnumRepr::SentinelNiche { .. }
+                            | rcgjs_object::jir::types::EnumRepr::Number { .. }
+                    )
+                ),
+                _ => false,
+            }
+        }
+        Proj::Index(_) | Proj::ConstantIndex { .. } => {
+            let peeled = types.peeled(cur_ty);
+            matches!(
+                types.get(peeled).map(|d| &d.kind),
+                Some(TypeKind::Array { .. } | TypeKind::Slice(_))
+            )
+        }
+        _ => false,
+    }
+}
+
+fn contains_iter_map(
+    table: &TypeTable,
+    ty: TypeId,
+    active_iter_types: &BTreeMap<TypeId, TypeId>,
+) -> bool {
+    if active_iter_types.is_empty() {
+        return false;
+    }
+    let mut found = BTreeSet::new();
+    collect_contained_iter_maps(table, ty, TypeWalk::ByValue, active_iter_types, &mut found);
+    !found.is_empty()
 }
 
 /// Checks if a projection path steps `Proj::Field` directly into a native collection or active
@@ -4182,6 +4434,7 @@ fn validate_collection_items(
 )]
 fn commit_collections(
     all_seen_maps: &BTreeMap<TypeId, NativeCollectionKind>,
+    iter_to_map: &BTreeMap<TypeId, TypeId>,
     final_map_items: &BTreeMap<TypeId, Vec<JsName>>,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
@@ -4231,8 +4484,19 @@ fn commit_collections(
                 ) {
                     outcome.has_native_map = true;
                 }
+                outcome.committed_native_types.insert(map_ty);
+                for (&iter_ty, &owner) in iter_to_map {
+                    if owner == map_ty {
+                        outcome.committed_native_types.insert(iter_ty);
+                    }
+                }
                 if let Some(helpers) = ordered_helpers.get(&map_ty) {
-                    for sym_name in &helpers.symbol_names {
+                    for sym_name in helpers
+                        .symbol_names
+                        .iter()
+                        .chain(helpers.side_symbols.iter())
+                        .chain(helpers.complex_symbol.iter())
+                    {
                         outcome.synth_consts.insert(
                             sym_name.clone(),
                             jsast::call(jsast::id("Symbol"), Vec::new()),
@@ -5457,8 +5721,13 @@ mod tests {
         assert!(out.has_native_map, "LinkedHashMap<Key, u32> must commit");
         assert_eq!(
             out.synth_consts.len(),
-            1,
-            "second fieldless variant `Bad` must synthesize one Symbol() const"
+            2,
+            "second fieldless variant `Bad` and complex-key bucket must synthesize two Symbol() consts"
+        );
+        assert!(
+            out.committed_native_types.contains(&f.map_ty)
+                && out.committed_native_types.contains(&f.iter_ty),
+            "committed_native_types must record both the native map and its iterator"
         );
         for name in ["lm_new", "lm_insert", "lm_iter", "lm_it_next", "lm_drop"] {
             assert!(

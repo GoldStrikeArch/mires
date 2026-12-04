@@ -1,12 +1,23 @@
 //! Physical ABI shapes ([`FlatParam`], [`FlatResult`], [`FlatSig`]) and shape discovery/validation.
 
+use std::collections::BTreeSet;
+
 use crate::jir::repr::{Func, Op, OpKind, ValueId};
 use crate::jir::semantic::{Callee, ConstTree, TypeId};
 use crate::jir::types::{
-    EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, PointerForm,
-    RepresentationCandidate, TypeKind, TypeTable,
+    BoundaryKind, EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, PointerForm,
+    TypeKind, TypeTable,
 };
 use crate::opt::candidates;
+
+#[inline]
+fn is_opaque_native_type(
+    opaque_types: Option<&BTreeSet<TypeId>>,
+    table: &TypeTable,
+    ty: TypeId,
+) -> bool {
+    opaque_types.is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty)))
+}
 
 /// Read-only `js-str=bytes` specialization mode for an immutable `&[u8]` parameter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -482,6 +493,9 @@ pub struct TaggedLane {
     /// Variants carrying the same canonical property with this exact physical product shape.
     pub present_variants: Vec<u32>,
     pub node: ProductNode,
+    /// Per-sub-lane flags (length `node.fields()`) OR'd across every merged variant sharing this
+    /// lane, indicating whether the physical spill register may hold a JS heap object.
+    pub may_hold_object: Vec<bool>,
     /// Zero-based physical payload-lane offset (`0..payload_lanes`).
     pub slot_offset: u32,
 }
@@ -1042,11 +1056,22 @@ pub(super) fn flat_param(table: &TypeTable, ty: TypeId, written: bool) -> Option
     flat_param_with(None, table, ty, written)
 }
 
+#[cfg(test)]
 pub(super) fn flat_param_with(
     func: Option<&Func>,
     table: &TypeTable,
     ty: TypeId,
     written: bool,
+) -> Option<FlatParam> {
+    flat_param_with_opaque(func, table, ty, written, None)
+}
+
+pub(super) fn flat_param_with_opaque(
+    func: Option<&Func>,
+    table: &TypeTable,
+    ty: TypeId,
+    written: bool,
+    opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> Option<FlatParam> {
     let unpeeled_desc = table.get(ty);
     let (aggregate, by_ref, mutable) =
@@ -1075,14 +1100,14 @@ pub(super) fn flat_param_with(
         if crate::lower::js::i64_pair::is_i64(table, aggregate) {
             return Some(FlatParam::i64_pair(aggregate));
         }
-        if let Some(tagged) = tagged_shape(table, aggregate) {
+        if let Some(tagged) = tagged_shape_with_opaque(table, aggregate, opaque_types) {
             return Some(FlatParam::tagged_param(aggregate, tagged));
         }
-        if let Some(recursive) = recursive_shape(table, aggregate) {
+        if let Some(recursive) = recursive_shape_with_opaque(table, aggregate, opaque_types) {
             return Some(FlatParam::recursive_param(aggregate, recursive));
         }
     }
-    let (field_tys, passed) = flat_shape(table, aggregate)?;
+    let (field_tys, passed) = flat_shape_with_opaque(table, aggregate, opaque_types)?;
     // The rewrite spells the reference as a borrow of the rebuilt aggregate with an empty path,
     // which the verifier allows only for a value with storage to point at.
     if by_ref && !table.is_indirect(aggregate) {
@@ -1164,10 +1189,20 @@ pub(super) fn flat_result(table: &TypeTable, ty: TypeId) -> Option<FlatResult> {
 
 /// The flat result shape of `ty`, optionally enabling [`SentinelResultShape`] under
 /// `OptimizerMode::On` when `opts.chunks.is_empty()`.
+#[cfg(test)]
 pub(super) fn flat_result_with(
     table: &TypeTable,
     ty: TypeId,
     allow_sentinel: bool,
+) -> Option<FlatResult> {
+    flat_result_with_opaque(table, ty, allow_sentinel, None)
+}
+
+pub(super) fn flat_result_with_opaque(
+    table: &TypeTable,
+    ty: TypeId,
+    allow_sentinel: bool,
+    opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> Option<FlatResult> {
     if crate::lower::js::i64_pair::is_i64(table, ty) {
         return Some(FlatResult::i64_pair(ty));
@@ -1176,20 +1211,21 @@ pub(super) fn flat_result_with(
         if let Some(sentinel) = sentinel_result_shape(table, ty) {
             return Some(FlatResult::sentinel_result(ty, sentinel));
         }
-        if let Some(niche_product) = niche_product_result_shape(table, ty) {
+        if let Some(niche_product) = niche_product_result_shape_with_opaque(table, ty, opaque_types)
+        {
             return Some(FlatResult::niche_product_result(ty, niche_product));
         }
     }
-    if let Some(tagged) = tagged_shape(table, ty) {
+    if let Some(tagged) = tagged_shape_with_opaque(table, ty, opaque_types) {
         return Some(FlatResult::tagged_result(ty, tagged));
     }
     if let Some(slice) = slice_result_shape(table, ty) {
         return Some(slice);
     }
-    if let Some(recursive) = recursive_shape(table, ty) {
+    if let Some(recursive) = recursive_shape_with_opaque(table, ty, opaque_types) {
         return Some(FlatResult::recursive_result(ty, recursive));
     }
-    let (field_tys, passed) = flat_shape(table, ty)?;
+    let (field_tys, passed) = flat_shape_with_opaque(table, ty, opaque_types)?;
     Some(FlatResult::aggregate(ty, field_tys, passed))
 }
 
@@ -1322,9 +1358,18 @@ const MAX_NICHE_PRODUCT_LANES: u32 = 8;
 /// Checks whether `ty` is a two-variant `NullNiche`/`SentinelNiche` enum whose `Some` payload is
 /// a multi-lane product (`2..=8` lanes: tuple, small struct, slice, slot ref) or a nested
 /// small tagged enum (e.g. `Option<Result<char, u8>>`).
+#[cfg(test)]
 pub(crate) fn niche_product_result_shape(
     table: &TypeTable,
     ty: TypeId,
+) -> Option<NicheProductResultShape> {
+    niche_product_result_shape_with_opaque(table, ty, None)
+}
+
+pub(super) fn niche_product_result_shape_with_opaque(
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> Option<NicheProductResultShape> {
     let descriptor = table.get(ty)?;
     if !descriptor.layout.sized
@@ -1375,14 +1420,14 @@ pub(crate) fn niche_product_result_shape(
     if found_field != some_field {
         return None;
     }
-    let payload = if let Some(node) = niche_product_node(table, some_ty, 0) {
+    let payload = if let Some(node) = niche_product_node(table, some_ty, 0, opaque_types) {
         let lanes = node.fields();
         if !(2..=MAX_NICHE_PRODUCT_LANES).contains(&lanes) {
             return None;
         }
         NichePayloadShape::Product(node)
     } else {
-        let tagged = niche_tagged_shape(table, some_ty)?;
+        let tagged = niche_tagged_shape(table, some_ty, opaque_types)?;
         let lanes = tagged.fields();
         if !(2..=MAX_NICHE_PRODUCT_LANES).contains(&lanes) {
             return None;
@@ -1481,6 +1526,7 @@ fn tagged_shape_inner(
     allow_state: bool,
     max_variants: usize,
     max_lanes: u32,
+    opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> Option<TaggedShape> {
     let descriptor = table.get(ty)?;
     if !descriptor.layout.sized
@@ -1525,13 +1571,18 @@ fn tagged_shape_inner(
                 return None;
             }
             let node = if allow_needs_drop {
-                niche_product_node(table, fdesc.ty, 1)?
+                niche_product_node(table, fdesc.ty, 1, opaque_types)?
             } else {
-                product_node(table, fdesc.ty, 1)?
+                product_node_with_opaque(table, fdesc.ty, 1, opaque_types)?
             };
+            let node_may_hold_object =
+                crate::lower::js::value::product_node_lane_may_hold_object(table, &node);
             if let Some((_, lane)) = keyed.iter_mut().find(|(key, _)| *key == fdesc.key) {
                 if !product_nodes_compatible(&lane.node, &node) {
                     return None;
+                }
+                for (dst, src) in lane.may_hold_object.iter_mut().zip(node_may_hold_object) {
+                    *dst |= src;
                 }
                 lane.present_variants.push(variant as u32);
                 continue;
@@ -1543,6 +1594,7 @@ fn tagged_shape_inner(
                     field: field as u32,
                     present_variants: vec![variant as u32],
                     node,
+                    may_hold_object: node_may_hold_object,
                     slot_offset: 0,
                 },
             ));
@@ -1561,12 +1613,33 @@ fn tagged_shape_inner(
     })
 }
 
-fn niche_tagged_shape(table: &TypeTable, ty: TypeId) -> Option<TaggedShape> {
-    tagged_shape_inner(table, ty, true, false, 4, MAX_NICHE_PRODUCT_LANES)
+fn niche_tagged_shape(
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<TaggedShape> {
+    tagged_shape_inner(
+        table,
+        ty,
+        true,
+        false,
+        4,
+        MAX_NICHE_PRODUCT_LANES,
+        opaque_types,
+    )
 }
 
 /// The bounded tagged-product shape shared by `Option`, `Result`, and small 2..=6-variant enums.
+#[cfg(test)]
 pub(super) fn tagged_shape(table: &TypeTable, ty: TypeId) -> Option<TaggedShape> {
+    tagged_shape_with_opaque(table, ty, None)
+}
+
+pub(super) fn tagged_shape_with_opaque(
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<TaggedShape> {
     const MAX_TAGGED_VARIANTS: usize = 6;
     const MAX_TAGGED_LANES: u32 = 12;
     tagged_shape_inner(
@@ -1576,10 +1649,16 @@ pub(super) fn tagged_shape(table: &TypeTable, ty: TypeId) -> Option<TaggedShape>
         true,
         MAX_TAGGED_VARIANTS,
         MAX_TAGGED_LANES,
+        opaque_types,
     )
 }
 
-fn niche_product_node(table: &TypeTable, ty: TypeId, depth: usize) -> Option<ProductNode> {
+fn niche_product_node(
+    table: &TypeTable,
+    ty: TypeId,
+    depth: usize,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<ProductNode> {
     if depth > MAX_RECURSIVE_DEPTH {
         let descriptor = table.get(ty)?;
         if !descriptor.layout.sized || crate::lower::js::value::is_uninhabited(table, ty) {
@@ -1658,7 +1737,9 @@ fn niche_product_node(table: &TypeTable, ty: TypeId, depth: usize) -> Option<Pro
 
     let can_expand_product = descriptor.meta.abi != NominalAbi::C
         && descriptor.meta.boundary == PinnedBoundary::None
-        && descriptor.meta.candidate == RepresentationCandidate::None
+        && !descriptor.meta.candidate.is_special_repr()
+        && descriptor.meta.boundary_kind == BoundaryKind::None
+        && !is_opaque_native_type(opaque_types, table, ty)
         && descriptor.js.transparent.is_none()
         && descriptor.js.unsized_tail.is_none()
         && matches!(
@@ -1692,7 +1773,7 @@ fn niche_product_node(table: &TypeTable, ty: TypeId, depth: usize) -> Option<Pro
             {
                 if let Some(fields) = field_tys
                     .into_iter()
-                    .map(|field| niche_product_node(table, field, depth + 1))
+                    .map(|field| niche_product_node(table, field, depth + 1, opaque_types))
                     .collect::<Option<Vec<_>>>()
                 {
                     let node = ProductNode::Product { ty, fields };
@@ -1720,8 +1801,17 @@ const MAX_RECURSIVE_FIELDS: usize = 8;
 const MAX_RECURSIVE_LANES: u32 = 12;
 
 /// A nested fixed product worth expanding at the JavaScript ABI boundary.
+#[cfg(test)]
 pub(super) fn recursive_shape(table: &TypeTable, ty: TypeId) -> Option<RecursiveShape> {
-    let root = product_node(table, ty, 0)?;
+    recursive_shape_with_opaque(table, ty, None)
+}
+
+pub(super) fn recursive_shape_with_opaque(
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<RecursiveShape> {
+    let root = product_node_with_opaque(table, ty, 0, opaque_types)?;
     let ProductNode::Product { fields, .. } = &root else {
         return None;
     };
@@ -1752,7 +1842,17 @@ fn simple_product_field(node: &ProductNode) -> bool {
 }
 
 /// The physical tree of one copyable semantic value.
+#[cfg(test)]
 pub(super) fn product_node(table: &TypeTable, ty: TypeId, depth: usize) -> Option<ProductNode> {
+    product_node_with_opaque(table, ty, depth, None)
+}
+
+fn product_node_with_opaque(
+    table: &TypeTable,
+    ty: TypeId,
+    depth: usize,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<ProductNode> {
     if depth > MAX_RECURSIVE_DEPTH {
         return None;
     }
@@ -1809,6 +1909,9 @@ pub(super) fn product_node(table: &TypeTable, ty: TypeId, depth: usize) -> Optio
 
     if descriptor.meta.abi == NominalAbi::C
         || descriptor.meta.boundary != PinnedBoundary::None
+        || descriptor.meta.candidate.is_special_repr()
+        || descriptor.meta.boundary_kind != BoundaryKind::None
+        || is_opaque_native_type(opaque_types, table, ty)
         || descriptor.js.transparent.is_some()
         || descriptor.js.unsized_tail.is_some()
     {
@@ -1832,14 +1935,21 @@ pub(super) fn product_node(table: &TypeTable, ty: TypeId, depth: usize) -> Optio
     }
     let fields = field_tys
         .into_iter()
-        .map(|field| product_node(table, field, depth + 1))
+        .map(|field| product_node_with_opaque(table, field, depth + 1, opaque_types))
         .collect::<Option<Vec<_>>>()?;
     let node = ProductNode::Product { ty, fields };
     (node.fields() <= MAX_RECURSIVE_LANES).then_some(node)
 }
 
 /// Declaration-order fields and the non-zero-sized lanes of a fixed aggregate shape.
-fn flat_shape(table: &TypeTable, aggregate: TypeId) -> Option<(Vec<TypeId>, Vec<u32>)> {
+fn flat_shape_with_opaque(
+    table: &TypeTable,
+    aggregate: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<(Vec<TypeId>, Vec<u32>)> {
+    if is_opaque_native_type(opaque_types, table, aggregate) {
+        return None;
+    }
     if !matches!(
         table.get(aggregate).map(|d| &d.kind),
         Some(TypeKind::Tuple(_) | TypeKind::Array { .. } | TypeKind::Closure { .. })
@@ -1893,7 +2003,17 @@ pub(super) fn store_view_ty(table: &TypeTable, field: TypeId) -> Option<TypeId> 
 
 /// Whether `types` spells the same fields the plan chose, and (when `check_copy_back` is true)
 /// has a type for every view the copy-back needs.
+#[cfg(test)]
 pub(super) fn shape_agrees(types: &TypeTable, shape: &FlatParam, check_copy_back: bool) -> bool {
+    shape_agrees_with_opaque(types, shape, check_copy_back, None)
+}
+
+pub(super) fn shape_agrees_with_opaque(
+    types: &TypeTable,
+    shape: &FlatParam,
+    check_copy_back: bool,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> bool {
     match &shape.kind {
         FlatParamKind::I64Pair => crate::lower::js::i64_pair::is_i64(types, shape.ty),
         FlatParamKind::Slice { field_tys, .. } => {
@@ -1907,16 +2027,19 @@ pub(super) fn shape_agrees(types: &TypeTable, shape: &FlatParam, check_copy_back
         FlatParamKind::MutEnum { field_tys, .. } => {
             mut_enum_shape(None, types, shape.ty, Some(field_tys)).is_some()
         }
-        FlatParamKind::Tagged(tagged) => tagged_shape(types, shape.ty).as_ref() == Some(tagged),
+        FlatParamKind::Tagged(tagged) => {
+            tagged_shape_with_opaque(types, shape.ty, opaque_types).as_ref() == Some(tagged)
+        }
         FlatParamKind::Recursive(recursive) => {
-            recursive_shape(types, shape.ty).as_ref() == Some(recursive)
+            recursive_shape_with_opaque(types, shape.ty, opaque_types).as_ref() == Some(recursive)
         }
         FlatParamKind::Aggregate {
             field_tys,
             passed,
             access,
         } => {
-            candidates::shape(types, shape.ty, 0).as_deref() == Some(field_tys.as_slice())
+            !is_opaque_native_type(opaque_types, types, shape.ty)
+                && candidates::shape(types, shape.ty, 0).as_deref() == Some(field_tys.as_slice())
                 && candidates::field_reads_resolve(types, shape.ty, 0, field_tys.len())
                 && (!check_copy_back
                     || passed.iter().all(|&field| {
