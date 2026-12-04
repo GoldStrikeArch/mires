@@ -21,7 +21,7 @@
 //!    with native JS `Map` / `Set` bodies (storing direct non-`undefined` values unboxed whenever
 //!    `get_mut` is unreachable and `get` reference identity is unobserved).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use rcgjs_object::item::AllocatorProvider;
 use rcgjs_object::jir::decline::Decline;
@@ -349,51 +349,144 @@ fn deref_candidate(table: &TypeTable, ty: TypeId) -> Option<(RepresentationCandi
     }
 }
 
-fn collect_contained_candidates(
+/// Monotone per-`TypeTable` visited caches for `audit_reachable_items`.
+///
+/// Each `disqualified_*` set only grows during an audit pass, so once a `TypeId` (and every type
+/// transitively reachable from it via `TypeWalk::WithAdtArgs`) has been visited for a given
+/// disqualification predicate in a given `TypeTable`, re-visiting it cannot discover any new type.
+#[derive(Default)]
+struct AuditTypeMemo {
+    all_maps: HashMap<usize, HashSet<TypeId>>,
+    std_hash: HashMap<usize, HashSet<TypeId>>,
+    all_boxes: HashMap<usize, HashSet<TypeId>>,
+}
+
+/// Visits `ty` and every type transitively reachable via `TypeWalk::WithAdtArgs`, skipping any
+/// `TypeId` already recorded in `visited`. Because `visited` is updated only when a node and all
+/// of its children are scheduled onto `stack`, skipping an already-visited node is exact whenever
+/// `f` populates a monotone set.
+fn visit_types_with_memo(
     table: &TypeTable,
     ty: TypeId,
-    target: RepresentationCandidate,
-    out: &mut BTreeSet<TypeId>,
+    visited: &mut HashSet<TypeId>,
+    f: &mut impl FnMut(TypeId),
 ) {
-    table.visit_types(
-        ty,
-        rcgjs_object::jir::types::TypeWalk::WithAdtArgs,
-        &mut |current| {
+    if !visited.insert(ty) {
+        return;
+    }
+    let mut stack = vec![ty];
+    while let Some(current) = stack.pop() {
+        f(current);
+        let Some(descriptor) = table.get(current) else {
+            continue;
+        };
+        let mut push = |child: TypeId| {
+            if visited.insert(child) {
+                stack.push(child);
+            }
+        };
+        match &descriptor.kind {
+            TypeKind::Tuple(elements) => {
+                for &elem in elements.iter().rev() {
+                    push(elem);
+                }
+            }
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element) => push(*element),
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                push(*pointee);
+            }
+            TypeKind::Adt { args, variants, .. } => {
+                for variant in variants.iter().rev() {
+                    for field in variant.fields.iter().rev() {
+                        push(field.ty);
+                    }
+                }
+                for &arg in args.iter().rev() {
+                    push(arg);
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for &upvar in upvars.iter().rev() {
+                    push(upvar);
+                }
+            }
+            TypeKind::Coroutine {
+                upvars,
+                saved_locals,
+                variants,
+                ..
+            } => {
+                for variant in variants.iter().rev() {
+                    for field in variant.fields.iter().rev() {
+                        push(field.ty);
+                    }
+                }
+                for &(_, saved) in saved_locals.iter().rev() {
+                    push(saved);
+                }
+                for &upvar in upvars.iter().rev() {
+                    push(upvar);
+                }
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float { .. }
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_) => {}
+        }
+    }
+}
+
+impl AuditTypeMemo {
+    fn collect_boxes(&mut self, table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
+        let visited = self
+            .all_boxes
+            .entry(std::ptr::from_ref(table) as usize)
+            .or_default();
+        visit_types_with_memo(table, ty, visited, &mut |current| {
             let peeled = table.peeled(current);
             if table
                 .get(peeled)
-                .is_some_and(|desc| desc.meta.candidate == target)
+                .is_some_and(|desc| desc.meta.candidate == RepresentationCandidate::Box)
             {
                 out.insert(peeled);
             }
-        },
-    );
-}
+        });
+    }
 
-fn collect_contained_collections(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
-    table.visit_types(
-        ty,
-        rcgjs_object::jir::types::TypeWalk::WithAdtArgs,
-        &mut |current| {
+    fn collect_collections(&mut self, table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
+        let visited = self
+            .all_maps
+            .entry(std::ptr::from_ref(table) as usize)
+            .or_default();
+        visit_types_with_memo(table, ty, visited, &mut |current| {
             if let Some((_, id)) = map::collection_kind_of(table, current) {
                 out.insert(id);
             }
-        },
-    );
-}
+        });
+    }
 
-fn collect_contained_std_hash(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
-    table.visit_types(
-        ty,
-        rcgjs_object::jir::types::TypeWalk::WithAdtArgs,
-        &mut |current| {
+    fn collect_std_hash(&mut self, table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
+        let visited = self
+            .std_hash
+            .entry(std::ptr::from_ref(table) as usize)
+            .or_default();
+        visit_types_with_memo(table, ty, visited, &mut |current| {
             if let Some((NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet, id)) =
                 map::collection_kind_of(table, current)
             {
                 out.insert(id);
             }
-        },
-    );
+        });
+    }
 }
 
 fn is_box_raw_provenance_item(item: &LinkItem, interns: &Interns) -> bool {
@@ -639,6 +732,7 @@ fn audit_reachable_items(
     active_maps: &BTreeSet<TypeId>,
 ) -> TypeAudit {
     let mut audit = TypeAudit::default();
+    let mut memo = AuditTypeMemo::default();
 
     for name in reachable {
         let Some(item) = table.get(name) else {
@@ -658,7 +752,7 @@ fn audit_reachable_items(
                     .iter()
                     .chain(std::iter::once(&body.signature.result))
                 {
-                    collect_contained_collections(types, ty, &mut audit.disqualified_maps);
+                    memo.collect_collections(types, ty, &mut audit.disqualified_maps);
                 }
             }
         }
@@ -672,12 +766,7 @@ fn audit_reachable_items(
                     .iter()
                     .chain(std::iter::once(&body.signature.result))
                 {
-                    collect_contained_candidates(
-                        types,
-                        ty,
-                        RepresentationCandidate::Box,
-                        &mut audit.disqualified_boxes,
-                    );
+                    memo.collect_boxes(types, ty, &mut audit.disqualified_boxes);
                 }
             }
         }
@@ -704,7 +793,7 @@ fn audit_reachable_items(
                         .chain(std::iter::once(&body.signature.result))
                         .chain(body.function_locals().iter().map(|l| &l.ty))
                     {
-                        collect_contained_collections(types, ty, &mut audit.disqualified_maps);
+                        memo.collect_collections(types, ty, &mut audit.disqualified_maps);
                     }
                 }
                 continue;
@@ -719,6 +808,7 @@ fn audit_reachable_items(
             box_internal,
             supported_map_items,
             active_maps,
+            &mut memo,
             &mut audit,
         );
     }
@@ -740,35 +830,86 @@ fn rcgjs_map_marker<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
     }
 }
 
-/// True when `bb` can reach itself along CFG edges (lies inside a cycle/loop).
-fn block_in_cycle(func: &Func, start: RBlockId) -> bool {
-    let mut visited = vec![false; func.blocks.len()];
-    let mut stack = Vec::new();
-    for succ in func.blocks[start].term.successors() {
-        if succ == start {
-            return true;
+/// Computes for every block whether it lies on any directed CFG cycle (O(V + E) iterative Tarjan).
+fn blocks_in_cycles(func: &Func) -> Vec<bool> {
+    let n = func.blocks.len();
+    let mut in_cycle = vec![false; n];
+    let mut index = vec![0u32; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut dfs_stack: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let mut next_index = 1u32;
+
+    for root in 0..n {
+        if index[root] != 0 {
+            continue;
         }
-        if let Some(slot) = visited.get_mut(succ.0 as usize) {
-            if !*slot {
-                *slot = true;
-                stack.push(succ);
-            }
-        }
-    }
-    while let Some(cur) = stack.pop() {
-        for succ in func.blocks[cur].term.successors() {
-            if succ == start {
-                return true;
-            }
-            if let Some(slot) = visited.get_mut(succ.0 as usize) {
-                if !*slot {
-                    *slot = true;
-                    stack.push(succ);
+        let succs: Vec<usize> = func.blocks[RBlockId(root as u32)]
+            .term
+            .successors()
+            .into_iter()
+            .map(|b| b.0 as usize)
+            .filter(|&s| s < n)
+            .collect();
+        index[root] = next_index;
+        lowlink[root] = next_index;
+        next_index += 1;
+        on_stack[root] = true;
+        tarjan_stack.push(root);
+        dfs_stack.push((root, 0, succs));
+
+        while let Some((v, pos, succs)) = dfs_stack.last_mut() {
+            let v = *v;
+            if *pos < succs.len() {
+                let w = succs[*pos];
+                *pos += 1;
+                if w == v {
+                    in_cycle[v] = true;
+                }
+                if index[w] == 0 {
+                    let w_succs: Vec<usize> = func.blocks[RBlockId(w as u32)]
+                        .term
+                        .successors()
+                        .into_iter()
+                        .map(|b| b.0 as usize)
+                        .filter(|&s| s < n)
+                        .collect();
+                    index[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    on_stack[w] = true;
+                    tarjan_stack.push(w);
+                    dfs_stack.push((w, 0, w_succs));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(index[w]);
+                }
+            } else {
+                if lowlink[v] == index[v] {
+                    let start = tarjan_stack
+                        .iter()
+                        .rposition(|&x| x == v)
+                        .unwrap_or(tarjan_stack.len());
+                    let scc_len = tarjan_stack.len() - start;
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        if scc_len > 1 {
+                            in_cycle[w] = true;
+                        }
+                        if w == v {
+                            break;
+                        }
+                    }
+                }
+                let finished_low = lowlink[v];
+                dfs_stack.pop();
+                if let Some((parent, _, _)) = dfs_stack.last() {
+                    lowlink[*parent] = lowlink[*parent].min(finished_low);
                 }
             }
         }
     }
-    false
+    in_cycle
 }
 
 /// Per-value use index built lazily only when a function needs fine-grained escape auditing
@@ -1000,6 +1141,7 @@ fn get_result_is_identity_free(func: &Func, uses: &FuncUses<'_>, opt_ref: ValueI
 }
 
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single whole-function audit pass checking every op/terminator use of candidate collections"
 )]
@@ -1010,6 +1152,7 @@ fn audit_func(
     box_internal: bool,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
+    memo: &mut AuditTypeMemo,
     audit: &mut TypeAudit,
 ) {
     let val_ty = |v: ValueId| func.values.get(v).map(|d| d.ty);
@@ -1037,26 +1180,26 @@ fn audit_func(
     // Disqualify any `StdHashMap` / `StdHashSet` stored into a `Cell` that may be overwritten
     // (multiple `CellStore`s or a single `CellStore` inside a CFG cycle), since `emit.rs` uses
     // `overwrite_indirect` on identity-preserving cells without a `StdHashMap`/`StdHashSet` guard.
+    let mut lazy_in_cycle: Option<Vec<bool>> = None;
     for (ci, cell_def) in func.cells.iter().enumerate() {
         let (count, first_bb) = cell_store_counts[ci];
-        let unsafe_cell =
-            count > 1 || (count == 1 && first_bb.is_some_and(|b| block_in_cycle(func, b)));
+        let unsafe_cell = count > 1
+            || (count == 1
+                && first_bb.is_some_and(|b| {
+                    let flags = lazy_in_cycle.get_or_insert_with(|| blocks_in_cycles(func));
+                    flags.get(b.0 as usize).copied().unwrap_or(false)
+                }));
         if unsafe_cell {
-            collect_contained_std_hash(types, cell_def.ty, &mut audit.disqualified_maps);
+            memo.collect_std_hash(types, cell_def.ty, &mut audit.disqualified_maps);
         }
     }
 
     let mut lazy_uses: Option<FuncUses<'_>> = None;
-    let disqualify_all_maps = |ty: TypeId, audit: &mut TypeAudit| {
-        collect_contained_collections(types, ty, &mut audit.disqualified_maps);
+    let disqualify_all_maps = |ty: TypeId, memo: &mut AuditTypeMemo, audit: &mut TypeAudit| {
+        memo.collect_collections(types, ty, &mut audit.disqualified_maps);
     };
-    let disqualify_all_boxes = |ty: TypeId, audit: &mut TypeAudit| {
-        collect_contained_candidates(
-            types,
-            ty,
-            RepresentationCandidate::Box,
-            &mut audit.disqualified_boxes,
-        );
+    let disqualify_all_boxes = |ty: TypeId, memo: &mut AuditTypeMemo, audit: &mut TypeAudit| {
+        memo.collect_boxes(types, ty, &mut audit.disqualified_boxes);
     };
 
     for block in &func.blocks {
@@ -1065,11 +1208,11 @@ fn audit_func(
             match &op.kind {
                 OpKind::Const(tree) => {
                     if let Some(ty) = res_ty {
-                        disqualify_all_maps(ty, audit);
+                        disqualify_all_maps(ty, memo, audit);
                     }
                     if matches!(tree, ConstTree::Global { .. }) {
                         if let Some(ty) = res_ty {
-                            disqualify_all_maps(ty, audit);
+                            disqualify_all_maps(ty, memo, audit);
                         }
                     }
                 }
@@ -1077,18 +1220,18 @@ fn audit_func(
                     // `value::clone_expr_with` only guards `RepresentationCandidate::BTreeMap`,
                     // not `StdHashMap` / `StdHashSet`. Fail closed on any copy/deref containing them.
                     if let Some(ty) = val_ty(*src) {
-                        collect_contained_std_hash(types, ty, &mut audit.disqualified_maps);
+                        memo.collect_std_hash(types, ty, &mut audit.disqualified_maps);
                     }
                     if let Some(ty) = res_ty {
-                        collect_contained_std_hash(types, ty, &mut audit.disqualified_maps);
+                        memo.collect_std_hash(types, ty, &mut audit.disqualified_maps);
                     }
                 }
                 OpKind::Repeat { v, .. } => {
                     if let Some(ty) = val_ty(*v) {
-                        collect_contained_std_hash(types, ty, &mut audit.disqualified_maps);
+                        memo.collect_std_hash(types, ty, &mut audit.disqualified_maps);
                     }
                     if let Some(ty) = res_ty {
-                        collect_contained_std_hash(types, ty, &mut audit.disqualified_maps);
+                        memo.collect_std_hash(types, ty, &mut audit.disqualified_maps);
                     }
                 }
                 OpKind::Aggregate { ty, fields, .. } => {
@@ -1153,7 +1296,7 @@ fn audit_func(
                     // or `Set` directly. For `StdHashMap` / `StdHashSet`, fail closed on any
                     // `StoreThrough` containing them; for `BTreeMap`, keep the member-store path.
                     if let Some(v_ty) = val_ty(*v) {
-                        collect_contained_std_hash(types, v_ty, &mut audit.disqualified_maps);
+                        memo.collect_std_hash(types, v_ty, &mut audit.disqualified_maps);
                         if let Some((RepresentationCandidate::BTreeMap, map_ty)) =
                             candidate_of(types, v_ty)
                         {
@@ -1173,22 +1316,22 @@ fn audit_func(
                 }
                 OpKind::RawView { root, path, .. } => {
                     if let Some(r_ty) = func.root_ty(*root) {
-                        disqualify_all_maps(r_ty, audit);
+                        disqualify_all_maps(r_ty, memo, audit);
                         if !box_internal {
-                            disqualify_all_boxes(r_ty, audit);
+                            disqualify_all_boxes(r_ty, memo, audit);
                         }
                     }
                     if let Some(ty) = res_ty {
-                        disqualify_all_maps(ty, audit);
+                        disqualify_all_maps(ty, memo, audit);
                         if !box_internal {
-                            disqualify_all_boxes(ty, audit);
+                            disqualify_all_boxes(ty, memo, audit);
                         }
                     }
                     let _ = path;
                 }
                 OpKind::Cast { v, kind, .. } => {
                     if let Some(s_ty) = val_ty(*v) {
-                        disqualify_all_maps(s_ty, audit);
+                        disqualify_all_maps(s_ty, memo, audit);
                         if !box_internal
                             && !matches!(
                                 kind,
@@ -1203,7 +1346,7 @@ fn audit_func(
                         }
                     }
                     if let Some(d_ty) = res_ty {
-                        disqualify_all_maps(d_ty, audit);
+                        disqualify_all_maps(d_ty, memo, audit);
                     }
                 }
                 OpKind::Intrinsic {
@@ -1211,26 +1354,26 @@ fn audit_func(
                 } => {
                     for &arg in args {
                         if let Some(ty) = val_ty(arg) {
-                            disqualify_all_maps(ty, audit);
+                            disqualify_all_maps(ty, memo, audit);
                         }
                     }
                     for &ty in targs {
-                        disqualify_all_maps(ty, audit);
+                        disqualify_all_maps(ty, memo, audit);
                     }
                     if let Some(ty) = res_ty {
-                        disqualify_all_maps(ty, audit);
+                        disqualify_all_maps(ty, memo, audit);
                     }
                 }
                 OpKind::Host { args, .. } => {
                     for &arg in args {
                         if let Some(ty) = val_ty(arg) {
-                            disqualify_all_maps(ty, audit);
-                            disqualify_all_boxes(ty, audit);
+                            disqualify_all_maps(ty, memo, audit);
+                            disqualify_all_boxes(ty, memo, audit);
                         }
                     }
                     if let Some(ty) = res_ty {
-                        disqualify_all_maps(ty, audit);
-                        disqualify_all_boxes(ty, audit);
+                        disqualify_all_maps(ty, memo, audit);
+                        disqualify_all_boxes(ty, memo, audit);
                     }
                 }
                 OpKind::Call {
@@ -1243,13 +1386,13 @@ fn audit_func(
                     if host.is_some() {
                         for &arg in args {
                             if let Some(ty) = val_ty(arg) {
-                                disqualify_all_maps(ty, audit);
-                                disqualify_all_boxes(ty, audit);
+                                disqualify_all_maps(ty, memo, audit);
+                                disqualify_all_boxes(ty, memo, audit);
                             }
                         }
                         if let Some(ty) = res_ty {
-                            disqualify_all_maps(ty, audit);
-                            disqualify_all_boxes(ty, audit);
+                            disqualify_all_maps(ty, memo, audit);
+                            disqualify_all_boxes(ty, memo, audit);
                         }
                         continue;
                     }
@@ -1287,11 +1430,11 @@ fn audit_func(
                             } else if interns.str(*link_name).is_none() {
                                 for &arg in args {
                                     if let Some(ty) = val_ty(arg) {
-                                        disqualify_all_maps(ty, audit);
+                                        disqualify_all_maps(ty, memo, audit);
                                     }
                                 }
                                 if let Some(ty) = res_ty {
-                                    disqualify_all_maps(ty, audit);
+                                    disqualify_all_maps(ty, memo, audit);
                                 }
                             }
                         }
@@ -1303,11 +1446,11 @@ fn audit_func(
                         | Callee::Foreign { .. } => {
                             for &arg in args {
                                 if let Some(ty) = val_ty(arg) {
-                                    disqualify_all_maps(ty, audit);
+                                    disqualify_all_maps(ty, memo, audit);
                                 }
                             }
                             if let Some(ty) = res_ty {
-                                disqualify_all_maps(ty, audit);
+                                disqualify_all_maps(ty, memo, audit);
                             }
                         }
                     }

@@ -73,8 +73,9 @@ mod slice_sink;
 
 /// Scalarizes every non-escaping aggregate of `func`, in place.
 pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
+    let mut ref_cache = copy_elide::RefTypeCache::default();
     let mut aux_changed = slice_sink::forward_slice_views(func, table, false);
-    aux_changed |= copy_elide::elide_non_scalarizable_copies(func, table);
+    aux_changed |= copy_elide::elide_non_scalarizable_copies(func, table, &mut ref_cache);
 
     let cfg = Cfg::of(func);
     let analysis = Analysis::of(func, table, &cfg);
@@ -101,7 +102,7 @@ pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
             }
         }
     }
-    aux_changed |= copy_elide::elide_cross_block_copies(func, table);
+    aux_changed |= copy_elide::elide_cross_block_copies(func, table, &mut ref_cache);
     aux_changed |= slice_sink::forward_slice_views(func, table, true);
     aux_changed |= slice_sink::sink_pure_ops(func, table);
     if stats.scalarized == 0 && aux_changed {

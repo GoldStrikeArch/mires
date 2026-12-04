@@ -5,6 +5,7 @@
   "bugs": [
     {
       "id": "MIRES-4C-001",
+      "status": "resolved",
       "title": "Inliner probe super-linear compile-time and memory blowup (>15m, ~4 GB RAM) on sqlparser large functions in release profiles",
       "severity": "critical",
       "category": "compile-time-hang-oom",
@@ -27,10 +28,12 @@
         "jsc-link/src/opt/inline.rs:373-379: `caller_limit` returns `entry_bytes.saturating_mul(2)` with NO upper cap in `release-size` (`!self.speed`), so giant `sqlparser` parser functions (tens of KB, hundreds of single-call-site helpers) admit hundreds of inline probes.",
         "jsc-link/src/opt/inline.rs:2033-2035: in `release-speed`, `cap_exempt` bypasses `SPEED_CALLER_CAP` for `is_speed_tiny_exempt` and `is_sole && callee_bytes <= 512`, still invoking full `measure_inline_item` -> `lower_for_probe` on the entire giant caller for every candidate site.",
         "jsc-link/src/opt/partial_escape/copy_elide.rs:63-90: `can_reach_without` allocates `vec![false; n]` + `VecDeque` and runs a full O(V+E) CFG BFS per value/use inside `compute_fresh_owned`, multiplying with per-site full-function `lower_for_probe`."
-      ]
+      ],
+      "resolution": "Resolved across release-mode scaling and lowering pipelines: bounded `caller_limit`, `small_sole_exempt`, `speed_exempt_limit`, and per-caller `caller_probe_budget` with multi-site exempt/cold batching, DAG-wavefront cyclic-SCC parallelization, exact `used_budget_check`, and Round-2 eligible-caller filtering (`opt/inline.rs`, `link/lane/o_group.rs`); added per-universe type validation & cross-universe verified-type caching (`opt/inline/remap.rs`); replaced `copy_elide::can_reach_without` with reusable Tarjan SCC + stamp array + memoized `RefTypeCache` and added `slice_sink` early-outs (`opt/partial_escape/**`); memoized `native_types` / `byte_views` / `arena` type-table walks and parallelized `analysis/heap.rs` scans; fixed O(2^32) unmemoized recursion in `lower/fuse.rs::Planner::bound`, O(N^2) `analysis/js_alloc.rs::Origin::of` via `Origin::many`, O(depth*locals) `BTreeSet` cloning in `rcgjs-object/src/sroa.rs`, and sequential giant-group screening in `link/lane/driver.rs::LocalAbiScreener::screen_local`; also fixed indirect 1-element array transmute (`T <-> [MaybeUninit<T>; 1]`) in `lower/js/unsize.rs` exposed once `sql-notebook` finished linking. Verified with `RCGJS_WITNESS_CHECK=1`: `release-size` 55.62s and `release-speed` 55.42s, both passing Node and Bun with exact digest `732c6ce322ceb23e`."
     },
     {
       "id": "MIRES-4C-002",
+      "status": "resolved",
       "title": "JS-AST invariant witness failure (`Proof(Witness)`): spill scratch globals `$r1..$r6` read after intervening clobbering call in `core::hash::Hasher::write_str` and `similar::UniqueItem::hash`",
       "severity": "critical",
       "category": "soundness-witness-failure",
@@ -52,10 +55,12 @@
       "suspected_root_cause": [
         "jsc-link/src/lower/js/verify_ast.rs:818-822 (`AstVerifyError::CrossCallScratchGlobal`) invoked from jsc-link/src/link/lane/driver.rs:3636-3643.",
         "Multi-return spill globals (`$r1..$r11`, used by `std::collections::hash_map::SipHasher::compress` / `Hasher::write_str`) are left live across an intervening clobbering call during optimized JIR-to-JS lowering."
-      ]
+      ],
+      "resolution": "Resolved as a `verify_ast.rs` false positive: in ES2018 mode, hoisted BigInt shift guards emit `v0 >> ($BI_ok ? $BI_32 : $BI_no())` where `$BI_no` / `$BI$<digits>_no` unconditionally throws `BigInt()` and never returns. Because `verify_ast.rs::is_diverging_call` did not recognize `$BI_no` / `$BI$<digits>_no`, the ternary join conservatively treated the non-returning throw branch as clobbering `$r1..$r6` before subsequent spill captures. Added `is_bigint_no_helper` (respecting lexical shadowing) to `is_diverging_call` in `jsc-link/src/lower/js/verify_ast.rs` with unit test coverage. Verified `collab-markdown` builds cleanly with `RCGJS_WITNESS_CHECK=1` in both `release-size` and `release-speed`."
     },
     {
       "id": "MIRES-4C-003",
+      "status": "root-caused-external-wave3a",
       "title": "Runtime miscompilation of `slice::swap` / `MaybeUninit::uninit()` into `__rt.box(void 0)` and split uninit boxes in `similar::algorithms::compact::swap_adjacent_insert_delete`",
       "severity": "critical",
       "category": "runtime-miscompilation",
@@ -77,7 +82,8 @@
       "suspected_root_cause": [
         "In optimized release lowering of `core::slice::swap` (`ptr::swap_nonoverlapping_one` using `MaybeUninit<DiffOp>::uninit()`), an uninitialized aggregate local is materialized via `__rt.box(void 0)`, which throws `TypeError` because `runtime/shim.js`'s `__rt.box` registers the value as a `WeakMap` key (primitives/`undefined` are illegal `WeakMap` keys).",
         "Furthermore, the single `MaybeUninit` temporary is split into two distinct boxes (`A` and `B`), writing `o` into `A` and then copying uninitialized `B` into `p`, which would corrupt the swapped slice element even if `__rt.box` accepted `undefined`."
-      ]
+      ],
+      "confirmed_root_cause": "Root-caused to Wave 3A's `jsc-link/src/plan/enum_repr.rs:2888` (and `1766`, `1773`): Pass 2 wrapper cascade overwrites `MaybeUninit<DiffOp>.js.is_indirect` to `true` despite `desc.js.crosses_transparent_union`, preventing `lower/ssa/mod.rs:546` from cell-boxing the `MaybeUninit` local and causing `lower/js/place.rs:163, 1481` to emit two separate `__rt.box(void 0)` calls. Not modified on Wave 3B branch (owned and fixed by Wave 3A on `main`)."
     }
   ]
 }

@@ -190,11 +190,35 @@ impl JsCx<'_> {
         value: Expr,
         depth: usize,
     ) -> Res<Option<Expr>> {
-        if from_ty == to_ty || self.table.peeled(from_ty) == self.table.peeled(to_ty) {
+        let table = self.table;
+        if from_ty == to_ty || table.peeled(from_ty) == table.peeled(to_ty) {
             return Ok(Some(value));
         }
         if depth >= 16 {
             return Ok(None);
+        }
+        // Check 1-element array wrap/unwrap BEFORE `unwrap_wrappers`: a single-field indirect
+        // struct `S` would otherwise be peeled by `unwrap_wrappers` while `[MaybeUninit<S>; 1]`
+        // keeps array identity (`sole_field_with_arity` skips indirect elements).
+        if !table.is_zst(to_ty) {
+            if let Some(TypeKind::Array {
+                element: to_element,
+                length: 1,
+            }) = value::kind(table, table.peeled(to_ty))
+            {
+                if table.peeled(from_ty) == table.peeled(*to_element) {
+                    return Ok(Some(jsast::array(vec![value])));
+                }
+            }
+            if let Some(TypeKind::Array {
+                element: from_element,
+                length: 1,
+            }) = value::kind(table, table.peeled(from_ty))
+            {
+                if table.peeled(*from_element) == table.peeled(to_ty) {
+                    return Ok(Some(jsast::index(value, jsast::num(0))));
+                }
+            }
         }
         // Peel the single-field wrappers off the source, then rebuild the ones the destination
         // has. Doing it in that order keeps the two sides independent.
@@ -323,9 +347,15 @@ impl JsCx<'_> {
         if from == to || table.peeled(from) == table.peeled(to) {
             return Ok(Some(value));
         }
+        // A zero sized value carries no bits, and is `undefined`.
+        if table.is_zst(to) {
+            return Ok(Some(jsast::undefined()));
+        }
         // Two arrays of the same length whose elements have the same JavaScript representation
         // *are* the same array (`[T; N]` to `[MaybeUninit<T>; N]`, which `array::IntoIter` is
         // written as).
+        let from_kind = value::kind(table, table.peeled(from));
+        let to_kind = value::kind(table, table.peeled(to));
         if let (
             Some(TypeKind::Array {
                 element: from_element,
@@ -335,17 +365,33 @@ impl JsCx<'_> {
                 element: to_element,
                 length: to_len,
             }),
-        ) = (
-            value::kind(table, table.peeled(from)),
-            value::kind(table, table.peeled(to)),
-        ) {
+        ) = (from_kind, to_kind)
+        {
             if from_len == to_len && table.peeled(*from_element) == table.peeled(*to_element) {
                 return Ok(Some(value));
             }
         }
-        // A zero sized value carries no bits, and is `undefined`.
-        if table.is_zst(to) {
-            return Ok(Some(jsast::undefined()));
+        // 1-element arrays over indirect elements (e.g. `Expr` <-> `[MaybeUninit<Expr>; 1]`
+        // after MIR optimizes `[root].into_iter()`) are intentionally not stripped by
+        // `sole_field_with_arity` so pointer/assume_init casts keep array identity; wrap/unwrap
+        // the single slot directly when the element shares the peeled JS representation.
+        if let Some(TypeKind::Array {
+            element: to_element,
+            length: 1,
+        }) = to_kind
+        {
+            if table.peeled(from) == table.peeled(*to_element) {
+                return Ok(Some(jsast::array(vec![value])));
+            }
+        }
+        if let Some(TypeKind::Array {
+            element: from_element,
+            length: 1,
+        }) = from_kind
+        {
+            if table.peeled(*from_element) == table.peeled(to) {
+                return Ok(Some(jsast::index(value, jsast::num(0))));
+            }
         }
         // `str::as_bytes` and `str::from_utf8_unchecked` are both written as a transmute between
         // two pointers, and neither is one here: a `str` is a JavaScript string.
@@ -3416,6 +3462,161 @@ mod type_id_tests {
         assert!(
             js_from.contains("$p: $fa0.data") && js_from.contains("$m: $fa0.vtable"),
             "expected DynRepr -> fat_ptr transmute, got:\n{js_from}"
+        );
+    }
+
+    #[test]
+    fn transmutes_indirect_scalar_and_single_element_maybe_uninit_array() {
+        let mut interns = type_id_world();
+        let u32_ty = TypeId(710);
+        let expr_ty = TypeId(711);
+        let maybe_uninit_ty = TypeId(712);
+        let arr_ty = TypeId(713);
+
+        interns.intern_type(base_desc(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+        ));
+
+        let k_val = interns.intern_str("val");
+        let s_expr = interns.intern_str("Expr");
+        let expr_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(k_val),
+            ty: u32_ty,
+            offset: 0,
+        }];
+        let mut d_expr = base_desc(
+            expr_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 711,
+                },
+                args: vec![],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_expr,
+                    fields: expr_fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            4,
+        );
+        d_expr.js.is_indirect = true;
+        d_expr.js.fields = expr_fields;
+        interns.intern_type(d_expr);
+
+        let s_mu = interns.intern_str("MaybeUninit");
+        let k_mu = interns.intern_str("value");
+        let mut d_mu = base_desc(
+            maybe_uninit_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 712,
+                },
+                args: vec![expr_ty],
+                form: NominalForm::Union,
+                variants: vec![VariantDescriptor {
+                    name: s_mu,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(k_mu),
+                        ty: expr_ty,
+                        offset: 0,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            4,
+        );
+        d_mu.js.peeled = expr_ty;
+        d_mu.js.is_indirect = true;
+        interns.intern_type(d_mu);
+
+        let mut d_arr = base_desc(
+            arr_ty,
+            TypeKind::Array {
+                element: maybe_uninit_ty,
+                length: 1,
+            },
+            4,
+        );
+        d_arr.js.is_indirect = true;
+        interns.intern_type(d_arr);
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 714,
+            },
+            instantiation: 1,
+        };
+        let e = FuncBuilder::ENTRY;
+
+        // Expr -> [MaybeUninit<Expr>; 1] wraps in a 1-element JS array.
+        let mut b = FuncBuilder::new(item, sig(vec![expr_ty], arr_ty));
+        let p = b.param(expr_ty, NO_ORIGIN);
+        let out = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: p,
+                from: expr_ty,
+                to: arr_ty,
+            },
+            arr_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_wrap = lower_fn(
+            &interns,
+            "wrap_one",
+            &b.finish(),
+            &[(0, "x")],
+            EcmaTarget::Es2018,
+        );
+        assert!(
+            js_wrap.contains("[x]") && !js_wrap.contains("transmute"),
+            "expected `[x]` wrap without zombie, got:\n{js_wrap}"
+        );
+
+        // [MaybeUninit<Expr>; 1] -> Expr unwraps slot 0.
+        let mut b = FuncBuilder::new(item, sig(vec![arr_ty], expr_ty));
+        let a = b.param(arr_ty, NO_ORIGIN);
+        let out = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: a,
+                from: arr_ty,
+                to: expr_ty,
+            },
+            expr_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_unwrap = lower_fn(
+            &interns,
+            "unwrap_one",
+            &b.finish(),
+            &[(0, "a")],
+            EcmaTarget::Es2018,
+        );
+        assert!(
+            js_unwrap.contains("a[0]") && !js_unwrap.contains("transmute"),
+            "expected `a[0]` unwrap without zombie, got:\n{js_unwrap}"
         );
     }
 }

@@ -187,7 +187,13 @@ struct Planner<'a> {
     /// The predecessors of each block, in block order.
     preds: Vec<Vec<RBlockId>>,
     /// The effective purity of each op result (own class joined with its inline operands').
-    purity: BTreeMap<ValueId, Purity>,
+    purity: Vec<Option<Purity>>,
+    /// O(1) mirror of `plan.inline` indexed by `ValueId`.
+    inline_bits: Vec<bool>,
+    /// Reusable stamp-indexed memo table for undecided `bound`/`value_bound` queries.
+    bound_stamp: Vec<u32>,
+    bound_val: Vec<Purity>,
+    bound_epoch: u32,
     plan: Plan,
     /// The names taken so far.
     taken: BTreeSet<String>,
@@ -227,7 +233,11 @@ impl<'a> Planner<'a> {
                 }
                 preds
             },
-            purity: BTreeMap::new(),
+            purity: vec![None; n],
+            inline_bits: vec![false; n],
+            bound_stamp: vec![0; n],
+            bound_val: vec![Purity::Const; n],
+            bound_epoch: 0,
             plan: Plan::default(),
             taken: BTreeSet::new(),
             reserve_interns: false,
@@ -634,9 +644,16 @@ impl<'a> Planner<'a> {
                     OpKind::Deref(pointer) | OpKind::StoreThrough { ptr: pointer, .. }
                     if pointer == value)
                 {
-                    self.plan.inline.insert(value);
+                    self.mark_inline(value);
                 }
             }
+        }
+    }
+
+    fn mark_inline(&mut self, value: ValueId) {
+        self.plan.inline.insert(value);
+        if let Some(bit) = self.inline_bits.get_mut(value.0 as usize) {
+            *bit = true;
         }
     }
 
@@ -647,17 +664,28 @@ impl<'a> Planner<'a> {
             let block = &self.func.blocks[block_id];
             for (index, op) in block.all_ops().enumerate() {
                 let mut purity = op_purity(&op.kind);
-                op.kind.for_each_use(|v| {
-                    if self.plan.inline.contains(&v) {
-                        purity = purity.max(self.purity.get(&v).copied().unwrap_or(Purity::Effect));
-                    }
-                });
+                if purity != Purity::Effect {
+                    op.kind.for_each_use(|v| {
+                        let idx = v.0 as usize;
+                        if self.inline_bits.get(idx).copied().unwrap_or(false) {
+                            purity = purity.max(
+                                self.purity
+                                    .get(idx)
+                                    .copied()
+                                    .flatten()
+                                    .unwrap_or(Purity::Effect),
+                            );
+                        }
+                    });
+                }
                 let Some(result) = op.result else {
                     continue;
                 };
-                self.purity.insert(result, purity);
+                if let Some(slot) = self.purity.get_mut(result.0 as usize) {
+                    *slot = Some(purity);
+                }
                 if self.inlinable(result, block_id, index, purity) {
-                    self.plan.inline.insert(result);
+                    self.mark_inline(result);
                 }
             }
         }
@@ -704,37 +732,79 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Allocates a fresh `(visiting, done)` stamp pair for memoizing undecided value bounds during
+    /// one `inlinable` query.
+    fn next_bound_epoch(&mut self) -> u32 {
+        if self.bound_epoch >= u32::MAX - 2 {
+            self.bound_stamp.fill(0);
+            self.bound_epoch = 0;
+        }
+        let epoch = self.bound_epoch;
+        self.bound_epoch += 2;
+        epoch
+    }
+
     /// The purity an op's expression would have if everything it reads were spelled inline: its
     /// own class joined with its operands' (a decided operand contributes its inline purity or,
     /// declared, nothing; an undecided one its own bound). What a candidate must commute with
     /// when the op sits between its definition and its use, since the op's evaluation — or the
     /// evaluation of what it inlines — happens there.
-    fn bound(&self, op: &crate::jir::repr::Op, depth: usize) -> Purity {
+    fn bound(&mut self, op: &crate::jir::repr::Op, epoch: u32, depth: usize) -> Purity {
         let mut purity = op_purity(&op.kind);
-        if depth > 32 {
+        if purity == Purity::Effect || depth > 32 {
             return Purity::Effect;
         }
         op.kind.for_each_use(|v| {
-            purity = purity.max(self.value_bound(v, depth + 1));
+            if purity != Purity::Effect {
+                purity = purity.max(self.value_bound(v, epoch, depth + 1));
+            }
         });
+        if let Some(res) = op.result {
+            let idx = res.0 as usize;
+            if idx < self.bound_stamp.len() {
+                self.bound_stamp[idx] = epoch + 2;
+                self.bound_val[idx] = purity;
+            }
+        }
         purity
     }
 
-    fn value_bound(&self, v: ValueId, depth: usize) -> Purity {
-        if let Some(purity) = self.purity.get(&v) {
+    fn value_bound(&mut self, v: ValueId, epoch: u32, depth: usize) -> Purity {
+        let idx = v.0 as usize;
+        if let Some(Some(purity)) = self.purity.get(idx).copied() {
             // Decided: an inline value moves with its reader, a declared one is a name.
-            return if self.plan.inline.contains(&v) {
-                *purity
+            return if self.inline_bits.get(idx).copied().unwrap_or(false) {
+                purity
             } else {
                 Purity::Const
             };
         }
-        match self.defs.get(v.0 as usize).copied().flatten() {
+        if idx < self.bound_stamp.len() {
+            let stamp = self.bound_stamp[idx];
+            if stamp == epoch + 2 {
+                return self.bound_val[idx];
+            }
+            if stamp == epoch + 1 {
+                return Purity::Effect;
+            }
+        }
+        if depth > 32 {
+            return Purity::Effect;
+        }
+        if idx < self.bound_stamp.len() {
+            self.bound_stamp[idx] = epoch + 1;
+        }
+        let purity = match self.defs.get(idx).copied().flatten() {
             Some(Def::Op(block, index)) => self.func.blocks[block]
                 .op(index)
-                .map_or(Purity::Const, |op| self.bound(op, depth)),
+                .map_or(Purity::Const, |op| self.bound(op, epoch, depth)),
             _ => Purity::Const,
+        };
+        if idx < self.bound_stamp.len() {
+            self.bound_stamp[idx] = epoch + 2;
+            self.bound_val[idx] = purity;
         }
+        purity
     }
 
     /// Whether the value `result`, defined by op `index` of `block` with effective purity
@@ -979,7 +1049,13 @@ impl<'a> Planner<'a> {
             })
     }
 
-    fn inlinable(&self, result: ValueId, block: RBlockId, index: usize, purity: Purity) -> bool {
+    fn inlinable(
+        &mut self,
+        result: ValueId,
+        block: RBlockId,
+        index: usize,
+        purity: Purity,
+    ) -> bool {
         // A use or return of a zero-sized value reads `undefined`, so its producer must
         // execute at its definition instead of disappearing with that value. Synthetic views
         // can use the pointee type as a placeholder, including a zero-sized closure field.
@@ -997,9 +1073,9 @@ impl<'a> Planner<'a> {
         if self.func.blocks[block].is_invoke_op(index) {
             return false;
         }
-        let uses = &self.uses[result.0 as usize];
-        let [use_] = uses.as_slice() else {
-            return false;
+        let use_ = match self.uses[result.0 as usize].as_slice() {
+            [u] => *u,
+            _ => return false,
         };
         if use_.conditional {
             return false;
@@ -1009,33 +1085,45 @@ impl<'a> Planner<'a> {
         if use_block.invoke_op().is_some() && use_.position >= use_block.plain_ops.len() {
             return false;
         }
-        if self.requires_captured_operand(result, use_, purity) {
+        if self.requires_captured_operand(result, &use_, purity) {
             return false;
         }
-        let ops = |b: RBlockId| &self.func.blocks[b].plain_ops;
-        let scrutinee = |b: RBlockId| match &self.func.blocks[b].term {
-            RTerm::Switch { scrut, .. } => Some(*scrut),
-            _ => None,
-        };
         if self.func.has_invoke() && (use_.block != block || use_.edge.is_some()) {
             return false;
         }
-        // Everything strictly between the definition and the use has to commute with it.
-        let check = |slice: &[crate::jir::repr::Op]| {
-            slice.iter().all(|op| commutes(purity, self.bound(op, 0)))
+        // `Purity::Const` commutes with every intervening operation and scrutinee, so only
+        // positional / straight-line-chain reachability needs to be checked.
+        let need_commute = purity != Purity::Const;
+        let epoch = if need_commute {
+            self.next_bound_epoch()
+        } else {
+            0
+        };
+        let check_slice = |this: &mut Self, b: RBlockId, start: usize, end: usize| {
+            if !need_commute {
+                return true;
+            }
+            for i in start..end {
+                let op = &this.func.blocks[b].plain_ops[i];
+                if !commutes(purity, this.bound(op, epoch, 0)) {
+                    return false;
+                }
+            }
+            true
         };
         if use_.block == block {
             if use_.position <= index {
                 return false;
             }
-            let end = use_.position.min(ops(block).len());
-            if !check(&ops(block)[index + 1..end]) {
+            let end = use_.position.min(self.func.blocks[block].plain_ops.len());
+            if !check_slice(self, block, index + 1, end) {
                 return false;
             }
         } else {
             // Down the chain: the rest of the defining block, every block on the way, and the
             // start of the using block.
-            if !check(&ops(block)[index + 1..]) {
+            let len = self.func.blocks[block].plain_ops.len();
+            if !check_slice(self, block, index + 1, len) {
                 return false;
             }
             let mut current = self.chain_next(block);
@@ -1045,23 +1133,25 @@ impl<'a> Planner<'a> {
                     return false;
                 };
                 if b == use_.block {
-                    let end = use_.position.min(ops(b).len());
-                    if !check(&ops(b)[..end]) {
+                    let end = use_.position.min(self.func.blocks[b].plain_ops.len());
+                    if !check_slice(self, b, 0, end) {
                         return false;
                     }
                     break;
                 }
                 hops += 1;
-                if hops > 8 || !check(ops(b)) {
+                let b_len = self.func.blocks[b].plain_ops.len();
+                if hops > 8 || !check_slice(self, b, 0, b_len) {
                     return false;
                 }
                 current = self.chain_next(b);
             }
         }
         // An edge copy runs after the terminator's scrutinee is evaluated.
-        if use_.position > self.func.blocks[use_.block].op_count() {
-            if let Some(scrut) = scrutinee(use_.block) {
-                if !commutes(purity, self.value_bound(scrut, 0)) {
+        if need_commute && use_.position > self.func.blocks[use_.block].op_count() {
+            if let RTerm::Switch { scrut, .. } = &self.func.blocks[use_.block].term {
+                let scrut = *scrut;
+                if !commutes(purity, self.value_bound(scrut, epoch, 0)) {
                     return false;
                 }
             }

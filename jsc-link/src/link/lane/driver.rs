@@ -2714,36 +2714,75 @@ impl<'a> LocalAbiScreener<'a> {
         abi.rewrite_subset(&mut trial_funcs, self.source_table, &clone_items);
 
         let mut after_lowerings: BTreeMap<JsName, LocalLowering> = BTreeMap::new();
-        for (name, entry) in &trial_funcs {
-            let Ok(func) = entry else {
-                if abi.touches(name) {
-                    return None;
+        let lower_one =
+            |name: &JsName, entry: &Result<Func, Decline>| -> Result<Option<LocalLowering>, ()> {
+                let Ok(func) = entry else {
+                    return if abi.touches(name) { Err(()) } else { Ok(None) };
+                };
+                let Some(item) = clone_items
+                    .get(name)
+                    .or_else(|| self.source_table.get(name))
+                else {
+                    return Err(());
+                };
+                let is_fat = self.fat_region.is_fat(name, self.ctx.fat_str, Some(abi));
+                let plan_retargets = abi.call_retargets(name);
+                let merged = self.fat_region.merged_retargets(is_fat, plan_retargets);
+                let retargets = merged.as_ref().unwrap_or(plan_retargets);
+                let Some(mut input) =
+                    lower_input_with_retargets(name, item, self.ctx, abi.spill_names(), retargets)
+                else {
+                    return Err(());
+                };
+                input.fat_str = is_fat;
+                input.vtables = self.fat_region.vtables_for(is_fat, self.ctx.vtables);
+                input.abi = Some(abi);
+                input.nested_clone.map = self.has_native_map;
+                crate::profile::bump(crate::profile::Counter::LowerPhysical);
+                match crate::plan::cost::lower_item(&input, func) {
+                    Ok(measured) => Ok(Some(LocalLowering::from_measured(measured, self.ctx.opts))),
+                    Err(_) if abi.touches(name) => Err(()),
+                    Err(_) => Ok(None),
                 }
-                continue;
             };
-            let item = clone_items
-                .get(name)
-                .or_else(|| self.source_table.get(name))?;
-            let is_fat = self.fat_region.is_fat(name, self.ctx.fat_str, Some(abi));
-            let plan_retargets = abi.call_retargets(name);
-            let merged = self.fat_region.merged_retargets(is_fat, plan_retargets);
-            let retargets = merged.as_ref().unwrap_or(plan_retargets);
-            let mut input =
-                lower_input_with_retargets(name, item, self.ctx, abi.spill_names(), retargets)?;
-            input.fat_str = is_fat;
-            input.vtables = self.fat_region.vtables_for(is_fat, self.ctx.vtables);
-            input.abi = Some(abi);
-            input.nested_clone.map = self.has_native_map;
-            crate::profile::bump(crate::profile::Counter::LowerPhysical);
-            match crate::plan::cost::lower_item(&input, func) {
-                Ok(measured) => {
-                    after_lowerings.insert(
-                        name.clone(),
-                        LocalLowering::from_measured(measured, self.ctx.opts),
-                    );
+        if trial_funcs.len() >= 64 && crate::par::num_threads() > 1 {
+            // Giant ABI-connected parser clusters (hundreds of mutually recursive functions)
+            // would otherwise serialize all of `lane.B2.physical` on a single core. Lower them
+            // heaviest-first across all cores with early abort on any touched-item decline.
+            let mut work: Vec<(&JsName, &Result<Func, Decline>)> = trial_funcs.iter().collect();
+            work.sort_by(|(na, ea), (nb, eb)| {
+                let blocks = |e: &Result<Func, Decline>| e.as_ref().map_or(0, |f| f.blocks.len());
+                blocks(eb).cmp(&blocks(ea)).then_with(|| na.cmp(nb))
+            });
+            let aborted = std::sync::atomic::AtomicBool::new(false);
+            let results = crate::par::map(&work, |&(name, entry)| {
+                if aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(());
                 }
-                Err(_) if abi.touches(name) => return None,
-                Err(_) => {}
+                let res = lower_one(name, entry);
+                if res.is_err() {
+                    aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                res
+            });
+            for ((name, _), res) in work.into_iter().zip(results) {
+                match res {
+                    Ok(Some(lowering)) => {
+                        after_lowerings.insert(name.clone(), lowering);
+                    }
+                    Ok(None) => {}
+                    Err(()) => return None,
+                }
+            }
+        } else {
+            for (name, entry) in &trial_funcs {
+                match lower_one(name, entry) {
+                    Ok(Some(lowering)) => {
+                        after_lowerings.insert(name.clone(), lowering);
+                    }
+                    Ok(None) => {}
+                    Err(()) => return None,
+                }
             }
         }
 

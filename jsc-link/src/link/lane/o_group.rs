@@ -90,6 +90,74 @@ struct OGroupCx<'a> {
     run_dce: bool,
 }
 
+/// Snapshot of round-0 inlining inputs used to restrict round-1 evaluation strictly to callers
+/// whose body, callees, recursion status, or sole-referrer status changed.
+struct InlineRoundSnapshot {
+    referrers: BTreeMap<JsName, (u32, Option<JsName>)>,
+    recursive: BTreeSet<JsName>,
+    recheck_callers: BTreeSet<JsName>,
+    post_dirty: BTreeSet<JsName>,
+    hit_program_budget: bool,
+}
+
+fn recursive_nodes(graph: &Callgraph) -> BTreeSet<JsName> {
+    let mut out = BTreeSet::new();
+    for scc in &graph.sccs {
+        if scc.len() > 1 {
+            out.extend(scc.iter().cloned());
+        }
+    }
+    for (caller, callees) in &graph.callees {
+        if callees.contains(caller) {
+            out.insert(caller.clone());
+        }
+    }
+    out
+}
+
+fn compute_round_eligible(
+    prev: &InlineRoundSnapshot,
+    referrers: &BTreeMap<JsName, (u32, Option<JsName>)>,
+    cur_recursive: &BTreeSet<JsName>,
+    graph: &Callgraph,
+) -> BTreeSet<JsName> {
+    // Round 0 already visited the call graph bottom-up (callees before callers), so callers of
+    // functions modified only during Round-0 inlining already observed the updated callee bodies.
+    // Round 1 therefore only needs to revisit:
+    // 1. callers that inlined a non-leaf callee or shrank (`prev.recheck_callers`),
+    // 2. items modified by post-inline invoke pruning / devirt / projection (`prev.post_dirty`)
+    //    and their direct callers,
+    // 3. items whose recursion status changed and their direct callers, and
+    // 4. callers whose callees gained or lost sole-referrer status.
+    let mut eligible = prev.recheck_callers.clone();
+    eligible.extend(prev.post_dirty.iter().cloned());
+    let mut changed_callees = prev.post_dirty.clone();
+    for name in prev.recursive.symmetric_difference(cur_recursive) {
+        eligible.insert(name.clone());
+        changed_callees.insert(name.clone());
+    }
+    for (caller, callees) in &graph.callees {
+        if callees.iter().any(|c| changed_callees.contains(c)) {
+            eligible.insert(caller.clone());
+        }
+    }
+    for (callee, &(count, ref who)) in referrers {
+        if count == 1 && prev.referrers.get(callee) != Some(&(1, who.clone())) {
+            if let Some(caller) = who {
+                eligible.insert(caller.clone());
+            }
+        }
+    }
+    for (callee, &(count, ref who)) in &prev.referrers {
+        if count == 1 && referrers.get(callee) != Some(&(1, who.clone())) {
+            if let Some(caller) = who {
+                eligible.insert(caller.clone());
+            }
+        }
+    }
+    eligible
+}
+
 /// Owned cross-object origin/summary metadata edits produced by one inlining round.
 struct MetadataUpdate {
     name: JsName,
@@ -266,22 +334,28 @@ impl InlineRoundState {
     }
 
     /// Runs one inlining round, updating `group.inline` and `table` metadata, and returning the
-    /// number of inlined sites plus the set of modified callers.
+    /// number of inlined sites, the set of modified callers, and a snapshot for incremental
+    /// follow-up rounds.
     fn run_inline_round(
         &mut self,
         table: &mut BTreeMap<JsName, LinkItem>,
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         ocx: &OGroupCx<'_>,
         graph: &Callgraph,
+        prev_round: Option<&InlineRoundSnapshot>,
         group: &mut OGroup,
-    ) -> (u32, BTreeSet<JsName>) {
+    ) -> (u32, BTreeSet<JsName>, InlineRoundSnapshot) {
         let program = crate::profile::time("o.inline_measure_dirty", || {
             self.measure_dirty(table, funcs, ocx.ctx)
         });
         let referrers = crate::profile::time("o.inline_sole_referrers", || {
             self.compute_sole_referrers(table, ocx.live, &ocx.ctx.opts.roots)
         });
-        let (applied, dirty, shared_interns, updates) = {
+        let cur_recursive = recursive_nodes(graph);
+        let eligible_callers = prev_round
+            .filter(|prev| !prev.hit_program_budget)
+            .map(|prev| compute_round_eligible(prev, &referrers, &cur_recursive, graph));
+        let (applied, dirty, recheck_callers, hit_program_budget, shared_interns, updates) = {
             let sole = |callee: &JsName, caller: &JsName| -> bool {
                 table.get(callee).is_some_and(|item| !item.linkage.root)
                     && !ocx
@@ -324,7 +398,7 @@ impl InlineRoundState {
                 crate::plan::cost::measure_inline_item(&input, func, &self.inline_renames)
             };
             let (round_inline, shared_interns) = crate::profile::time("o.inline_run", || {
-                crate::opt::inline::run_with_shared_interns(
+                crate::opt::inline::run_with_shared_interns_filtered(
                     funcs,
                     &mut metadata,
                     InlineConfig {
@@ -341,9 +415,12 @@ impl InlineRoundState {
                         call_retargets: None,
                         fat_str: ocx.ctx.fat_str,
                     },
+                    eligible_callers,
                 )
             });
             let applied = round_inline.applied;
+            let hit_program_budget = round_inline.hit_program_budget;
+            let recheck_callers = round_inline.recheck_next_round;
             let dirty: BTreeSet<JsName> = round_inline.items.iter().cloned().collect();
             group.inline.applied += round_inline.applied;
             group.inline.cross_object_applied += round_inline.cross_object_applied;
@@ -357,12 +434,26 @@ impl InlineRoundState {
             group.inline.witnesses_failed += round_inline.witnesses_failed;
             group.inline.items.extend(round_inline.items);
             let updates = extract_metadata_updates(metadata);
-            (applied, dirty, shared_interns, updates)
+            (
+                applied,
+                dirty,
+                recheck_callers,
+                hit_program_budget,
+                shared_interns,
+                updates,
+            )
         };
         crate::profile::time("o.inline_apply_meta", || {
             Self::apply_metadata_updates(table, shared_interns, updates);
         });
-        (applied, dirty)
+        let snapshot = InlineRoundSnapshot {
+            referrers,
+            recursive: cur_recursive,
+            recheck_callers,
+            post_dirty: BTreeSet::new(),
+            hit_program_budget,
+        };
+        (applied, dirty, snapshot)
     }
 }
 
@@ -670,13 +761,20 @@ pub(super) fn o_group_with_cache(
     } else {
         1
     };
+    let mut prev_round: Option<InlineRoundSnapshot> = None;
     for round in 0..max_rounds {
-        let (round_inline_applied, mut round_dirty) = if ocx.run_inline {
-            active_cache
-                .round_state
-                .run_inline_round(table, funcs, &ocx, &graph, &mut group)
+        let (round_inline_applied, mut round_dirty, mut snapshot) = if ocx.run_inline {
+            let (a, d, s) = active_cache.round_state.run_inline_round(
+                table,
+                funcs,
+                &ocx,
+                &graph,
+                prev_round.as_ref(),
+                &mut group,
+            );
+            (a, d, Some(s))
         } else {
-            (0, BTreeSet::new())
+            (0, BTreeSet::new(), None)
         };
         let (pruned_post_inline, round_devirt_applied, post_dirty) = run_post_inline_passes(
             table,
@@ -686,8 +784,12 @@ pub(super) fn o_group_with_cache(
             &mut graph,
             &mut group,
         );
+        if let Some(snap) = snapshot.as_mut() {
+            snap.post_dirty = post_dirty.clone();
+        }
         round_dirty.extend(post_dirty);
         active_cache.round_state.mark_dirty(round_dirty);
+        prev_round = snapshot;
         if round + 1 < max_rounds
             && (round_inline_applied > 0 || round_devirt_applied > 0 || pruned_post_inline)
         {

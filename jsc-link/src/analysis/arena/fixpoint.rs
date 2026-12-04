@@ -15,9 +15,9 @@ use crate::lower::js::value;
 use super::context::{ArenaContextBuilder, ArenaScanTables, FuncArenaContext, ValueClassifier};
 use super::preconditions::PreconditionChecker;
 use super::{
-    adt_def_of, func_mentions_def, holder_vec_fields, is_unsigned_index_ty, is_unsigned_vec_ty,
-    mask_bits, slice_elem_def, ty_reaches_def, vec_elem_def, vec_ref_elem_def, width_max,
-    ArenaFieldKind, ArenaHandle, ArenaInvariant, LiveProgram, ProgramBoundsFacts, ReturnArenaIndex,
+    adt_def_of, holder_vec_fields, is_unsigned_index_ty, is_unsigned_vec_ty, mask_bits,
+    slice_elem_def, vec_elem_def, vec_ref_elem_def, width_max, ArenaFieldKind, ArenaHandle,
+    ArenaInvariant, LiveProgram, ProgramBoundsFacts, ReachIndexCache, ReturnArenaIndex,
 };
 
 #[derive(Clone, Debug)]
@@ -91,12 +91,17 @@ pub(super) fn analyze_arenas(program: &LiveProgram<'_>, facts: &mut ProgramBound
     // Step 2: Summarize pure constructor helpers `fn(...) -> Elem` (e.g. `Node::new`, `Tidy::new`).
     let ctor_summaries = summarize_ctors(program, &candidate_fields);
 
+    // Precompute reverse-reachability indices per distinct `TypeTable` for Steps 3 and 4.
+    let candidate_defs: Vec<DefinitionId> = candidate_fields.keys().copied().collect();
+    let mut reach_cache = ReachIndexCache::new(&candidate_defs);
+
     // Step 3: Enforce whole-program closed-world, monotone-Vec, no-subslice, no-overwrite,
     // and no-escape preconditions for every candidate `elem_def`.
     let mut holder_fields = enforce_preconditions(
         program,
-        &candidate_fields,
+        &candidate_defs,
         &ctor_summaries,
+        &mut reach_cache,
         &mut disqualified,
     );
     candidate_fields.retain(|def, _| !disqualified.contains(def));
@@ -107,8 +112,10 @@ pub(super) fn analyze_arenas(program: &LiveProgram<'_>, facts: &mut ProgramBound
     // Step 4: Collect all field writes and verify single-arena isolation per function.
     let (per_func_info, write_sites) = collect_arena_contexts_and_writes(
         program,
+        &candidate_defs,
         &candidate_fields,
         &ctor_summaries,
+        &mut reach_cache,
         &mut disqualified,
     );
     candidate_fields.retain(|def, _| !disqualified.contains(def));
@@ -220,12 +227,12 @@ fn summarize_ctors(
 
 fn enforce_preconditions(
     program: &LiveProgram<'_>,
-    candidate_fields: &CandidateFieldsMap,
+    candidate_defs: &[DefinitionId],
     ctor_summaries: &BTreeMap<ItemId, ElemCtorSummary>,
+    reach_cache: &mut ReachIndexCache<'_>,
     disqualified: &mut BTreeSet<DefinitionId>,
 ) -> HolderFieldsMap {
     let mut holder_fields: HolderFieldsMap = BTreeMap::new();
-    let candidate_defs: Vec<DefinitionId> = candidate_fields.keys().copied().collect();
 
     for &(_, _, func, interns) in &program.live_items {
         let types = &interns.types;
@@ -234,38 +241,36 @@ fn enforce_preconditions(
         if !program.is_user_item(func.item) {
             continue;
         }
+        let reach_idx = reach_cache.get(types);
 
         // Root / exported functions must NOT expose `Elem` in parameters or return type.
         if program.root_or_exported.contains(&func.item) {
-            for &def in &candidate_defs {
-                if disqualified.contains(&def) {
-                    continue;
-                }
-                let exposed = func
-                    .sig
-                    .arguments
-                    .iter()
-                    .any(|&a| ty_reaches_def(types, a, def))
-                    || ty_reaches_def(types, func.sig.result, def);
-                if exposed {
-                    disqualified.insert(def);
+            for &ty in func
+                .sig
+                .arguments
+                .iter()
+                .chain(std::iter::once(&func.sig.result))
+            {
+                for &ci in reach_idx.defs_reached_by(ty) {
+                    disqualified.insert(candidate_defs[ci as usize]);
                 }
             }
         }
 
         // Record holder struct fields (e.g. `EarcutState.nodes`).
-        for &def in &candidate_defs {
-            if disqualified.contains(&def) {
-                continue;
-            }
-            for v in &func.values {
-                for hf in holder_vec_fields(types, v.ty, def) {
-                    holder_fields.entry(def).or_default().insert(hf);
-                }
-            }
-            for c in &func.cells {
-                for hf in holder_vec_fields(types, c.ty, def) {
-                    holder_fields.entry(def).or_default().insert(hf);
+        for ty in func
+            .values
+            .iter()
+            .map(|v| v.ty)
+            .chain(func.cells.iter().map(|c| c.ty))
+        {
+            for &(ci, holder_def, fi) in reach_idx.holder_vec_entries(ty) {
+                let def = candidate_defs[ci as usize];
+                if !disqualified.contains(&def) {
+                    holder_fields
+                        .entry(def)
+                        .or_default()
+                        .insert((holder_def, fi));
                 }
             }
         }
@@ -276,7 +281,8 @@ fn enforce_preconditions(
             interns,
             &program.by_item_id,
             ctor_summaries,
-            &candidate_defs,
+            candidate_defs,
+            reach_idx,
             disqualified,
         );
     }
@@ -285,8 +291,10 @@ fn enforce_preconditions(
 
 fn collect_arena_contexts_and_writes(
     program: &LiveProgram<'_>,
+    candidate_defs: &[DefinitionId],
     candidate_fields: &CandidateFieldsMap,
     ctor_summaries: &BTreeMap<ItemId, ElemCtorSummary>,
+    reach_cache: &mut ReachIndexCache<'_>,
     disqualified: &mut BTreeSet<DefinitionId>,
 ) -> (Vec<Option<FuncArenaContext>>, Vec<FieldWriteSite>) {
     let mut write_sites: Vec<FieldWriteSite> = Vec::new();
@@ -297,11 +305,15 @@ fn collect_arena_contexts_and_writes(
         if !program.is_user_item(func.item) || ctor_summaries.contains_key(&func.item) {
             continue;
         }
-        let types = &interns.types;
-        let active_defs: Vec<DefinitionId> = candidate_fields
-            .keys()
-            .copied()
-            .filter(|&def| !disqualified.contains(&def) && func_mentions_def(func, types, def))
+        let reach_idx = reach_cache.get(&interns.types);
+        let mentioned = reach_idx.func_mentioned_mask(func, candidate_defs.len());
+        let active_defs: Vec<DefinitionId> = candidate_defs
+            .iter()
+            .enumerate()
+            .filter(|&(ci, def)| {
+                mentioned[ci] && candidate_fields.contains_key(def) && !disqualified.contains(def)
+            })
+            .map(|(_, &def)| def)
             .collect();
         if active_defs.is_empty() {
             continue;

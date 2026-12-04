@@ -977,7 +977,7 @@ impl<'a> AstVerifier<'a> {
         if state.terminated {
             return;
         }
-        if is_diverging_rt_call(callee) {
+        if is_diverging_call(callee, is_new, &self.scopes) {
             *state = ScratchState::unreachable();
             return;
         }
@@ -1092,27 +1092,54 @@ fn i64_helper_produced_scratch(name: &str) -> Option<&'static [usize]> {
     })
 }
 
-fn is_diverging_rt_call(callee: &Expr) -> bool {
-    let Expr::Member(obj, member) = callee else {
+/// Matches the ES2018 hoisted-BigInt guard throw helper (`$BI_no` or `$BI$<k>_no`),
+/// synthesized by `lower::bigint::BigIntNames::support` as `function <no>() { throw BigInt(); }`.
+fn is_bigint_no_helper(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("$BI") else {
         return false;
     };
-    let Expr::Ident(root) = obj.as_ref() else {
+    if rest == "_no" {
+        return true;
+    }
+    let Some(mid) = rest.strip_prefix('$').and_then(|s| s.strip_suffix("_no")) else {
         return false;
     };
-    root == "__rt"
-        && matches!(
-            member.as_str(),
-            "js_abort"
-                | "abort"
-                | "panic"
-                | "throw_panic"
-                | "panic_bounds"
-                | "panic_overflow"
-                | "panic_div_zero"
-                | "panic_rem_zero"
-                | "panic_const"
-                | "unreachable"
-        )
+    !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_diverging_call(
+    callee: &Expr,
+    is_new: bool,
+    scopes: &[BTreeMap<String, BindingKind>],
+) -> bool {
+    if is_new {
+        return false;
+    }
+    let shadowed = |name: &str| scopes.iter().any(|s| s.contains_key(name));
+    match callee {
+        Expr::Ident(name) => !shadowed(name) && is_bigint_no_helper(name),
+        Expr::Member(obj, member) => {
+            let Expr::Ident(root) = obj.as_ref() else {
+                return false;
+            };
+            root == "__rt"
+                && !shadowed(root)
+                && matches!(
+                    member.as_str(),
+                    "js_abort"
+                        | "abort"
+                        | "panic"
+                        | "throw_panic"
+                        | "panic_bounds"
+                        | "panic_overflow"
+                        | "panic_div_zero"
+                        | "panic_rem_zero"
+                        | "panic_const"
+                        | "unreachable"
+                )
+        }
+        _ => false,
+    }
 }
 
 fn is_known_non_abi_call(callee: &Expr) -> bool {
@@ -1565,6 +1592,113 @@ mod tests {
         );
         let loop_errs = verify(&loop_clobber).expect_err("loop-clobbered $r1 must fail");
         assert!(loop_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1"
+        )));
+    }
+
+    #[test]
+    fn allows_spill_reads_after_hoisted_bigint_guard_throw_helper() {
+        let spills = [JsName::new("$r1".to_owned()), JsName::new("$r6".to_owned())];
+        let cfg = VerifyConfig {
+            spills: &spills,
+            known_globals: BTreeSet::new(),
+        };
+        // Matches ES2018 hoisted-BigInt unpacking of a primary `u64` return before reading
+        // flat-ABI spill registers `$r1..$r6`: `v0 >> ($BI_ok ? $BI_32 : $BI_no())` never
+        // returns from the `$BI_no()` arm because `$BI_no` unconditionally throws.
+        for no_helper in ["$BI_no", "$BI$1_no"] {
+            let decl = jsast::function(
+                "hasher_write_str",
+                vec!["h".to_owned()],
+                vec![
+                    jsast::let_(
+                        "v0",
+                        jsast::call(jsast::id("write_u8_flat"), vec![jsast::id("h")]),
+                    ),
+                    Stmt::ExprStmt(jsast::binary(
+                        BinOp::BitOr,
+                        jsast::call(
+                            jsast::id("Number"),
+                            vec![jsast::call(
+                                jsast::member(jsast::id("BigInt"), "asIntN"),
+                                vec![
+                                    jsast::num(32.0),
+                                    jsast::binary(
+                                        BinOp::Shr,
+                                        jsast::id("v0"),
+                                        jsast::cond(
+                                            jsast::id("$BI_ok"),
+                                            jsast::id("$BI_32"),
+                                            jsast::call(jsast::id(no_helper), Vec::new()),
+                                        ),
+                                    ),
+                                ],
+                            )],
+                        ),
+                        jsast::num(0.0),
+                    )),
+                    jsast::assign_stmt(jsast::member(jsast::id("h"), "v1"), jsast::id("$r1")),
+                    jsast::assign_stmt(jsast::member(jsast::id("h"), "len"), jsast::id("$r6")),
+                ],
+            );
+            verify_decl(&decl, &cfg).unwrap_or_else(|e| {
+                panic!("hoisted BigInt guard `{no_helper}()` must not clobber spills: {e:?}")
+            });
+        }
+
+        // A real non-diverging call in a conditional arm MUST still be treated as clobbering.
+        let real_call = jsast::function(
+            "bad_cond_call",
+            vec!["h".to_owned(), "ok".to_owned()],
+            vec![
+                jsast::let_(
+                    "v0",
+                    jsast::call(jsast::id("write_u8_flat"), vec![jsast::id("h")]),
+                ),
+                jsast::let_(
+                    "x",
+                    jsast::cond(
+                        jsast::id("ok"),
+                        jsast::id("v0"),
+                        jsast::call(jsast::id("arbitrary_user_fn"), Vec::new()),
+                    ),
+                ),
+                jsast::assign_stmt(jsast::member(jsast::id("h"), "v1"), jsast::id("$r1")),
+                jsast::ret(jsast::id("x")),
+            ],
+        );
+        let errs =
+            verify_decl(&real_call, &cfg).expect_err("real conditional call must clobber $r1");
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1"
+        )));
+
+        // A lexically shadowed `$BI_no` must NOT be treated as the diverging BigInt helper.
+        let shadowed = jsast::function(
+            "shadowed_bi_no",
+            vec!["h".to_owned(), "$BI_no".to_owned()],
+            vec![
+                jsast::let_(
+                    "v0",
+                    jsast::call(jsast::id("write_u8_flat"), vec![jsast::id("h")]),
+                ),
+                jsast::let_(
+                    "x",
+                    jsast::cond(
+                        jsast::id("$BI_ok"),
+                        jsast::id("v0"),
+                        jsast::call(jsast::id("$BI_no"), Vec::new()),
+                    ),
+                ),
+                jsast::assign_stmt(jsast::member(jsast::id("h"), "v1"), jsast::id("$r1")),
+                jsast::ret(jsast::id("x")),
+            ],
+        );
+        let shadow_errs =
+            verify_decl(&shadowed, &cfg).expect_err("shadowed $BI_no must clobber $r1");
+        assert!(shadow_errs.iter().any(|e| matches!(
             e,
             AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1"
         )));

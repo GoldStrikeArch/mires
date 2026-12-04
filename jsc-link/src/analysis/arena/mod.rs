@@ -33,7 +33,7 @@ mod static_arrays;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rcgjs_object::jir::decline::{Decline, EncodeDecline};
 use rcgjs_object::jir::interns::Interns;
@@ -265,6 +265,7 @@ fn gather_live_program<'a>(
     let mut address_taken: BTreeSet<ItemId> = BTreeSet::new();
     let mut all_arenas_poisoned = false;
     let mut poisoned_defs: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut seen_poison_tys: HashMap<usize, HashSet<TypeId>> = HashMap::new();
 
     for name in filtered_live {
         let Some((key, item)) = table.get_key_value(name) else {
@@ -276,9 +277,13 @@ fn gather_live_program<'a>(
 
         if item.kind == ItemKind::Static {
             if let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) {
-                collect_all_adt_defs_in_ty(
+                let seen = seen_poison_tys
+                    .entry(std::ptr::from_ref(&interns.types) as usize)
+                    .or_default();
+                collect_all_adt_defs_in_ty_memo(
                     &interns.types,
                     body.signature.result,
+                    seen,
                     &mut poisoned_defs,
                 );
                 if let BodyKind::Static { init, .. } = &body.kind {
@@ -304,16 +309,30 @@ fn gather_live_program<'a>(
             // mentions, or everything if no body metadata is available.
             if let Some(body) = item.jir.body.as_ref() {
                 if !matches!(body.semantic, BodySemantic::DropGlue(_)) {
+                    let seen = seen_poison_tys
+                        .entry(std::ptr::from_ref(&interns.types) as usize)
+                        .or_default();
                     for &arg_ty in &body.signature.arguments {
-                        collect_all_adt_defs_in_ty(&interns.types, arg_ty, &mut poisoned_defs);
+                        collect_all_adt_defs_in_ty_memo(
+                            &interns.types,
+                            arg_ty,
+                            seen,
+                            &mut poisoned_defs,
+                        );
                     }
-                    collect_all_adt_defs_in_ty(
+                    collect_all_adt_defs_in_ty_memo(
                         &interns.types,
                         body.signature.result,
+                        seen,
                         &mut poisoned_defs,
                     );
                     for local in body.function_locals() {
-                        collect_all_adt_defs_in_ty(&interns.types, local.ty, &mut poisoned_defs);
+                        collect_all_adt_defs_in_ty_memo(
+                            &interns.types,
+                            local.ty,
+                            seen,
+                            &mut poisoned_defs,
+                        );
                     }
                 }
             } else {
@@ -653,48 +672,325 @@ pub(super) fn collect_const_fn_refs(tree: &ConstTree, out: &mut BTreeSet<ItemId>
     }
 }
 
-pub(super) fn collect_all_adt_defs_in_ty(
+fn collect_all_adt_defs_in_ty_memo(
     table: &TypeTable,
     ty: TypeId,
+    seen: &mut HashSet<TypeId>,
     out: &mut BTreeSet<DefinitionId>,
 ) {
-    table.visit_types(
-        ty,
-        rcgjs_object::jir::types::TypeWalk::WithAdtArgs,
-        &mut |cur| {
-            if let Some(def) = adt_def_of(table, cur) {
-                out.insert(def);
+    if !seen.insert(ty) {
+        return;
+    }
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        if let Some(def) = adt_def_of(table, cur) {
+            out.insert(def);
+        }
+        let Some(desc) = table.get(cur) else {
+            continue;
+        };
+        for_each_type_child(&desc.kind, |child, _| {
+            if seen.insert(child) {
+                stack.push(child);
             }
-        },
-    );
+        });
+    }
 }
 
-pub(super) fn ty_reaches_def(table: &TypeTable, ty: TypeId, target: DefinitionId) -> bool {
-    let mut found = false;
-    table.visit_types(
-        ty,
-        rcgjs_object::jir::types::TypeWalk::WithAdtArgs,
-        &mut |cur| {
-            if !found && adt_def_of(table, cur) == Some(target) {
-                found = true;
+/// Calls `f(child_ty, is_by_value_edge)` for every outgoing edge of `kind` in `TypeTable::visit_types`.
+fn for_each_type_child(kind: &TypeKind, mut f: impl FnMut(TypeId, bool)) {
+    match kind {
+        TypeKind::Tuple(elements) => {
+            for &elem in elements {
+                f(elem, true);
             }
-        },
-    );
-    found
+        }
+        TypeKind::Array { element, .. } | TypeKind::Slice(element) | TypeKind::Pattern(element) => {
+            f(*element, true);
+        }
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+            f(*pointee, false);
+        }
+        TypeKind::Adt { args, variants, .. } => {
+            for variant in variants {
+                for field in &variant.fields {
+                    f(field.ty, true);
+                }
+            }
+            for &arg in args {
+                f(arg, false);
+            }
+        }
+        TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+            for &upvar in upvars {
+                f(upvar, true);
+            }
+        }
+        TypeKind::Coroutine {
+            upvars,
+            saved_locals,
+            variants,
+            ..
+        } => {
+            for variant in variants {
+                for field in &variant.fields {
+                    f(field.ty, true);
+                }
+            }
+            for &(_, saved) in saved_locals {
+                f(saved, true);
+            }
+            for &upvar in upvars {
+                f(upvar, true);
+            }
+        }
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float { .. }
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Foreign(_) => {}
+    }
 }
 
-pub(super) fn ty_contains_vec_of_def(table: &TypeTable, ty: TypeId, target: DefinitionId) -> bool {
-    let mut found = false;
-    table.visit_types(
-        ty,
-        rcgjs_object::jir::types::TypeWalk::ByValue,
-        &mut |cur| {
-            if !found && vec_elem_def(table, cur) == Some(target) {
-                found = true;
+/// Precomputed reverse-reachability index for one `TypeTable` against a fixed set of arena
+/// candidate `DefinitionId`s. Turns repeated per-op/per-value `TypeTable::visit_types` walks into
+/// O(1) slice lookups with mathematically identical answers.
+pub(super) struct TableReachIndex {
+    id_to_idx: HashMap<TypeId, usize>,
+    reaches_defs: Vec<Vec<u32>>,
+    array_defs: Vec<Vec<u32>>,
+    vec_by_val_defs: Vec<Vec<u32>>,
+    holder_vec_entries: Vec<Vec<(u32, DefinitionId, u32)>>,
+}
+
+impl TableReachIndex {
+    fn build(types: &TypeTable, candidate_defs: &[DefinitionId]) -> Self {
+        let descs = types.descriptors();
+        let n = descs.len();
+        let k = candidate_defs.len();
+
+        let mut id_to_idx: HashMap<TypeId, usize> = HashMap::with_capacity(n);
+        for (i, d) in descs.iter().enumerate() {
+            id_to_idx.insert(d.id, i);
+        }
+        let mut def_to_cidx: HashMap<DefinitionId, usize> = HashMap::with_capacity(k);
+        for (ci, &def) in candidate_defs.iter().enumerate() {
+            def_to_cidx.insert(def, ci);
+        }
+
+        let mut rev_with_args: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut rev_by_val: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut adt_seeds: Vec<Vec<usize>> = vec![Vec::new(); k];
+        let mut vec_seeds: Vec<Vec<usize>> = vec![Vec::new(); k];
+        let mut array_nodes: Vec<(usize, usize)> = Vec::new();
+        let mut holder_vec_entries: Vec<Vec<(u32, DefinitionId, u32)>> = vec![Vec::new(); n];
+
+        for (i, desc) in descs.iter().enumerate() {
+            for_each_type_child(&desc.kind, |child_ty, by_val| {
+                if let Some(&cidx) = id_to_idx.get(&child_ty) {
+                    rev_with_args[cidx].push(i);
+                    if by_val {
+                        rev_by_val[cidx].push(i);
+                    }
+                }
+            });
+            if let Some(def) = adt_def_of(types, desc.id) {
+                if let Some(&ci) = def_to_cidx.get(&def) {
+                    adt_seeds[ci].push(i);
+                }
             }
-        },
-    );
-    found
+            if let Some(def) = vec_elem_def(types, desc.id) {
+                if let Some(&ci) = def_to_cidx.get(&def) {
+                    vec_seeds[ci].push(i);
+                }
+            }
+            if let Some(TypeKind::Array { element, .. }) =
+                types.get(types.peeled(desc.id)).map(|d| &d.kind)
+            {
+                if let Some(&elem_idx) = id_to_idx.get(element) {
+                    array_nodes.push((i, elem_idx));
+                }
+            }
+            let base = value::pointee_of(types, desc.id).unwrap_or(desc.id);
+            let peeled = types.peeled(base);
+            if let Some(TypeKind::Adt {
+                def,
+                form: NominalForm::Struct,
+                variants,
+                ..
+            }) = types.get(peeled).map(|d| &d.kind)
+            {
+                if variants.len() == 1 {
+                    for (fi, field) in variants[0].fields.iter().enumerate() {
+                        if let Some(elem_def) = vec_elem_def(types, field.ty) {
+                            if let Some(&ci) = def_to_cidx.get(&elem_def) {
+                                holder_vec_entries[i].push((ci as u32, *def, fi as u32));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut reaches_defs: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut array_defs: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut vec_by_val_defs: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut stamp: Vec<u32> = vec![0; n];
+        let mut cur_stamp: u32 = 0;
+        let mut stack: Vec<usize> = Vec::new();
+        let mut array_seeds: Vec<usize> = Vec::new();
+
+        let rev_bfs = |seeds: &[usize],
+                       rev_adj: &[Vec<usize>],
+                       stamp: &mut [u32],
+                       cur_stamp: &mut u32,
+                       stack: &mut Vec<usize>,
+                       ci: u32,
+                       out: &mut [Vec<u32>]|
+         -> u32 {
+            if *cur_stamp == u32::MAX {
+                stamp.fill(0);
+                *cur_stamp = 0;
+            }
+            *cur_stamp += 1;
+            let s_val = *cur_stamp;
+            stack.clear();
+            for &s in seeds {
+                if stamp[s] != s_val {
+                    stamp[s] = s_val;
+                    stack.push(s);
+                }
+            }
+            while let Some(u) = stack.pop() {
+                out[u].push(ci);
+                for &p in &rev_adj[u] {
+                    if stamp[p] != s_val {
+                        stamp[p] = s_val;
+                        stack.push(p);
+                    }
+                }
+            }
+            s_val
+        };
+
+        for ci in 0..k {
+            let ci_u32 = ci as u32;
+            if !adt_seeds[ci].is_empty() {
+                let reach_stamp = rev_bfs(
+                    &adt_seeds[ci],
+                    &rev_with_args,
+                    &mut stamp,
+                    &mut cur_stamp,
+                    &mut stack,
+                    ci_u32,
+                    &mut reaches_defs,
+                );
+                array_seeds.clear();
+                for &(arr_idx, elem_idx) in &array_nodes {
+                    if stamp[elem_idx] == reach_stamp {
+                        array_seeds.push(arr_idx);
+                    }
+                }
+                if !array_seeds.is_empty() {
+                    rev_bfs(
+                        &array_seeds,
+                        &rev_with_args,
+                        &mut stamp,
+                        &mut cur_stamp,
+                        &mut stack,
+                        ci_u32,
+                        &mut array_defs,
+                    );
+                }
+            }
+            if !vec_seeds[ci].is_empty() {
+                rev_bfs(
+                    &vec_seeds[ci],
+                    &rev_by_val,
+                    &mut stamp,
+                    &mut cur_stamp,
+                    &mut stack,
+                    ci_u32,
+                    &mut vec_by_val_defs,
+                );
+            }
+        }
+
+        Self {
+            id_to_idx,
+            reaches_defs,
+            array_defs,
+            vec_by_val_defs,
+            holder_vec_entries,
+        }
+    }
+
+    pub(super) fn defs_reached_by(&self, ty: TypeId) -> &[u32] {
+        self.id_to_idx
+            .get(&ty)
+            .map_or(&[], |&idx| self.reaches_defs[idx].as_slice())
+    }
+
+    pub(super) fn array_defs_reached_by(&self, ty: TypeId) -> &[u32] {
+        self.id_to_idx
+            .get(&ty)
+            .map_or(&[], |&idx| self.array_defs[idx].as_slice())
+    }
+
+    pub(super) fn vec_defs_by_value(&self, ty: TypeId) -> &[u32] {
+        self.id_to_idx
+            .get(&ty)
+            .map_or(&[], |&idx| self.vec_by_val_defs[idx].as_slice())
+    }
+
+    pub(super) fn holder_vec_entries(&self, ty: TypeId) -> &[(u32, DefinitionId, u32)] {
+        self.id_to_idx
+            .get(&ty)
+            .map_or(&[], |&idx| self.holder_vec_entries[idx].as_slice())
+    }
+
+    pub(super) fn func_mentioned_mask(&self, func: &Func, num_candidates: usize) -> Vec<bool> {
+        let mut mask = vec![false; num_candidates];
+        for ty in func
+            .values
+            .iter()
+            .map(|v| v.ty)
+            .chain(func.cells.iter().map(|c| c.ty))
+        {
+            for &ci in self.defs_reached_by(ty) {
+                mask[ci as usize] = true;
+            }
+        }
+        mask
+    }
+}
+
+/// Lazily builds at most one [`TableReachIndex`] per distinct `TypeTable` address.
+pub(super) struct ReachIndexCache<'a> {
+    candidate_defs: &'a [DefinitionId],
+    by_table: HashMap<usize, TableReachIndex>,
+}
+
+impl<'a> ReachIndexCache<'a> {
+    pub(super) fn new(candidate_defs: &'a [DefinitionId]) -> Self {
+        Self {
+            candidate_defs,
+            by_table: HashMap::new(),
+        }
+    }
+
+    pub(super) fn get(&mut self, types: &TypeTable) -> &TableReachIndex {
+        let key = std::ptr::from_ref(types) as usize;
+        self.by_table
+            .entry(key)
+            .or_insert_with(|| TableReachIndex::build(types, self.candidate_defs))
+    }
 }
 
 pub(super) fn adt_def_of(table: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
@@ -776,11 +1072,6 @@ pub(super) fn mask_bits(bits: u128, bytes: u8) -> u128 {
         1..=15 => bits & ((1u128 << (bytes as u32 * 8)) - 1),
         _ => bits,
     }
-}
-
-pub(super) fn func_mentions_def(func: &Func, types: &TypeTable, def: DefinitionId) -> bool {
-    func.values.iter().any(|v| ty_reaches_def(types, v.ty, def))
-        || func.cells.iter().any(|c| ty_reaches_def(types, c.ty, def))
 }
 
 pub(super) fn peel_copy_move_local(
