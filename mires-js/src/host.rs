@@ -1232,6 +1232,168 @@ pub fn abort(message: &str) -> ! {
     host_abort(message)
 }
 
+macro_rules! js_obj_marker {
+    ($name:ident $(, $k:ident, $v:ident)* $(,)?) => {
+        #[doc = concat!(
+            "Constructs a plain JavaScript object literal via `rcgjs.host.objlit`."
+        )]
+        #[must_use]
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "variadic-by-arity JS object literal host marker"
+        )]
+        #[cfg_attr(
+            mires,
+            allow(
+                unsafe_code,
+                reason = "host marker link_section lowered by rustc_codegen_js"
+            )
+        )]
+        #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.objlit"))]
+        #[cfg_attr(mires, inline(never))]
+        pub fn $name($($k: &str, $v: JsValue),*) -> crate::JsObject {
+            $(let _ = ($k, $v);)*
+            panic!(concat!(
+                "mires::",
+                stringify!($name),
+                " is only available on the mires JS target"
+            ))
+        }
+    };
+}
+
+js_obj_marker!(js_obj0);
+js_obj_marker!(js_obj1, k0, v0);
+js_obj_marker!(js_obj2, k0, v0, k1, v1);
+js_obj_marker!(js_obj3, k0, v0, k1, v1, k2, v2);
+js_obj_marker!(js_obj4, k0, v0, k1, v1, k2, v2, k3, v3);
+js_obj_marker!(js_obj5, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4);
+js_obj_marker!(js_obj6, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5);
+js_obj_marker!(js_obj7, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6);
+js_obj_marker!(js_obj8, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7);
+js_obj_marker!(js_obj9, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8);
+js_obj_marker!(
+    js_obj10, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9
+);
+js_obj_marker!(
+    js_obj11, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9, k10,
+    v10
+);
+js_obj_marker!(
+    js_obj12, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9, k10,
+    v10, k11, v11
+);
+
+macro_rules! js_arr_marker {
+    ($name:ident $(, $v:ident)* $(,)?) => {
+        #[doc = concat!(
+            "Constructs a JavaScript array literal via `rcgjs.host.arrlit`."
+        )]
+        #[must_use]
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "variadic-by-arity JS array literal host marker"
+        )]
+        #[cfg_attr(
+            mires,
+            allow(
+                unsafe_code,
+                reason = "host marker link_section lowered by rustc_codegen_js"
+            )
+        )]
+        #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.arrlit"))]
+        #[cfg_attr(mires, inline(never))]
+        pub fn $name($($v: JsValue),*) -> JsValue {
+            $(let _ = $v;)*
+            panic!(concat!(
+                "mires::",
+                stringify!($name),
+                " is only available on the mires JS target"
+            ))
+        }
+    };
+}
+
+js_arr_marker!(js_arr0);
+js_arr_marker!(js_arr1, v0);
+js_arr_marker!(js_arr2, v0, v1);
+js_arr_marker!(js_arr3, v0, v1, v2);
+js_arr_marker!(js_arr4, v0, v1, v2, v3);
+js_arr_marker!(js_arr5, v0, v1, v2, v3, v4);
+js_arr_marker!(js_arr6, v0, v1, v2, v3, v4, v5);
+js_arr_marker!(js_arr7, v0, v1, v2, v3, v4, v5, v6);
+js_arr_marker!(js_arr8, v0, v1, v2, v3, v4, v5, v6, v7);
+js_arr_marker!(js_arr9, v0, v1, v2, v3, v4, v5, v6, v7, v8);
+js_arr_marker!(js_arr10, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9);
+js_arr_marker!(js_arr11, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10);
+js_arr_marker!(js_arr12, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11);
+js_arr_marker!(js_arr13, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12);
+js_arr_marker!(js_arr14, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13);
+js_arr_marker!(js_arr15, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14);
+js_arr_marker!(js_arr16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15);
+
+/// Reads `arr[idx]` directly via `rcgjs.host.slotget`.
+#[must_use]
+#[cfg_attr(
+    mires,
+    allow(
+        unsafe_code,
+        reason = "host marker link_section lowered by rustc_codegen_js"
+    )
+)]
+#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.slotget"))]
+#[cfg_attr(mires, inline(never))]
+pub fn js_slot_get(arr: JsValue, idx: u32) -> JsValue {
+    let _ = (arr, idx);
+    panic!("mires::js_slot_get is only available on the mires JS target")
+}
+
+/// Writes `arr[idx] = val` directly via `rcgjs.host.slotset`.
+#[cfg_attr(
+    mires,
+    allow(
+        unsafe_code,
+        reason = "host marker link_section lowered by rustc_codegen_js"
+    )
+)]
+#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.slotset"))]
+#[cfg_attr(mires, inline(never))]
+pub fn js_slot_set(arr: JsValue, idx: u32, val: JsValue) {
+    let _ = (arr, idx, val);
+    panic!("mires::js_slot_set is only available on the mires JS target")
+}
+
+/// Reads `obj.key` (or `obj[key]`) directly via `rcgjs.host.propget`.
+#[must_use]
+#[cfg_attr(
+    mires,
+    allow(
+        unsafe_code,
+        reason = "host marker link_section lowered by rustc_codegen_js"
+    )
+)]
+#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.propget"))]
+#[cfg_attr(mires, inline(never))]
+pub fn js_prop_get(obj: JsValue, key: &str) -> JsValue {
+    let _ = (obj, key);
+    panic!("mires::js_prop_get is only available on the mires JS target")
+}
+
+/// Writes `obj.key = val` (or `obj[key] = val`) directly via `rcgjs.host.propset`.
+#[cfg_attr(
+    mires,
+    allow(
+        unsafe_code,
+        reason = "host marker link_section lowered by rustc_codegen_js"
+    )
+)]
+#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.propset"))]
+#[cfg_attr(mires, inline(never))]
+pub fn js_prop_set(obj: JsValue, key: &str, val: JsValue) {
+    let _ = (obj, key, val);
+    panic!("mires::js_prop_set is only available on the mires JS target")
+}
+
 macro_rules! marker {
     ($vis:vis $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $result:ty)?, $section:literal) => {
         #[cfg_attr(
@@ -2003,6 +2165,39 @@ mod js_fn_mut_tests {
         fn with_scoped_fn_panics_cleanly_on_host() {
             let local = 7_i32;
             with_scoped_fn(|| local, |_cb| ());
+        }
+
+        #[test]
+        fn fast_ast_host_primitives_typecheck_under_forbid_unsafe() {
+            use super::super::{
+                js_arr0, js_arr1, js_arr16, js_arr2, js_obj0, js_obj1, js_obj12, js_obj2,
+                js_prop_get, js_prop_set, js_slot_get, js_slot_set, JsValue,
+            };
+
+            fn check_fast_ops(v: JsValue) {
+                let _ = js_obj0();
+                let _ = js_obj1("a", v);
+                let _ = js_obj2("a", v, "data-id", v);
+                let _ = js_obj12(
+                    "k0", v, "k1", v, "k2", v, "k3", v, "k4", v, "k5", v, "k6", v, "k7", v, "k8",
+                    v, "k9", v, "k10", v, "k11", v,
+                );
+                let _ = js_arr0();
+                let _ = js_arr1(v);
+                let _ = js_arr2(v, v);
+                let _ = js_arr16(v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v);
+                let _ = js_slot_get(v, 0);
+                js_slot_set(v, 0, v);
+                let _ = js_prop_get(v, "current");
+                js_prop_set(v, "current", v);
+            }
+            let _keep: fn(JsValue) = check_fast_ops;
+        }
+
+        #[test]
+        #[should_panic(expected = "only available on the mires JS target")]
+        fn js_obj0_panics_cleanly_on_host() {
+            let _ = super::super::js_obj0();
         }
     }
 }

@@ -303,6 +303,12 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
                 jsast::rt_call("settled", vec![value, arrow]),
             ));
         }
+        "objlit" => return lower_obj_lit(cx, args),
+        "arrlit" => return lower_arr_lit(cx, args),
+        "slotget" => return lower_slot_get(cx, args),
+        "slotset" => return lower_slot_set(cx, args),
+        "propget" => return lower_prop_get(cx, args),
+        "propset" => return lower_prop_set(cx, args),
         _ => {}
     }
 
@@ -385,6 +391,177 @@ fn throw_expr(value: Expr) -> Expr {
         jsast::arrow_block(Vec::new(), vec![jsast::throw(value)]),
         Vec::new(),
     )
+}
+
+/// Lowers `rcgjs.host.objlit(k0, v0, ...)` to a pure-AST JS object literal when all keys are
+/// compile-time constant strings, or a temp-initialized comma sequence for dynamic keys.
+fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    if !args.len().is_multiple_of(2) {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.objlit` takes an even number of key/value arguments",
+        ));
+    }
+    if args.is_empty() {
+        return Ok(jsast::object(Vec::new()));
+    }
+    let pair_count = args.len() / 2;
+    let mut static_keys: Vec<Option<String>> = Vec::with_capacity(pair_count);
+    let mut key_exprs: Vec<Option<Expr>> = Vec::with_capacity(pair_count);
+    let mut val_exprs: Vec<Expr> = Vec::with_capacity(pair_count);
+    let mut all_static = true;
+
+    let (pairs, _) = args.as_chunks::<2>();
+    for &[key_id, val_id] in pairs {
+        if let Some(static_key) = super::module_ops::const_str_arg(cx, key_id) {
+            static_keys.push(Some(static_key.to_owned()));
+            key_exprs.push(None);
+        } else {
+            let raw_key = cx.expr_of(key_id)?;
+            let host_key = host_argument(cx, key_id, raw_key)?;
+            if let Expr::Str(s) = host_key {
+                static_keys.push(Some(s));
+                key_exprs.push(None);
+            } else {
+                all_static = false;
+                static_keys.push(None);
+                key_exprs.push(Some(host_key));
+            }
+        }
+        let raw_val = cx.expr_of(val_id)?;
+        val_exprs.push(host_argument(cx, val_id, raw_val)?);
+    }
+
+    if all_static {
+        let entries = static_keys
+            .into_iter()
+            .zip(val_exprs)
+            .map(|(key, val)| (key.expect("all objlit keys are static strings"), val))
+            .collect();
+        return Ok(jsast::object(entries));
+    }
+
+    let tmp = jsast::id(cx.alloc_temp());
+    let mut seq = Vec::with_capacity(pair_count + 2);
+    seq.push(jsast::assign(tmp.clone(), jsast::object(Vec::new())));
+    for ((static_key, key_expr), val_expr) in static_keys.into_iter().zip(key_exprs).zip(val_exprs)
+    {
+        let target = match (static_key, key_expr) {
+            (Some(s), _) => {
+                if jsast::is_plain_ident(&s) {
+                    Expr::Member(Box::new(tmp.clone()), s)
+                } else {
+                    Expr::Index(Box::new(tmp.clone()), Box::new(jsast::string(s)))
+                }
+            }
+            (None, Some(k_expr)) => Expr::Index(Box::new(tmp.clone()), Box::new(k_expr)),
+            (None, None) => unreachable!("objlit key is either static or dynamic"),
+        };
+        seq.push(jsast::assign(target, val_expr));
+    }
+    seq.push(tmp);
+    Ok(jsast::seq(seq))
+}
+
+/// Lowers `rcgjs.host.arrlit(v0, v1, ...)` to a pure-AST JS array literal `[v0, v1, ...]`.
+fn lower_arr_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    let elems = args
+        .iter()
+        .map(|arg| {
+            let expr = cx.expr_of(*arg)?;
+            host_argument(cx, *arg, expr)
+        })
+        .collect::<Res<Vec<Expr>>>()?;
+    Ok(Expr::Array(elems))
+}
+
+/// Lowers `arg` and converts any `&str` crossing to host UTF-16 text.
+fn lower_host_arg(cx: &mut JsCx<'_>, arg: ValueId) -> Res<Expr> {
+    let expr = cx.expr_of(arg)?;
+    host_argument(cx, arg, expr)
+}
+
+/// Lowers `rcgjs.host.slotget(arr, idx)` to `arr[idx]`.
+fn lower_slot_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    let [arr, idx] = args else {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.slotget` takes an array and an index",
+        ));
+    };
+    let arr_expr = lower_host_arg(cx, *arr)?;
+    let idx_expr = lower_host_arg(cx, *idx)?;
+    Ok(Expr::Index(Box::new(arr_expr), Box::new(idx_expr)))
+}
+
+/// Lowers `rcgjs.host.slotset(arr, idx, val)` to `arr[idx] = val`.
+fn lower_slot_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    let [arr, idx, val] = args else {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.slotset` takes an array, an index, and a value",
+        ));
+    };
+    let arr_expr = lower_host_arg(cx, *arr)?;
+    let idx_expr = lower_host_arg(cx, *idx)?;
+    let val_expr = lower_host_arg(cx, *val)?;
+    Ok(jsast::assign(
+        Expr::Index(Box::new(arr_expr), Box::new(idx_expr)),
+        val_expr,
+    ))
+}
+
+/// Builds a pure-AST property access target (`obj.key` for plain identifiers, `obj[key]` otherwise).
+///
+/// When `fold_member` is `true` (read position), `jsast::member` may fold reads out of an inline
+/// object literal. Write position passes `false` so the assignment target remains an lvalue.
+fn prop_target(cx: &mut JsCx<'_>, obj: ValueId, key: ValueId, fold_member: bool) -> Res<Expr> {
+    let obj_expr = lower_host_arg(cx, obj)?;
+    let make_member = |obj: Expr, name: String| {
+        if fold_member {
+            jsast::member(obj, name)
+        } else {
+            Expr::Member(Box::new(obj), name)
+        }
+    };
+    if let Some(static_key) = super::module_ops::const_str_arg(cx, key) {
+        return Ok(if jsast::is_plain_ident(static_key) {
+            make_member(obj_expr, static_key.to_owned())
+        } else {
+            Expr::Index(Box::new(obj_expr), Box::new(jsast::string(static_key)))
+        });
+    }
+    let key_expr = lower_host_arg(cx, key)?;
+    if let Expr::Str(s) = &key_expr {
+        if jsast::is_plain_ident(s) {
+            return Ok(make_member(obj_expr, s.clone()));
+        }
+    }
+    Ok(Expr::Index(Box::new(obj_expr), Box::new(key_expr)))
+}
+
+/// Lowers `rcgjs.host.propget(obj, key)` to `obj.key` (plain ident) or `obj[key]`.
+fn lower_prop_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    let [obj, key] = args else {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.propget` takes an object and a property key",
+        ));
+    };
+    prop_target(cx, *obj, *key, true)
+}
+
+/// Lowers `rcgjs.host.propset(obj, key, val)` to `obj.key = val` (plain ident) or `obj[key] = val`.
+fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    let [obj, key, val] = args else {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.propset` takes an object, a property key, and a value",
+        ));
+    };
+    let target = prop_target(cx, *obj, *key, false)?;
+    let val_expr = lower_host_arg(cx, *val)?;
+    Ok(jsast::assign(target, val_expr))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3446,6 +3623,397 @@ console.log("HOST_MAP_UNBOX_OK");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "HOST_MAP_UNBOX_OK"
+        );
+    }
+
+    fn build_fast_ast_fixture() -> (Interns, rcgjs_object::jir::repr::Func, Plan, Vec<usize>) {
+        use rcgjs_object::jir::semantic::ConstTree;
+        use rcgjs_object::jir::types::{IntFacts, IntRepr};
+
+        const UNIT: TypeId = TypeId(100);
+        const U32: TypeId = TypeId(101);
+        const JS_VAL: TypeId = TypeId(102);
+        const STR_TY: TypeId = TypeId(103);
+        const REF_STR: TypeId = TypeId(104);
+
+        let mut interns = Interns::default();
+        interns.intern_type(type_desc(UNIT, TypeKind::Tuple(Vec::new()), false, false));
+        let mut u32_desc = type_desc(
+            U32,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            false,
+            false,
+        );
+        u32_desc.js.int = Some(IntFacts {
+            signed: false,
+            bits: 32,
+            repr: IntRepr::Number,
+        });
+        interns.intern_type(u32_desc);
+        interns.intern_type(type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(STR_TY, TypeKind::Str, true, false));
+        interns.intern_type(type_desc(
+            REF_STR,
+            TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+            false,
+            false,
+        ));
+
+        let k_class_name = interns.intern_str("className");
+        let k_data_testid = interns.intern_str("data-testid");
+        let k_aria_sel = interns.intern_str("aria-selected");
+        let k_reserved = interns.intern_str("class");
+        let k_proto = interns.intern_str("__proto__");
+        let k_current = interns.intern_str("current");
+        let k_dunder_p = interns.intern_str("__p");
+
+        let s_objlit = interns.intern_str("rcgjs.host.objlit");
+        let s_arrlit = interns.intern_str("rcgjs.host.arrlit");
+        let s_slotget = interns.intern_str("rcgjs.host.slotget");
+        let s_slotset = interns.intern_str("rcgjs.host.slotset");
+        let s_propget = interns.intern_str("rcgjs.host.propget");
+        let s_propset = interns.intern_str("rcgjs.host.propset");
+        let link = interns.intern_str("fast_marker");
+
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 6,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![JS_VAL, JS_VAL, JS_VAL, JS_VAL, REF_STR, U32],
+            result: UNIT,
+        };
+        let mut b = FuncBuilder::new(item(900), sig);
+        let p_v0 = b.param(JS_VAL, NO_ORIGIN);
+        let p_v1 = b.param(JS_VAL, NO_ORIGIN);
+        let p_v2 = b.param(JS_VAL, NO_ORIGIN);
+        let p_obj = b.param(JS_VAL, NO_ORIGIN);
+        let p_dyn_key = b.param(REF_STR, NO_ORIGIN);
+        let p_idx = b.param(U32, NO_ORIGIN);
+
+        let c_class_name = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(k_class_name)),
+            REF_STR,
+            NO_ORIGIN,
+        );
+        let c_class_copy = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Copy(c_class_name),
+            REF_STR,
+            NO_ORIGIN,
+        );
+        let c_data_testid = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(k_data_testid)),
+            REF_STR,
+            NO_ORIGIN,
+        );
+        let c_aria_sel = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(k_aria_sel)),
+            REF_STR,
+            NO_ORIGIN,
+        );
+        let c_reserved = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(k_reserved)),
+            REF_STR,
+            NO_ORIGIN,
+        );
+        let c_proto = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(k_proto)),
+            REF_STR,
+            NO_ORIGIN,
+        );
+        let c_current = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(k_current)),
+            REF_STR,
+            NO_ORIGIN,
+        );
+        let c_dunder_p = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(k_dunder_p)),
+            REF_STR,
+            NO_ORIGIN,
+        );
+        let c_zero = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+
+        let mk_call = |b: &mut FuncBuilder, section, args, res_ty| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(901),
+                        link_name: link,
+                    },
+                    function: None,
+                    args,
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: Some(HostPayload::Marker {
+                        section,
+                        def: def(901),
+                        helpers: Vec::new(),
+                    }),
+                },
+                res_ty,
+                NO_ORIGIN,
+            );
+        };
+
+        mk_call(&mut b, s_objlit, vec![], JS_VAL);
+        mk_call(
+            &mut b,
+            s_objlit,
+            vec![
+                c_class_copy,
+                p_v0,
+                c_data_testid,
+                p_v1,
+                c_aria_sel,
+                p_v2,
+                c_reserved,
+                p_v0,
+                c_proto,
+                p_v1,
+            ],
+            JS_VAL,
+        );
+        mk_call(
+            &mut b,
+            s_objlit,
+            vec![c_class_name, p_v0, p_dyn_key, p_v1],
+            JS_VAL,
+        );
+        mk_call(&mut b, s_arrlit, vec![], JS_VAL);
+        mk_call(&mut b, s_arrlit, vec![p_v0, p_v1, p_v2], JS_VAL);
+        mk_call(&mut b, s_slotget, vec![p_obj, c_zero], JS_VAL);
+        mk_call(&mut b, s_slotset, vec![p_obj, p_idx, p_v0], UNIT);
+        mk_call(&mut b, s_propget, vec![p_obj, c_dunder_p], JS_VAL);
+        mk_call(&mut b, s_propget, vec![p_obj, c_data_testid], JS_VAL);
+        mk_call(&mut b, s_propget, vec![p_obj, p_dyn_key], JS_VAL);
+        mk_call(&mut b, s_propset, vec![p_obj, c_current, p_v0], UNIT);
+        mk_call(&mut b, s_propset, vec![p_obj, c_data_testid, p_v1], UNIT);
+        mk_call(&mut b, s_propset, vec![p_obj, p_dyn_key, p_v2], UNIT);
+        mk_call(&mut b, s_objlit, vec![c_class_name], JS_VAL);
+        mk_call(&mut b, s_slotget, vec![p_obj], JS_VAL);
+        mk_call(&mut b, s_slotset, vec![p_obj, c_zero], UNIT);
+        mk_call(&mut b, s_propget, vec![p_obj], JS_VAL);
+        mk_call(&mut b, s_propset, vec![p_obj, c_current], UNIT);
+
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        plan.names.insert(p_v0, "v0".to_owned());
+        plan.names.insert(p_v1, "v1".to_owned());
+        plan.names.insert(p_v2, "v2".to_owned());
+        plan.names.insert(p_obj, "obj".to_owned());
+        plan.names.insert(p_dyn_key, "dyn_k".to_owned());
+        plan.names.insert(p_idx, "idx".to_owned());
+        plan.inline.insert(c_zero);
+
+        let call_indices = func.blocks[RBlockId(0)]
+            .plain_ops
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, op)| matches!(op.kind, OpKind::Call { .. }).then_some(idx))
+            .collect();
+        (interns, func, plan, call_indices)
+    }
+
+    #[test]
+    fn fast_ast_markers_lower_objlit_arrlit_slot_and_prop_without_raw_js() {
+        use test_node::Node;
+
+        let (interns, func, plan, call_indices) = build_fast_ast_fixture();
+        let calls: Vec<&Op> = call_indices
+            .iter()
+            .map(|&i| &func.blocks[RBlockId(0)].plain_ops[i])
+            .collect();
+
+        let summary = empty_summary();
+        let opts = Opts {
+            str_repr: rcgjs_object::opts::StrRepr::Utf16,
+            ..Opts::default()
+        };
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        let mut lowered = Vec::new();
+        for op in &calls[..13] {
+            let expr = lower_call(&mut cx, op).expect("fast AST marker should lower");
+            assert!(
+                !matches!(expr, Expr::Raw(_)),
+                "fast AST marker must never emit Expr::Raw"
+            );
+            lowered.push(jsast::expr_to_string(&expr));
+        }
+
+        assert_eq!(lowered[0], "{}");
+        assert_eq!(
+            lowered[1],
+            "{ className: v0, \"data-testid\": v1, \"aria-selected\": v2, \"class\": v0, [\"__proto__\"]: v1 }"
+        );
+        assert_eq!(
+            lowered[2],
+            "$t0 = {}, $t0.className = v0, $t0[dyn_k] = v1, $t0"
+        );
+        assert_eq!(lowered[3], "[]");
+        assert_eq!(lowered[4], "[v0, v1, v2]");
+        assert_eq!(lowered[5], "obj[0]");
+        assert_eq!(lowered[6], "obj[idx] = v0");
+        assert_eq!(lowered[7], "obj.__p");
+        assert_eq!(lowered[8], "obj[\"data-testid\"]");
+        assert_eq!(lowered[9], "obj[dyn_k]");
+        assert_eq!(lowered[10], "obj.current = v0");
+        assert_eq!(lowered[11], "obj[\"data-testid\"] = v1");
+        assert_eq!(lowered[12], "obj[dyn_k] = v2");
+
+        for bad_op in &calls[13..] {
+            assert!(
+                lower_call(&mut cx, bad_op).is_err(),
+                "malformed arity must decline"
+            );
+        }
+
+        // Verify `fat_str = true` still recovers static keys without hoisting dead `$fs` constants.
+        let items = ItemIndex::new();
+        let mut cx_fat = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                fat_str: true,
+                ..ProgramPlans::default()
+            },
+        );
+        let fat_obj = lower_call(&mut cx_fat, calls[1]).expect("fat_str objlit should lower");
+        assert_eq!(
+            jsast::expr_to_string(&fat_obj),
+            "{ className: v0, \"data-testid\": v1, \"aria-selected\": v2, \"class\": v0, [\"__proto__\"]: v1 }"
+        );
+        let fat_prop = lower_call(&mut cx_fat, calls[7]).expect("fat_str propget should lower");
+        assert_eq!(jsast::expr_to_string(&fat_prop), "obj.__p");
+        assert!(
+            cx_fat.take_hoisted_consts().is_empty(),
+            "static object/property keys must not emit dead hoisted fat-str constants"
+        );
+
+        // Under `js-str=bytes`, dynamic `&str` keys cross through `__rt.bstr_out`, while static
+        // keys stay literal property names.
+        let opts_bytes = Opts {
+            str_repr: rcgjs_object::opts::StrRepr::Bytes,
+            ..Opts::default()
+        };
+        let mut cx_bytes = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts_bytes,
+            &summary,
+            None,
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_bytes, calls[2]).unwrap()),
+            "$t0 = {}, $t0.className = v0, $t0[__rt.bstr_out(dyn_k)] = v1, $t0"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_bytes, calls[9]).unwrap()),
+            "obj[__rt.bstr_out(dyn_k)]"
+        );
+
+        let script = format!(
+            r#"'use strict';
+const assert = require('node:assert/strict');
+let $t0;
+const v0 = "card", v1 = "row-7", v2 = true, dyn_k = "customKey", idx = 1;
+const emptyObj = {o0};
+assert.deepEqual(emptyObj, {{}});
+const rich = {o1};
+assert.equal(rich.className, "card");
+assert.equal(rich["data-testid"], "row-7");
+assert.equal(rich["aria-selected"], true);
+assert.equal(rich["class"], "card");
+assert.equal(Object.getOwnPropertyDescriptor(rich, "__proto__").value, "row-7");
+const dynObj = ({o2});
+assert.deepEqual(dynObj, {{ className: "card", customKey: "row-7" }});
+assert.deepEqual({a0}, []);
+assert.deepEqual({a1}, ["card", "row-7", true]);
+const obj = ["first", "second"];
+assert.equal({sg}, "first");
+{ss};
+assert.equal(obj[1], "card");
+obj.__p = 42;
+assert.equal({pg0}, 42);
+{ps0};
+{ps1};
+{ps2};
+assert.equal(obj.current, "card");
+assert.equal({pg1}, "row-7");
+assert.equal({pg2}, true);
+console.log("FAST_AST_MARKERS_OK");
+"#,
+            o0 = lowered[0],
+            o1 = lowered[1],
+            o2 = lowered[2],
+            a0 = lowered[3],
+            a1 = lowered[4],
+            sg = lowered[5],
+            ss = lowered[6],
+            pg0 = lowered[7],
+            pg1 = lowered[8],
+            pg2 = lowered[9],
+            ps0 = lowered[10],
+            ps1 = lowered[11],
+            ps2 = lowered[12],
+        );
+        let output = test_node::run(Node::Stdin(&script)).expect("node execution failed");
+        assert!(
+            output.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "FAST_AST_MARKERS_OK"
         );
     }
 }

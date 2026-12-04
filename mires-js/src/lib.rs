@@ -85,6 +85,16 @@ impl From<JsValue> for HostHandle {
     }
 }
 
+#[cfg(not(mires))]
+impl HostHandle {
+    /// Constructs a synthetic host handle for native (`cfg(not(mires))`) unit tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn __host_stub(raw: u32) -> Self {
+        Self(raw)
+    }
+}
+
 #[cfg(test)]
 impl HostHandle {
     pub(crate) const fn from_raw(raw: u32) -> Self {

@@ -4230,6 +4230,10 @@ fn independent_host(payload: &HostPayload, interns: &Interns, speed: bool) -> bo
                 return false;
             };
             rcgjs_object::host::HostOperation::from_marker(marker).is_some()
+                || matches!(
+                    marker,
+                    "objlit" | "arrlit" | "slotget" | "slotset" | "propget" | "propset" | "rawpack"
+                )
                 || (speed
                     && matches!(
                         marker,

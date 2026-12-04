@@ -16,11 +16,18 @@ const MAX_TRANSPARENT_DEPTH: usize = 16;
 pub(super) fn is_marker(marker: &str) -> bool {
     matches!(
         marker,
-        "boxnew" | "boxref" | "boxmut" | "boxtake" | "boxdrop" | "boxalive"
+        "boxnew"
+            | "boxref"
+            | "boxmut"
+            | "boxtake"
+            | "boxdrop"
+            | "boxalive"
+            | "rawpack"
+            | "rawunpack"
     )
 }
 
-/// Lowers one `rcgjs.host.box*` marker call.
+/// Lowers one `rcgjs.host.box*` or `rcgjs.host.raw*` marker call.
 pub(super) fn lower_marker(
     cx: &mut JsCx<'_>,
     op: &Op,
@@ -33,6 +40,8 @@ pub(super) fn lower_marker(
         "boxtake" => lower_box_take(cx, op, args),
         "boxdrop" => lower_box_drop(cx, args),
         "boxalive" => lower_box_alive(cx, args),
+        "rawpack" => lower_raw_pack(cx, args),
+        "rawunpack" => lower_raw_unpack(cx, args),
         other => Err(decline(
             OpClass::Host,
             format!("`rcgjs.host.{other}` is not a HostBox marker"),
@@ -354,6 +363,70 @@ fn lower_box_alive(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
         ));
     };
     Ok(jsast::rt_call("box_alive", vec![cx.expr_of(*cell)?]))
+}
+
+/// Lowers `rcgjs.host.rawpack(props)` directly to `{ __p: props }`, or `{}` when `P` is a ZST.
+///
+/// Leaves `props` untouched without `host_argument` string conversion because it is an internal
+/// Rust value passed straight through to `rcgjs.host.rawunpack`.
+fn lower_raw_pack(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    let [val] = args else {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.rawpack` takes one props argument",
+        ));
+    };
+    let val_ty = cx.ty_of(*val)?;
+    if cx.table.is_zst(val_ty) {
+        return Ok(jsast::object(Vec::new()));
+    }
+    let props_expr = cx.expr_of(*val)?;
+    Ok(jsast::object(vec![("__p".to_owned(), props_expr)]))
+}
+
+/// Lowers `rcgjs.host.rawunpack(raw, closure)` to a direct call `callee([env,] ref_of_props)`,
+/// eliminating `__rt.box_ref`, `try/finally`, arrow wrappers, and `Option` state machines.
+fn lower_raw_unpack(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    let [raw, closure] = args else {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.rawunpack` takes a raw props value and a closure",
+        ));
+    };
+    let inner_ty = box_inner_ty(cx, "rawunpack", *raw, *closure)?;
+    let raw_expr = cx.expr_of(*raw)?;
+    let closure_peeled = cx.table.peeled(cx.ty_of(*closure)?);
+    let is_closure = matches!(
+        value::kind(cx.table, closure_peeled),
+        Some(TypeKind::Closure { .. })
+    );
+    // Internal Rust `&P` borrow: never apply JS boundary string conversions.
+    let (setup, _arrow, call) = super::host::closure_thunk_with(cx, *closure, false, false)?;
+    let Expr::Call(callee, mut call_args) = call else {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.rawunpack` closure thunk did not produce a direct call",
+        ));
+    };
+    let expected_args = if is_closure { 2 } else { 1 };
+    let valid_param = matches!(call_args.last(), Some(Expr::Ident(name)) if name == "$a0");
+    if call_args.len() != expected_args || !valid_param {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.rawunpack` closure must take exactly one reference argument",
+        ));
+    }
+    let ref_of_props = if cx.table.is_zst(inner_ty) {
+        jsast::undefined()
+    } else if cx.table.is_indirect(inner_ty) {
+        jsast::member(raw_expr, "__p")
+    } else {
+        ptr::slot(raw_expr, jsast::string("__p"))
+    };
+    if let Some(last) = call_args.last_mut() {
+        *last = ref_of_props;
+    }
+    Ok(super::ptr::sequenced(setup, Expr::Call(callee, call_args)))
 }
 
 #[cfg(test)]
@@ -914,11 +987,18 @@ mod tests {
     #[test]
     fn is_marker_matches_only_box_markers() {
         for m in [
-            "boxnew", "boxref", "boxmut", "boxtake", "boxdrop", "boxalive",
+            "boxnew",
+            "boxref",
+            "boxmut",
+            "boxtake",
+            "boxdrop",
+            "boxalive",
+            "rawpack",
+            "rawunpack",
         ] {
             assert!(is_marker(m), "{m} should be recognized");
         }
-        for m in ["box", "invoke", "callback0", "spawn"] {
+        for m in ["box", "invoke", "callback0", "spawn", "objlit"] {
             assert!(!is_marker(m), "{m} should not be recognized");
         }
     }
@@ -1567,6 +1647,191 @@ console.log("HOST_BOX_NODE_OK");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "HOST_BOX_NODE_OK"
+        );
+    }
+
+    #[test]
+    fn rawpack_and_rawunpack_lower_directly_for_indirect_direct_and_zst() {
+        let mut interns = build_interns();
+        let mut items = closure_items(1);
+        items.insert(
+            ItemId {
+                definition: def(301),
+                instantiation: FN_DEF_TY.0,
+            },
+            ItemEntry {
+                name: "clone_i32".to_owned(),
+                params: 1,
+                abi_known: true,
+                result: Some(I32),
+                arguments: vec![REF_I32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let glue = DropGlueIndex::new();
+
+        // `rawpack`: indirect & direct pack into `{ __p: props }`, ZST packs into `{}`.
+        let js_pack_indirect = lower_single_call(
+            &mut interns,
+            "rawpack",
+            &[(INDIRECT_COPY, "props")],
+            HANDLE,
+            &items,
+            &glue,
+            None,
+        )
+        .unwrap();
+        assert_eq!(js_pack_indirect, "{ __p: props }");
+
+        let js_pack_direct = lower_single_call(
+            &mut interns,
+            "rawpack",
+            &[(I32, "props")],
+            HANDLE,
+            &items,
+            &glue,
+            None,
+        )
+        .unwrap();
+        assert_eq!(js_pack_direct, "{ __p: props }");
+
+        let js_pack_zst = lower_single_call(
+            &mut interns,
+            "rawpack",
+            &[(UNIT, "props")],
+            HANDLE,
+            &items,
+            &glue,
+            None,
+        )
+        .unwrap();
+        assert_eq!(js_pack_zst, "{}");
+
+        // `rawunpack`: direct call with zero `__rt.box_ref`, zero arrow wrapper, zero try/finally.
+        let js_unpack_indirect = lower_single_call(
+            &mut interns,
+            "rawunpack",
+            &[(BOX_INDIRECT, "raw"), (CLOSURE_TY, "env")],
+            I32,
+            &items,
+            &glue,
+            None,
+        )
+        .unwrap();
+        assert_eq!(js_unpack_indirect, "user_cb(env, raw.__p)");
+
+        let js_unpack_direct_adt = lower_single_call(
+            &mut interns,
+            "rawunpack",
+            &[(BOX_I32, "raw"), (CLOSURE_TY, "env")],
+            I32,
+            &items,
+            &glue,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            js_unpack_direct_adt,
+            "user_cb(env, { $b: raw, $o: \"__p\" })"
+        );
+
+        // Bare `JsValue`/`HANDLE` resolves `P = i32` from closure's `(&i32,)` parameter.
+        let js_unpack_direct_handle = lower_single_call(
+            &mut interns,
+            "rawunpack",
+            &[(HANDLE, "raw"), (CLOSURE_TY, "env")],
+            I32,
+            &items,
+            &glue,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            js_unpack_direct_handle,
+            "user_cb(env, { $b: raw, $o: \"__p\" })"
+        );
+
+        let js_unpack_zst = lower_single_call(
+            &mut interns,
+            "rawunpack",
+            &[(BOX_UNIT, "raw"), (CLOSURE_TY, "env")],
+            I32,
+            &items,
+            &glue,
+            None,
+        )
+        .unwrap();
+        assert_eq!(js_unpack_zst, "user_cb(env, undefined)");
+
+        let js_unpack_fndef = lower_single_call(
+            &mut interns,
+            "rawunpack",
+            &[(HANDLE, "raw"), (FN_DEF_TY, "f")],
+            I32,
+            &items,
+            &glue,
+            None,
+        )
+        .unwrap();
+        assert_eq!(js_unpack_fndef, "clone_i32({ $b: raw, $o: \"__p\" })");
+
+        // Wrong arity must decline cleanly.
+        assert!(
+            lower_single_call(&mut interns, "rawpack", &[], HANDLE, &items, &glue, None).is_err()
+        );
+        assert!(lower_single_call(
+            &mut interns,
+            "rawunpack",
+            &[(HANDLE, "raw")],
+            I32,
+            &items,
+            &glue,
+            None
+        )
+        .is_err());
+
+        let script = format!(
+            r#"'use strict';
+const assert = require('node:assert/strict');
+const env = 10;
+{{
+  const props = {{ total: 32 }};
+  const raw = {js_pack_indirect};
+  const user_cb = (e, p) => e + p.total;
+  assert.equal({js_unpack_indirect}, 42);
+}}
+{{
+  const props = 32;
+  const raw = {js_pack_direct};
+  const user_cb = (e, slot) => e + slot.$b[slot.$o];
+  const clone_i32 = (slot) => slot.$b[slot.$o];
+  assert.equal({js_unpack_direct_handle}, 42);
+  assert.equal({js_unpack_fndef}, 32);
+}}
+{{
+  const props = undefined;
+  const raw = {js_pack_zst};
+  assert.deepEqual(raw, {{}});
+  const user_cb = (e, p) => (p === undefined ? e : -1);
+  assert.equal({js_unpack_zst}, 10);
+}}
+console.log("RAW_PACK_UNPACK_OK");
+"#
+        );
+        let output = test_node::run(Node::Stdin(&script)).expect("node execution failed");
+        assert!(
+            output.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "RAW_PACK_UNPACK_OK"
         );
     }
 }

@@ -184,7 +184,7 @@ fn lower_once(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 }
 
 /// Walks up to `MAX_CONST_STR_HOPS` `Copy`/`Move` hops to recover a static string constant.
-fn const_str_arg<'a>(cx: &JsCx<'a>, value: ValueId) -> Option<&'a str> {
+pub(super) fn const_str_arg<'a>(cx: &JsCx<'a>, value: ValueId) -> Option<&'a str> {
     let mut cur = value;
     for _ in 0..MAX_CONST_STR_HOPS {
         let def = cx.def_of(cur)?;

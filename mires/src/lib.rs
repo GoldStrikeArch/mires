@@ -89,6 +89,16 @@ pub use mires_js::{
     YieldTask,
 };
 
+/// Fast pure-AST JS object/array/slot/property and zero-box props primitives lowered directly by
+/// `jsc-link` without `Expr::Raw`.
+#[doc(hidden)]
+pub use mires_js::{
+    js_arr0, js_arr1, js_arr10, js_arr11, js_arr12, js_arr13, js_arr14, js_arr15, js_arr16,
+    js_arr2, js_arr3, js_arr4, js_arr5, js_arr6, js_arr7, js_arr8, js_arr9, js_obj0, js_obj1,
+    js_obj10, js_obj11, js_obj12, js_obj2, js_obj3, js_obj4, js_obj5, js_obj6, js_obj7, js_obj8,
+    js_obj9, js_prop_get, js_prop_set, js_slot_get, js_slot_set, raw_pack_props, raw_unpack_props,
+};
+
 /// Internal handle slab backing `#[js_export] impl` JavaScript classes.
 #[doc(hidden)]
 pub use mires_js::class_handle;

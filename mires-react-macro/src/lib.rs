@@ -2,6 +2,7 @@
 //! with `mires-react`.
 
 mod component;
+mod memo;
 mod rsx;
 
 use proc_macro::TokenStream;
@@ -28,6 +29,7 @@ pub fn rsx(input: TokenStream) -> TokenStream {
 /// - `#[component(export = "CustomName")]` — exports under `"CustomName"`
 /// - `#[component(export_default)]` — exports as the module's default export
 /// - `chunk = "..."` / `role = "..."` — forwarded to `#[mires::js_export]` when exporting
+/// - `no_memo` — opts out of compile-time `c(N)` (`useMemoCache`) auto-memoization
 #[proc_macro_attribute]
 pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
     match component::expand_component(attr.into(), item.into()) {

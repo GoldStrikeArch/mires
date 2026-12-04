@@ -12,44 +12,52 @@ use syn::{
 /// Expands `#[component(...)]` on a React component function.
 pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let parsed_attr: ComponentAttr = syn::parse2(attr)?;
-    let item_fn: ItemFn = syn::parse2(item)?;
+    let mut item_fn: ItemFn = syn::parse2(item)?;
 
     validate_signature(&item_fn)?;
-    let params = extract_params(&item_fn)?;
-    validate_export_arity(&parsed_attr, &item_fn, &params)?;
+    let support_tokens;
+    let js_export_attr;
+    {
+        let params = extract_params(&item_fn)?;
+        validate_export_arity(&parsed_attr, &item_fn, &params)?;
 
-    let fn_ident = &item_fn.sig.ident;
-    let fn_raw_name = strip_raw_ident(fn_ident);
-    let display_name = parsed_attr.display_name(&fn_raw_name);
-    let refresh_suffix = format!("::{display_name}");
-    let vis = &item_fn.vis;
-    let cfg_attrs: Vec<&Attribute> = item_fn
-        .attrs
-        .iter()
-        .filter(|a| a.path().is_ident("cfg"))
-        .collect();
+        let fn_ident = &item_fn.sig.ident;
+        let fn_raw_name = strip_raw_ident(fn_ident);
+        let display_name = parsed_attr.display_name(&fn_raw_name);
+        let refresh_suffix = format!("::{display_name}");
+        let vis = &item_fn.vis;
+        let cfg_attrs: Vec<&Attribute> = item_fn
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("cfg"))
+            .collect();
 
-    let js_export_attr = build_js_export_attr(&parsed_attr, &fn_raw_name);
-    let support_tokens = if params.is_empty() {
-        emit_zero_param_support(
-            vis,
-            fn_ident,
-            &fn_raw_name,
-            &display_name,
-            &refresh_suffix,
-            &cfg_attrs,
-        )
-    } else {
-        emit_props_support(
-            vis,
-            fn_ident,
-            &fn_raw_name,
-            &display_name,
-            &refresh_suffix,
-            &params,
-            &cfg_attrs,
-        )
-    };
+        js_export_attr = build_js_export_attr(&parsed_attr, &fn_raw_name);
+        support_tokens = if params.is_empty() {
+            emit_zero_param_support(
+                vis,
+                fn_ident,
+                &fn_raw_name,
+                &display_name,
+                &refresh_suffix,
+                &cfg_attrs,
+            )
+        } else {
+            emit_props_support(
+                vis,
+                fn_ident,
+                &fn_raw_name,
+                &display_name,
+                &refresh_suffix,
+                &params,
+                &cfg_attrs,
+            )
+        };
+    }
+
+    if !parsed_attr.no_memo {
+        crate::memo::apply_auto_memo(&mut item_fn);
+    }
 
     Ok(quote! {
         #js_export_attr
@@ -63,12 +71,13 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
     })
 }
 
-/// Export configuration parsed from `#[component(...)]`.
+/// Export and optimization configuration parsed from `#[component(...)]`.
 #[derive(Default)]
 struct ComponentAttr {
     export: Option<ExportSpec>,
     chunk: Option<(Span, LitStr)>,
     role: Option<(Span, LitStr)>,
+    no_memo: bool,
 }
 
 enum ExportSpec {
@@ -94,6 +103,7 @@ enum AttrEntry {
     ExportDefault(Span),
     Chunk(Span, LitStr),
     Role(Span, LitStr),
+    NoMemo(Span),
 }
 
 impl Parse for AttrEntry {
@@ -160,11 +170,21 @@ impl Parse for AttrEntry {
                 }
                 Ok(Self::Role(key.span(), lit))
             }
+            "no_memo" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`no_memo` in `#[component(...)]` takes no value",
+                    ));
+                }
+                Ok(Self::NoMemo(key.span()))
+            }
             other => Err(syn::Error::new(
                 key.span(),
                 format!(
                     "unknown `#[component]` argument `{other}`; expected `export`, \
-                     `export = \"Name\"`, `export_default`, `chunk = \"..\"`, or `role = \"..\"`"
+                     `export = \"Name\"`, `export_default`, `chunk = \"..\"`, `role = \"..\"`, \
+                     or `no_memo`"
                 ),
             )),
         }
@@ -223,6 +243,15 @@ impl Parse for ComponentAttr {
                         ));
                     }
                     out.role = Some((span, lit));
+                }
+                AttrEntry::NoMemo(span) => {
+                    if out.no_memo {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate `no_memo` in `#[component(...)]`",
+                        ));
+                    }
+                    out.no_memo = true;
                 }
             }
         }
@@ -513,15 +542,38 @@ fn emit_zero_param_support(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
+            pub fn __mires_render_unkeyed(_props: ()) -> ::mires_react::__private::Element {
+                ::mires_react::__private::jsx_component_unkeyed(
+                    Self::__mires_component(),
+                    ::mires_react::__private::obj0(),
+                )
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! macro expansion")]
+            pub fn __mires_render_keyed(
+                _props: (),
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element {
+                ::mires_react::__private::jsx_component_keyed(
+                    Self::__mires_component(),
+                    ::mires_react::__private::obj0(),
+                    key,
+                )
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! macro expansion")]
             pub fn __mires_render(
                 _props: (),
                 key: ::core::option::Option<::mires_react::__private::mires::JsValue>,
             ) -> ::mires_react::__private::Element {
-                ::mires_react::__private::jsx_component(
-                    Self::__mires_component(),
-                    ::mires_react::__private::props_new(),
-                    key,
-                )
+                match key {
+                    ::core::option::Option::Some(k) => Self::__mires_render_keyed(_props, k),
+                    ::core::option::Option::None => Self::__mires_render_unkeyed(_props),
+                }
             }
         }
     }
@@ -724,15 +776,40 @@ fn emit_props_support(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render(
+            pub fn __mires_render_unkeyed(
                 props: #props_ident,
-                key: ::core::option::Option<::mires_react::__private::mires::JsValue>,
             ) -> ::mires_react::__private::Element {
-                ::mires_react::__private::jsx_component(
+                ::mires_react::__private::jsx_component_unkeyed(
+                    Self::__mires_component(),
+                    ::mires_react::__private::pack_rust_props(props),
+                )
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! macro expansion")]
+            pub fn __mires_render_keyed(
+                props: #props_ident,
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element {
+                ::mires_react::__private::jsx_component_keyed(
                     Self::__mires_component(),
                     ::mires_react::__private::pack_rust_props(props),
                     key,
                 )
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! macro expansion")]
+            pub fn __mires_render(
+                props: #props_ident,
+                key: ::core::option::Option<::mires_react::__private::mires::JsValue>,
+            ) -> ::mires_react::__private::Element {
+                match key {
+                    ::core::option::Option::Some(k) => Self::__mires_render_keyed(props, k),
+                    ::core::option::Option::None => Self::__mires_render_unkeyed(props),
+                }
             }
         }
     }
@@ -1010,10 +1087,179 @@ mod tests {
             out.contains(r#"concat ! (:: core :: module_path ! () , "::Counter")"#),
             "{out}"
         );
-        assert!(out.contains("props_new ()"), "{out}");
+        assert!(out.contains("obj0 ()"), "{out}");
+        assert!(out.contains("jsx_component_unkeyed"), "{out}");
+        assert!(out.contains("jsx_component_keyed"), "{out}");
+        assert!(!out.contains("props_new"), "{out}");
         assert!(!out.contains("pack_rust_props"), "{out}");
         assert!(!out.contains("unpack_rust_props"), "{out}");
         assert!(!out.contains("js_export"), "{out}");
+    }
+
+    #[test]
+    fn no_memo_opts_out_of_auto_memoization_and_rejects_invalid_forms() {
+        let with_memo = expand_ok(
+            "",
+            r#"fn StatCard(label: &'static str, value: String, test_id: &'static str) -> Element {
+                bump_counter("StatCard");
+                rsx! {
+                    <div class="stat-card" data-testid={test_id}>
+                        <span>{label}</span>
+                        <strong>{value}</strong>
+                    </div>
+                }
+            }"#,
+        );
+        assert!(with_memo.contains("MemoCache :: new (4u32)"), "{with_memo}");
+        assert!(with_memo.contains("dep_key_changed (0u32"), "{with_memo}");
+        assert!(with_memo.contains("dep_key_changed (1u32"), "{with_memo}");
+        assert!(with_memo.contains("dep_key_changed (2u32"), "{with_memo}");
+        assert!(with_memo.contains("set_element (3u32"), "{with_memo}");
+        assert!(with_memo.contains("get_element (3u32)"), "{with_memo}");
+        // Leading `bump_counter("StatCard");` must stay BEFORE the memo check!
+        let bump_pos = with_memo.find(r#"bump_counter ("StatCard")"#).unwrap();
+        let dep_pos = with_memo.find("dep_key_changed").unwrap();
+        let cache_pos = with_memo.find("MemoCache :: new").unwrap();
+        assert!(cache_pos < bump_pos && bump_pos < dep_pos, "{with_memo}");
+
+        let opted_out = expand_ok(
+            "no_memo",
+            r#"fn StatCard(label: &'static str, value: String, test_id: &'static str) -> Element {
+                rsx! { <div data-testid={test_id}><span>{label}</span><strong>{value}</strong></div> }
+            }"#,
+        );
+        assert!(!opted_out.contains("MemoCache"), "{opted_out}");
+
+        let exported_opted_out = expand_ok(
+            "export, no_memo",
+            r#"pub fn App() -> Element {
+                let (n, set_n) = use_state(|| 0_i32);
+                rsx! { <button on_click={move |_| set_n.set(1)}>{n.get()}</button> }
+            }"#,
+        );
+        assert!(
+            exported_opted_out.contains("js_export"),
+            "{exported_opted_out}"
+        );
+        assert!(
+            !exported_opted_out.contains("MemoCache"),
+            "{exported_opted_out}"
+        );
+
+        assert!(
+            expand_err("no_memo = true", "pub fn A() -> Element { todo!() }")
+                .contains("takes no value")
+        );
+        assert!(
+            expand_err("no_memo, no_memo", "pub fn A() -> Element { todo!() }")
+                .contains("duplicate `no_memo`")
+        );
+    }
+
+    #[test]
+    fn stateful_auto_memo_caches_stable_callbacks_reactive_scopes_and_static_rsx_while_preserving_refs(
+    ) {
+        let out = expand_ok(
+            "export",
+            r#"pub fn Dashboard() -> Element {
+                let (items, _set_items) = use_state(|| vec![1_i32, 2, 3]);
+                let (dark, set_dark) = use_state(|| false);
+                let (selected, set_selected) = use_state(|| 0_i32);
+                let render_count = use_ref(|| 0_u32);
+                let renders = render_count.with_mut(|n| { *n += 1; *n });
+
+                let on_pick = Callback::new(move |id: i32| {
+                    set_selected.set(id);
+                });
+
+                let summary_el = {
+                    let count = items.with(|v| v.len() as i32);
+                    rsx! { <span>{format!("{count} items")}</span> }
+                };
+
+                let cls = if dark.get() { "dark" } else { "light" };
+                rsx! {
+                    <div class={cls}>
+                        <h1>"Title"</h1>
+                        <span data-testid="renders">{renders}</span>
+                        <button on_click={move |_| set_dark.update(|d| !*d)}>"Theme"</button>
+                        <p>{format!("{renders} renders")}</p>
+                        {summary_el}
+                    </div>
+                }
+            }"#,
+        );
+
+        // Unconditional `MemoCache::new` placed before hooks.
+        let cache_pos = out.find("MemoCache :: new").expect("emits MemoCache::new");
+        let hook_pos = out.find("use_state").expect("keeps use_state");
+        assert!(
+            cache_pos < hook_pos,
+            "MemoCache::new must precede hooks:\n{out}"
+        );
+
+        // Stable Callback cached once on sentinel.
+        assert!(out.contains("set_callback"), "{out}");
+        assert!(out.contains("get_callback"), "{out}");
+
+        // Pure reactive scope `summary_el` memoized via `memo_eval_probe`.
+        assert!(out.contains("memo_eval_probe"), "{out}");
+        assert!(out.contains("eval_slot"), "{out}");
+
+        // Static `<h1>` and static `<button>` cached via sentinel.
+        assert!(out.contains("is_sentinel"), "{out}");
+        assert!(out.contains("set_element"), "{out}");
+        assert!(out.contains("get_element"), "{out}");
+
+        // `render_count.with_mut` must remain unconditional (NOT inside `memo_eval_probe`), and
+        // `{format!("{renders} renders")}` must NOT be sentinel-cached as static!
+        let with_mut_pos = out.find("render_count . with_mut").unwrap();
+        let eval_pos = out.find("memo_eval_probe").unwrap();
+        assert!(with_mut_pos < eval_pos, "{out}");
+        assert!(
+            !out.contains(r#"is_sentinel (4u32) { let __mires_el = :: mires_react :: __private :: jsx_tag_unkeyed ("p""#),
+            "impure `renders` format capture must never be static-cached:\n{out}"
+        );
+    }
+
+    #[test]
+    fn custom_struct_prop_component_skips_whole_gate_and_uses_disjoint_field_probes() {
+        let out = expand_ok(
+            "",
+            r#"fn DataRow(row: AnalyticsRow, selected: bool, on_select: Callback<i32>) -> Element {
+                let row_id = row.id;
+                let cls = if selected { "sel" } else { "row" };
+                rsx! {
+                    <tr class={cls}>
+                        <td>{row.title}</td>
+                        <td>{row.region}</td>
+                        <td>
+                            <button on_click={move |_| on_select.emit(row_id)}>"Select"</button>
+                        </td>
+                    </tr>
+                }
+            }"#,
+        );
+        // Must NOT probe `&row` directly (custom struct), and MUST cache `<button>` / `<td><button>`
+        // using `row_id` and `on_select`!
+        assert!(!out.contains("MemoDepProbe (& row)"), "{out}");
+        assert!(out.contains("MemoCache :: new"), "{out}");
+        assert!(out.contains("MemoDepProbe (& on_select)"), "{out}");
+        assert!(out.contains("MemoDepProbe (& row_id)"), "{out}");
+    }
+
+    #[test]
+    fn early_return_in_component_bails_out_conservatively() {
+        let out = expand_ok(
+            "",
+            r#"fn Guarded(show: bool) -> Element {
+                if !show {
+                    return rsx! { <span /> };
+                }
+                rsx! { <div>"ok"</div> }
+            }"#,
+        );
+        assert!(!out.contains("MemoCache"), "{out}");
     }
 
     #[test]

@@ -6,9 +6,7 @@ use alloc::string::String;
 use core::cell::RefCell;
 use core::marker::PhantomData;
 
-use mires::{
-    js_bindings, js_opaque, HostBox, HostHandle, JsArray, JsFn, JsObject, JsString, JsValue,
-};
+use mires::{js_bindings, js_opaque, HostBox, HostHandle, JsArray, JsFn, JsString, JsValue};
 
 use crate::element::{raw_jsx_type, Element, IntoPropValue, IntoReactNode};
 
@@ -36,6 +34,18 @@ impl<T> State<T> {
         T: Clone,
     {
         self.0.get_cloned()
+    }
+
+    #[inline(always)]
+    pub(crate) fn dep_value(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.0.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            HostHandle::__host_stub(0).as_value()
+        }
     }
 
     #[cfg(test)]
@@ -70,10 +80,24 @@ impl<T: 'static> StateSetter<T> {
     /// closures and React StrictMode double-invocation.
     pub fn update(&self, f: impl Fn(&T) -> T + 'static) {
         let updater: JsFn<(JsValue,), JsValue> = JsFn::new(move |prev: JsValue| {
-            let next = HostBox::<T>::from_value_unchecked(prev).with_ref(&f);
+            let next = HostBox::<T>::from_value_unchecked(prev).with_ref_fn(&f);
             HostBox::new(next).as_value()
         });
         self.0.call1(updater.into());
+    }
+}
+
+impl<T> StateSetter<T> {
+    #[inline(always)]
+    pub(crate) fn dep_value(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.0.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            HostHandle::__host_stub(0).as_value()
+        }
     }
 }
 
@@ -82,8 +106,8 @@ impl<T: 'static> StateSetter<T> {
 pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, StateSetter<T>) {
     let lazy_init = JsFn::new(move || HostBox::new(init()).as_value());
     let pair = react_use_state(lazy_init);
-    let raw_box = mires::js!((#{pair})[0]);
-    let raw_setter = mires::js!((#{pair})[1]);
+    let raw_box = mires::js_slot_get(pair, 0);
+    let raw_setter = mires::js_slot_get(pair, 1);
     (
         State(HostBox::<T>::from_value_unchecked(raw_box)),
         StateSetter(raw_setter.read(), PhantomData),
@@ -187,7 +211,7 @@ pub trait IntoDeps {
 
 impl IntoDeps for () {
     fn into_deps(self) -> JsValue {
-        JsArray::<JsValue>::new().as_value()
+        mires::js_arr0()
     }
 }
 
@@ -208,9 +232,7 @@ macro_rules! impl_single_into_deps {
         $(
             impl IntoDeps for $ty {
                 fn into_deps(self) -> JsValue {
-                    let mut arr = JsArray::<JsValue>::new();
-                    arr.push(self.into_dep_value());
-                    arr.as_value()
+                    mires::js_arr1(self.into_dep_value())
                 }
             }
         )*
@@ -224,41 +246,31 @@ impl_single_into_deps!(
 
 impl<T> IntoDeps for State<T> {
     fn into_deps(self) -> JsValue {
-        let mut arr = JsArray::<JsValue>::new();
-        arr.push(self.into_dep_value());
-        arr.as_value()
+        mires::js_arr1(self.into_dep_value())
     }
 }
 
 impl<T> IntoDeps for &State<T> {
     fn into_deps(self) -> JsValue {
-        let mut arr = JsArray::<JsValue>::new();
-        arr.push(self.into_dep_value());
-        arr.as_value()
+        mires::js_arr1(self.into_dep_value())
     }
 }
 
 impl<T> IntoDeps for Memo<T> {
     fn into_deps(self) -> JsValue {
-        let mut arr = JsArray::<JsValue>::new();
-        arr.push(self.into_dep_value());
-        arr.as_value()
+        mires::js_arr1(self.into_dep_value())
     }
 }
 
 impl<T> IntoDeps for &Memo<T> {
     fn into_deps(self) -> JsValue {
-        let mut arr = JsArray::<JsValue>::new();
-        arr.push(self.into_dep_value());
-        arr.as_value()
+        mires::js_arr1(self.into_dep_value())
     }
 }
 
 impl<T: DepValue> IntoDeps for Option<T> {
     fn into_deps(self) -> JsValue {
-        let mut arr = JsArray::<JsValue>::new();
-        arr.push(self.into_dep_value());
-        arr.as_value()
+        mires::js_arr1(self.into_dep_value())
     }
 }
 
@@ -274,39 +286,34 @@ impl<T: DepValue, const N: usize> IntoDeps for [T; N] {
 
 impl<A: DepValue> IntoDeps for (A,) {
     fn into_deps(self) -> JsValue {
-        let mut arr = JsArray::<JsValue>::new();
-        arr.push(self.0.into_dep_value());
-        arr.as_value()
+        mires::js_arr1(self.0.into_dep_value())
     }
 }
 
 impl<A: DepValue, B: DepValue> IntoDeps for (A, B) {
     fn into_deps(self) -> JsValue {
-        let mut arr = JsArray::<JsValue>::new();
-        arr.push(self.0.into_dep_value());
-        arr.push(self.1.into_dep_value());
-        arr.as_value()
+        mires::js_arr2(self.0.into_dep_value(), self.1.into_dep_value())
     }
 }
 
 impl<A: DepValue, B: DepValue, C: DepValue> IntoDeps for (A, B, C) {
     fn into_deps(self) -> JsValue {
-        let mut arr = JsArray::<JsValue>::new();
-        arr.push(self.0.into_dep_value());
-        arr.push(self.1.into_dep_value());
-        arr.push(self.2.into_dep_value());
-        arr.as_value()
+        mires::js_arr3(
+            self.0.into_dep_value(),
+            self.1.into_dep_value(),
+            self.2.into_dep_value(),
+        )
     }
 }
 
 impl<A: DepValue, B: DepValue, C: DepValue, D: DepValue> IntoDeps for (A, B, C, D) {
     fn into_deps(self) -> JsValue {
-        let mut arr = JsArray::<JsValue>::new();
-        arr.push(self.0.into_dep_value());
-        arr.push(self.1.into_dep_value());
-        arr.push(self.2.into_dep_value());
-        arr.push(self.3.into_dep_value());
-        arr.as_value()
+        mires::js_arr4(
+            self.0.into_dep_value(),
+            self.1.into_dep_value(),
+            self.2.into_dep_value(),
+            self.3.into_dep_value(),
+        )
     }
 }
 
@@ -368,6 +375,18 @@ impl<T> Memo<T> {
         self.0.get_cloned()
     }
 
+    #[inline(always)]
+    pub(crate) fn dep_value(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.0.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            HostHandle::__host_stub(0).as_value()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_box(boxed: HostBox<T>) -> Self {
         Self(boxed)
@@ -423,6 +442,18 @@ impl<T> Ref<T> {
         self.0.set(next)
     }
 
+    #[inline(always)]
+    pub(crate) fn dep_value(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.0.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            HostHandle::__host_stub(0).as_value()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_box(boxed: HostBox<T>) -> Self {
         Self(boxed)
@@ -434,11 +465,11 @@ impl<T> Ref<T> {
 #[must_use]
 pub fn use_ref<T: 'static>(init: impl FnOnce() -> T) -> Ref<T> {
     let ref_obj = react_use_ref(JsValue::null());
-    let current = mires::js!((#{ref_obj}).current);
+    let current = mires::js_prop_get(ref_obj, "current");
     let boxed = if current.is_null() || current.is_undefined() {
         let boxed = HostBox::new(init());
         let val = boxed.as_value();
-        mires::js!((#{ref_obj}).current = #{val});
+        mires::js_prop_set(ref_obj, "current", val);
         boxed
     } else {
         HostBox::<T>::from_value_unchecked(current)
@@ -455,7 +486,7 @@ impl NodeRef {
     /// Returns the currently attached DOM node (`ref.current`), or `None` when detached.
     #[must_use]
     pub fn current(&self) -> Option<JsValue> {
-        let raw = mires::js!((#{*self}).current);
+        let raw = mires::js_prop_get(self.as_value(), "current");
         if raw.is_null() || raw.is_undefined() {
             None
         } else {
@@ -501,10 +532,19 @@ impl<T: 'static> Context<T> {
     /// React 19.
     #[must_use]
     pub fn provider(&self, value: T, children: impl IntoReactNode) -> Element {
-        let provider_type = mires::js!((#{*self}).Provider || #{*self});
-        let props = JsObject::new();
-        let _ = props.set("value", HostBox::new(value).as_value());
-        let _ = props.set("children", children.into_react_node().as_value());
+        let ctx = self.as_value();
+        let provider = mires::js_prop_get(ctx, "Provider");
+        let provider_type = if provider.is_null() || provider.is_undefined() {
+            ctx
+        } else {
+            provider
+        };
+        let props = mires::js_obj2(
+            "value",
+            HostBox::new(value).as_value(),
+            "children",
+            children.into_react_node().as_value(),
+        );
         raw_jsx_type(provider_type, props)
     }
 }

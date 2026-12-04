@@ -115,6 +115,7 @@ export function initialize(data) {
 const VIRTUAL_MAP = {
   react: "react.mjs",
   "react/jsx-runtime": "react-jsx-runtime.mjs",
+  "react/compiler-runtime": "react-compiler-runtime.mjs",
   "react-dom/client": "react-dom-client.mjs",
   "react-dom/server": "react-dom-server.mjs",
   "/@react-refresh": "react-refresh.mjs",
@@ -266,6 +267,14 @@ export function jsxs(type, props, key) {
 }
 EOF
 
+cat >"$harness_dir/react-compiler-runtime.mjs" <<'EOF'
+import { __useMemoCache } from "./react.mjs";
+
+export function c(size) {
+  return __useMemoCache(size);
+}
+EOF
+
 cat >"$harness_dir/react.mjs" <<'EOF'
 import { Fragment } from "./react-jsx-runtime.mjs";
 import {
@@ -276,6 +285,7 @@ import {
 export { Fragment };
 export const StrictMode = Symbol.for("react.strict_mode");
 const CONTEXT_TYPE = Symbol.for("react.context");
+const MEMO_CACHE_SENTINEL = Symbol.for("react.memo_cache_sentinel");
 
 let activeDispatcher = null;
 let batchDepth = 0;
@@ -344,6 +354,13 @@ export function useContext(ctx) {
   return activeDispatcher.useContext(ctx);
 }
 
+export function __useMemoCache(size) {
+  if (!activeDispatcher) {
+    throw new Error("Invalid hook call: useMemoCache called outside render");
+  }
+  return activeDispatcher.useMemoCache(size);
+}
+
 function normalizeChildren(raw) {
   if (raw === null || raw === undefined || typeof raw === "boolean") {
     return [];
@@ -369,6 +386,7 @@ function makeFiber(type, key, path) {
     path,
     props: {},
     hooks: [],
+    memoCaches: [],
     children: [],
     domNodes: [],
     unmounted: false,
@@ -431,6 +449,7 @@ function renderComponentFiber(root, fiber, element, ctxMap, strict, pendingEffec
 
   const runPass = (isSecondStrictPass) => {
     let hookIdx = 0;
+    let memoCacheIdx = 0;
     let idSeq = 0;
     const passEffects = [];
 
@@ -520,6 +539,29 @@ function renderComponentFiber(root, fiber, element, ctxMap, strict, pendingEffec
 
       useContext(ctx) {
         return ctxMap.has(ctx) ? ctxMap.get(ctx) : ctx._defaultValue;
+      },
+
+      useMemoCache(size) {
+        const idx = memoCacheIdx++;
+        if (
+          root.__isRefreshing ||
+          idx >= fiber.memoCaches.length ||
+          fiber.memoCaches[idx] === undefined
+        ) {
+          const slots = new Array(size);
+          for (let i = 0; i < size; i += 1) {
+            slots[i] = MEMO_CACHE_SENTINEL;
+          }
+          fiber.memoCaches[idx] = slots;
+          return slots;
+        }
+        const existing = fiber.memoCaches[idx];
+        if (existing.length !== size) {
+          throw new Error(
+            `Expected constant size for useMemoCache: previous ${existing.length}, got ${size}`
+          );
+        }
+        return existing;
       },
     };
 
@@ -739,6 +781,13 @@ export function __renderSSR(element, renderNodeFn) {
         useContext(ctx) {
           return ctxStack.has(ctx) ? ctxStack.get(ctx) : ctx._defaultValue;
         },
+        useMemoCache(size) {
+          const slots = new Array(size);
+          for (let i = 0; i < size; i += 1) {
+            slots[i] = MEMO_CACHE_SENTINEL;
+          }
+          return slots;
+        },
       };
       try {
         const rendered = resolvedFn(props);
@@ -796,7 +845,12 @@ export function createRoot(container) {
     },
 
     __refresh() {
-      this.__renderNow();
+      this.__isRefreshing = true;
+      try {
+        this.__renderNow();
+      } finally {
+        this.__isRefreshing = false;
+      }
     },
 
     setStrictMode(enabled) {
@@ -961,6 +1015,7 @@ if (typeof nodeModule.registerHooks === "function") {
   const virtualMap = {
     react: "react.mjs",
     "react/jsx-runtime": "react-jsx-runtime.mjs",
+    "react/compiler-runtime": "react-compiler-runtime.mjs",
     "react-dom/client": "react-dom-client.mjs",
     "react-dom/server": "react-dom-server.mjs",
     "/@react-refresh": "react-refresh.mjs",

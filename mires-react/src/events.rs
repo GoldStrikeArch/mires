@@ -1,9 +1,14 @@
 //! Typed React 19 synthetic events, reusable [`Callback`] handles, and [`IntoEventHandler`].
 
+#[cfg(mires)]
+use alloc::boxed::Box;
+#[cfg(not(mires))]
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use core::fmt;
 
+#[cfg(mires)]
+use mires::HostBox;
 use mires::{js_bindings, js_opaque, HostHandle, HostValue, JsFn, JsValue};
 
 /// Base React synthetic event handle (`React.SyntheticEvent`).
@@ -208,11 +213,27 @@ impl MouseEvent {
 }
 
 /// A cheaply cloneable Rust callback handle suitable for passing across `#[component]` props.
+///
+/// On the `mires` JS target (`cfg(mires)`), `Callback<T>` stores a single GC-managed JS
+/// [`HostBox`] handle so `Clone` is a 1-word reference copy with zero `Rc` refcounting overhead.
+#[cfg(mires)]
+pub struct Callback<T = ()>(HostBox<Box<dyn Fn(T)>>);
+
+/// A cheaply cloneable Rust callback handle suitable for passing across `#[component]` props.
+#[cfg(not(mires))]
 pub struct Callback<T = ()>(Rc<dyn Fn(T)>);
 
 impl<T> Clone for Callback<T> {
+    #[inline(always)]
     fn clone(&self) -> Self {
-        Self(Rc::clone(&self.0))
+        #[cfg(mires)]
+        {
+            Self(self.0.clone())
+        }
+        #[cfg(not(mires))]
+        {
+            Self(Rc::clone(&self.0))
+        }
     }
 }
 
@@ -232,18 +253,66 @@ impl<T> Callback<T> {
     /// Creates a new [`Callback`] wrapping a `'static` closure.
     #[must_use]
     pub fn new(f: impl Fn(T) + 'static) -> Self {
-        Self(Rc::new(f))
+        #[cfg(mires)]
+        {
+            Self(HostBox::new(Box::new(f)))
+        }
+        #[cfg(not(mires))]
+        {
+            Self(Rc::new(f))
+        }
     }
 
     /// Invokes this callback with `value`.
     pub fn emit(&self, value: T) {
-        (self.0)(value);
+        #[cfg(mires)]
+        {
+            self.0.with_ref(|f| f(value));
+        }
+        #[cfg(not(mires))]
+        {
+            (self.0)(value);
+        }
     }
 
     /// Returns a no-op callback that ignores its argument.
     #[must_use]
     pub fn noop() -> Self {
-        Self(Rc::new(|_| {}))
+        #[cfg(mires)]
+        {
+            Self(HostBox::new(Box::new(|_| {})))
+        }
+        #[cfg(not(mires))]
+        {
+            Self(Rc::new(|_| {}))
+        }
+    }
+
+    /// Returns the underlying JS handle identity for O(1) memoization dependency comparison.
+    #[inline(always)]
+    pub(crate) fn dep_value(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.0.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            HostHandle::__host_stub(0).as_value()
+        }
+    }
+
+    /// Restores a [`Callback<T>`] handle previously stored in a `MemoCache` slot.
+    #[inline(always)]
+    pub(crate) fn from_raw_value(raw: JsValue) -> Self {
+        #[cfg(mires)]
+        {
+            Self(HostBox::<Box<dyn Fn(T)>>::from_value_unchecked(raw))
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = raw;
+            panic!("Callback::from_raw_value is only available on the mires JS target")
+        }
     }
 }
 

@@ -310,8 +310,11 @@ fn witness_host_payload_cannot_throw(payload: &HostPayload, interns: &Interns) -
             interns
                 .str(*section)
                 .and_then(|s| s.strip_prefix("rcgjs.host."))
-                .and_then(rcgjs_object::host::HostOperation::from_marker)
-                .is_some_and(|op| !op.may_throw())
+                .is_some_and(|marker| {
+                    matches!(marker, "arrlit" | "rawpack")
+                        || rcgjs_object::host::HostOperation::from_marker(marker)
+                            .is_some_and(|op| !op.may_throw())
+                })
         }
         _ => false,
     }

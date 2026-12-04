@@ -9,8 +9,15 @@ use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::{Expr, ExprBlock, Ident, LitStr, Path, PathSegment, Token};
 
-/// Expands an `rsx!(...)` invocation into `::mires_react::__private::*` builder/JSX calls.
+/// Expands an `rsx!(...)` invocation into `::mires_react::__private::*` object-literal/JSX calls.
 pub(crate) fn expand_rsx(input: TokenStream) -> syn::Result<TokenStream> {
+    let node = parse_rsx_tokens(input)?;
+    let mut plain = PlainExpander;
+    Ok(plain.expand_node(&node))
+}
+
+/// Parses an `rsx!(...)` token stream into its structured [`RsxNode`] AST.
+pub(crate) fn parse_rsx_tokens(input: TokenStream) -> syn::Result<RsxNode> {
     if input.is_empty() {
         return Err(syn::Error::new(
             Span::call_site(),
@@ -18,8 +25,24 @@ pub(crate) fn expand_rsx(input: TokenStream) -> syn::Result<TokenStream> {
         ));
     }
     let root: RsxRoot = syn::parse2(input)?;
-    Ok(expand_node(&root.node))
+    Ok(root.node)
 }
+
+/// Extensible expansion hook allowing `#[component]` auto-memoization to intercept `rsx!` subtrees.
+pub(crate) trait NodeExpander: Sized {
+    fn expand_node(&mut self, node: &RsxNode) -> TokenStream {
+        expand_node_default(node, self)
+    }
+
+    fn expand_expr(&mut self, expr: &Expr) -> TokenStream {
+        quote! { #expr }
+    }
+}
+
+/// Default `rsx!` expander with no memo-cache interception.
+pub(crate) struct PlainExpander;
+
+impl NodeExpander for PlainExpander {}
 
 /// Top-level `rsx!` input: exactly one root JSX-like node.
 struct RsxRoot {
@@ -40,48 +63,48 @@ impl Parse for RsxRoot {
 }
 
 /// One JSX-like node: HTML element, custom Rust component, or fragment.
-enum RsxNode {
+pub(crate) enum RsxNode {
     Html(HtmlElement),
     Component(ComponentElement),
     Fragment(Fragment),
 }
 
-struct HtmlElement {
-    tag: String,
-    attrs: Vec<HtmlAttr>,
-    key: Option<KeyValue>,
-    children: Vec<RsxChild>,
+pub(crate) struct HtmlElement {
+    pub(crate) tag: String,
+    pub(crate) attrs: Vec<HtmlAttr>,
+    pub(crate) key: Option<KeyValue>,
+    pub(crate) children: Vec<RsxChild>,
 }
 
-struct ComponentElement {
-    path: Path,
-    props: Vec<ComponentProp>,
-    key: Option<KeyValue>,
-    children: Vec<RsxChild>,
+pub(crate) struct ComponentElement {
+    pub(crate) path: Path,
+    pub(crate) props: Vec<ComponentProp>,
+    pub(crate) key: Option<KeyValue>,
+    pub(crate) children: Vec<RsxChild>,
 }
 
-struct Fragment {
-    children: Vec<RsxChild>,
+pub(crate) struct Fragment {
+    pub(crate) children: Vec<RsxChild>,
 }
 
-enum RsxChild {
+pub(crate) enum RsxChild {
     Node(RsxNode),
     Expr(Expr),
     Text(LitStr),
 }
 
-enum KeyValue {
+pub(crate) enum KeyValue {
     Lit(LitStr),
     Expr(Expr),
 }
 
-enum AttrValue {
+pub(crate) enum AttrValue {
     Lit(LitStr),
     Expr(Expr),
     BoolTrue(Span),
 }
 
-enum HtmlAttr {
+pub(crate) enum HtmlAttr {
     Prop {
         js_name: String,
         value: AttrValue,
@@ -93,9 +116,9 @@ enum HtmlAttr {
     },
 }
 
-struct ComponentProp {
-    ident: Ident,
-    value: AttrValue,
+pub(crate) struct ComponentProp {
+    pub(crate) ident: Ident,
+    pub(crate) value: AttrValue,
 }
 
 /// Parsed tag header distinguishing HTML tags from custom Rust components.
@@ -797,113 +820,265 @@ fn event_type_ident(js_event_name: &str) -> Ident {
     format_ident!("{ty_name}")
 }
 
-fn expand_node(node: &RsxNode) -> TokenStream {
+const MAX_INLINE_OBJ_ENTRIES: usize = 12;
+const MAX_INLINE_ARRAY_CHILDREN: usize = 16;
+
+pub(crate) fn expand_node_default<E: NodeExpander>(
+    node: &RsxNode,
+    expander: &mut E,
+) -> TokenStream {
     match node {
-        RsxNode::Html(el) => expand_html(el),
-        RsxNode::Component(comp) => expand_component(comp),
-        RsxNode::Fragment(frag) => expand_fragment(frag),
+        RsxNode::Html(el) => expand_html(el, expander),
+        RsxNode::Component(comp) => expand_component(comp, expander),
+        RsxNode::Fragment(frag) => expand_fragment(frag, expander),
     }
 }
 
-fn expand_html(el: &HtmlElement) -> TokenStream {
-    let props_ident = Ident::new("__mires_props", Span::mixed_site());
-    let tag = &el.tag;
-    let attr_stmts = el.attrs.iter().map(|attr| match attr {
-        HtmlAttr::Prop { js_name, value } => {
-            let val_tokens = expand_html_attr_value(value);
-            quote! {
-                ::mires_react::__private::props_set(&#props_ident, #js_name, #val_tokens);
+fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStream {
+    let mut entries: Vec<(String, TokenStream)> = Vec::with_capacity(el.attrs.len() + 1);
+    for attr in &el.attrs {
+        match attr {
+            HtmlAttr::Prop { js_name, value } => {
+                let val_tokens = expand_html_attr_value(value, expander);
+                entries.push((
+                    js_name.clone(),
+                    quote! { ::mires_react::__private::prop_val(#val_tokens) },
+                ));
+            }
+            HtmlAttr::Event {
+                js_name,
+                event_ty,
+                handler,
+            } => {
+                let handler_tokens = expander.expand_expr(handler);
+                let val_fn = if is_closure_expr(handler) {
+                    quote! { ::mires_react::__private::event_closure_val }
+                } else {
+                    quote! { ::mires_react::__private::event_val }
+                };
+                entries.push((
+                    js_name.clone(),
+                    quote! {
+                        #val_fn::<::mires_react::__private::#event_ty, _>(#handler_tokens)
+                    },
+                ));
             }
         }
-        HtmlAttr::Event {
-            js_name,
-            event_ty,
-            handler,
-        } => {
-            let setter = if is_closure_expr(handler) {
-                quote! { ::mires_react::__private::props_set_event_closure }
-            } else {
-                quote! { ::mires_react::__private::props_set_event }
-            };
+    }
+
+    let overflow_children = match el.children.as_slice() {
+        [] => false,
+        [single] => {
+            entries.push((
+                String::from("children"),
+                expand_child_node_val(single, expander),
+            ));
+            false
+        }
+        many if many.len() <= MAX_INLINE_ARRAY_CHILDREN => {
+            entries.push((
+                String::from("children"),
+                expand_inline_children_array(many, expander),
+            ));
+            false
+        }
+        _ => true,
+    };
+
+    let many_children = el.children.len() >= 2;
+
+    if entries.len() <= MAX_INLINE_OBJ_ENTRIES && !overflow_children {
+        let props_expr = build_obj_literal(&entries);
+        return emit_html_jsx_call(
+            &el.tag,
+            props_expr,
+            many_children,
+            el.key.as_ref(),
+            expander,
+        );
+    }
+
+    let props_ident = Ident::new("__mires_props", Span::mixed_site());
+    let init_count = entries.len().min(MAX_INLINE_OBJ_ENTRIES);
+    let init_props = build_obj_literal(&entries[..init_count]);
+    let overflow_prop_stmts = entries[init_count..].iter().map(|(k, v)| {
+        quote! {
+            ::mires_react::__private::prop_set(&#props_ident, #k, #v);
+        }
+    });
+    let overflow_children_stmt = if overflow_children {
+        let child_exprs = el
+            .children
+            .iter()
+            .map(|c| expand_child_into_react_node(c, expander));
+        quote! {
+            ::mires_react::__private::props_set_children_slice(
+                &#props_ident,
+                &[#(#child_exprs),*],
+            );
+        }
+    } else {
+        quote! {}
+    };
+    let jsx_call = emit_html_jsx_call(
+        &el.tag,
+        quote! { #props_ident },
+        many_children,
+        el.key.as_ref(),
+        expander,
+    );
+
+    quote! {{
+        let #props_ident = #init_props;
+        #(#overflow_prop_stmts)*
+        #overflow_children_stmt
+        #jsx_call
+    }}
+}
+
+fn build_obj_literal(entries: &[(String, TokenStream)]) -> TokenStream {
+    debug_assert!(entries.len() <= MAX_INLINE_OBJ_ENTRIES);
+    let obj_fn = format_ident!("obj{}", entries.len());
+    let args = entries.iter().flat_map(|(k, v)| [quote! { #k }, v.clone()]);
+    quote! { ::mires_react::__private::#obj_fn(#(#args),*) }
+}
+
+fn expand_inline_children_array<E: NodeExpander>(
+    children: &[RsxChild],
+    expander: &mut E,
+) -> TokenStream {
+    debug_assert!((2..=MAX_INLINE_ARRAY_CHILDREN).contains(&children.len()));
+    let arr_fn = format_ident!("arr{}", children.len());
+    let items = children.iter().map(|c| expand_child_node_val(c, expander));
+    quote! { ::mires_react::__private::#arr_fn(#(#items),*) }
+}
+
+fn emit_html_jsx_call<E: NodeExpander>(
+    tag: &str,
+    props_expr: TokenStream,
+    many_children: bool,
+    key: Option<&KeyValue>,
+    expander: &mut E,
+) -> TokenStream {
+    match (many_children, key) {
+        (false, None) => quote! {
+            ::mires_react::__private::jsx_tag_unkeyed(#tag, #props_expr)
+        },
+        (false, Some(k)) => {
+            let key_expr = expand_key_val(k, expander);
             quote! {
-                #setter::<::mires_react::__private::#event_ty, _>(
-                    &#props_ident, #js_name, #handler
+                ::mires_react::__private::jsx_tag_keyed(#tag, #props_expr, #key_expr)
+            }
+        }
+        (true, None) => quote! {
+            ::mires_react::__private::jsxs_tag_unkeyed(#tag, #props_expr)
+        },
+        (true, Some(k)) => {
+            let key_expr = expand_key_val(k, expander);
+            quote! {
+                ::mires_react::__private::jsxs_tag_keyed(#tag, #props_expr, #key_expr)
+            }
+        }
+    }
+}
+
+fn expand_fragment<E: NodeExpander>(frag: &Fragment, expander: &mut E) -> TokenStream {
+    match frag.children.as_slice() {
+        [] => quote! {
+            ::mires_react::__private::jsx_fragment_unkeyed(::mires_react::__private::obj0())
+        },
+        [single] => {
+            let child_val = expand_child_node_val(single, expander);
+            quote! {
+                ::mires_react::__private::jsx_fragment_unkeyed(
+                    ::mires_react::__private::obj1("children", #child_val)
+                )
+            }
+        }
+        many if many.len() <= MAX_INLINE_ARRAY_CHILDREN => {
+            let arr = expand_inline_children_array(many, expander);
+            quote! {
+                ::mires_react::__private::jsxs_fragment_unkeyed(
+                    ::mires_react::__private::obj1("children", #arr)
+                )
+            }
+        }
+        many => {
+            let props_ident = Ident::new("__mires_props", Span::mixed_site());
+            let child_exprs = many
+                .iter()
+                .map(|c| expand_child_into_react_node(c, expander));
+            quote! {{
+                let #props_ident = ::mires_react::__private::obj0();
+                ::mires_react::__private::props_set_children_slice(
+                    &#props_ident,
+                    &[#(#child_exprs),*],
                 );
-            }
+                ::mires_react::__private::jsxs_fragment_unkeyed(#props_ident)
+            }}
         }
-    });
-
-    let children_stmt = expand_props_children_stmt(&props_ident, &el.children);
-    let key_tokens = expand_key(el.key.as_ref());
-    let jsx_fn = if el.children.len() >= 2 {
-        quote! { ::mires_react::__private::jsxs_tag }
-    } else {
-        quote! { ::mires_react::__private::jsx_tag }
-    };
-
-    quote! {{
-        let #props_ident = ::mires_react::__private::props_new();
-        #(#attr_stmts)*
-        #children_stmt
-        #jsx_fn(#tag, #props_ident, #key_tokens)
-    }}
+    }
 }
 
-fn expand_fragment(frag: &Fragment) -> TokenStream {
-    let props_ident = Ident::new("__mires_props", Span::mixed_site());
-    let children_stmt = expand_props_children_stmt(&props_ident, &frag.children);
-    let jsx_fn = if frag.children.len() >= 2 {
-        quote! { ::mires_react::__private::jsxs_fragment }
-    } else {
-        quote! { ::mires_react::__private::jsx_fragment }
-    };
-
-    quote! {{
-        let #props_ident = ::mires_react::__private::props_new();
-        #children_stmt
-        #jsx_fn(#props_ident, ::core::option::Option::None)
-    }}
-}
-
-fn expand_component(comp: &ComponentElement) -> TokenStream {
+fn expand_component<E: NodeExpander>(comp: &ComponentElement, expander: &mut E) -> TokenStream {
     let path = &comp.path;
-    let prop_calls = comp.props.iter().map(|prop| {
-        let ident = &prop.ident;
-        match &prop.value {
-            AttrValue::Lit(lit) => {
-                let raw = strip_raw_ident(ident);
-                let lit_setter = format_ident!("__mires_lit_{raw}", span = ident.span());
-                quote_spanned! { lit.span() => .#lit_setter(#lit) }
+    let prop_calls: Vec<TokenStream> = comp
+        .props
+        .iter()
+        .map(|prop| {
+            let ident = &prop.ident;
+            match &prop.value {
+                AttrValue::Lit(lit) => {
+                    let raw = strip_raw_ident(ident);
+                    let lit_setter = format_ident!("__mires_lit_{raw}", span = ident.span());
+                    quote_spanned! { lit.span() => .#lit_setter(#lit) }
+                }
+                AttrValue::Expr(expr) => {
+                    let expr_tokens = expander.expand_expr(expr);
+                    quote! { .#ident(#expr_tokens) }
+                }
+                AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
             }
-            AttrValue::Expr(expr) => quote! { .#ident(#expr) },
-            AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
-        }
-    });
+        })
+        .collect();
 
     let children_call = match comp.children.as_slice() {
         [] => quote! {},
         [single] => {
-            let child_expr = expand_child_into_react_node(single);
+            let child_expr = expand_child_into_react_node(single, expander);
             quote! { .children(#child_expr) }
         }
+        many if many.len() <= MAX_INLINE_ARRAY_CHILDREN => {
+            let arr = expand_inline_children_array(many, expander);
+            quote! { .children(::mires_react::__private::ReactNode::from_value(#arr)) }
+        }
         many => {
-            let child_exprs = many.iter().map(expand_child_into_react_node);
+            let child_exprs = many
+                .iter()
+                .map(|c| expand_child_into_react_node(c, expander));
             quote! {
                 .children(::mires_react::__private::children_from_slice(&[#(#child_exprs),*]))
             }
         }
     };
 
-    let key_tokens = expand_key(comp.key.as_ref());
+    let built_props = quote! {
+        #path::__mires_props_builder()
+            #(#prop_calls)*
+            #children_call
+            .build()
+    };
 
-    quote! {
-        #path::__mires_render(
-            #path::__mires_props_builder()
-                #(#prop_calls)*
-                #children_call
-                .build(),
-            #key_tokens,
-        )
+    match comp.key.as_ref() {
+        None => quote! {
+            #path::__mires_render_unkeyed(#built_props)
+        },
+        Some(key) => {
+            let key_expr = expand_key_val(key, expander);
+            quote! {
+                #path::__mires_render_keyed(#built_props, #key_expr)
+            }
+        }
     }
 }
 
@@ -918,55 +1093,52 @@ fn is_closure_expr(mut expr: &Expr) -> bool {
     }
 }
 
-fn expand_html_attr_value(value: &AttrValue) -> TokenStream {
+fn expand_html_attr_value<E: NodeExpander>(value: &AttrValue, expander: &mut E) -> TokenStream {
     match value {
         AttrValue::Lit(lit) => quote! { #lit },
-        AttrValue::Expr(expr) => quote! { #expr },
+        AttrValue::Expr(expr) => expander.expand_expr(expr),
         AttrValue::BoolTrue(span) => quote_spanned! { *span => true },
     }
 }
 
-fn expand_key(key: Option<&KeyValue>) -> TokenStream {
+fn expand_key_val<E: NodeExpander>(key: &KeyValue, expander: &mut E) -> TokenStream {
     match key {
-        None => quote! { ::core::option::Option::None },
-        Some(KeyValue::Lit(lit)) => {
-            quote! { ::core::option::Option::Some(::mires_react::__private::into_key(#lit)) }
-        }
-        Some(KeyValue::Expr(expr)) => {
-            quote! { ::core::option::Option::Some(::mires_react::__private::into_key(#expr)) }
+        KeyValue::Lit(lit) => quote! { ::mires_react::__private::into_key(#lit) },
+        KeyValue::Expr(expr) => {
+            let expr_tokens = expander.expand_expr(expr);
+            quote! { ::mires_react::__private::into_key(#expr_tokens) }
         }
     }
 }
 
-fn expand_props_children_stmt(props_ident: &Ident, children: &[RsxChild]) -> TokenStream {
-    match children {
-        [] => quote! {},
-        [single] => {
-            let child_expr = expand_child_into_react_node(single);
-            quote! {
-                ::mires_react::__private::props_set_children(&#props_ident, #child_expr);
-            }
-        }
-        many => {
-            let child_exprs = many.iter().map(expand_child_into_react_node);
-            quote! {
-                ::mires_react::__private::props_set_children_slice(
-                    &#props_ident,
-                    &[#(#child_exprs),*],
-                );
-            }
-        }
-    }
-}
-
-fn expand_child_into_react_node(child: &RsxChild) -> TokenStream {
+fn expand_child_node_val<E: NodeExpander>(child: &RsxChild, expander: &mut E) -> TokenStream {
     match child {
         RsxChild::Node(node) => {
-            let node_tokens = expand_node(node);
+            let node_tokens = expander.expand_node(node);
+            quote! { ::mires_react::__private::node_val(#node_tokens) }
+        }
+        RsxChild::Expr(expr) => {
+            let expr_tokens = expander.expand_expr(expr);
+            quote! { ::mires_react::__private::node_val(#expr_tokens) }
+        }
+        RsxChild::Text(lit) => {
+            quote! { ::mires_react::__private::node_val(#lit) }
+        }
+    }
+}
+
+fn expand_child_into_react_node<E: NodeExpander>(
+    child: &RsxChild,
+    expander: &mut E,
+) -> TokenStream {
+    match child {
+        RsxChild::Node(node) => {
+            let node_tokens = expander.expand_node(node);
             quote! { ::mires_react::__private::into_react_node(#node_tokens) }
         }
         RsxChild::Expr(expr) => {
-            quote! { ::mires_react::__private::into_react_node(#expr) }
+            let expr_tokens = expander.expand_expr(expr);
+            quote! { ::mires_react::__private::into_react_node(#expr_tokens) }
         }
         RsxChild::Text(lit) => {
             quote! { ::mires_react::__private::into_react_node(#lit) }
@@ -1010,122 +1182,56 @@ mod tests {
                 auto_play plays_inline node_ref={input_ref} ref={other_ref}
                 r#type="email" http-equiv="refresh" />"#,
         );
+        // >12 props: first 12 packed in `obj12`, remaining assigned via `prop_set`.
+        assert!(out.contains("obj12 ("), "{out}");
+        assert!(out.contains("prop_set (& __mires_props"), "{out}");
+        assert!(!out.contains("props_new"), "{out}");
+
+        // First 12 entries live inside `obj12(...)`.
+        for pair in [
+            r#""type" , :: mires_react :: __private :: prop_val ("text")"#,
+            r#""htmlFor" , :: mires_react :: __private :: prop_val ("email")"#,
+            r#""htmlFor" , :: mires_react :: __private :: prop_val ("other")"#,
+            r#""className" , :: mires_react :: __private :: prop_val ("field")"#,
+            r#""disabled" , :: mires_react :: __private :: prop_val (true)"#,
+            r#""data-testid" , :: mires_react :: __private :: prop_val ("email-input")"#,
+            r#""aria-label" , :: mires_react :: __private :: prop_val ("Email")"#,
+            r#""aria-checked" , :: mires_react :: __private :: prop_val (checked)"#,
+            r#""tabIndex" , :: mires_react :: __private :: prop_val (0)"#,
+            r#""readOnly" , :: mires_react :: __private :: prop_val (true)"#,
+            r#""autoFocus" , :: mires_react :: __private :: prop_val (true)"#,
+            r#""autoComplete" , :: mires_react :: __private :: prop_val ("email")"#,
+        ] {
+            assert!(out.contains(pair), "missing `{pair}` in:\n{out}");
+        }
+
+        // Remaining overflow entries use `prop_set(&__mires_props, k, prop_val(v))`.
+        for (js_name, val) in [
+            ("maxLength", "64"),
+            ("minLength", "2"),
+            ("colSpan", "2"),
+            ("rowSpan", "3"),
+            ("defaultValue", r#""a""#),
+            ("defaultChecked", "true"),
+            ("contentEditable", "false"),
+            ("crossOrigin", r#""anonymous""#),
+            ("spellCheck", "true"),
+            ("noValidate", "true"),
+            ("autoPlay", "true"),
+            ("playsInline", "true"),
+            ("ref", "input_ref"),
+            ("ref", "other_ref"),
+            ("type", r#""email""#),
+            ("http-equiv", r#""refresh""#),
+        ] {
+            let needle = format!(
+                r#"prop_set (& __mires_props , "{js_name}" , :: mires_react :: __private :: prop_val ({val}))"#
+            );
+            assert!(out.contains(&needle), "missing `{needle}` in:\n{out}");
+        }
+
         assert!(
-            out.contains(r#"props_set (& __mires_props , "type" , "text")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "htmlFor" , "email")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "htmlFor" , "other")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "className" , "field")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "disabled" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "data-testid" , "email-input")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "aria-label" , "Email")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "aria-checked" , checked)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "tabIndex" , 0)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "readOnly" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "autoFocus" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "autoComplete" , "email")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "maxLength" , 64)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "minLength" , 2)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "colSpan" , 2)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "rowSpan" , 3)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "defaultValue" , "a")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "defaultChecked" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "contentEditable" , false)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "crossOrigin" , "anonymous")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "spellCheck" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "noValidate" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "autoPlay" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "playsInline" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "ref" , input_ref)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "ref" , other_ref)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "type" , "email")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "http-equiv" , "refresh")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(
-                r#"jsx_tag ("input" , __mires_props , :: core :: option :: Option :: None)"#
-            ),
+            out.contains(r#"jsx_tag_unkeyed ("input" , __mires_props)"#),
             "{out}"
         );
         assert!(!out.contains("props_set_children"), "{out}");
@@ -1155,6 +1261,7 @@ mod tests {
                 onScroll={h_scroll}
             />"#,
         );
+        assert!(out.contains("obj12 ("), "{out}");
         for (ty, js, var) in [
             ("MouseEvent", "onClick", "h_click"),
             ("MouseEvent", "onDoubleClick", "h_dbl"),
@@ -1176,7 +1283,7 @@ mod tests {
             ("SyntheticEvent", "onScroll", "h_scroll"),
         ] {
             let needle = format!(
-                r#"props_set_event :: < :: mires_react :: __private :: {ty} , _ > (& __mires_props , "{js}" , {var})"#
+                r#""{js}" , :: mires_react :: __private :: event_val :: < :: mires_react :: __private :: {ty} , _ > ({var})"#
             );
             assert!(out.contains(&needle), "missing `{needle}` in:\n{out}");
         }
@@ -1185,44 +1292,66 @@ mod tests {
     #[test]
     fn html_static_child_count_dispatches_jsx_vs_jsxs_and_extracts_key() {
         let zero = expand_ok(r#"<div key="k0"></div>"#);
-        assert!(zero.contains("jsx_tag"), "{zero}");
+        assert!(zero.contains("jsx_tag_keyed"), "{zero}");
         assert!(!zero.contains("jsxs_tag"), "{zero}");
-        assert!(!zero.contains("props_set_children"), "{zero}");
+        assert!(zero.contains("obj0 ()"), "{zero}");
+        assert!(!zero.contains("Option ::"), "{zero}");
         assert!(
             !zero.contains(r#""key""#),
             "key must not be put in props:\n{zero}"
         );
         assert!(
-            zero.contains(r#"Option :: Some (:: mires_react :: __private :: into_key ("k0"))"#),
+            zero.contains(r#":: mires_react :: __private :: into_key ("k0")"#),
             "{zero}"
         );
 
         let one = expand_ok(r#"<li key={item.id}>"hello"</li>"#);
-        assert!(one.contains("jsx_tag"), "{one}");
+        assert!(one.contains("jsx_tag_keyed"), "{one}");
         assert!(!one.contains("jsxs_tag"), "{one}");
         assert!(
-            one.contains(r#"props_set_children (& __mires_props , :: mires_react :: __private :: into_react_node ("hello"))"#),
+            one.contains(
+                r#"obj1 ("children" , :: mires_react :: __private :: node_val ("hello"))"#
+            ),
             "{one}"
         );
         assert!(
-            one.contains("Option :: Some (:: mires_react :: __private :: into_key (item . id))"),
+            one.contains(":: mires_react :: __private :: into_key (item . id)"),
             "{one}"
         );
 
         let two = expand_ok(r#"<div><span>"a"</span>{count}</div>"#);
-        assert!(two.contains("jsxs_tag"), "{two}");
-        assert!(two.contains("props_set_children_slice"), "{two}");
+        assert!(two.contains("jsxs_tag_unkeyed"), "{two}");
+        assert!(
+            two.contains("obj1 (\"children\" , :: mires_react :: __private :: arr2 ("),
+            "{two}"
+        );
+        assert!(!two.contains("props_set_children_slice"), "{two}");
+
+        // >16 static children fall back cleanly to `props_set_children_slice`.
+        let seventeen = expand_ok(
+            r#"<ul>
+                <li>"1"</li><li>"2"</li><li>"3"</li><li>"4"</li><li>"5"</li>
+                <li>"6"</li><li>"7"</li><li>"8"</li><li>"9"</li><li>"10"</li>
+                <li>"11"</li><li>"12"</li><li>"13"</li><li>"14"</li><li>"15"</li>
+                <li>"16"</li><li>"17"</li>
+            </ul>"#,
+        );
+        assert!(seventeen.contains("jsxs_tag_unkeyed"), "{seventeen}");
+        assert!(
+            seventeen.contains("props_set_children_slice"),
+            "{seventeen}"
+        );
     }
 
     #[test]
     fn svg_and_keyword_tags_and_block_expr_children() {
         let svg =
             expand_ok(r##"<svg viewBox="0 0 24 24"><path d="M0 0" /><use href="#icon" /></svg>"##);
-        assert!(svg.contains(r#"jsx_tag ("path""#), "{svg}");
-        assert!(svg.contains(r#"jsx_tag ("use""#), "{svg}");
-        assert!(svg.contains(r#"jsxs_tag ("svg""#), "{svg}");
+        assert!(svg.contains(r#"jsx_tag_unkeyed ("path""#), "{svg}");
+        assert!(svg.contains(r#"jsx_tag_unkeyed ("use""#), "{svg}");
+        assert!(svg.contains(r#"jsxs_tag_unkeyed ("svg""#), "{svg}");
         assert!(
-            svg.contains(r#"props_set (& __mires_props , "viewBox" , "0 0 24 24")"#),
+            svg.contains(r#"obj2 ("viewBox" , :: mires_react :: __private :: prop_val ("0 0 24 24") , "children" , :: mires_react :: __private :: arr2"#),
             "{svg}"
         );
 
@@ -1233,20 +1362,48 @@ mod tests {
     #[test]
     fn fragments_support_zero_one_and_many_children_including_compact_tokens() {
         let empty = expand_ok("<> </>");
-        assert!(empty.contains("jsx_fragment"), "{empty}");
+        assert!(
+            empty.contains("jsx_fragment_unkeyed (:: mires_react :: __private :: obj0 ())"),
+            "{empty}"
+        );
         assert!(!empty.contains("jsxs_fragment"), "{empty}");
-        assert!(!empty.contains("props_set_children"), "{empty}");
 
         let compact_empty = expand_ok("<></>");
-        assert!(compact_empty.contains("jsx_fragment"), "{compact_empty}");
+        assert!(
+            compact_empty.contains("jsx_fragment_unkeyed"),
+            "{compact_empty}"
+        );
 
         let one = expand_ok(r#"<>{"only"}</>"#);
-        assert!(one.contains("jsx_fragment"), "{one}");
-        assert!(one.contains("props_set_children"), "{one}");
+        assert!(one.contains("jsx_fragment_unkeyed"), "{one}");
+        assert!(
+            one.contains(r#"obj1 ("children" , :: mires_react :: __private :: node_val ("only"))"#),
+            "{one}"
+        );
 
         let many = expand_ok(r#"<><h1 class="t">"Hi"</h1><p>{body}</p></>"#);
-        assert!(many.contains("jsxs_fragment"), "{many}");
-        assert!(many.contains("props_set_children_slice"), "{many}");
+        assert!(many.contains("jsxs_fragment_unkeyed"), "{many}");
+        assert!(many.contains("arr2 ("), "{many}");
+        assert!(!many.contains("props_set_children_slice"), "{many}");
+
+        // >16 fragment children fall back to `props_set_children_slice`.
+        let many_overflow = expand_ok(
+            r#"<>
+                <span>"1"</span><span>"2"</span><span>"3"</span><span>"4"</span>
+                <span>"5"</span><span>"6"</span><span>"7"</span><span>"8"</span>
+                <span>"9"</span><span>"10"</span><span>"11"</span><span>"12"</span>
+                <span>"13"</span><span>"14"</span><span>"15"</span><span>"16"</span>
+                <span>"17"</span>
+            </>"#,
+        );
+        assert!(
+            many_overflow.contains("jsxs_fragment_unkeyed"),
+            "{many_overflow}"
+        );
+        assert!(
+            many_overflow.contains("props_set_children_slice"),
+            "{many_overflow}"
+        );
     }
 
     #[test]
@@ -1254,7 +1411,7 @@ mod tests {
         let self_closing =
             expand_ok(r#"<ui::TodoRow key={item.id} title="Buy milk" done on_toggle={cb} />"#);
         assert!(
-            self_closing.contains("ui :: TodoRow :: __mires_render"),
+            self_closing.contains("ui :: TodoRow :: __mires_render_keyed"),
             "{self_closing}"
         );
         assert!(
@@ -1272,10 +1429,11 @@ mod tests {
             self_closing.contains("into_key (item . id)"),
             "{self_closing}"
         );
+        assert!(!self_closing.contains("Option ::"), "{self_closing}");
 
         let one_child = expand_ok(r#"<crate::Card title="Hi"><p>{"Body"}</p></crate::Card>"#);
         assert!(
-            one_child.contains("crate :: Card :: __mires_render"),
+            one_child.contains("crate :: Card :: __mires_render_unkeyed"),
             "{one_child}"
         );
         assert!(
@@ -1286,9 +1444,29 @@ mod tests {
 
         let multi_child = expand_ok(r#"<Card title="Hi"><p>"A"</p><p>"B"</p></Card>"#);
         assert!(
-            multi_child
-                .contains(". children (:: mires_react :: __private :: children_from_slice (& ["),
+            multi_child.contains(
+                ". children (:: mires_react :: __private :: ReactNode :: from_value (:: mires_react :: __private :: arr2 ("
+            ),
             "{multi_child}"
+        );
+        assert!(
+            !multi_child.contains("children_from_slice"),
+            "{multi_child}"
+        );
+
+        // >16 component children fall back cleanly to `children_from_slice`.
+        let overflow_child = expand_ok(
+            r#"<Card title="Many">
+                <p>"1"</p><p>"2"</p><p>"3"</p><p>"4"</p>
+                <p>"5"</p><p>"6"</p><p>"7"</p><p>"8"</p>
+                <p>"9"</p><p>"10"</p><p>"11"</p><p>"12"</p>
+                <p>"13"</p><p>"14"</p><p>"15"</p><p>"16"</p>
+                <p>"17"</p>
+            </Card>"#,
+        );
+        assert!(
+            overflow_child.contains("children_from_slice"),
+            "{overflow_child}"
         );
 
         // Verify all Rust path prefixes and raw ident prop names.
@@ -1306,51 +1484,36 @@ mod tests {
                 <button on_click={move |e| { e.prevent_default(); }}>"Go"</button>
             </my-widget>"#,
         );
+        assert!(out.contains("obj9 ("), "{out}");
+        for pair in [
+            r#""once" , :: mires_react :: __private :: prop_val (true)"#,
+            r#""open" , :: mires_react :: __private :: prop_val (true)"#,
+            r#""on-custom" , :: mires_react :: __private :: prop_val ("x")"#,
+            r#""in" , :: mires_react :: __private :: prop_val ("a")"#,
+            r#""as" , :: mires_react :: __private :: prop_val ("b")"#,
+            r#""loop" , :: mires_react :: __private :: prop_val (true)"#,
+            r#""match" , :: mires_react :: __private :: prop_val (m)"#,
+            r#""htmlFor" , :: mires_react :: __private :: prop_val ("f")"#,
+        ] {
+            assert!(out.contains(pair), "missing `{pair}` in:\n{out}");
+        }
         assert!(
-            out.contains(r#"props_set (& __mires_props , "once" , true)"#),
+            out.contains(r#""onClick" , :: mires_react :: __private :: event_closure_val :: < :: mires_react :: __private :: MouseEvent , _ > (move | e | { e . prevent_default () ; })"#),
             "{out}"
         );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "open" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "on-custom" , "x")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "in" , "a")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "as" , "b")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "loop" , true)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "match" , m)"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set (& __mires_props , "htmlFor" , "f")"#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"props_set_event_closure :: < :: mires_react :: __private :: MouseEvent , _ > (& __mires_props , "onClick" , move | e | { e . prevent_default () ; })"#),
-            "{out}"
-        );
-        assert!(out.contains(r#"jsx_tag ("my-widget""#), "{out}");
+        assert!(out.contains(r#"jsx_tag_unkeyed ("my-widget""#), "{out}");
 
         // Compact no-whitespace self-closing tags and nested rsx! inside braced expressions.
         let compact = expand_ok(
             r#"<div><span/><Counter/>{items.iter().map(|i| rsx!(<li key={i.id}>{i.name.clone()}</li>)).collect::<Vec<_>>()}</div>"#,
         );
-        assert!(compact.contains(r#"jsx_tag ("span""#), "{compact}");
-        assert!(compact.contains("Counter :: __mires_render"), "{compact}");
-        assert!(compact.contains(r#"jsxs_tag ("div""#), "{compact}");
+        assert!(compact.contains(r#"jsx_tag_unkeyed ("span""#), "{compact}");
+        assert!(
+            compact.contains("Counter :: __mires_render_unkeyed"),
+            "{compact}"
+        );
+        assert!(compact.contains(r#"jsxs_tag_unkeyed ("div""#), "{compact}");
+        assert!(compact.contains("arr3 ("), "{compact}");
     }
 
     #[test]

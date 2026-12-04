@@ -98,6 +98,61 @@ impl<T> HostBox<T> {
         }
     }
 
+    /// Borrows the contained value immutably for the duration of `f` without wrapping `f` in an
+    /// `Option` state machine.
+    ///
+    /// Prefer this over [`with_ref`](Self::with_ref) when `f` implements `Fn(&T) -> R` (such as
+    /// `Clone::clone` or stateless property readers).
+    ///
+    /// # Panics
+    ///
+    /// Panics (or throws a JS `Error` on the `mires` target) if the box is currently mutably
+    /// borrowed, or if its value has already been taken or dropped.
+    #[inline(always)]
+    pub fn with_ref_fn<R>(&self, f: impl Fn(&T) -> R) -> R {
+        #[cfg(mires)]
+        {
+            host_box_ref(self.clone(), |val: &T| f(val))
+        }
+        #[cfg(not(mires))]
+        {
+            let guard = self
+                .inner
+                .try_borrow()
+                .expect("mires HostBox is already mutably borrowed");
+            let value = guard
+                .as_ref()
+                .expect("mires HostBox value was already taken or dropped");
+            f(value)
+        }
+    }
+
+    /// Borrows the contained value mutably for the duration of `f` without wrapping `f` in an
+    /// `Option` state machine.
+    ///
+    /// # Panics
+    ///
+    /// Panics (or throws a JS `Error` on the `mires` target) if the box is already borrowed
+    /// (immutably or mutably), or if its value has already been taken or dropped.
+    #[inline(always)]
+    pub fn with_mut_fn<R>(&self, mut f: impl FnMut(&mut T) -> R) -> R {
+        #[cfg(mires)]
+        {
+            host_box_mut(self.clone(), |val: &mut T| f(val))
+        }
+        #[cfg(not(mires))]
+        {
+            let mut guard = self
+                .inner
+                .try_borrow_mut()
+                .expect("mires HostBox is already borrowed");
+            let value = guard
+                .as_mut()
+                .expect("mires HostBox value was already taken or dropped");
+            f(value)
+        }
+    }
+
     /// Borrows the contained value immutably for the duration of `f`.
     ///
     /// Multiple nested or concurrent `with_ref` calls are permitted.
@@ -249,7 +304,7 @@ impl<T> HostBox<T> {
     where
         T: Clone,
     {
-        self.with_ref(Clone::clone)
+        self.with_ref_fn(Clone::clone)
     }
 
     /// Replaces the contained value with `value`, returning the previous value.
@@ -306,6 +361,76 @@ impl<T> From<HostBox<T>> for JsValue {
     fn from(value: HostBox<T>) -> Self {
         value.as_value()
     }
+}
+
+/// Packs a Rust props value `P` directly into a plain JavaScript object `{ __p: props }`
+/// (or `{}` when `P` is zero-sized) without allocating a [`HostBox`] cell.
+///
+/// Intended to be paired with [`raw_unpack_props`] across component props boundaries.
+///
+/// # Panics
+///
+/// Always panics on native (`cfg(not(mires))`) targets.
+#[must_use]
+#[cfg_attr(
+    mires,
+    allow(
+        unsafe_code,
+        reason = "host box marker link_section lowered by rustc_codegen_js"
+    )
+)]
+#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.rawpack"))]
+#[cfg_attr(mires, inline(never))]
+pub fn raw_pack_props<P: 'static>(props: P) -> crate::JsObject {
+    #[cfg(mires)]
+    {
+        core::mem::forget(props);
+        unreachable!("mires-js raw_pack_props marker is only meaningful to rustc_codegen_js")
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = props;
+        panic!("mires::raw_pack_props is only available on the mires JS target")
+    }
+}
+
+#[cfg(mires)]
+#[repr(transparent)]
+struct RawProps<P>(JsValue, PhantomData<P>);
+
+/// Unpacks a Rust props value `P` previously packed by [`raw_pack_props`] from `raw` (`raw.__p`)
+/// and invokes `f(&props)` directly without [`HostBox`] borrow-tracking overhead.
+///
+/// # Panics
+///
+/// Always panics on native (`cfg(not(mires))`) targets.
+#[inline(always)]
+pub fn raw_unpack_props<P: 'static, R>(raw: JsValue, f: impl FnMut(&P) -> R) -> R {
+    #[cfg(mires)]
+    {
+        host_raw_unpack(RawProps(raw, PhantomData::<P>), f)
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (raw, f);
+        panic!("mires::raw_unpack_props is only available on the mires JS target")
+    }
+}
+
+#[cfg(mires)]
+#[allow(
+    unsafe_code,
+    reason = "host box marker link_section lowered by rustc_codegen_js"
+)]
+#[unsafe(link_section = "rcgjs.host.rawunpack")]
+#[inline(never)]
+fn host_raw_unpack<P, R, F>(raw: RawProps<P>, mut f: F) -> R
+where
+    F: FnMut(&P) -> R,
+{
+    let _ = raw;
+    let witness = ();
+    f(dummy_ref(&witness))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -646,5 +771,25 @@ mod tests {
         }
         let fp: fn(&i32) -> i32 = add_one;
         assert_eq!(b.with_ref(fp), 16);
+        assert_eq!(b.with_ref_fn(fp), 16);
+        assert_eq!(b.with_ref_fn(|x| *x + 2), 17);
+        let after_mut = b.with_mut_fn(|x| {
+            *x += 5;
+            *x
+        });
+        assert_eq!(after_mut, 20);
+        assert_eq!(b.get_cloned(), 20);
+    }
+
+    #[test]
+    #[should_panic(expected = "only available on the mires JS target")]
+    fn raw_pack_props_panics_on_native_host() {
+        let _ = super::raw_pack_props(42_i32);
+    }
+
+    #[test]
+    #[should_panic(expected = "only available on the mires JS target")]
+    fn raw_unpack_props_panics_on_native_host() {
+        let _ = super::raw_unpack_props::<i32, i32>(crate::JsValue::from_raw(0), |v| *v);
     }
 }

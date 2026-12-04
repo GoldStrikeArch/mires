@@ -904,10 +904,17 @@ impl<'a> Planner<'a> {
                 .str(*section)
                 .and_then(|s| s.strip_prefix("rcgjs.host."))
             {
-                return rcgjs_object::host::HostOperation::from_marker(marker)
-                    .map(|operation| operation.evaluation())
-                    .unwrap_or(OperandEvaluation::Materialize)
-                    == OperandEvaluation::Materialize;
+                let eval = if matches!(
+                    marker,
+                    "objlit" | "arrlit" | "slotget" | "slotset" | "propget" | "propset" | "rawpack"
+                ) {
+                    OperandEvaluation::EagerOnce
+                } else {
+                    rcgjs_object::host::HostOperation::from_marker(marker)
+                        .map(|operation| operation.evaluation())
+                        .unwrap_or(OperandEvaluation::Materialize)
+                };
+                return eval == OperandEvaluation::Materialize;
             }
         }
         // Descriptor and opaque host operations may look up a member, coerce a key, or
