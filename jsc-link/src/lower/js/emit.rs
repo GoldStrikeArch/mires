@@ -22,7 +22,7 @@ use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::repr::{CellId, Op, OpKind, RAssertMessage, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{BinaryOp, CoroutineDesugaring, CoroutineKind, TypeId};
-use rcgjs_object::jir::types::{EnumRepr, IntRepr, NominalForm, PointerForm, TypeKind};
+use rcgjs_object::jir::types::{EnumRepr, FieldKey, IntRepr, NominalForm, PointerForm, TypeKind};
 use rcgjs_object::jsast::{self, BinOp, Expr, Loc, Stmt};
 use rcgjs_object::ptr;
 use structurizer::{Label, Region, Scrut, Test, TmpId};
@@ -3053,6 +3053,13 @@ impl<'a> JsCx<'a> {
                 format!("field {field} of a type with no such field"),
             ));
         };
+        if variant.is_none() && !table.is_zst(result_ty) {
+            if let Some(punned) =
+                self.try_emit_union_field_pun(base, base_ty, field, descriptor.key, result_ty)?
+            {
+                return Ok(punned);
+            }
+        }
         let base_expr = self.expr_of(base)?;
         let expr = value::field_expr(self.interns, base_expr, descriptor.key);
         if variant.is_none()
@@ -3063,6 +3070,140 @@ impl<'a> JsCx<'a> {
         } else {
             Ok(expr)
         }
+    }
+
+    /// Reinterprets a read of an inactive field of a multi-field `union` (e.g.
+    /// `zerocopy::util::transmute_unchecked`'s `Transmute { src: ManuallyDrop::new(x) }.dst`)
+    /// by transmuting from the active field via [`Self::try_transmute`].
+    fn try_emit_union_field_pun(
+        &mut self,
+        base: ValueId,
+        base_ty: TypeId,
+        dst_field: u32,
+        dst_key: FieldKey,
+        result_ty: TypeId,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let peeled_base = table.peeled(base_ty);
+        let Some(TypeKind::Adt {
+            form: rcgjs_object::jir::types::NominalForm::Union,
+            variants,
+            ..
+        }) = table.get(peeled_base).map(|d| &d.kind)
+        else {
+            return Ok(None);
+        };
+        let Some(union_variant) = variants.first() else {
+            return Ok(None);
+        };
+        if union_variant.fields.len() <= 1 || matches!(dst_key, FieldKey::Transparent) {
+            return Ok(None);
+        }
+
+        // 1. Static fast path: trace `base` through `Copy`/`Move` to an `Aggregate` with a known
+        //    `active_field`. If the active field differs from `dst_field`, transmute directly
+        //    without allocating or reading an undefined property.
+        let mut cur = base;
+        let mut hops = 0usize;
+        let mut static_active: Option<(u32, Option<ValueId>, bool)> = None;
+        while hops < 8 {
+            let Some(def) = self.def_of(cur) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(v) | OpKind::Move(v) => {
+                    cur = *v;
+                    hops += 1;
+                }
+                OpKind::Aggregate {
+                    active_field: Some(active),
+                    fields,
+                    ..
+                } => {
+                    let can_bypass_union = hops == 0 && self.is_inline(base);
+                    static_active = Some((*active, fields.first().copied(), can_bypass_union));
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if let Some((active, active_val, can_bypass_union)) = static_active {
+            if active == dst_field {
+                return Ok(None);
+            }
+            let Some(src_desc) = union_variant.fields.get(active as usize) else {
+                return Ok(None);
+            };
+            if table.is_zst(src_desc.ty) {
+                return Ok(None);
+            }
+            if can_bypass_union {
+                let Some(val) = active_val else {
+                    return Ok(None);
+                };
+                let src_expr = self.expr_of(val)?;
+                if let Some(converted) =
+                    self.try_transmute(src_desc.ty, result_ty, src_expr.clone(), 0)?
+                {
+                    return Ok(Some(converted));
+                }
+                let union_obj = self.aggregate(base_ty, 0, Some(active), vec![src_expr], None)?;
+                return Ok(Some(value::field_expr(self.interns, union_obj, dst_key)));
+            }
+            let base_expr = self.expr_of(base)?;
+            let src_expr = value::field_expr(self.interns, base_expr.clone(), src_desc.key);
+            if let Some(converted) = self.try_transmute(src_desc.ty, result_ty, src_expr, 0)? {
+                return Ok(Some(converted));
+            }
+            return Ok(Some(value::field_expr(self.interns, base_expr, dst_key)));
+        }
+
+        // 2. Dynamic fallback: `base` came from a cell, parameter, or deref so its active field is
+        //    only known at runtime. If `u.<dst>` is `undefined`, check any other non-ZST union
+        //    field that can be losslessly transmuted to `result_ty`.
+        let other_fields: Vec<(FieldKey, TypeId)> = union_variant
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|&(idx, f)| {
+                idx != dst_field as usize
+                    && !table.is_zst(f.ty)
+                    && !matches!(f.key, FieldKey::Transparent)
+            })
+            .map(|(_, f)| (f.key, f.ty))
+            .collect();
+        if other_fields.is_empty() {
+            return Ok(None);
+        }
+        let base_expr = self.expr_of(base)?;
+        let (setup, u_ref) = self.reread(base_expr, &[]);
+        let dst_read = value::field_expr(self.interns, u_ref.clone(), dst_key);
+        let mut alternatives: Vec<(Expr, Expr)> = Vec::new();
+        for (other_key, other_ty) in other_fields {
+            let other_read = value::field_expr(self.interns, u_ref.clone(), other_key);
+            if let Some(converted) =
+                self.try_transmute(other_ty, result_ty, other_read.clone(), 0)?
+            {
+                alternatives.push((other_read, converted));
+            }
+        }
+        if alternatives.is_empty() {
+            return Ok(Some(super::ptr::sequenced(setup, dst_read)));
+        }
+        let mut fallback = dst_read.clone();
+        for (other_read, converted) in alternatives.into_iter().rev() {
+            fallback = jsast::cond(
+                jsast::binary(BinOp::StrictNe, other_read, jsast::undefined()),
+                converted,
+                fallback,
+            );
+        }
+        let expr = jsast::cond(
+            jsast::binary(BinOp::StrictNe, dst_read.clone(), jsast::undefined()),
+            dst_read,
+            fallback,
+        );
+        Ok(Some(super::ptr::sequenced(setup, expr)))
     }
 
     fn emit_discriminant_op(

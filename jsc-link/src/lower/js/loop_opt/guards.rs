@@ -778,7 +778,7 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
     // `arr[k]` has a constant u32 index.
     let mut def_counts: HashMap<String, usize> = HashMap::new();
     let mut array_defs: HashMap<String, Vec<Expr>> = HashMap::new();
-    let mut alias_edges: HashMap<String, String> = HashMap::new();
+    let mut alias_edges: Vec<(String, String)> = Vec::new();
     let mut disqualified: HashSet<String> = HashSet::new();
     // Arrays whose element reads escape as bare objects (`arr[k]` not immediately followed by
     // `.prop`): cloning an `Expr::Object` element at multiple/escaping sites would break JS
@@ -808,7 +808,7 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
         local_names: &'a HashSet<String>,
         def_counts: &'a mut HashMap<String, usize>,
         array_defs: &'a mut HashMap<String, Vec<Expr>>,
-        alias_edges: &'a mut HashMap<String, String>,
+        alias_edges: &'a mut Vec<(String, String)>,
         disqualified: &'a mut HashSet<String>,
         bare_elem_read: &'a mut HashSet<String>,
     }
@@ -830,7 +830,7 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
             }
             if let Expr::Ident(src) = rhs {
                 if self.local_names.contains(dst) && self.local_names.contains(src) && dst != src {
-                    self.alias_edges.insert(dst.to_owned(), src.clone());
+                    self.alias_edges.push((dst.to_owned(), src.clone()));
                     return;
                 }
             }
@@ -1110,7 +1110,17 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
                     }
                     Stmt::Block(b) => self.process_stmts(b, active),
                     Stmt::Labeled(_, inner) => {
-                        self.process_stmts(std::slice::from_mut(inner.as_mut()), active);
+                        let mut inner_act = active.clone();
+                        self.process_stmts(std::slice::from_mut(inner.as_mut()), &mut inner_act);
+                        let mut w = HashSet::new();
+                        collect_written_idents_stmts_with(
+                            std::slice::from_ref(inner.as_ref()),
+                            &mut w,
+                            WriteScanMode::ALL,
+                        );
+                        for id in w {
+                            self.invalidate_written(&id, active);
+                        }
                     }
                     other => {
                         let mut w = HashSet::new();
@@ -1702,7 +1712,17 @@ fn elide_dead_sfp_len_reads(stmts: &mut Vec<Stmt>) {
                     }
                     Stmt::Block(b) => self.process_stmts(b, active),
                     Stmt::Labeled(_, inner) => {
-                        self.process_stmts(std::slice::from_mut(inner.as_mut()), active);
+                        let mut inner_act = active.clone();
+                        self.process_stmts(std::slice::from_mut(inner.as_mut()), &mut inner_act);
+                        let mut w = HashSet::new();
+                        collect_written_idents_stmts_with(
+                            std::slice::from_ref(inner.as_ref()),
+                            &mut w,
+                            WriteScanMode::ALL,
+                        );
+                        for id in w {
+                            self.invalidate_id(&id, active);
+                        }
                     }
                     Stmt::LoopForever(_, b) => {
                         let mut w = HashSet::new();
@@ -2200,7 +2220,20 @@ fn fold_fresh_object_field_reads(stmts: &mut Vec<Stmt>) {
                     }
                     Stmt::Block(b) => self.process_stmts(b, active),
                     Stmt::Labeled(_, inner) => {
-                        self.process_stmts(std::slice::from_mut(inner.as_mut()), active);
+                        let mut inner_act = active.clone();
+                        self.process_stmts(std::slice::from_mut(inner.as_mut()), &mut inner_act);
+                        let slice = std::slice::from_ref(inner.as_ref());
+                        if stmts_have_non_panic_call(slice) {
+                            self.invalidate_members(active);
+                        }
+                        let mut prop_w = HashSet::new();
+                        collect_any_prop_name_writes_stmts(slice, &mut prop_w);
+                        self.invalidate_props(&prop_w, active);
+                        let mut w = HashSet::new();
+                        collect_written_idents_stmts_with(slice, &mut w, WriteScanMode::ALL);
+                        for id in w {
+                            self.invalidate_id(&id, active);
+                        }
                     }
                     Stmt::LoopForever(_, b) => {
                         if stmts_have_non_panic_call(b) {

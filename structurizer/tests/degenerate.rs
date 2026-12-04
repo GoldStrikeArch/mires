@@ -178,3 +178,38 @@ fn deep_nesting_falls_back_instead_of_overflowing() {
         assert!(!out.stats.irreducible);
     }
 }
+
+#[test]
+fn long_straight_line_goto_chain_does_not_overflow_small_stack() {
+    // Mirrors large unrolled FFT butterflies (`rustfft`, `MIRES-ECO-007`): thousands of
+    // straight-line `Goto` blocks must run in O(1) Rust stack without overflowing a small
+    // worker-thread stack or falling back to a dispatch loop.
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let n: u32 = 5_000;
+            let mut blocks: Vec<Block<&str, &str>> = Vec::with_capacity(n as usize + 1);
+            for i in 0..n {
+                blocks.push(Block {
+                    stmts: "s",
+                    term: Term::Goto(BlockId(i + 1)),
+                });
+            }
+            blocks.push(Block {
+                stmts: "s",
+                term: Term::Return,
+            });
+            let out = structure(
+                Cfg {
+                    entry: BlockId(0),
+                    blocks,
+                },
+                &Options::default(),
+            )
+            .unwrap();
+            assert_eq!(out.stats.dispatch_fallbacks, 0);
+            assert!(!out.stats.whole_body_dispatch);
+        })
+        .expect("spawn small-stack test thread");
+    handle.join().expect("small-stack thread must not overflow");
+}

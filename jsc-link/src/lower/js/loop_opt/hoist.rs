@@ -86,7 +86,7 @@ impl LicmState {
 struct HoistPropsCx<'a> {
     local_names: &'a mut HashSet<String>,
     extra_decls: &'a mut Vec<(String, Option<Expr>)>,
-    escaped_locals: &'a HashSet<String>,
+    escaped_locals: &'a mut HashSet<String>,
     immutable_slices: &'a HashSet<String>,
 }
 
@@ -111,13 +111,13 @@ pub(in super::super) fn hoist_loop_invariant_props(
     simplify_clean_bstr_slice_ops(stmts, local_names);
     sink_speculative_loop_stmts(stmts, local_names);
     let mut escaped_locals: HashSet<String> = HashSet::new();
-    collect_escaped_idents_stmts(stmts, &mut escaped_locals);
+    collect_escaped_idents_stmts(stmts, local_names, &mut escaped_locals);
     let mut state = LicmState::default();
     state.non_null.extend(immutable_slices.iter().cloned());
     let mut cx = HoistPropsCx {
         local_names,
         extra_decls,
-        escaped_locals: &escaped_locals,
+        escaped_locals: &mut escaped_locals,
         immutable_slices,
     };
     hoist_props_in_block(stmts, &mut cx, &mut state);
@@ -568,10 +568,16 @@ fn hoist_loop_field_props(
         })
         .collect();
     field_cands.sort();
-    if !field_cands.is_empty() {
+    let hoisted_any = !field_cands.is_empty();
+    if hoisted_any {
         let mut f_subst: HashMap<(String, String), String> = HashMap::new();
         for (obj, prop) in field_cands {
             let tmp = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hp_");
+            // `$hp_*` is loaded from an object field (`obj.prop`), so it aliases whatever
+            // mutable container lives at `obj.prop` (e.g. `self.entries` in `Slab::shrink_to_fit`).
+            // Marking it escaped prevents Round 2 from hoisting mutable `.len`/`.buf`/`.off`
+            // properties across writes through another alias (`c.len = f`) or calls.
+            cx.escaped_locals.insert(tmp.clone());
             pre_hoisted_stmts.push(jsast::assign_stmt(
                 jsast::id(&tmp),
                 Expr::Member(Box::new(Expr::Ident(obj.clone())), prop.clone()),
@@ -586,6 +592,18 @@ fn hoist_loop_field_props(
     if let Some(lp) = loop_stmt.as_loop_mut() {
         let mut aliases = HashMap::new();
         propagate_loop_slice_aliases_stmts(lp.body, &analysis.assigned_in_loop, &mut aliases);
+    }
+    // Refresh per-(ident, prop) writes after Round 1 rewrites (e.g. `a.entries.len = f` ->
+    // `$hp_0.len = f`) so Round 2 observes direct writes to hoisted temps too.
+    if hoisted_any {
+        if let Some(lp) = loop_stmt.as_loop() {
+            if let Some(c) = lp.cond {
+                collect_prop_writes_expr(c, &mut analysis.props_written_in_loop);
+                collect_any_prop_name_writes_expr(c, &mut analysis.any_prop_name_written);
+            }
+            collect_prop_writes_stmts(lp.body, &mut analysis.props_written_in_loop);
+            collect_any_prop_name_writes_stmts(lp.body, &mut analysis.any_prop_name_written);
+        }
     }
 }
 
@@ -1235,12 +1253,53 @@ fn extract_iter0_guard_and_bases(stmt: &Stmt) -> Option<(Expr, HashSet<String>)>
     (!bases.is_empty()).then_some((guard, bases))
 }
 
-fn collect_escaped_idents_stmts(stmts: &[Stmt], escaped: &mut HashSet<String>) {
-    struct EscapedCollector<'a>(&'a mut HashSet<String>);
+fn is_fresh_unaliased_rhs(expr: &Expr) -> bool {
+    match expr {
+        Expr::Object(_) | Expr::Array(_) | Expr::New(..) => true,
+        Expr::Call(callee, _) => match callee.as_ref() {
+            Expr::Ident(n) => n.strip_prefix("$rt_").is_some_and(is_non_null_rt_method),
+            _ => rt_member(callee).is_some_and(is_non_null_rt_method),
+        },
+        _ => false,
+    }
+}
+
+fn collect_escaped_idents_stmts(
+    stmts: &[Stmt],
+    local_names: &HashSet<String>,
+    escaped: &mut HashSet<String>,
+) {
+    struct EscapedCollector<'a> {
+        escaped: &'a mut HashSet<String>,
+        fresh_defs: HashSet<String>,
+        non_fresh_defs: HashSet<String>,
+    }
+    impl EscapedCollector<'_> {
+        fn record_def(&mut self, dst: &str, rhs: &Expr) {
+            if is_fresh_unaliased_rhs(rhs) {
+                self.fresh_defs.insert(dst.to_owned());
+            } else {
+                self.non_fresh_defs.insert(dst.to_owned());
+            }
+        }
+    }
     impl Visit for EscapedCollector<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
-            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
-                jsast::walk_stmt(self, stmt);
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
+                    self.record_def(n, rhs);
+                    self.visit_expr(rhs);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(rhs) = init {
+                            self.record_def(n, rhs);
+                            self.visit_expr(rhs);
+                        }
+                    }
+                }
+                _ => jsast::walk_stmt(self, stmt),
             }
         }
         fn visit_expr(&mut self, expr: &Expr) {
@@ -1248,10 +1307,12 @@ fn collect_escaped_idents_stmts(stmts: &[Stmt], escaped: &mut HashSet<String>) {
                 Expr::Member(obj, prop)
                     if is_slice_prop(prop) && matches!(obj.as_ref(), Expr::Ident(_)) => {}
                 Expr::Ident(id) => {
-                    self.0.insert(id.clone());
+                    self.escaped.insert(id.clone());
                 }
                 Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
-                    if !matches!(l.as_ref(), Expr::Ident(_)) {
+                    if let Expr::Ident(dst) = l.as_ref() {
+                        self.record_def(dst, r);
+                    } else {
                         self.visit_expr(l);
                     }
                     if !matches!(r.as_ref(), Expr::Member(o, p) if is_slice_prop(p) && matches!(o.as_ref(), Expr::Ident(_)))
@@ -1269,10 +1330,15 @@ fn collect_escaped_idents_stmts(stmts: &[Stmt], escaped: &mut HashSet<String>) {
                 }
                 Expr::Arrow(params, ArrowBody::Expr(body)) => {
                     let mut inner = HashSet::new();
-                    EscapedCollector(&mut inner).visit_expr(body);
+                    let mut sub = EscapedCollector {
+                        escaped: &mut inner,
+                        fresh_defs: HashSet::new(),
+                        non_fresh_defs: HashSet::new(),
+                    };
+                    sub.visit_expr(body);
                     for id in inner {
                         if !params.iter().any(|p| p == &id) {
-                            self.0.insert(id);
+                            self.escaped.insert(id);
                         }
                     }
                 }
@@ -1281,7 +1347,20 @@ fn collect_escaped_idents_stmts(stmts: &[Stmt], escaped: &mut HashSet<String>) {
             }
         }
     }
-    EscapedCollector(escaped).visit_stmts(stmts);
+    let mut collector = EscapedCollector {
+        escaped,
+        fresh_defs: HashSet::new(),
+        non_fresh_defs: HashSet::new(),
+    };
+    collector.visit_stmts(stmts);
+    // Any local that is never initialized from a fresh allocation (e.g. a function parameter) or
+    // is ever assigned a non-fresh expression (e.g. `b = a.entries`, `b = arr[i]`, `b = helper()`)
+    // may already alias another reference to the same JS object at birth.
+    for id in local_names {
+        if !collector.fresh_defs.contains(id) || collector.non_fresh_defs.contains(id) {
+            collector.escaped.insert(id.clone());
+        }
+    }
 }
 
 struct PropWriteCollector<'a>(&'a mut HashSet<(String, String)>);
@@ -2399,7 +2478,9 @@ fn sink_in_loop_block(
                     if !pure && !dom_slice {
                         return None;
                     }
-                    // Ensure none of the operands read by `rhs` are overwritten in `between` or `cond`.
+                    // Ensure neither `dst` itself (WAW hazard: e.g. `had_errors = false` sunk past
+                    // an inner loop setting `had_errors = true`) nor any operand read by `rhs` is
+                    // overwritten in `between` or `cond`.
                     let mut written_between = HashSet::new();
                     collect_written_idents_stmts_with(
                         &between,
@@ -2407,7 +2488,7 @@ fn sink_in_loop_block(
                         WriteScanMode::ALL,
                     );
                     collect_written_idents_expr(&cond_clone, &mut written_between);
-                    if expr_reads_any_in(rhs, &written_between) {
+                    if written_between.contains(dst) || expr_reads_any_in(rhs, &written_between) {
                         return None;
                     }
                     if expr_reads_non_local_ident(rhs, local_names)
@@ -2879,6 +2960,143 @@ mod v6_2d_tests {
         assert!(
             !js.contains("$hp_"),
             "f.i1 written via f[\"i1\"] = ... must not be hoisted out of loop:\n{js}"
+        );
+    }
+
+    #[test]
+    fn hoisted_field_alias_does_not_hoist_mutated_len_across_other_alias() {
+        // Mirrors `slab::Slab::shrink_to_fit` (`MIRES-ECO-025`): `a.entries` is loaded twice inside
+        // the loop (`b = a.entries` reads `.buf`/`.len`; `c = a.entries` mutates `c.len`).
+        // Round 1 hoists `a.entries` to `$hp_0`; Round 2 MUST NOT hoist `$hp_0.len` because
+        // `$hp_0` aliases `c` whose `.len` is mutated inside the loop!
+        let mut body = vec![
+            jsast::assign_stmt(
+                jsast::id("init"),
+                jsast::member(jsast::member(jsast::id("a"), "entries"), "len"),
+            ),
+            Stmt::LoopForever(
+                None,
+                vec![
+                    jsast::assign_stmt(jsast::id("b"), jsast::member(jsast::id("a"), "entries")),
+                    jsast::assign_stmt(jsast::id("buf"), jsast::member(jsast::id("b"), "buf")),
+                    jsast::assign_stmt(jsast::id("len"), jsast::member(jsast::id("b"), "len")),
+                    Stmt::If(
+                        jsast::binary(BinOp::Ge, jsast::id("len"), Expr::Num(1.0)),
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::id("c"),
+                                jsast::member(jsast::id("a"), "entries"),
+                            ),
+                            jsast::assign_stmt(
+                                jsast::member(jsast::id("c"), "len"),
+                                jsast::binary(
+                                    BinOp::Sub,
+                                    jsast::member(jsast::id("c"), "len"),
+                                    Expr::Num(1.0),
+                                ),
+                            ),
+                        ],
+                        Some(vec![Stmt::Break(None)]),
+                    ),
+                ],
+            ),
+        ];
+        let mut locals: HashSet<String> = ["a", "init", "b", "c", "buf", "len"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut extra_decls = Vec::new();
+        hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+        let js = jsast::stmt_to_string(&jsast::function("shrink_like", vec!["a".into()], body));
+        assert!(
+            !js.contains("$hl_"),
+            "mutated `entries.len` must NOT be hoisted out of the loop:\n{js}"
+        );
+    }
+
+    #[test]
+    fn non_fresh_local_alias_does_not_hoist_len_across_call_or_len_write() {
+        // `v = a.entries` before the loop aliases `a.entries`: a call `mutate(a)` inside the loop
+        // may mutate `a.entries.len`, so `v.len` must not be hoisted.
+        let mut body = vec![
+            jsast::assign_stmt(jsast::id("v"), jsast::member(jsast::id("a"), "entries")),
+            Stmt::LoopForever(
+                None,
+                vec![
+                    Stmt::If(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(jsast::id("v"), "len"),
+                            Expr::Num(0.0),
+                        ),
+                        vec![Stmt::Break(None)],
+                        None,
+                    ),
+                    Stmt::ExprStmt(jsast::call(jsast::id("mutate"), vec![jsast::id("a")])),
+                ],
+            ),
+        ];
+        let mut locals: HashSet<String> = ["a", "v"].into_iter().map(str::to_owned).collect();
+        let mut extra_decls = Vec::new();
+        hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+        let js = jsast::stmt_to_string(&jsast::function("call_mut", vec!["a".into()], body));
+        assert!(
+            !js.contains("$hl_"),
+            "non-fresh field alias `v = a.entries` must not hoist `v.len` across a call:\n{js}"
+        );
+    }
+
+    #[test]
+    fn sink_does_not_move_write_past_intermediate_write_to_same_local() {
+        // Mirrors `encoding_rs` `decode_*_to_cow` (`MIRES-ECO-002`): `had_errors = false` before an
+        // inner loop that conditionally sets `had_errors = true`, followed by an `if` reading
+        // `had_errors` in only one arm. Sinking `had_errors = false` past the inner loop clobbers
+        // `had_errors = true` (WAW hazard).
+        let mut body = vec![Stmt::LoopForever(
+            None,
+            vec![
+                jsast::assign_stmt(jsast::id("had_errors"), Expr::Bool(false)),
+                Stmt::LoopForever(
+                    None,
+                    vec![Stmt::If(
+                        jsast::id("bad"),
+                        vec![
+                            jsast::assign_stmt(jsast::id("had_errors"), Expr::Bool(true)),
+                            Stmt::Break(None),
+                        ],
+                        Some(vec![Stmt::Break(None)]),
+                    )],
+                ),
+                Stmt::If(
+                    jsast::id("done"),
+                    vec![
+                        jsast::assign_stmt(jsast::id("out"), jsast::id("had_errors")),
+                        Stmt::Break(None),
+                    ],
+                    Some(vec![Stmt::Break(None)]),
+                ),
+            ],
+        )];
+        let mut locals: HashSet<String> = ["bad", "done", "had_errors", "out"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut extra_decls = Vec::new();
+        hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+        let js = jsast::stmt_to_string(&jsast::function(
+            "decode_like",
+            vec!["bad".into(), "done".into()],
+            body,
+        ));
+        let pos_false = js
+            .find("had_errors = false")
+            .expect("had_errors = false preserved");
+        let pos_true = js
+            .find("had_errors = true")
+            .expect("had_errors = true preserved");
+        assert!(
+            pos_false < pos_true,
+            "had_errors = false must stay BEFORE inner loop's had_errors = true:\n{js}"
         );
     }
 }

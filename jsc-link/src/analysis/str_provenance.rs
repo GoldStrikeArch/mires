@@ -3264,41 +3264,99 @@ pub fn compute_fat_region_with_mode(
     let mut bstr_vtable_methods: BTreeSet<&str> = BTreeSet::new();
     let mut bstr_statics: BTreeSet<&str> = BTreeSet::new();
     let mut bstr_fn_ptrs: BTreeSet<&str> = BTreeSet::new();
-    while let Some(cur) = bstr_q.pop_front() {
-        if let Some(vts) = func_vtables.get(cur) {
-            let mut vt_q: VecDeque<&str> = vts.iter().copied().collect();
-            while let Some(vt) = vt_q.pop_front() {
-                if bstr_vtables.insert(vt) {
-                    let (_, _, methods, supers) = vtable_info(vt);
-                    for m in methods {
-                        bstr_vtable_methods.insert(m);
-                        if r_all.contains(m) && !r_up.contains(m) && bstr_funcs.insert(m) {
-                            bstr_q.push_back(m);
+    let mut bstr_vt_q: VecDeque<&str> = VecDeque::new();
+    let mut bstr_st_q: VecDeque<&str> = VecDeque::new();
+    loop {
+        let mut progressed = false;
+        while let Some(cur) = bstr_q.pop_front() {
+            progressed = true;
+            if let Some(vts) = func_vtables.get(cur) {
+                for &vt in vts {
+                    if bstr_vtables.insert(vt) {
+                        bstr_vt_q.push_back(vt);
+                    }
+                }
+            }
+            if let Some(sts) = func_statics.get(cur) {
+                for &st in sts {
+                    if bstr_statics.insert(st) {
+                        bstr_st_q.push_back(st);
+                    }
+                }
+            }
+            if let Some(fps) = func_fn_ptrs.get(cur) {
+                for &fp in fps {
+                    bstr_fn_ptrs.insert(fp);
+                    if r_all.contains(fp) && !r_up.contains(fp) && bstr_funcs.insert(fp) {
+                        bstr_q.push_back(fp);
+                    }
+                }
+            }
+            if let Some(callees) = callees_of.get(cur) {
+                for &callee in callees {
+                    if r_all.contains(callee) && !r_up.contains(callee) && bstr_funcs.insert(callee)
+                    {
+                        bstr_q.push_back(callee);
+                    }
+                }
+            }
+        }
+        while let Some(vt) = bstr_vt_q.pop_front() {
+            progressed = true;
+            let (_, _, methods, supers) = vtable_info(vt);
+            for m in methods {
+                bstr_vtable_methods.insert(m);
+                if r_all.contains(m) && !r_up.contains(m) && bstr_funcs.insert(m) {
+                    bstr_q.push_back(m);
+                }
+            }
+            for sv in supers {
+                if bstr_vtables.insert(sv) {
+                    bstr_vt_q.push_back(sv);
+                }
+            }
+        }
+        while let Some(st) = bstr_st_q.pop_front() {
+            progressed = true;
+            let Some(st_item) = table.get(st) else {
+                continue;
+            };
+            let Some((body, interns)) = st_item.jir.body.as_ref().zip(st_item.jir.interns()) else {
+                continue;
+            };
+            if let BodyKind::Static { init, .. } = &body.kind {
+                let mut init_vts = BTreeSet::new();
+                let mut init_sts = BTreeSet::new();
+                let mut init_fps = BTreeSet::new();
+                collect_const_vtable_and_static_refs(init, interns, &mut init_vts, &mut init_sts);
+                collect_const_fn_refs(init, interns, &mut init_fps);
+                for vt in init_vts {
+                    if let Some(&k) = all_vtable_names.get(vt) {
+                        if bstr_vtables.insert(k) {
+                            bstr_vt_q.push_back(k);
                         }
                     }
-                    for sv in supers {
-                        vt_q.push_back(sv);
+                }
+                for sub_st in init_sts {
+                    if let Some(&k) = all_static_names.get(sub_st) {
+                        if bstr_statics.insert(k) {
+                            bstr_st_q.push_back(k);
+                        }
+                    }
+                }
+                for fp in init_fps {
+                    if let Some(af) = by_name.get(fp) {
+                        let k = af.name.as_str();
+                        bstr_fn_ptrs.insert(k);
+                        if r_all.contains(k) && !r_up.contains(k) && bstr_funcs.insert(k) {
+                            bstr_q.push_back(k);
+                        }
                     }
                 }
             }
         }
-        if let Some(sts) = func_statics.get(cur) {
-            bstr_statics.extend(sts.iter().copied());
-        }
-        if let Some(fps) = func_fn_ptrs.get(cur) {
-            for &fp in fps {
-                bstr_fn_ptrs.insert(fp);
-                if r_all.contains(fp) && !r_up.contains(fp) && bstr_funcs.insert(fp) {
-                    bstr_q.push_back(fp);
-                }
-            }
-        }
-        if let Some(callees) = callees_of.get(cur) {
-            for &callee in callees {
-                if r_all.contains(callee) && !r_up.contains(callee) && bstr_funcs.insert(callee) {
-                    bstr_q.push_back(callee);
-                }
-            }
+        if !progressed {
+            break;
         }
     }
 
@@ -3337,7 +3395,9 @@ pub fn compute_fat_region_with_mode(
         if let BodyKind::Static { init, .. } = &body.kind {
             let mut init_vts = BTreeSet::new();
             let mut init_sts = BTreeSet::new();
+            let mut init_fps = BTreeSet::new();
             collect_const_vtable_and_static_refs(init, interns, &mut init_vts, &mut init_sts);
+            collect_const_fn_refs(init, interns, &mut init_fps);
             for vt in init_vts {
                 let (carries, _, _, _) = vtable_info(vt);
                 if carries && !fat_vtables_all.contains(vt) {
@@ -3347,6 +3407,18 @@ pub fn compute_fat_region_with_mode(
                         );
                     }
                     return FatStrRegion::default();
+                }
+            }
+            for fp in init_fps {
+                if let Some(af) = by_name.get(fp) {
+                    if func_sig_may_carry_str(af) && !r_all.contains(af.name.as_str()) {
+                        if debug {
+                            eprintln!(
+                                "[str-prov.region] fail-closed: fat static `{st}` references !R fn `{fp}`"
+                            );
+                        }
+                        return FatStrRegion::default();
+                    }
                 }
             }
             for sub_st in init_sts {
@@ -6525,6 +6597,267 @@ mod tests {
         assert!(
             !declined_region.enabled,
             "vtable with unmanaged &str method must fail closed"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "self-contained fixture constructing functions and nested statics for transitive !R static closure test"
+    )]
+    fn region_fails_closed_when_bstr_static_transitively_references_fat_str_static() {
+        // `!R` (`main`) references `OUTER_STATIC` whose initializer points to `INNER_STR_STATIC`
+        // (carrying `&str`). `R` (`fat_entry`) directly references `INNER_STR_STATIC`. Transitive
+        // `!R` static closure must detect that `INNER_STR_STATIC` is shared between `R` and `!R`
+        // and fail closed instead of emitting `INNER_STR_STATIC` as a fat-slice object for `!R`.
+        let run_case = |outer_refs_inner: bool| -> FatStrRegion {
+            let mut fb = FixtureBuilder::new();
+            let ref_inner_ty = TypeId(401);
+            fb.interns.types.insert(make_desc(
+                401,
+                TypeKind::Reference {
+                    pointee: fb.ref_str_ty,
+                    mutable: false,
+                },
+                Some(4),
+                None,
+                Some(PointerForm::Thin),
+                false,
+            ));
+
+            let inner_name = JsName::new("INNER_STR_STATIC".to_owned());
+            let outer_name = JsName::new("OUTER_STATIC".to_owned());
+            let inner_sym = fb.interns.intern_str(inner_name.as_str());
+            let outer_sym = fb.interns.intern_str(outer_name.as_str());
+            let entry_sym = fb.interns.intern_str("fat_entry");
+            let shared_sym = fb.interns.intern_str("shared");
+            let inner_def = DefinitionId {
+                crate_id: 99,
+                local_hash: 10,
+            };
+            let outer_def = DefinitionId {
+                crate_id: 99,
+                local_hash: 11,
+            };
+
+            // `fat_entry() -> usize`: observes `&str` pointer provenance via sub AND reads
+            // `INNER_STR_STATIC`.
+            let fat_entry_fn = make_func(
+                99,
+                2,
+                vec![],
+                fb.usize_ty,
+                vec![fb.ref_str_ty, fb.ptr_u8_ty, fb.usize_ty, fb.usize_ty],
+                vec![
+                    op(
+                        Some(0),
+                        OpKind::Const(ConstTree::Global {
+                            target: GlobalReference::Static {
+                                definition: inner_def,
+                                link_name: inner_sym,
+                            },
+                            offset: 0,
+                        }),
+                    ),
+                    op(
+                        Some(1),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: fb.ref_str_ty,
+                            to: fb.ptr_u8_ty,
+                        },
+                    ),
+                    op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: ValueId(1),
+                            from: fb.ptr_u8_ty,
+                            to: fb.usize_ty,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Binary {
+                            op: BinaryOp::Sub,
+                            l: ValueId(2),
+                            r: ValueId(2),
+                            ty: fb.usize_ty,
+                        },
+                    ),
+                ],
+                RTerm::Return(Some(ValueId(3))),
+            );
+
+            // Exported `main() -> usize` (stays in !R): reads `OUTER_STATIC` and calls `fat_entry`.
+            let main_fn = make_func(
+                99,
+                1,
+                vec![],
+                fb.usize_ty,
+                vec![ref_inner_ty, fb.usize_ty],
+                vec![
+                    op(
+                        Some(0),
+                        OpKind::Const(ConstTree::Global {
+                            target: GlobalReference::Static {
+                                definition: outer_def,
+                                link_name: outer_sym,
+                            },
+                            offset: 0,
+                        }),
+                    ),
+                    op(
+                        Some(1),
+                        OpKind::Call {
+                            callee: Callee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 99,
+                                        local_hash: 2,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: entry_sym,
+                            },
+                            function: None,
+                            args: vec![],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                            host: None,
+                        },
+                    ),
+                ],
+                RTerm::Return(Some(ValueId(1))),
+            );
+
+            let abi = main_fn.sig.abi;
+            let make_static_item = |name: &JsName,
+                                    def: DefinitionId,
+                                    ty: TypeId,
+                                    init: ConstTree,
+                                    refs: &[&str],
+                                    interns: &Interns|
+             -> LinkItem {
+                let mut jir = LinkJir::default();
+                jir.use_interns(interns.clone());
+                jir.body = Some(Body {
+                    item: ItemId {
+                        definition: def,
+                        instantiation: 1,
+                    },
+                    kind: BodyKind::Static {
+                        mutable: false,
+                        init,
+                    },
+                    semantic: BodySemantic::Ordinary,
+                    signature: rcgjs_object::jir::semantic::Signature {
+                        arguments: Vec::new(),
+                        result: ty,
+                        abi,
+                    },
+                });
+                LinkItem {
+                    name: name.clone(),
+                    kind: ItemKind::Static,
+                    js: String::new(),
+                    refs: refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: name.as_str().to_owned(),
+                    crate_name: "user".to_owned(),
+                    order: None,
+                    map: ItemMap::default(),
+                    dts: None,
+                    optimization: OptimizationInfo::default(),
+                    allocator_provider: AllocatorProvider::Default,
+                    jir,
+                }
+            };
+
+            let inner_item = make_static_item(
+                &inner_name,
+                inner_def,
+                fb.ref_str_ty,
+                ConstTree::Str(shared_sym),
+                &[],
+                &fb.interns,
+            );
+            let outer_item = if outer_refs_inner {
+                make_static_item(
+                    &outer_name,
+                    outer_def,
+                    ref_inner_ty,
+                    ConstTree::Global {
+                        target: GlobalReference::Static {
+                            definition: inner_def,
+                            link_name: inner_sym,
+                        },
+                        offset: 0,
+                    },
+                    &["INNER_STR_STATIC"],
+                    &fb.interns,
+                )
+            } else {
+                make_static_item(
+                    &outer_name,
+                    outer_def,
+                    fb.unit_ty,
+                    ConstTree::Unit,
+                    &[],
+                    &fb.interns,
+                )
+            };
+
+            let (main_k, main_item, main_f) = fb.make_item(
+                "main",
+                "user",
+                99,
+                1,
+                Linkage::exported("main".into()),
+                &["fat_entry", "OUTER_STATIC"],
+                main_fn,
+            );
+            let (entry_k, entry_item, entry_f) = fb.make_item(
+                "fat_entry",
+                "user",
+                99,
+                2,
+                Linkage::internal(),
+                &["INNER_STR_STATIC"],
+                fat_entry_fn,
+            );
+
+            let mut table = BTreeMap::new();
+            table.insert(main_k.clone(), main_item);
+            table.insert(entry_k.clone(), entry_item);
+            table.insert(inner_name, inner_item);
+            table.insert(outer_name, outer_item);
+
+            let mut funcs = BTreeMap::new();
+            funcs.insert(main_k, Ok(main_f));
+            funcs.insert(entry_k, Ok(entry_f));
+
+            compute_fat_region_with_mode(
+                &table,
+                &funcs,
+                &BTreeMap::new(),
+                &crate::lower::js::unsize::VtableIndex::new(),
+                &[],
+                false,
+                true,
+                StrProvenanceMode::Auto,
+            )
+        };
+
+        assert!(
+            run_case(false).enabled,
+            "control case: disjoint statics should keep fat region enabled"
+        );
+        assert!(
+            !run_case(true).enabled,
+            "shared `&str` static reached transitively through `!R` outer static must fail closed"
         );
     }
 }

@@ -3699,3 +3699,84 @@ fn track_7e_fflate_offset_bce_zero_offset_rebase_match_chain_and_bitmask_non_poi
         "conditional small bitmask `dst = sym & 31` must NOT poison `li <= syms_len` guard:\n{emit_js}"
     );
 }
+
+#[test]
+fn fold_fresh_array_const_reads_disqualifies_all_multi_branch_alias_sources() {
+    // Mirrors `regex-syntax` HIR class intersection (`MIRES-ECO-003`): `M` is assigned `S` in the
+    // `then` branch and `s` in the `else` branch, then mutated via `M[0] = u`. Disqualification of
+    // `M` must propagate to BOTH `S` and `s`, so `S = [c]` is NOT deleted as dead.
+    let mut decl = Stmt::FunctionDecl {
+        name: "class_intersect_like".to_owned(),
+        params: vec![
+            "cond".to_owned(),
+            "c".to_owned(),
+            "d".to_owned(),
+            "u".to_owned(),
+        ],
+        body: vec![
+            jsast::lets(vec![
+                ("S".to_owned(), None),
+                ("s".to_owned(), None),
+                ("M".to_owned(), None),
+                ("out".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("S"), Expr::Array(vec![jsast::id("c")])),
+            jsast::assign_stmt(jsast::id("s"), Expr::Array(vec![jsast::id("d")])),
+            Stmt::If(
+                jsast::id("cond"),
+                vec![jsast::assign_stmt(jsast::id("M"), jsast::id("S"))],
+                Some(vec![jsast::assign_stmt(jsast::id("M"), jsast::id("s"))]),
+            ),
+            jsast::assign_stmt(jsast::index(jsast::id("M"), Expr::Num(0.0)), jsast::id("u")),
+            jsast::assign_stmt(
+                jsast::id("out"),
+                jsast::index(jsast::id("S"), Expr::Num(0.0)),
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ],
+    };
+    run_speed_post_opts(&mut decl);
+    let js = jsast::stmt_to_string(&decl);
+    assert!(
+        js.contains("S = [c]") && js.contains("s = [d]"),
+        "multi-branch alias mutation `M[0] = u` must disqualify both `S` and `s`:\n{js}"
+    );
+    assert!(
+        js.contains("S[0]"),
+        "`S[0]` read after `M[0] = u` must not be folded back to stale `c`:\n{js}"
+    );
+}
+
+#[test]
+fn fold_fresh_array_const_reads_invalidates_captured_ident_after_labeled_break() {
+    let mut decl = Stmt::FunctionDecl {
+        name: "labeled_break_like".to_owned(),
+        params: vec!["cond".to_owned(), "x".to_owned()],
+        body: vec![
+            jsast::lets(vec![("arr".to_owned(), None), ("out".to_owned(), None)]),
+            jsast::assign_stmt(jsast::id("arr"), Expr::Array(vec![jsast::id("x")])),
+            Stmt::Labeled(
+                "L0".to_owned(),
+                Box::new(Stmt::Block(vec![Stmt::If(
+                    jsast::id("cond"),
+                    vec![
+                        jsast::assign_stmt(jsast::id("x"), Expr::Num(99.0)),
+                        Stmt::Break(Some("L0".to_owned())),
+                    ],
+                    None,
+                )])),
+            ),
+            jsast::assign_stmt(
+                jsast::id("out"),
+                jsast::index(jsast::id("arr"), Expr::Num(0.0)),
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ],
+    };
+    run_speed_post_opts(&mut decl);
+    let js = jsast::stmt_to_string(&decl);
+    assert!(
+        js.contains("arr = [x]") && js.contains("arr[0]"),
+        "labeled block mutating `x` before `break L0` must prevent folding `arr[0]` to post-break `x`:\n{js}"
+    );
+}
