@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end live verification of Wave 5B (mires-react + mires-react-macro + vite-plugin-mires
 # React Fast Refresh HMR + examples/vite-react-app):
-#   1. Native `cargo +stable test --offline` on a temp copy of `examples/vite-react-app`
+#   1. Native `cargo +stable test` on a temp copy of `examples/vite-react-app`
 #      (leaving `examples/vite-react-app/` clean with zero stray Cargo.lock/target/dist).
 #   2. `cargo-mires build` in BOTH `dev` and `release` profiles (`--message-format json --dts
 #      --source-map`), verifying `external_imports` and all emitted `.mjs`, `.mjs.map`, `.d.mts`.
@@ -72,7 +72,7 @@ fs.writeFileSync(p, updated);
 EOF
 
 echo "==> Step 1: Running native cargo +stable test on temp copy of examples/vite-react-app"
-cargo +stable test --offline \
+cargo +stable test \
 	--manifest-path "$app_dir/Cargo.toml" \
 	--target-dir "$target_dir"
 

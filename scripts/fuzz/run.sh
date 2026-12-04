@@ -1072,7 +1072,6 @@ done
 # shellcheck source=../integration-lock.sh disable=SC1091
 source "$script_dir/integration-lock.sh"
 jsc_target_name=""
-jsc_panic_mode=""
 jsc_select_mode "$root" || exit 2
 
 work_root="$root/build/fuzz"

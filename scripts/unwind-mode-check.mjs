@@ -10,7 +10,7 @@
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
-const [program, shim, name] = process.argv.slice(2)
+const [program, shim, name, panicMode = 'unwind'] = process.argv.slice(2)
 const guarded = (name) => ({ export: name, guard: 1, value: 3 })
 const fixtures = {
   '290_extern_c_import_rejected': { exports: [guarded('guarded_import')] },
@@ -47,7 +47,9 @@ for (const entry of spec.exports) {
     } catch (error) {
       caught = error
     }
-    const expected = throwing ? [-1, entry.guard] : [2, entry.guard]
+    const expected = throwing
+      ? (panicMode === 'abort' ? [-1] : [-1, entry.guard])
+      : [2, entry.guard]
     const passed = JSON.stringify(notes) === JSON.stringify(expected)
       && (throwing ? caught === marker && returned === undefined : caught === undefined && returned === entry.value)
     rows.push({

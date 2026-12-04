@@ -26,9 +26,11 @@
 #
 # 290, 293-299, and 310-312 lose a destructor on a host exception if they build in unwind mode, so
 # there each must be refused, with messages that contain every fragment `refusal` lists (each names
-# the fix, extern "C-unwind"), and nothing may be linked. In abort mode every fixture compiles and
-# js-cleanup keeps the drop. 313 compiles and passes in both modes. A fixture that `dependency`
-# names is compiled against that crate, built from examples/unwind-tests/deps/ first.
+# the fix, extern "C-unwind"), and nothing may be linked. In abort mode every fixture compiles
+# cleanly (no unwind_check refusal), passes normal-path drops, and propagates the host exception
+# marker untouched without landing-pad drops (`js-cleanup` is a compatibility no-op). 313 compiles
+# and passes in both modes. A fixture that `dependency` names is compiled against that crate, built
+# from examples/unwind-tests/deps/ first.
 #
 # Every result is retained. SKIP_BUILD=1 reuses the backend.
 set -euo pipefail
@@ -89,14 +91,14 @@ refusal() {
 # Runs the compiled fixture $1 in node; uses scripts/unwind-mode-check.mjs for 290..299 and
 # handles 310..313 locally so this script stays self-contained for the qualification fixtures.
 run_fixture_check() {
-	local program=$1 shim=$2 name=$3
+	local program=$1 shim=$2 name=$3 panic_mode=${4:-unwind}
 	case "$name" in
 	310_* | 311_* | 312_* | 313_*)
-		node --input-type=module - "$program" "$shim" "$name" <<'EOF'
+		node --input-type=module - "$program" "$shim" "$name" "$panic_mode" <<'EOF'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
-const [program, shim, name] = process.argv.slice(2)
+const [program, shim, name, panicMode = 'unwind'] = process.argv.slice(2)
 const fixtures = {
   '310_transitive_extern_c_import_rejected': { exports: ['audit_entry'], throwNote: -1 },
   '311_transitive_c_rust_c_rejected': { exports: ['guarded_c_rust_c'], throwNote: -1 },
@@ -133,7 +135,9 @@ for (const fn of spec.exports) {
     } catch (error) {
       caught = error
     }
-    const expected = throwing ? [spec.throwNote, 1] : [2, 1]
+    const expected = throwing
+      ? (panicMode === 'abort' ? [spec.throwNote] : [spec.throwNote, 1])
+      : [2, 1]
     const passed = JSON.stringify(notes) === JSON.stringify(expected)
       && (throwing ? caught === marker && returned === undefined : caught === undefined && returned === 3)
     rows.push({
@@ -154,7 +158,7 @@ if (!report.passed) process.exitCode = 1
 EOF
 		;;
 	*)
-		node "$script_dir/unwind-mode-check.mjs" "$program" "$shim" "$name"
+		node "$script_dir/unwind-mode-check.mjs" "$program" "$shim" "$name" "$panic_mode"
 		;;
 	esac
 }
@@ -225,7 +229,7 @@ for setting in defaults inline-z; do
 				failures=$((failures + 1))
 				continue
 			fi
-			if run_fixture_check "$program" "$root/runtime/shim.js" "$name" \
+			if run_fixture_check "$program" "$root/runtime/shim.js" "$name" "$panic" \
 				>"$program.result.json" 2>"$program.result.log"; then
 				echo "$tag: normal and host-throw rows passed"
 			else

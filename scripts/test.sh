@@ -50,6 +50,9 @@
 #   NN.expect_abort marks a test that MUST compile, print its .expected and then
 #                   exit non-zero: a panic that reaches the `#[panic_handler]`.
 #                   A clean exit is a failure. (core suite only)
+#   NN.unwind_only  marks a test that requires `-Cpanic=unwind` (e.g. Drop guards
+#                   running across core panics via patches/unwind/*). Skipped when
+#                   `JSC_PANIC=abort`. (core suite only)
 #   NN.no_bigint    the program runs a second time on an engine without `BigInt`:
 #                   the global is deleted before anything loads. Its stdout must be
 #                   this file's lines up to an optional last line `-- throws [<text>]`;
@@ -514,12 +517,22 @@ for src in $core_sources; do
 	expected="$core_dir/$name.expected"
 	expect_fail="$core_dir/$name.expect_fail"
 	expect_abort="$core_dir/$name.expect_abort"
+	unwind_only="$core_dir/$name.unwind_only"
 	maxbytes_file=$(budget_file "$core_dir" "$name")
 	absent="$core_dir/$name.absent"
 	actual="$log_dir/$name.actual"
 	compile_log="$log_dir/$name.compile.log"
 	run_log="$log_dir/$name.run.log"
 	diff_log="$log_dir/$name.diff"
+
+	if [ "$jsc_panic_mode" = abort ] && [ -f "$unwind_only" ]; then
+		echo "==> $name (core)"
+		echo "    SKIP (JSC_PANIC=abort: test requires -Cpanic=unwind)"
+		record "core/$name" SKIP unwind-only
+		skipped=$((skipped + 1))
+		continue
+	fi
+
 	total=$((total + 1))
 
 	echo "==> $name (core)"
@@ -667,7 +680,7 @@ if [ "$pending" -ne 0 ]; then
 fi
 printf '\n'
 if [ "$skipped" -ne 0 ]; then
-	printf '%d skipped (JSC_PANIC=unwind, baseline lane)\n' "$skipped"
+	printf '%d skipped\n' "$skipped"
 fi
 echo "================================================================"
 

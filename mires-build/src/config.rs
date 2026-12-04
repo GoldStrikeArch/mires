@@ -1234,7 +1234,10 @@ mod tests {
             .unwrap();
         let source = fs::read_to_string(published).unwrap();
 
-        assert!(source.contains("let $rt_host_task ="), "{source}");
+        assert!(
+            source.contains("function $rt_host_task(") || source.contains("let $rt_host_task ="),
+            "{source}"
+        );
         assert!(source.contains("$rt_host_task as host_task,"), "{source}");
         assert!(!source.contains("host_try"), "{source}");
     }
