@@ -554,6 +554,18 @@ impl Path {
         }
     }
 
+    /// Converts a `Box<Path>` into a [`PathBuf`] without copying or allocating.
+    #[must_use]
+    #[inline]
+    pub fn into_path_buf(self: Box<Path>) -> PathBuf {
+        let raw = Box::into_raw(self);
+        // SAFETY: `Path` is `#[repr(transparent)]` over `OsStr`.
+        let boxed: Box<OsStr> = unsafe { Box::from_raw(raw as *mut OsStr) };
+        PathBuf {
+            inner: boxed.into_os_string(),
+        }
+    }
+
     /// Returns `true` if the `Path` is absolute (starts with `'/'`).
     #[must_use]
     #[inline]
@@ -1162,5 +1174,62 @@ impl PartialEq<&str> for PathBuf {
     #[inline]
     fn eq(&self, other: &&str) -> bool {
         self.as_path() == Path::new(*other)
+    }
+}
+
+impl From<&Path> for Box<Path> {
+    /// Copies the path into a newly allocated `Box<Path>`.
+    #[inline]
+    fn from(p: &Path) -> Box<Path> {
+        p.to_path_buf().into_boxed_path()
+    }
+}
+
+impl From<&mut Path> for Box<Path> {
+    /// Copies the path into a newly allocated `Box<Path>`.
+    #[inline]
+    fn from(p: &mut Path) -> Box<Path> {
+        Self::from(&*p)
+    }
+}
+
+impl From<Cow<'_, Path>> for Box<Path> {
+    /// Converts a `Cow<'_, Path>` into a `Box<Path>`, copying if borrowed.
+    #[inline]
+    fn from(cow: Cow<'_, Path>) -> Box<Path> {
+        match cow {
+            Cow::Borrowed(p) => Box::from(p),
+            Cow::Owned(p) => Box::from(p),
+        }
+    }
+}
+
+impl From<PathBuf> for Box<Path> {
+    /// Converts a [`PathBuf`] into a `Box<Path>` without copying or allocating.
+    #[inline]
+    fn from(p: PathBuf) -> Box<Path> {
+        p.into_boxed_path()
+    }
+}
+
+impl From<Box<Path>> for PathBuf {
+    /// Converts a `Box<Path>` into a [`PathBuf`] without copying or allocating.
+    #[inline]
+    fn from(boxed: Box<Path>) -> PathBuf {
+        boxed.into_path_buf()
+    }
+}
+
+impl Clone for Box<Path> {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.to_path_buf().into_boxed_path()
+    }
+}
+
+impl Default for Box<Path> {
+    #[inline]
+    fn default() -> Box<Path> {
+        PathBuf::new().into_boxed_path()
     }
 }

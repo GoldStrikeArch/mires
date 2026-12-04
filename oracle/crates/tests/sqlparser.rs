@@ -1,8 +1,3 @@
-// Compiler bug (MIRES-ECO-008): `core/src/array/iter.rs:74:50` transmute refusal triggered by
-// sqlparser under release-size and release-speed profiles.
-// Verified 100% passing in dev profile; gated on `cfg(debug_assertions)` until fixed.
-#![cfg(debug_assertions)]
-
 use sqlparser::ast::{SetExpr, Statement};
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;

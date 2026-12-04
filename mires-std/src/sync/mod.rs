@@ -16,6 +16,8 @@ pub use alloc_crate::sync::{Arc, Weak};
 pub use core_crate::sync::atomic;
 
 pub use mutex::{Mutex, MutexGuard};
+#[allow(deprecated)]
+pub use once_lock::ONCE_INIT;
 pub use once_lock::{LazyLock, Once, OnceLock, OnceState};
 pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 

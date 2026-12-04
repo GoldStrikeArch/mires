@@ -42,23 +42,23 @@ APPS_E2E_REPORT_JSON=/tmp/apps-e2e-metrics.json bash scripts/apps-e2e.sh --skip-
 3. **Multi-profile ESM compilation**: Compiles each app with `RCGJS_WITNESS_CHECK=1 cargo mires build --profile <dev|release-size|release-speed>` (with per-build timeout guard, plus `--npm` and `.d.mts` / `package.json` validation on `sql-notebook` and `crypto-vault`).
 4. **Multi-engine JS verification**: Executes each app's `harness.mjs` under **Node.js (V8)** and **Bun (JSC)**, asserting bit-identical deterministic digest parity with native Rust, interactive FFI / ES6 class / `JsUint8Array` / CSPRNG behavior, and logs raw + gzip bundle sizes.
 
-## Baseline Results (at `2e834f76`, Node v26.8.1 + Bun 1.4.5)
+## Verified Results (at `7d75c583`, Node.js V8 + Bun JSC — **24/24 PASS**)
 
-All 4 apps pass 100% of native `cargo test` and `cargo mires test --diff --compare-stdout` (13/13 unit tests with byte-exact stdout parity) as well as `dev` profile execution on both Node and Bun:
+All 3 Phase 4C bugs (`MIRES-4C-001`, `MIRES-4C-002`, `MIRES-4C-003`) are resolved on `main` (`b5457980` + `7d75c583`). All 4 apps pass 100% of native `cargo test`, `cargo mires test --diff --compare-stdout` (13/13 unit tests with byte-exact stdout parity), and **all 24/24 app × profile × engine cells** (`dev`, `release-size`, `release-speed` × Node + Bun) with `RCGJS_WITNESS_CHECK=1`:
 
 | App | `cargo mires test --diff` | Profile | Deterministic Digest | Raw Size | Gzip Size | Node (V8) | Bun (JSC) |
 | --- | --- | --- | --- | ---: | ---: | --- | --- |
-| `sql-notebook` | 4/4 PASS | `dev` (`--npm`) | `732c6ce322ceb23e` | 26,416.4 KB | 2,518.8 KB | PASS | PASS |
-| `sql-notebook` | 4/4 PASS | `release-size` | `732c6ce322ceb23e` | — | — | `XFAIL(MIRES-4C-001)` | `XFAIL(MIRES-4C-001)` |
-| `sql-notebook` | 4/4 PASS | `release-speed` | `732c6ce322ceb23e` | — | — | `XFAIL(MIRES-4C-001)` | `XFAIL(MIRES-4C-001)` |
-| `collab-markdown` | 3/3 PASS | `dev` | `a2b596c52416ba0e` | 21,090.9 KB | 2,026.2 KB | PASS | PASS |
-| `collab-markdown` | 3/3 PASS | `release-size` | `a2b596c52416ba0e` | — | — | `XFAIL(MIRES-4C-002)` | `XFAIL(MIRES-4C-002)` |
-| `collab-markdown` | 3/3 PASS | `release-speed` | `a2b596c52416ba0e` | — | — | `XFAIL(MIRES-4C-002)` | `XFAIL(MIRES-4C-002)` |
-| `vector-workbench` | 3/3 PASS | `dev` | `deaf3c4add37e600` | 2,471.6 KB | 323.7 KB | PASS | PASS |
-| `vector-workbench` | 3/3 PASS | `release-size` | `deaf3c4add37e600` | 582.2 KB | 148.6 KB | PASS | PASS |
-| `vector-workbench` | 3/3 PASS | `release-speed` | `deaf3c4add37e600` | 578.2 KB | 148.6 KB | PASS | PASS |
-| `crypto-vault` | 3/3 PASS | `dev` (`--npm`) | `9466094de3321c77..` | 3,596.0 KB | 445.4 KB | PASS | PASS |
-| `crypto-vault` | 3/3 PASS | `release-size` (`--npm`) | `9466094de3321c77..` | 831.4 KB | 202.2 KB | PASS | PASS |
-| `crypto-vault` | 3/3 PASS | `release-speed` (`--npm`) | `9466094de3321c77..` | 886.3 KB | 219.1 KB | PASS | PASS |
+| `sql-notebook` | 4/4 PASS | `dev` (`--npm`) | `732c6ce322ceb23e` | 26,551.0 KB | 2,526.3 KB | PASS | PASS |
+| `sql-notebook` | 4/4 PASS | `release-size` (`--npm`) | `732c6ce322ceb23e` | 5,734.2 KB | 1,139.8 KB | PASS | PASS |
+| `sql-notebook` | 4/4 PASS | `release-speed` (`--npm`) | `732c6ce322ceb23e` | 5,753.6 KB | 1,146.8 KB | PASS | PASS |
+| `collab-markdown` | 3/3 PASS | `dev` | `a2b596c52416ba0e` | 21,207.3 KB | 2,033.8 KB | PASS | PASS |
+| `collab-markdown` | 3/3 PASS | `release-size` | `a2b596c52416ba0e` | 4,115.8 KB | 843.1 KB | PASS | PASS |
+| `collab-markdown` | 3/3 PASS | `release-speed` | `a2b596c52416ba0e` | 4,114.9 KB | 844.3 KB | PASS | PASS |
+| `vector-workbench` | 3/3 PASS | `dev` | `deaf3c4add37e600` | 2,548.7 KB | 335.2 KB | PASS | PASS |
+| `vector-workbench` | 3/3 PASS | `release-size` | `deaf3c4add37e600` | 562.8 KB | 140.5 KB | PASS | PASS |
+| `vector-workbench` | 3/3 PASS | `release-speed` | `deaf3c4add37e600` | 559.0 KB | 140.6 KB | PASS | PASS |
+| `crypto-vault` | 3/3 PASS | `dev` (`--npm`) | `9466094de3321c77..` | 3,626.0 KB | 449.5 KB | PASS | PASS |
+| `crypto-vault` | 3/3 PASS | `release-size` (`--npm`) | `9466094de3321c77..` | 834.5 KB | 198.9 KB | PASS | PASS |
+| `crypto-vault` | 3/3 PASS | `release-speed` (`--npm`) | `9466094de3321c77..` | 889.4 KB | 215.9 KB | PASS | PASS |
 
-See [`discovered-bugs.json`](discovered-bugs.json) for full reproduction details and compiler root-cause notes on the 3 bugs discovered during Phase 4C stress testing (`MIRES-4C-001`, `MIRES-4C-002`, and `MIRES-4C-003`).
+See [`discovered-bugs.json`](discovered-bugs.json) for full root-cause notes and resolution commit SHAs for all 3 Phase 4C bugs (`MIRES-4C-001`, `MIRES-4C-002`, and `MIRES-4C-003`, all resolved).

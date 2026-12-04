@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "discoveredOnCommit": "93d864777b9c0e53b62b8200b965416d54eb75dd",
-  "reverifiedOnCommit": "b5457980",
+  "reverifiedOnCommit": "40abcf43",
   "summary": "Compiler, runtime, optimizer, and mires-std bugs surfaced by Wave 2C ecosystem crate onboarding (36 new crates.io integration suites in oracle/crates/tests/, 64 -> 101 upstream suites in oracle/upstream-crates/manifest.json).",
   "bugs": [
     {
@@ -75,7 +75,7 @@
     },
     {
       "id": "MIRES-ECO-006",
-      "status": "fixed_in_wave3a",
+      "status": "fixed",
       "fixedOnCommit": "b5457980",
       "crate": "miniz_oxide",
       "version": "0.8.9 / 0.9.1",
@@ -91,7 +91,7 @@
       "profiles": ["release-size", "release-speed"],
       "kind": "compile_refusal",
       "error": "JIR lowering failed (Some(Lower(Other { op: Region, detail: \"opt/sroa: JIR-R deref: v... has type cfb1622e7734f8af272d8d182905dc25, expected ...\" })))",
-      "mitigation": "Verified fixed on Wave 3A (b5457980) for flate2, hashbrown, hashlink, handlebars, and png compilation; oracle/crates/tests/wasmparser.rs remains dev-gated on base 93d86477."
+      "mitigation": "Fixed in Wave 3A (b5457980, slice_sink.rs); un-gated oracle/crates/tests/wasmparser.rs and verified 1/1 passing across dev, release-size, and release-speed on 40abcf43 with RCGJS_WITNESS_CHECK=1."
     },
     {
       "id": "MIRES-ECO-007",
@@ -106,18 +106,20 @@
     },
     {
       "id": "MIRES-ECO-008",
-      "status": "open",
+      "status": "fixed",
+      "fixedOnCommit": "7d75c583",
       "crate": "sqlparser",
       "version": "0.64.0",
       "test": "lib + oracle/crates/tests/sqlparser.rs",
       "profiles": ["release-size", "release-speed"],
       "kind": "compile_refusal",
       "error": "core/src/array/iter.rs:74:50: `transmute` between these types is not supported by rustc_codegen_js",
-      "mitigation": "oracle/crates/tests/sqlparser.rs gated with #![cfg(debug_assertions)]; manifest.json sets skipProfiles: [\"release-size\", \"release-speed\"] (passes 100% in dev)."
+      "mitigation": "Fixed in Wave 3B (4bdf7ae1, merged in 7d75c583: 1-element array transmute in unsize.rs + 15x large-crate link speedup). Un-gated oracle/crates/tests/sqlparser.rs (1/1 across dev, release-size, release-speed) and removed skipProfiles from oracle/upstream-crates/manifest.json (verified 152/152 passing across all 3 profiles = 456/456, 0 skips, RCGJS_WITNESS_CHECK=1 on 40abcf43)."
     },
     {
       "id": "MIRES-ECO-009",
-      "status": "open",
+      "status": "fixed",
+      "fixedOnCommit": "7075c567",
       "crate": "bytemuck",
       "version": "1.25.2",
       "alsoAffects": [
@@ -127,7 +129,7 @@
       "profiles": ["dev", "release-size", "release-speed"],
       "kind": "compile_refusal",
       "error": "JIR lowering of core$mem$zeroed$... failed (Some(Lower(Other { op: Intrinsic, detail: \"`assert_zero_valid` needs rustc's validity query\" })))",
-      "mitigation": "oracle/crates/tests/{bytemuck.rs,geo.rs} avoid core::mem::zeroed / BooleanOps; bytemuck upstream suite excluded until assert_zero_valid is implemented."
+      "mitigation": "Fixed in Wave 1B (7e3647f7, merged in 7075c567: assert_zero_valid intrinsic). Added Zeroable::zeroed()/zeroed_box()/zeroed_vec() tests to oracle/crates/tests/bytemuck.rs (2/2) and BooleanOps (union/intersection/difference/xor) tests to oracle/crates/tests/geo.rs (3/3), verified passing across dev, release-size, and release-speed on 40abcf43 with RCGJS_WITNESS_CHECK=1."
     },
     {
       "id": "MIRES-ECO-010",
@@ -149,18 +151,19 @@
       "profiles": ["release-size", "release-speed"],
       "kind": "differential_mismatch",
       "error": "Bezier extrema and bounding_box return wrong floating-point coordinates in release profiles (e.g., Box2D((0.0,0.0),(2.0,0.5)) vs Box2D((0.0,0.0),(2.0,0.0)); passes 100% in dev)",
-      "mitigation": "Ignored in oracle/crates/tests/lyon.rs; 9 explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for lyon_geom."
+      "mitigation": "Re-verified still reproducing on 40abcf43 in release-size and release-speed (lyon_geom_quad_bounding_box panics while passing in dev). Kept ignored in oracle/crates/tests/lyon.rs and as 9 explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for lyon_geom."
     },
     {
       "id": "MIRES-ECO-012",
-      "status": "open",
+      "status": "fixed",
+      "fixedOnCommit": "b5457980",
       "crate": "similar",
       "version": "3.2.1",
       "test": "oracle/crates/tests/similar.rs (TextDiff::{from_lines,from_words} with Myers, Patience, Lcs)",
       "profiles": ["release-size", "release-speed"],
       "kind": "runtime_crash",
       "error": "TypeError: Invalid value used as weak map key in WeakMap.set inside __rt.box in release profiles (passes 100% in dev)",
-      "mitigation": "oracle/crates/tests/similar.rs gated with #![cfg(debug_assertions)]."
+      "mitigation": "Fixed in Wave 3A (c34e53ed enum_repr.rs + 4a733212 emit.rs, merged in b5457980). Un-gated oracle/crates/tests/similar.rs and verified 4/4 passing across dev, release-size, and release-speed on 40abcf43 with RCGJS_WITNESS_CHECK=1."
     },
     {
       "id": "MIRES-ECO-013",
@@ -208,7 +211,8 @@
     },
     {
       "id": "MIRES-ECO-017",
-      "status": "open",
+      "status": "fixed",
+      "fixedIn": "wave3c-3-stdlib-oracle-polish",
       "crate": "jiff",
       "version": "0.2.46",
       "alsoAffects": [
@@ -218,7 +222,7 @@
       "profiles": ["dev", "release-size", "release-speed"],
       "kind": "stdlib_gap",
       "error": "mires-std/src/ffi/os_str.rs missing impl Clone for Box<OsStr> and impl From<&OsStr> for Box<OsStr>; mires-std::sync missing pub const ONCE_INIT: Once",
-      "mitigation": "jiff onboarded with default-features = false, features = [\"alloc\", \"tzdb-bundle-always\", \"tzdb-zoneinfo\"]; hashbrown runs integration suites without lazy_static."
+      "mitigation": "Fixed in mires-std: implemented OsStr::into_os_string, Clone/Default/From<&OsStr>/From<&mut OsStr>/From<Cow<'_, OsStr>>/From<OsString>/From<Box<OsStr>> in mires-std/src/ffi/os_str.rs (plus matching Box<Path> impls in mires-std/src/path.rs) and pub const ONCE_INIT: Once in mires-std/src/sync/{once_lock,mod}.rs; verified warning-free (-D warnings) across all 4 panic x mires_panic_fmt_minimal cfg combinations."
     },
     {
       "id": "MIRES-ECO-018",
@@ -315,7 +319,7 @@
     },
     {
       "id": "MIRES-ECO-026",
-      "status": "fixed_in_wave3a",
+      "status": "fixed",
       "fixedOnCommit": "b5457980",
       "crate": "rmp-serde",
       "version": "1.3.1",
@@ -327,7 +331,7 @@
     },
     {
       "id": "MIRES-ECO-027",
-      "status": "fixed_in_wave3a",
+      "status": "fixed",
       "fixedOnCommit": "b5457980",
       "crate": "nom",
       "version": "8.0.0",

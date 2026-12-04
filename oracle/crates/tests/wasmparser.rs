@@ -1,8 +1,3 @@
-// Compiler bug (MIRES-ECO-006): opt/sroa JIR-R deref type mismatch in wasmparser BinaryReader
-// (`read_header_version`/`read_u32`/`read_u64`/`parse_reader`) under release-size & release-speed.
-// Verified 100% passing in dev profile; gated on `cfg(debug_assertions)` until fixed.
-#![cfg(debug_assertions)]
-
 use wasmparser::{Operator, Parser, Payload, Validator};
 
 // Minimal valid WebAssembly binary module exporting `(func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)`.

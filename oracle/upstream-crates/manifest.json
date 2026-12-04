@@ -1504,12 +1504,7 @@
       "features": [
         "std"
       ],
-      "skippedTests": {},
-      "skipProfiles": [
-        "release-size",
-        "release-speed"
-      ],
-      "skipProfilesReason": "Compiler bug (MIRES-ECO-008): core/src/array/iter.rs:74:50 transmute unsupported in release profiles (passes 100% in dev)."
+      "skippedTests": {}
     },
     {
       "name": "strsim",

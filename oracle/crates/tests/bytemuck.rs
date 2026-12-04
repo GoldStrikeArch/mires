@@ -1,6 +1,16 @@
 use bytemuck::{
     bytes_of, cast, cast_slice, cast_slice_mut, from_bytes, pod_read_unaligned, try_cast_slice,
+    zeroed_box, zeroed_vec, Zeroable,
 };
+
+#[derive(Copy, Clone, Debug, PartialEq, Zeroable)]
+#[repr(C)]
+struct ZeroHeader {
+    magic: u32,
+    flags: u16,
+    version: u16,
+    offset: u64,
+}
 
 #[test]
 fn pod_scalar_casts_slice_views_and_unaligned_reads() {
@@ -30,4 +40,32 @@ fn pod_scalar_casts_slice_views_and_unaligned_reads() {
 
     // Mismatched size must return an Err cleanly.
     assert!(try_cast_slice::<u8, u32>(&[1, 2, 3]).is_err());
+}
+
+#[test]
+fn zeroable_zeroed_scalars_arrays_structs_and_allocations() {
+    assert_eq!(u32::zeroed(), 0);
+    assert_eq!(i64::zeroed(), 0);
+    assert_eq!(f64::zeroed(), 0.0);
+    assert_eq!(<[u16; 8]>::zeroed(), [0u16; 8]);
+
+    let hdr: ZeroHeader = Zeroable::zeroed();
+    assert_eq!(
+        hdr,
+        ZeroHeader {
+            magic: 0,
+            flags: 0,
+            version: 0,
+            offset: 0,
+        }
+    );
+
+    let boxed: Box<ZeroHeader> = zeroed_box();
+    assert_eq!(*boxed, hdr);
+
+    let mut vec: Vec<u32> = zeroed_vec(16);
+    assert_eq!(vec.len(), 16);
+    assert!(vec.iter().all(|&x| x == 0));
+    vec[3] = 42;
+    assert_eq!(vec[3], 42);
 }

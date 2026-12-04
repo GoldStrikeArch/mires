@@ -1,6 +1,6 @@
 use geo::{
-    Area, Centroid, Contains, ConvexHull, Distance, Haversine, LineString, MultiPoint, Point,
-    Polygon, Simplify, TriangulateDelaunayUnconstrained, TriangulateEarcut,
+    Area, BooleanOps, Centroid, Contains, ConvexHull, Distance, Haversine, LineString, MultiPoint,
+    Point, Polygon, Simplify, TriangulateDelaunayUnconstrained, TriangulateEarcut,
 };
 
 #[test]
@@ -63,4 +63,38 @@ fn simplify_and_haversine_distance() {
         meters > 5_550_000.0 && meters < 5_600_000.0,
         "meters={meters}"
     );
+}
+
+#[test]
+fn polygon_boolean_ops_union_intersection_difference() {
+    let sq1: Polygon<f64> = Polygon::new(
+        LineString::from(vec![
+            (0.0_f64, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 0.0),
+        ]),
+        vec![],
+    );
+    let sq2: Polygon<f64> = Polygon::new(
+        LineString::from(vec![
+            (5.0_f64, 0.0),
+            (15.0, 0.0),
+            (15.0, 10.0),
+            (5.0, 10.0),
+            (5.0, 0.0),
+        ]),
+        vec![],
+    );
+
+    let union = sq1.union(&sq2);
+    let inter = sq1.intersection(&sq2);
+    let diff = sq1.difference(&sq2);
+    let xor = sq1.xor(&sq2);
+
+    assert!((union.unsigned_area() - 150.0).abs() < 1e-6);
+    assert!((inter.unsigned_area() - 50.0).abs() < 1e-6);
+    assert!((diff.unsigned_area() - 50.0).abs() < 1e-6);
+    assert!((xor.unsigned_area() - 100.0).abs() < 1e-6);
 }

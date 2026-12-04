@@ -82,6 +82,18 @@ impl OsStr {
         }
     }
 
+    /// Converts a `Box<OsStr>` into an [`OsString`] without copying or allocating.
+    #[must_use]
+    #[inline]
+    pub fn into_os_string(self: Box<Self>) -> OsString {
+        let raw: *mut OsStr = Box::into_raw(self);
+        // SAFETY: `OsStr` is `#[repr(transparent)]` over `str`, so layout and metadata match.
+        let boxed: Box<str> = unsafe { Box::from_raw(raw as *mut str) };
+        OsString {
+            inner: String::from(boxed),
+        }
+    }
+
     /// Checks whether the `OsStr` is empty.
     #[must_use]
     #[inline]
@@ -435,5 +447,62 @@ impl<P: AsRef<OsStr>> FromIterator<P> for OsString {
         let mut s = OsString::new();
         s.extend(iter);
         s
+    }
+}
+
+impl From<&OsStr> for Box<OsStr> {
+    /// Copies the string into a newly allocated `Box<OsStr>`.
+    #[inline]
+    fn from(s: &OsStr) -> Box<OsStr> {
+        s.to_os_string().into_boxed_os_str()
+    }
+}
+
+impl From<&mut OsStr> for Box<OsStr> {
+    /// Copies the string into a newly allocated `Box<OsStr>`.
+    #[inline]
+    fn from(s: &mut OsStr) -> Box<OsStr> {
+        Self::from(&*s)
+    }
+}
+
+impl From<Cow<'_, OsStr>> for Box<OsStr> {
+    /// Converts a `Cow<'_, OsStr>` into a `Box<OsStr>`, copying if borrowed.
+    #[inline]
+    fn from(cow: Cow<'_, OsStr>) -> Box<OsStr> {
+        match cow {
+            Cow::Borrowed(s) => Box::from(s),
+            Cow::Owned(s) => Box::from(s),
+        }
+    }
+}
+
+impl From<OsString> for Box<OsStr> {
+    /// Converts an [`OsString`] into a `Box<OsStr>` without copying or allocating.
+    #[inline]
+    fn from(s: OsString) -> Box<OsStr> {
+        s.into_boxed_os_str()
+    }
+}
+
+impl From<Box<OsStr>> for OsString {
+    /// Converts a `Box<OsStr>` into an [`OsString`] without copying or allocating.
+    #[inline]
+    fn from(boxed: Box<OsStr>) -> OsString {
+        boxed.into_os_string()
+    }
+}
+
+impl Clone for Box<OsStr> {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.to_os_string().into_boxed_os_str()
+    }
+}
+
+impl Default for Box<OsStr> {
+    #[inline]
+    fn default() -> Box<OsStr> {
+        OsString::new().into_boxed_os_str()
     }
 }
