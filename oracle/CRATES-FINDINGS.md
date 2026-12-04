@@ -64,9 +64,11 @@ all with `RCGJS_WITNESS_CHECK=1`:
 | Crate | Version | Status / Root Cause |
 |---|---|---|
 | `serde_yaml_ng` | `0.10` | `unsafe-libyaml` performs C-style `#[repr(C)]` flattened struct-prefix inheritance casts (`*const yaml_parser_t -> *const yaml_parser_t_prefix` and `yaml_emitter_t -> yaml_emitter_t_prefix`). (Note: `yaml-rust2 = "0.10"` passes 100% across all 3 profiles, including all 165 upstream tests with 0 skips!) |
-| `chrono` (`alloc`) | `0.4` | Upstream `rustc` ICE on `mires32-unwind` (`unexpected sort of node in type_of(): Synthetic`). |
 | `comrak` | `0.38` | Unconditional `slug` dependency pulls in `wasm-bindgen` external JS imports on `wasm32` targets. |
-| `kdl` | `6` | Default `miette` dependency pulls in `anstyle-query` / `is_terminal_polyfill` (`&OsStr: Default` / `std::os::unix` absent on `mires32-unwind`). |
+| `nalgebra` | `0.34.2` | Compile refusal (`MIRES-ECO-015`): `MaybeUninit<f64> -> [[f64; N]; M]` (`default_allocator.rs:58`) and `type_id`-guarded `Matrix<Dyn, Dyn> -> Matrix<Const<2>, Const<2>>` / SVD pointer casts (`linalg/svd.rs:132-140`). (`glam`, `euclid`, `kurbo`, `geo`, `lyon`, `spade` all onboarded cleanly.) |
+| `bumpalo` | `3.20.4` | Compile refusal (`MIRES-ECO-016`): `bumpalo-3.20.4/src/lib.rs:436`: `JIR encoding declined: a pointer into part of a static is not encoded in a constant (type *const u8)`. |
+
+*(Previously listed `chrono@0.4` and `kdl@6` are now **unlocked**: `chrono@0.4.45` with `features = ["clock", "std", "serde"]` passes 100% across all 3 profiles including 279 unmodified upstream tests; `kdl@6.7.1` with `default-features = false` passes 100% in `dev`, with release profiles tracked under `MIRES-ECO-010`.)*
 
 ### 2.2 Remaining Localized `coretests` & `alloctests` Limits
 
@@ -80,6 +82,63 @@ all with `RCGJS_WITNESS_CHECK=1`:
 | 32-bit vs 64-bit `#[cfg(target_pointer_width)]` tests | Mires targets 32-bit `mires32-unwind` while native host is 64-bit | 1 `macros`, 4 `mem`, 1 `ptr` |
 | External `C` `strlen` / `std::os` / `std::sync::{mpsc, UniqueArc, ReentrantLock}` / `rand` | Host/OS/dev-dep APIs outside `mires-std` | `coretests::{array, atomic, error, simd, intrinsics}`, `alloctests::{arc, c_str, c_str2, collections::binary_heap, sort, sync}` |
 
-### 2.3 Remaining Localized Upstream `crates.io` Skips (33 / 7,660 tests; 0 `releaseSkippedTests`)
+### 2.3 Remaining Localized Upstream `crates.io` Skips (Baseline 64 Crates + Wave 2C Expansion)
 
-All 33 explicit skips remaining across the 64 unmodified upstream crates (`dev` = 33, `release-balanced` = 33, **0 release-only skips**) are host/OS/memory-budget/panic-formatting/intentional-guard boundaries tracked with rationales in [`oracle/upstream-crates/manifest.json`](upstream-crates/manifest.json) (e.g., `0001` panic message format, `std::env`/`std::fs`/`std::time`/threads, `isize::MAX` OOM probes, 64-bit-only overflow tests, `slab::key_of_zst` ZST address stride, and `encoding_rs::test_utf8_invalid_sequences` long timeout).
+All explicit skips in [`oracle/upstream-crates/manifest.json`](upstream-crates/manifest.json) carry explicit rationales distinguishing host/OS/memory-budget/panic-formatting/intentional-guard boundaries (e.g., `0001` panic message format, `std::env`/`std::fs`/`std::time`/threads, `isize::MAX` OOM probes, 64-bit-only overflow tests, `slab::key_of_zst` ZST address stride, and `encoding_rs::test_utf8_invalid_sequences` long timeout) from genuine compiler bugs cataloged below in §2.4 and [`oracle/crates/discovered-bugs.json`](crates/discovered-bugs.json).
+
+---
+
+### 2.4 Wave 2C Ecosystem Crates Expansion & Newly Discovered Compiler Bugs
+
+Wave 2C expanded differential `crates.io` coverage across previously unrepresented pure-Rust domains:
+
+- **`oracle/crates/` (59 → 95 crate test suites, +36 new suites + `uuid` v4/v7 upgrade)**:
+  - **Unlocked crates**: `chrono@0.4.45`, `time@0.3.55`, `rand@0.9.5` (zero-config `getrandom`), `kdl@6.7.1` (`default-features = false`), and `uuid@1.29.3` (`v4`/`v7` via `rng-getrandom`).
+  - **Async / Pin / Coroutines**: `futures-util`, `futures-channel`, `futures-executor`, `pin-project-lite`.
+  - **Float Math, Linear Algebra, Geometry & 2D Graphics**: `glam`, `euclid`, `kurbo`, `geo`, `lyon_geom` + `lyon_tessellation`, `rustfft`, `spade`.
+  - **Public-Key & AEAD Cryptography**: `ed25519-dalek`, `curve25519-dalek`, `chacha20poly1305`, `p256`, `subtle`, `zeroize`.
+  - **Zero-Copy Binary Codecs, Images, Fonts & Wasm**: `bytemuck`, `zerocopy`, `png`, `qoi`, `ttf-parser`, `wasmparser`, `borsh`.
+  - **Parsers, ASTs, Layout, Ropes & Data Structures**: `sqlparser`, `winnow`, `taffy`, `ropey`, `slotmap`, `roaring`, `similar`, `jiff`.
+  - 30 new suites (plus upgraded `uuid`) pass 100% across all 3 profiles (`dev`, `release-size`, `release-speed`); 6 suites are profile-gated on documented compiler bugs (`kdl`, `rustfft`, `wasmparser`, `sqlparser`, `similar` in `dev`; `zerocopy` in release).
+- **`oracle/upstream-crates/manifest.json` (64 → 101 unmodified upstream crates, +37 new suites + 16 existing suites expanded)**:
+  - Re-enabled all 7 stale `debug_assertions` skips across `bytes`, `encoding_rs`, and `num-traits`.
+  - Unlocked `lib: true` on 4 of the 11 `"lib": false` crates (`hex`, `litemap`, `rmp-serde`, `tinystr`) and expanded integration test coverage across `base64`, `bincode`, `bytes` (`test_serde`), `flate2`, `hashbrown` (`serde`, `set`), `hashlink` (`serde`), `nom` (`custom_errors`, `mp4`, `reborrow_fold`), `rmp-serde` (`decode`, `encode`), `ryu` (`s2d_test`, `s2f_test`), and `serde_json` (`debug`, `regression`, `test`, +93 tests) using pure-Rust dev-dep helpers (`serde_test`, `serde_bytes`, `pretty_assertions`, `indoc`, `paste`, `hex-literal`, `approx`, `blobby`, etc.) and `enableGetrandom02Custom` in `oracle/run-upstream-crates.mjs`.
+  - Added **15 previously-missing existing `oracle/crates/` suites**: `aes`, `chacha20`, `ciborium`, `glob`, `handlebars`, `hkdf`, `hmac`, `json5`, `md-5`, `minijinja`, `quick-xml`, `regex`, `sha1`, `sha2`, `unicode-ident`.
+  - Added **22 newly onboarded domain suites**: `borsh`, `chacha20poly1305`, `chrono`, `euclid`, `futures-channel`, `futures-util`, `geo-types`, `glam`, `lyon_geom`, `lyon_tessellation`, `p256`, `pin-project-lite`, `png`, `qoi`, `rand`, `roaring`, `ropey`, `sqlparser`, `subtle`, `taffy`, `ttf-parser`, `zeroize`.
+  - *Non-bug upstream tarball / dev-dep exclusions*: `brotli` & `jiff` (published tarballs omit `testdata/`), `blake3` (omits `reference_impl`), `url` & `uuid` (unconditional `wasm_bindgen_test` on `wasm32`), `lz4_flex`/`memchr`/`toml_edit`/`spade`/`slotmap`/`winnow`/`similar`/`wasmparser` (dev-dep tests require `proptest`/`quickcheck`/`snapbox`/`insta`/`wat`), `ahash` (multi-minute statistical avalanche loops), `fnv`/`serde`/`futures-executor` (0 runnable lib tests).
+
+#### Newly Discovered Compiler, Runtime, Optimizer & Stdlib Bugs (`oracle/crates/discovered-bugs.json`)
+
+| Bug ID | Status | Crate (`version`) | Profile(s) | Kind | Test / Site & Error |
+|---|---|---|---|---|---|
+| `MIRES-ECO-001` | open | `bytes` (`1.12.2`), `rmp-serde` (`1.3.1`) | `release-size`, `release-speed` | diff mismatch | `bytes::test_buf` (73 64-bit `get_{int,uint,u64,i64,f64}` tests) & `rmp-serde::decode` (6 64-bit byteorder tests) return `0` / truncated values in release (pass in `dev`). |
+| `MIRES-ECO-002` | open | `encoding_rs` (`0.8.44`) | `release-size`, `release-speed` | diff mismatch | 6 `tests::test_decode_*_to_cow` tests fail `assertion failed: had_errors` in release (pass in `dev`). |
+| `MIRES-ECO-003` | open | `regex-syntax` (`0.8.12`) | `release-speed` | diff mismatch | 5 HIR class intersection / symmetric-difference tests panic in `release-speed` (pass in `dev`). |
+| `MIRES-ECO-004` | open | `zerocopy` (`0.8.66`), `rand` (`0.9.5`), `ppv-lite86` (`0.2.21`), `flate2`, `litemap`, `base64` | all 3 | runtime crash | `FromBytes::read_from_bytes` -> `Unalign::into_inner` -> `transmute_unchecked` throws `TypeError: Invalid value used as weak map key` in `WeakMap.set` inside `__rt.box` (breaks `StdRng`/`ThreadRng`). |
+| `MIRES-ECO-005` | open | `time` (`0.3.55`), `handlebars` (`6.4.4::helper_macro`) | `dev` | compile refusal | `core/src/ptr/const_ptr.rs:49:9`: cannot cast `*const truncated_subsecond_from_nanos::Digits` to `*const [MaybeUninit<u8>; 9]` (passes in release). |
+| `MIRES-ECO-006` | fixed in Wave 3A (`b5457980`) | `miniz_oxide`, `flate2`, `png`, `hashbrown`, `hashlink`, `handlebars`, `wasmparser` | `release-size`, `release-speed` | compile refusal | `opt/sroa: JIR-R deref: v... has type cfb1622e7734f8af272d8d182905dc25, expected ...` on unaligned reads / `foldhash::fast::write` / `serde_json::read::skip_to_escape`. Confirmed fixed on `b5457980`. |
+| `MIRES-ECO-007` | open | `rustfft` (`6.4.1`) | `release-size`, `release-speed` | compiler crash | `jsc-link` host stack overflow (`fatal runtime error: stack overflow, aborting`) optimizing FFT butterfly kernels (passes in `dev`). |
+| `MIRES-ECO-008` | open | `sqlparser` (`0.64.0`) | `release-size`, `release-speed` | compile refusal | `core/src/array/iter.rs:74:50: transmute between these types is not supported by rustc_codegen_js` (passes in `dev`). |
+| `MIRES-ECO-009` | open | `bytemuck` (`1.25.2`), `geo` (`0.34.0` `BooleanOps`) | all 3 | compile refusal | `JIR lowering of core$mem$zeroed$... failed`: `` `assert_zero_valid` needs rustc's validity query ``. |
+| `MIRES-ECO-010` | open | `kdl` (`6.7.1`) | `release-size`, `release-speed` | runtime crash | `fat_str = true` release miscompile: `&str` literals print empty in test harness and throw `ERR_INVALID_ARG_TYPE` in `__rt.bstr_bytes` (passes in `dev`). |
+| `MIRES-ECO-011` | open | `lyon_geom` (`1.0.20`) | `release-size`, `release-speed` | diff mismatch | 9 cubic/quadratic bezier extrema & `bounding_box` tests compute wrong float coordinates in release (pass in `dev`). |
+| `MIRES-ECO-012` | open | `similar` (`3.2.1`) | `release-size`, `release-speed` | runtime crash | `Myers`/`Patience`/`Lcs` diff throws `TypeError: Invalid value used as weak map key` in `__rt.box` in release (passes in `dev`). |
+| `MIRES-ECO-013` | open | `zerocopy` (`0.8.66`) | `dev` | runtime crash | `PacketHeader::ref_from_bytes` fails with `this pointer does not name a valid offset field of the target aggregate` in `dev` (passes in release). |
+| `MIRES-ECO-014` | open | `bytemuck` (`1.25.2`) | `release-size`, `release-speed` | runtime crash | `bytemuck::bytes_of(&Vertex)` on 12-byte `#[repr(C)]` struct fails: `cannot view 12-byte non-scalar elements as a byte slice`. |
+| `MIRES-ECO-015` | open | `nalgebra` (`0.34.2`) | all 3 | compile refusal | `MaybeUninit<f64> -> [[f64; N]; M]` (`default_allocator.rs:58`) and `type_id`-guarded matrix/SVD pointer casts (`linalg/svd.rs:132-140`). |
+| `MIRES-ECO-016` | open | `bumpalo` (`3.20.4`) | all 3 | compile refusal | `bumpalo-3.20.4/src/lib.rs:436`: `JIR encoding declined: a pointer into part of a static is not encoded in a constant (type *const u8)`. |
+| `MIRES-ECO-017` | open | `jiff` (`0.2.46` `std`), `lazy_static` (`1.5.1`) | all 3 | stdlib gap | `mires-std` missing `impl Clone for Box<OsStr>`, `impl From<&OsStr> for Box<OsStr>`, and `std::sync::ONCE_INIT`. |
+| `MIRES-ECO-018` | open | `hashbrown` (`0.15.5`) | all 3 | runtime crash | `tests/serde.rs::map_serde_tokens_empty`: `this pointer is not a byte view of 8-byte elements, so it cannot be cast back to one`. |
+| `MIRES-ECO-019` | open | `rand_chacha` (`0.3.1`), `ciborium::canonical`, `curve25519-dalek`, `ropey::crlf` | all 3 | compile refusal | `rand_chacha-0.3.1/src/chacha.rs:92:27`: cannot cast `*const u32` to `*const [u8; 256]`. |
+| `MIRES-ECO-020` | open | `lyon_geom` (`1.0.20`) | all 3 | runtime crash | 12 `cubic_bezier_intersections` tests trigger false-positive UB panic in `ptr::copy_nonoverlapping` precondition check. |
+| `MIRES-ECO-021` | open | `glam` (`0.30.10`) | all 3 | diff mismatch | 4 `features::impl_serde::{f32,f64}::test_affine{2,3}_serde` roundtrip tests panic (48 other tests pass). |
+| `MIRES-ECO-022` | open | `lyon_tessellation` (`1.0.23`) | all 3 | diff mismatch | 7 fill/stroke tests produce unexpected `NaN` in vertex attributes (`!p0.half_width.is_nan()` / `!attributes.position().x.is_nan()`; 184/191 pass). |
+| `MIRES-ECO-023` | open | `zeroize` (`1.9.2`) | all 3 | runtime crash | `tests/zeroize.rs::zeroizing_dyn_trait`: `cannot view 8-byte non-scalar elements as a byte slice`. |
+| `MIRES-ECO-024` | open | `roaring` (`0.11.5`) | all 3 | diff mismatch | `tests/clone.rs::{bitmap,bitmaps}` container `clone_from` panics (37 other tests pass). |
+| `MIRES-ECO-025` | open | `slab` (`0.4.12`) | `release-size`, `release-speed` | infinite loop | `--lib --test slab` (with or without `--features serde --test serde`) generates an infinite loop in `slab-*.wasm.mjs` (99% CPU in both `release-size` and `release-speed` on `93d86477` and `4a733212`; passes in `dev`). |
+| `MIRES-ECO-026` | fixed in Wave 3A (`b5457980`) | `rmp-serde` (`1.3.1`) | `release-size` | compile refusal | `encode_derive::pass_newtype_variant_1`: `the address of a direct value that is not in a cell (the place has no container to be the buf of)`. Confirmed fixed on `b5457980`. |
+| `MIRES-ECO-027` | fixed in Wave 3A (`b5457980`) | `nom` (`8.0.0`) | `release-size` | diff mismatch | `tests/json.rs::json_string` panicked in `release-size` on `93d86477`. Confirmed fixed on `b5457980` (`38/38` pass). |
+| `MIRES-ECO-028` | open | `ropey` (`1.6.1`) | `release-size`, `release-speed` | diff mismatch | 48 `iter::tests::*`, `rope::tests::*`, `slice::tests::*` tests return wrong offsets across rope chunks in release (320/368 pass in release; 370/370 pass in `dev`). |
+| `MIRES-ECO-029` | open | `tinystr` (`0.8.5`) | `release-size`, `release-speed` | diff mismatch | 14 tests (`test_roundtrip8`, `ascii::test::*`, `test_macro_construction`) return empty strings or inverted ASCII predicates in release (10/24 pass in release; 24/24 pass in `dev`). |
+| `MIRES-ECO-030` | open | `png` (`0.18.1`) | `release-size`, `release-speed` | diff mismatch | 9 streaming PNG compression/decompression tests fail with `CorruptFlateStream { BadZlibHeader | InvalidUncompressedBlockLength | InsufficientInput }` in release (64/73 pass in release; 73/73 pass in `dev`). |
+| `MIRES-ECO-031` | open | `brotli` (`8.0.4`) | `release-speed` | diff mismatch | Existing `oracle/crates/tests/brotli.rs::brotli_compress_decompress_roundtrip` fails with `Custom { kind: InvalidData, error: "Invalid Data" }` in `release-speed` on `b5457980`/`4a733212` (passes in `dev`). |

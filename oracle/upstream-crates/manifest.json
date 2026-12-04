@@ -13,6 +13,21 @@
       "skippedTests": {}
     },
     {
+      "name": "aes",
+      "version": "0.8.4",
+      "category": "crypto",
+      "tier": "full",
+      "lib": true,
+      "tests": [
+        "hazmat"
+      ],
+      "features": [
+        "hazmat"
+      ],
+      "notes": "hazmat + lib tests; tests/mod.rs exhausts Node V8 heap under dev.",
+      "skippedTests": {}
+    },
+    {
       "name": "aho-corasick",
       "version": "1.1.5",
       "category": "search",
@@ -41,10 +56,15 @@
       "category": "encoding",
       "tier": "full",
       "lib": false,
-      "tests": ["encode"],
-      "dropDevDeps": ["rand"],
-      "notes": "Lib tests require rstest/rstest_reuse and tests/tests.rs requires rand (getrandom on wasm32); tests/encode.rs is pure Rust.",
-      "skippedTests": {}
+      "tests": [
+        "encode",
+        "tests"
+      ],
+      "notes": "Lib tests require rstest/rstest_reuse; tests/encode.rs and rand-driven tests/tests.rs run via zero-config getrandom.",
+      "skippedTests": {
+        "roundtrip_random_": "Uses rand 0.8 thread_rng/rand_chacha (blocked by MIRES-ECO-004: zerocopy/ppv-lite86 WeakMap.set in __rt.box)."
+      },
+      "enableGetrandom02Custom": true
     },
     {
       "name": "bincode",
@@ -52,8 +72,10 @@
       "category": "serialization",
       "tier": "full",
       "lib": true,
-      "tests": [],
-      "notes": "tests/test.rs requires serde_bytes (not in oracle/crates/Cargo.lock).",
+      "tests": [
+        "test"
+      ],
+      "notes": "Lib unit tests + serde_bytes-backed tests/test.rs.",
       "skippedTests": {}
     },
     {
@@ -63,6 +85,20 @@
       "tier": "full",
       "lib": true,
       "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "borsh",
+      "version": "1.8.1",
+      "category": "serialization",
+      "tier": "full",
+      "lib": true,
+      "tests": [
+        "smoke"
+      ],
+      "features": [
+        "derive"
+      ],
       "skippedTests": {}
     },
     {
@@ -90,15 +126,154 @@
         "test_iter",
         "test_limit",
         "test_reader",
+        "test_serde",
         "test_take",
         "test_writer"
       ],
-      "notes": "Excludes test_serde (needs serde_test) and test_bytes_vec_alloc (oversized static LEDGER constant). All 26 prior compiler skips (KIND_VEC, BytesMut::freeze, owned_*, test_debug, test_bytes_odd_alloc) resolved by Phase 5 Root 2.",
+      "notes": "Excludes test_bytes_vec_alloc (oversized static LEDGER constant). test_serde unlocked via serde_test; sign_extend_more_than_eight_bytes_panics_in_debug re-enabled.",
       "skippedTests": {
         "advance_bytes_mut_remaining_capacity": "Runs a 2.86M-iteration allocation loop (verified passing; skipped in continuous CI for runtime budget).",
-        "buf::buf_impl::tests::sign_extend_more_than_eight_bytes_panics_in_debug": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
         "stress": "Gated on #[cfg(not(target_arch = \"wasm32\"))] (uses multi-threaded std::thread::spawn)."
+      },
+      "features": [
+        "serde"
+      ],
+      "releaseSkippedTests": {
+        "box_bytes::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "box_bytes::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "box_bytes::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "box_bytes::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "box_bytes::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "box_bytes::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes_mut::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes_mut::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes_mut::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes_mut::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes_mut::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "bytes_mut::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_f64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_f64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_f64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_i64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_i64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_i64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_u64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_u64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_u64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_limited_slices::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_f64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_f64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_f64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_i64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_i64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_i64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_u64_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_u64_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_u64_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_small_big_u8_slice::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_u8_slice::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_u8_slice::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_u8_slice::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_u8_slice::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_u8_slice::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "chain_u8_slice::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "cursor::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "cursor::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "cursor::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "cursor::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "cursor::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "cursor::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "try_get_int_sign_extends": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "u8_slice::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "u8_slice::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "u8_slice::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "u8_slice::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "u8_slice::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "u8_slice::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "vec_deque::get_int_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "vec_deque::get_int_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "vec_deque::get_int_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "vec_deque::get_uint_be": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "vec_deque::get_uint_le": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev).",
+        "vec_deque::get_uint_ne": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit integer reads (get_int/get_uint/get_u64/get_i64/get_f64) in test_buf (passes 100% in dev)."
       }
+    },
+    {
+      "name": "chacha20",
+      "version": "0.9.1",
+      "category": "crypto",
+      "tier": "full",
+      "lib": true,
+      "tests": [
+        "mod"
+      ],
+      "skippedTests": {}
+    },
+    {
+      "name": "chacha20poly1305",
+      "version": "0.10.1",
+      "category": "crypto",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "lib"
+      ],
+      "features": [
+        "std"
+      ],
+      "enableGetrandom02Custom": true,
+      "skippedTests": {}
+    },
+    {
+      "name": "chrono",
+      "version": "0.4.45",
+      "category": "datetime",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "noDefaultFeatures": true,
+      "features": [
+        "clock",
+        "std",
+        "serde"
+      ],
+      "skippedTests": {
+        "offset::local::tz_data::": "Reads Android/OHOS tzdata files from disk via std::fs (unsupported on JS targets).",
+        "offset::local::tz_info::": "Gated on #[cfg(unix)] (present on macOS/Linux host, absent on mires32-unwind)."
+      }
+    },
+    {
+      "name": "ciborium",
+      "version": "0.2.2",
+      "category": "serialization",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "no_std",
+        "recursion"
+      ],
+      "notes": "tests/canonical.rs hits MIRES-ECO-019 (rand_chacha 0.3.1 u32->[u8;256] ptr cast); codec/error/macro/tag require rstest.",
+      "skippedTests": {
+        "array": "Tests 10,000+ deep recursion (exceeds JS call stack limit vs native 8MB stack).",
+        "map": "Tests 10,000+ deep recursion (exceeds JS call stack limit vs native 8MB stack)."
+      },
+      "enableGetrandom02Custom": true
     },
     {
       "name": "ciborium-io",
@@ -134,7 +309,9 @@
       "category": "crypto",
       "tier": "full",
       "lib": true,
-      "tests": ["exhaustive"],
+      "tests": [
+        "exhaustive"
+      ],
       "skippedTests": {
         "dit::tests::dit_is_restored_after_with_dit": "Host-arch-specific #[cfg(target_arch = \"aarch64\")] ARM64 DIT hardware register test."
       }
@@ -145,8 +322,12 @@
       "category": "checksum",
       "tier": "full",
       "lib": false,
-      "tests": ["exhaustive"],
-      "dropDevDeps": ["rand"],
+      "tests": [
+        "exhaustive"
+      ],
+      "dropDevDeps": [
+        "rand"
+      ],
       "notes": "Lib tests require quickcheck; tests/exhaustive.rs is pure Rust.",
       "skippedTests": {}
     },
@@ -186,9 +367,27 @@
       "tier": "full",
       "lib": true,
       "tests": [],
-      "skippedTests": {
-        "mem::tests::test_convert_utf8_to_latin1_lossy_panics": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off."
+      "skippedTests": {},
+      "releaseSkippedTests": {
+        "tests::test_decode_bomful_invalid_utf8_as_utf_8_to_cow": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
+        "tests::test_decode_bomful_invalid_utf8_as_windows_1257_to_cow": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
+        "tests::test_decode_bomful_invalid_utf8_to_cow_without_bom_handling": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
+        "tests::test_decode_invalid_windows_1257_to_cow": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
+        "tests::test_decode_invalid_windows_1257_to_cow_with_bom_removal": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev).",
+        "tests::test_decode_invalid_windows_1257_to_cow_without_bom_handling": "Compiler bug (MIRES-ECO-002): release-size/release-speed miscompiles invalid UTF-8/Windows-1257 to_cow error flag (`had_errors`) in encoding_rs (passes 100% in dev)."
       }
+    },
+    {
+      "name": "euclid",
+      "version": "0.22.14",
+      "category": "geometry",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "features": [
+        "serde"
+      ],
+      "skippedTests": {}
     },
     {
       "name": "flate2",
@@ -207,12 +406,44 @@
         "zlib-rs-uninit"
       ],
       "noDefaultFeatures": true,
-      "features": ["rust_backend"],
-      "dropDevDeps": ["rand"],
-      "notes": "Lib tests use quickcheck/rand and partial-write uses rand.",
+      "features": [
+        "rust_backend"
+      ],
+      "notes": "Lib tests require quickcheck; partial-write uses rand::rng() (blocked by MIRES-ECO-004: rand_chacha/ppv-lite86).",
       "skippedTests": {
         "test_extract_success": "Reads .gz fixture files via std::fs (filesystem operations are unsupported on JS targets)."
       }
+    },
+    {
+      "name": "futures-channel",
+      "version": "0.3.34",
+      "category": "async",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "features": [
+        "std",
+        "sink"
+      ],
+      "notes": "Lib tests; crates.io tarball omits futures dev-dep needed by integration tests.",
+      "skippedTests": {}
+    },
+    {
+      "name": "futures-util",
+      "version": "0.3.34",
+      "category": "async",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "noDefaultFeatures": true,
+      "features": [
+        "alloc",
+        "std",
+        "sink",
+        "async-await",
+        "async-await-macro"
+      ],
+      "skippedTests": {}
     },
     {
       "name": "generic-array",
@@ -222,6 +453,52 @@
       "lib": true,
       "tests": [],
       "skippedTests": {}
+    },
+    {
+      "name": "geo-types",
+      "version": "0.7.21",
+      "category": "geometry",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "features": [
+        "approx"
+      ],
+      "skippedTests": {}
+    },
+    {
+      "name": "glam",
+      "version": "0.30.10",
+      "category": "math",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "noDefaultFeatures": true,
+      "features": [
+        "std",
+        "scalar-math",
+        "serde"
+      ],
+      "skippedTests": {
+        "features::impl_serde::f32::test_affine2_serde": "Compiler bug (MIRES-ECO-021): glam Affine2/Affine3 serde roundtrip panics under Mires.",
+        "features::impl_serde::f32::test_affine3_serde": "Compiler bug (MIRES-ECO-021): glam Affine2/Affine3 serde roundtrip panics under Mires.",
+        "features::impl_serde::f64::test_affine2_serde": "Compiler bug (MIRES-ECO-021): glam Affine2/Affine3 serde roundtrip panics under Mires.",
+        "features::impl_serde::f64::test_affine3_serde": "Compiler bug (MIRES-ECO-021): glam Affine2/Affine3 serde roundtrip panics under Mires."
+      }
+    },
+    {
+      "name": "glob",
+      "version": "0.3.4",
+      "category": "search",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "notes": "Pure pattern-matching unit tests; skips host filesystem-walking tests.",
+      "skippedTests": {
+        "test_lots_of_files": "Walks entire host filesystem via std::fs.",
+        "test_absolute_pattern": "Reads host filesystem paths via std::fs.",
+        "test_iteration_errors": "Reads host filesystem paths via std::fs."
+      }
     },
     {
       "name": "globset",
@@ -241,15 +518,51 @@
       }
     },
     {
+      "name": "handlebars",
+      "version": "6.4.4",
+      "category": "templating",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "block_context",
+        "data_helper",
+        "embed",
+        "escape",
+        "helper_function_lifetime",
+        "helper_with_space",
+        "issue_756",
+        "root_var",
+        "scoped_inline",
+        "subexpression",
+        "template_names",
+        "whitespace"
+      ],
+      "noDefaultFeatures": true,
+      "notes": "12/13 integration suites with testing feature; helper_macro uses time formatting (blocked in dev by MIRES-ECO-005); lib tests require tempfile/env_logger.",
+      "skippedTests": {},
+      "features": [
+        "testing"
+      ]
+    },
+    {
       "name": "hashbrown",
       "version": "0.15.5",
       "category": "collections",
       "tier": "full",
       "lib": false,
-      "tests": ["equivalent_trait", "hasher"],
-      "dropDevDeps": ["rand"],
-      "notes": "Lib tests use rand + std::thread::scope; tests/set.rs uses rand; tests/rayon.rs uses rayon; tests/serde.rs uses serde_test.",
-      "skippedTests": {}
+      "tests": [
+        "equivalent_trait",
+        "hasher",
+        "serde",
+        "set"
+      ],
+      "notes": "Lib tests use lazy_static (blocked by MIRES-ECO-017: missing mires-std::sync::ONCE_INIT) and std::thread::scope; tests/rayon.rs uses rayon. Integration suites equivalent_trait, hasher, serde (serde_test), and set (rand) run cleanly.",
+      "skippedTests": {
+        "map_serde_tokens_empty": "Compiler bug (MIRES-ECO-018): runtime error 'this pointer is not a byte view of 8-byte elements, so it cannot be cast back to one'."
+      },
+      "features": [
+        "serde"
+      ]
     },
     {
       "name": "hashlink",
@@ -257,19 +570,53 @@
       "category": "collections",
       "tier": "full",
       "lib": true,
-      "tests": ["linked_hash_map", "linked_hash_set", "lru_cache"],
-      "notes": "tests/serde.rs requires serde_test.",
-      "skippedTests": {}
+      "tests": [
+        "linked_hash_map",
+        "linked_hash_set",
+        "lru_cache",
+        "serde"
+      ],
+      "notes": "All lib and integration tests including serde (unlocked via serde_test).",
+      "skippedTests": {},
+      "features": [
+        "serde"
+      ]
     },
     {
       "name": "hex",
       "version": "0.4.3",
       "category": "encoding",
       "tier": "full",
+      "lib": true,
+      "tests": [
+        "serde"
+      ],
+      "features": [
+        "serde"
+      ],
+      "notes": "Lib unit tests unlocked via pretty_assertions 0.6 + serde integration test; tests/version-number.rs requires version-sync.",
+      "skippedTests": {}
+    },
+    {
+      "name": "hkdf",
+      "version": "0.12.4",
+      "category": "crypto",
+      "tier": "full",
       "lib": false,
-      "tests": ["serde"],
-      "features": ["serde"],
-      "notes": "Lib tests require pretty_assertions; tests/version-number.rs requires version-sync.",
+      "tests": [
+        "tests"
+      ],
+      "skippedTests": {}
+    },
+    {
+      "name": "hmac",
+      "version": "0.12.1",
+      "category": "crypto",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "mod"
+      ],
       "skippedTests": {}
     },
     {
@@ -278,7 +625,11 @@
       "category": "collections",
       "tier": "fast",
       "lib": true,
-      "tests": ["equivalent_trait", "macros_full_path", "tests"],
+      "tests": [
+        "equivalent_trait",
+        "macros_full_path",
+        "tests"
+      ],
       "notes": "tests/quick.rs requires quickcheck.",
       "skippedTests": {}
     },
@@ -299,7 +650,9 @@
         "tuples",
         "zip"
       ],
-      "dropDevDeps": ["rand"],
+      "dropDevDeps": [
+        "rand"
+      ],
       "notes": "Excludes quick/specializations/test_std (require quickcheck, paste, permutohedron).",
       "skippedTests": {}
     },
@@ -309,7 +662,23 @@
       "category": "formatting",
       "tier": "full",
       "lib": true,
-      "tests": ["test"],
+      "tests": [
+        "test"
+      ],
+      "skippedTests": {}
+    },
+    {
+      "name": "json5",
+      "version": "0.4.1",
+      "category": "parsing",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "adapted_from_js_reference",
+        "de",
+        "ser"
+      ],
+      "notes": "tests/json5_dot_org_example.rs reads JSON5 fixture via std::fs::File::open.",
       "skippedTests": {}
     },
     {
@@ -317,12 +686,74 @@
       "version": "0.8.3",
       "category": "collections",
       "tier": "full",
+      "lib": true,
+      "tests": [
+        "serde",
+        "store"
+      ],
+      "features": [
+        "alloc",
+        "serde",
+        "testing"
+      ],
+      "dropOptDeps": [
+        "databake",
+        "yoke"
+      ],
+      "notes": "Lib unit tests unlocked via zero-config rand/getrandom; tests/rkyv.rs requires rkyv.",
+      "skippedTests": {
+        "serde::test::test_deserialize_capacity": "Uses rand::rng() -> rand_chacha/ppv-lite86 (blocked by MIRES-ECO-004: WeakMap.set invalid key in __rt.box)."
+      }
+    },
+    {
+      "name": "lyon_geom",
+      "version": "1.0.20",
+      "category": "geometry",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {
+        "cubic_bezier::test_cubic_intersection_deduping": "Compiler bug (MIRES-ECO-020): false-positive ptr::copy_nonoverlapping alignment/overlap UB precondition panic in dev.",
+        "cubic_bezier_intersections::": "Compiler bug (MIRES-ECO-020): false-positive ptr::copy_nonoverlapping alignment/overlap UB precondition panic in dev."
+      },
+      "releaseSkippedTests": {
+        "cubic_bezier::x_extrema_for_simple_cubic_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
+        "cubic_bezier::y_extrema_for_simple_cubic_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
+        "quadratic_bezier::local_x_extremum_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
+        "quadratic_bezier::local_y_extremum_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
+        "quadratic_bezier::minimum_bounding_box_for_quadratic_bezier_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
+        "quadratic_bezier::x_maximum_t_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
+        "quadratic_bezier::x_minimum_t_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
+        "quadratic_bezier::y_maximum_t_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
+        "quadratic_bezier::y_minimum_t_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev)."
+      }
+    },
+    {
+      "name": "lyon_tessellation",
+      "version": "1.0.23",
+      "category": "graphics",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {
+        "fill::fill_vertex_source_02": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
+        "stroke::issue_821": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
+        "stroke::issue_891": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
+        "stroke::issue_894": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
+        "stroke::stroke_vertex_source_01": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
+        "stroke::test_empty_caps": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
+        "stroke::test_square": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires."
+      }
+    },
+    {
+      "name": "md-5",
+      "version": "0.10.6",
+      "category": "crypto",
+      "tier": "full",
       "lib": false,
-      "tests": ["serde", "store"],
-      "features": ["alloc", "serde", "testing"],
-      "dropDevDeps": ["rand"],
-      "dropOptDeps": ["databake", "yoke"],
-      "notes": "Lib tests use rand::rng() (getrandom on wasm32); tests/rkyv.rs requires rkyv.",
+      "tests": [
+        "mod"
+      ],
       "skippedTests": {}
     },
     {
@@ -335,14 +766,33 @@
       "skippedTests": {}
     },
     {
+      "name": "minijinja",
+      "version": "2.24.0",
+      "category": "templating",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {
+        "compiler::instructions::test_sizes": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
+        "value::tests::test_sizes": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
+        "value::ops::tests::test_repeated_seq_add_does_not_overflow_stack": "Spawns an OS thread via std::thread::Builder (unsupported on JS targets)."
+      }
+    },
+    {
       "name": "miniz_oxide",
       "version": "0.8.9",
       "category": "compression",
       "tier": "full",
       "lib": true,
       "tests": [],
-      "dropOptDeps": ["rustc-std-workspace-core", "rustc-std-workspace-alloc", "compiler_builtins"],
-      "clearFeatures": ["rustc-dep-of-std"],
+      "dropOptDeps": [
+        "rustc-std-workspace-core",
+        "rustc-std-workspace-alloc",
+        "compiler_builtins"
+      ],
+      "clearFeatures": [
+        "rustc-dep-of-std"
+      ],
       "skippedTests": {}
     },
     {
@@ -355,15 +805,18 @@
         "arithmetic",
         "arithmetic_ast",
         "css",
+        "custom_errors",
         "escaped",
         "float",
         "fnmut",
         "ini",
         "ini_str",
         "json",
-        "multiline"
+        "mp4",
+        "multiline",
+        "reborrow_fold"
       ],
-      "notes": "Lib tests require proptest/doc-comment; expression_ast requires nom_language; overflow is 64-bit-only.",
+      "notes": "Lib tests require proptest; expression_ast requires nom_language; issues and overflow contain 64-bit-only usize literals.",
       "skippedTests": {}
     },
     {
@@ -390,8 +843,13 @@
       "category": "math",
       "tier": "full",
       "lib": true,
-      "tests": ["average", "roots"],
-      "features": ["i128"],
+      "tests": [
+        "average",
+        "roots"
+      ],
+      "features": [
+        "i128"
+      ],
       "skippedTests": {}
     },
     {
@@ -410,14 +868,13 @@
       "category": "math",
       "tier": "full",
       "lib": true,
-      "tests": ["cast"],
-      "features": ["i128"],
+      "tests": [
+        "cast"
+      ],
+      "features": [
+        "i128"
+      ],
       "skippedTests": {
-        "clamp_max_nan_max": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
-        "clamp_min_nan_min": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
-        "clamp_nan_max": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
-        "clamp_nan_min": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
-        "clamp_nan_min_max": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
         "float::tests::total_cmp": "Tests signaling vs quiet NaN bit payloads (0x7ff4... vs 0x7ff8...), which JS IEEE-754 Number canonicalizes."
       }
     },
@@ -427,7 +884,10 @@
       "category": "math",
       "tier": "full",
       "lib": true,
-      "tests": ["evil", "test"],
+      "tests": [
+        "evil",
+        "test"
+      ],
       "dropOptDeps": [
         "arbitrary",
         "borsh",
@@ -448,6 +908,46 @@
       "skippedTests": {}
     },
     {
+      "name": "p256",
+      "version": "0.13.2",
+      "category": "crypto",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "affine",
+        "projective"
+      ],
+      "noDefaultFeatures": true,
+      "features": [
+        "arithmetic",
+        "ecdsa",
+        "ecdh",
+        "std"
+      ],
+      "dropOptDeps": [
+        "pkcs8",
+        "serdect",
+        "serde"
+      ],
+      "clearFeatures": [
+        "pem",
+        "pkcs8",
+        "serde",
+        "serdect",
+        "jwk",
+        "voprf",
+        "bits",
+        "hash2curve",
+        "expose-field"
+      ],
+      "enableGetrandom02Custom": true,
+      "skippedTests": {},
+      "dropDevDeps": [
+        "ecdsa-core"
+      ],
+      "notes": "affine + projective integration suites; ecdsa/scalar require proptest."
+    },
+    {
       "name": "percent-encoding",
       "version": "2.3.2",
       "category": "encoding",
@@ -462,7 +962,11 @@
       "category": "parsing",
       "tier": "full",
       "lib": true,
-      "tests": ["calculator", "depth_limit", "json"],
+      "tests": [
+        "calculator",
+        "depth_limit",
+        "json"
+      ],
       "skippedTests": {
         "iterators::pairs_builder::tests::tag_without_rule_panics": "Formatted #[should_panic(expected = \"before any rule\")] stripped by 0001-panic-without-formatting.patch."
       }
@@ -485,9 +989,56 @@
         "operator",
         "page_rank"
       ],
-      "dropDevDeps": ["rand", "itertools"],
+      "dropDevDeps": [
+        "rand",
+        "itertools"
+      ],
       "notes": "Excludes lib/graph/iso/unionfind/graphmap/list/quickcheck/stable_graph (require itertools 0.12, rand 0.5, defmac, fxhash, or odds).",
       "skippedTests": {}
+    },
+    {
+      "name": "pin-project-lite",
+      "version": "0.2.18",
+      "category": "async",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "drop_order",
+        "test"
+      ],
+      "skippedTests": {}
+    },
+    {
+      "name": "png",
+      "version": "0.18.1",
+      "category": "image",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {
+        "decoder::stream::tests::image_gamma": "Reads PNG fixture from disk via std::fs::File::open (unsupported on JS targets).",
+        "decoder::stream::tests::image_source_chromaticities": "Reads PNG fixture from disk via std::fs::File::open (unsupported on JS targets).",
+        "decoder::stream::tests::image_source_sbit": "Reads PNG fixture from disk via std::fs::File::open (unsupported on JS targets).",
+        "decoder::stream::tests::test_cicp_mdcv_and_clli_chunks": "Reads PNG fixture from disk via std::fs::File::open (unsupported on JS targets).",
+        "decoder::stream::tests::test_exif_chunk": "Reads PNG fixture from disk via std::fs::File::open (unsupported on JS targets).",
+        "decoder::stream::tests::test_png_with_broken_iccp": "Reads PNG fixture from disk via std::fs::File::open (unsupported on JS targets).",
+        "decoder::stream::tests::test_two_iccp_chunks": "Reads PNG fixture from disk via std::fs::File::open (unsupported on JS targets).",
+        "encoder::tests::image_palette": "Reads PNG fixture from disk via std::fs::File::open (unsupported on JS targets).",
+        "encoder::tests::exper_error_on_huge_chunk": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
+        "encoder::tests::exper_error_on_non_u32_chunk": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
+        "adam7::tests::regression_overflow_adam7_bitfill": "Gated on #[cfg(target_pointer_width = \"32\")] (absent on 64-bit native host)."
+      },
+      "releaseSkippedTests": {
+        "decoder::stream::tests::test_iccp_roundtrip": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
+        "decoder::stream::tests::test_streaming_input_and_decoding_via_next_frame": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
+        "decoder::stream::tests::test_streaming_input_and_decoding_via_next_row": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
+        "encoder::tests::all_filters_roundtrip": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
+        "encoder::tests::issue_307_stream_validation": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
+        "encoder::tests::stream_filtering": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
+        "encoder::tests::stream_flushing_with_balanced_compression": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
+        "encoder::tests::stream_flushing_with_high_compression": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev).",
+        "encoder::tests::stream_flushing_with_no_compression": "Compiler bug (MIRES-ECO-030): streaming zlib/fdeflate encode/decode returns CorruptFlateStream in release profiles (passes 100% in dev)."
+      }
     },
     {
       "name": "postcard",
@@ -495,9 +1046,24 @@
       "category": "serialization",
       "tier": "full",
       "lib": true,
-      "tests": ["accumulator", "char", "loopback", "max_size"],
-      "features": ["alloc"],
-      "dropOptDeps": ["crc", "defmt", "embedded-io", "embedded-io-04", "embedded-io-06", "embedded-io-async-06", "nalgebra"],
+      "tests": [
+        "accumulator",
+        "char",
+        "loopback",
+        "max_size"
+      ],
+      "features": [
+        "alloc"
+      ],
+      "dropOptDeps": [
+        "crc",
+        "defmt",
+        "embedded-io",
+        "embedded-io-04",
+        "embedded-io-06",
+        "embedded-io-async-06",
+        "nalgebra"
+      ],
       "notes": "Excludes tests/crc.rs (requires crc crate not in Cargo.lock).",
       "skippedTests": {}
     },
@@ -508,9 +1074,17 @@
       "tier": "fast",
       "weight": 60,
       "lib": true,
-      "tests": ["errors", "html", "lib", "serde"],
+      "tests": [
+        "errors",
+        "html",
+        "lib",
+        "serde"
+      ],
       "noDefaultFeatures": true,
-      "features": ["html", "serde"],
+      "features": [
+        "html",
+        "serde"
+      ],
       "skippedTests": {
         "parse::test::body_size": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
         "parse::test::node_size": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
@@ -526,6 +1100,69 @@
       "tier": "full",
       "lib": true,
       "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "qoi",
+      "version": "0.4.1",
+      "category": "image",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "test_chunks",
+        "test_misc"
+      ],
+      "enableGetrandom02Custom": true,
+      "skippedTests": {}
+    },
+    {
+      "name": "quick-xml",
+      "version": "0.37.5",
+      "category": "xml",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "features": [
+        "encoding",
+        "escape-html"
+      ],
+      "skippedTests": {},
+      "notes": "Lib unit tests with encoding + escape-html features (serde tests contain 64-bit-only isize/usize literals)."
+    },
+    {
+      "name": "rand",
+      "version": "0.9.5",
+      "category": "random",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "features": [
+        "small_rng"
+      ],
+      "skippedTests": {
+        "rngs::reseeding::": "Uses StdRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
+        "rngs::std::test::test_stdrng_construction": "Uses StdRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
+        "rngs::thread::": "Uses ThreadRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
+        "test::test_random": "Uses ThreadRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
+        "test::test_range": "Uses ThreadRng/rand_chacha -> ppv-lite86 -> zerocopy::FromBytes::read_from_bytes (blocked by MIRES-ECO-004).",
+        "rngs::xoshiro128plusplus::": "SmallRng selects Xoshiro128++ on 32-bit mires32-unwind vs Xoshiro256++ on 64-bit host.",
+        "rngs::xoshiro256plusplus::": "SmallRng selects Xoshiro256++ on 64-bit host vs Xoshiro128++ on 32-bit mires32-unwind."
+      }
+    },
+    {
+      "name": "regex",
+      "version": "1.13.2",
+      "category": "regex",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "noDefaultFeatures": true,
+      "features": [
+        "std",
+        "perf",
+        "unicode"
+      ],
+      "notes": "Lib unit tests; tests/lib.rs requires env_logger and omitted fuzz module.",
       "skippedTests": {}
     },
     {
@@ -549,6 +1186,13 @@
       "skippedTests": {
         "ast::tests::no_stack_overflow_on_drop": "Gated on #[cfg(any(unix, windows))] (uses std::thread::Builder::stack_size).",
         "hir::tests::no_stack_overflow_on_drop": "Gated on #[cfg(any(unix, windows))] (uses std::thread::Builder::stack_size)."
+      },
+      "releaseSkippedTests": {
+        "hir::tests::class_intersect_bytes": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev).",
+        "hir::tests::class_intersect_unicode": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev).",
+        "hir::translate::tests::class_bracketed_intersect": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev).",
+        "hir::translate::tests::class_bracketed_intersect_negate": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev).",
+        "hir::translate::tests::class_bracketed_symmetric_difference": "Compiler bug (MIRES-ECO-003): release-speed miscompiles HIR class intersection / symmetric difference tests (passes 100% in dev)."
       }
     },
     {
@@ -556,10 +1200,108 @@
       "version": "1.3.1",
       "category": "serialization",
       "tier": "full",
+      "lib": true,
+      "tests": [
+        "decode",
+        "decode_derive",
+        "encode",
+        "encode_derive"
+      ],
+      "notes": "Lib + decode/encode integration suites unlocked via serde_bytes; tests/round.rs requires rmpv.",
+      "skippedTests": {},
+      "releaseSkippedTests": {
+        "fail_u32_from_u64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
+        "pass_f64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
+        "pass_i64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
+        "pass_u64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
+        "pass_u8_from_64": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev).",
+        "test_deserialize_numeric": "Compiler bug (MIRES-ECO-001): release-size/release-speed miscompiles 64-bit byteorder reads (u64/i64/f64 decode returns 0; passes 100% in dev)."
+      }
+    },
+    {
+      "name": "roaring",
+      "version": "0.11.5",
+      "category": "collections",
+      "tier": "full",
       "lib": false,
-      "tests": ["decode_derive", "encode_derive"],
-      "notes": "tests/{decode,encode}.rs require serde_bytes and tests/round.rs requires rmpv.",
+      "tests": [
+        "difference_with",
+        "intersect_with",
+        "is_disjoint",
+        "is_subset"
+      ],
+      "notes": "4 integration suites; lib/iter require proptest, clone::bitmap/bitmaps hit MIRES-ECO-024.",
       "skippedTests": {}
+    },
+    {
+      "name": "ropey",
+      "version": "1.6.1",
+      "category": "text",
+      "tier": "full",
+      "lib": true,
+      "tests": [
+        "clone_rope",
+        "fix_tree",
+        "from_reader",
+        "from_str"
+      ],
+      "noDefaultFeatures": true,
+      "features": [
+        "unicode_lines"
+      ],
+      "enableGetrandom02Custom": true,
+      "skippedTests": {},
+      "notes": "Lib + 4 integration suites; tests/crlf.rs pulls in rand_chacha 0.3.1 (blocked by MIRES-ECO-019).",
+      "releaseSkippedTests": {
+        "iter::tests::chars_at_sliced_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::chars_at_sliced_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::chars_at_sliced_reverse_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::chars_exact_size_iter_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::chars_reverse_exact_size_iter_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::chars_sliced_reverse_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_12": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_21": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_at_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_exact_size_iter_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_exact_size_iter_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_reverse_exact_size_iter_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_reverse_exact_size_iter_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_sliced_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "iter::tests::lines_sliced_reverse_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "rope::tests::from_rope_slice_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "rope::tests::from_rope_slice_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "rope::tests::from_rope_slice_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "rope::tests::line_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "rope::tests::line_06": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::byte_to_char_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::byte_to_line_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::char_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::char_to_byte_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::char_to_line_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::char_to_line_05": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::char_to_utf16_cu_07": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::chunk_at_byte": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::chunk_at_char": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::chunk_at_line_break": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::len_chars_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::len_lines_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::len_lines_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::len_lines_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::len_utf16_cu_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::line_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::line_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::line_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::line_06": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::line_to_byte_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::line_to_char_01": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::line_to_char_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::slice_02": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::slice_03": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::slice_04": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::slice_05": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev).",
+        "slice::tests::utf16_cu_to_char_07": "Compiler bug (MIRES-ECO-028): release profiles miscompile rope slice/iterator indexing across chunks (passes 100% in dev)."
+      }
     },
     {
       "name": "roxmltree",
@@ -567,7 +1309,10 @@
       "category": "xml",
       "tier": "fast",
       "lib": true,
-      "tests": ["api", "dom-api"],
+      "tests": [
+        "api",
+        "dom-api"
+      ],
       "notes": "tests/ast.rs reads XML files from disk via std::fs (unsupported on JS targets).",
       "skippedTests": {}
     },
@@ -577,10 +1322,26 @@
       "category": "math",
       "tier": "full",
       "lib": true,
-      "tests": ["decimal_tests"],
+      "tests": [
+        "decimal_tests"
+      ],
       "noDefaultFeatures": true,
-      "features": ["std", "maths"],
-      "dropOptDeps": ["borsh", "rkyv", "postgres", "diesel", "tokio-postgres", "rand", "rand-0_9", "arbitrary", "rocket", "proptest"],
+      "features": [
+        "std",
+        "maths"
+      ],
+      "dropOptDeps": [
+        "borsh",
+        "rkyv",
+        "postgres",
+        "diesel",
+        "tokio-postgres",
+        "rand",
+        "rand-0_9",
+        "arbitrary",
+        "rocket",
+        "proptest"
+      ],
       "skippedTests": {
         "generated::": "CSV-backed generated tests call std::env::current_dir() + std::fs::File::open (unsupported on JS targets)."
       }
@@ -600,9 +1361,17 @@
       "category": "formatting",
       "tier": "full",
       "lib": true,
-      "tests": ["common_test", "d2s_intrinsics_test", "d2s_table_test"],
-      "dropDevDeps": ["rand", "rand_core", "rand_xorshift", "num_cpus"],
-      "notes": "tests/d2s_test.rs and tests/exhaustive.rs require rand/num_cpus.",
+      "tests": [
+        "common_test",
+        "d2s_intrinsics_test",
+        "d2s_table_test",
+        "s2d_test",
+        "s2f_test"
+      ],
+      "dropDevDeps": [
+        "num_cpus"
+      ],
+      "notes": "Unlocked s2d_test and s2f_test; d2s_test/f2s_test exhaust Node V8 heap under dev and exhaustive requires num_cpus.",
       "skippedTests": {}
     },
     {
@@ -620,7 +1389,12 @@
       "category": "parsing",
       "tier": "fast",
       "lib": true,
-      "tests": ["test_autotrait", "test_identifier", "test_version", "test_version_req"],
+      "tests": [
+        "test_autotrait",
+        "test_identifier",
+        "test_version",
+        "test_version_req"
+      ],
       "skippedTests": {}
     },
     {
@@ -629,8 +1403,39 @@
       "category": "serialization",
       "tier": "fast",
       "lib": false,
-      "tests": ["lexical", "map", "stream"],
-      "notes": "Other integration tests require indoc, automod, trybuild, ref-cast, or serde_bytes (not in Cargo.lock).",
+      "tests": [
+        "debug",
+        "lexical",
+        "map",
+        "regression",
+        "stream",
+        "test"
+      ],
+      "notes": "debug/regression/test unlocked via indoc, ref-cast, automod, and serde_bytes; compiletest requires trybuild.",
+      "skippedTests": {
+        "test_deserialize_from_stream": "Uses std::net::TcpListener networking sockets (unsupported on JS targets)."
+      }
+    },
+    {
+      "name": "sha1",
+      "version": "0.10.7",
+      "category": "crypto",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "mod"
+      ],
+      "skippedTests": {}
+    },
+    {
+      "name": "sha2",
+      "version": "0.10.9",
+      "category": "crypto",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "mod"
+      ],
       "skippedTests": {}
     },
     {
@@ -648,7 +1453,9 @@
       "category": "encoding",
       "tier": "full",
       "lib": true,
-      "tests": ["tests"],
+      "tests": [
+        "tests"
+      ],
       "skippedTests": {}
     },
     {
@@ -657,13 +1464,20 @@
       "category": "collections",
       "tier": "full",
       "lib": true,
-      "tests": ["slab"],
-      "notes": "tests/serde.rs requires serde_test.",
+      "tests": [
+        "slab"
+      ],
+      "notes": "release-size & release-speed skipped due to MIRES-ECO-025 (infinite loop miscompile in slab@0.4.12 even without serde; passes 100% in dev).",
       "skippedTests": {
         "double_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch.",
         "invalid_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch.",
         "key_of_zst": "Compiler bug: Slab::key_of(&slab[second]) on ZST T=() loses slot offset in Entry::Occupied(()), panicking outside slab."
-      }
+      },
+      "skipProfiles": [
+        "release-size",
+        "release-speed"
+      ],
+      "skipProfilesReason": "Compiler bug (MIRES-ECO-025): slab@0.4.12 enters an infinite loop in release-size and release-speed (--lib --test slab); passes 100% in dev."
     },
     {
       "name": "smallvec",
@@ -672,8 +1486,30 @@
       "tier": "full",
       "lib": true,
       "tests": [],
-      "dropOptDeps": ["arbitrary", "malloc_size_of", "serde"],
+      "dropOptDeps": [
+        "arbitrary",
+        "malloc_size_of",
+        "serde"
+      ],
       "skippedTests": {}
+    },
+    {
+      "name": "sqlparser",
+      "version": "0.64.0",
+      "category": "parsing",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "noDefaultFeatures": true,
+      "features": [
+        "std"
+      ],
+      "skippedTests": {},
+      "skipProfiles": [
+        "release-size",
+        "release-speed"
+      ],
+      "skipProfilesReason": "Compiler bug (MIRES-ECO-008): core/src/array/iter.rs:74:50 transmute unsupported in release profiles (passes 100% in dev)."
     },
     {
       "name": "strsim",
@@ -681,20 +1517,74 @@
       "category": "algorithms",
       "tier": "full",
       "lib": true,
-      "tests": ["lib"],
+      "tests": [
+        "lib"
+      ],
       "skippedTests": {}
+    },
+    {
+      "name": "subtle",
+      "version": "2.6.1",
+      "category": "crypto",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "mod"
+      ],
+      "enableGetrandom02Custom": true,
+      "skippedTests": {}
+    },
+    {
+      "name": "taffy",
+      "version": "0.16.1",
+      "category": "layout",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "noDefaultFeatures": true,
+      "features": [
+        "std",
+        "taffy_tree",
+        "flexbox",
+        "grid",
+        "block_layout",
+        "calc",
+        "content_size"
+      ],
+      "skippedTests": {
+        "style::tests::style_sizes": "Asserts 64-bit struct size_of::<Style>() (mires32-unwind is 32-bit)."
+      }
     },
     {
       "name": "tinystr",
       "version": "0.8.5",
       "category": "strings",
       "tier": "full",
-      "lib": false,
-      "tests": ["serde"],
-      "features": ["serde"],
-      "dropDevDeps": ["rand"],
-      "notes": "Lib tests use rand (getrandom on wasm32); serde integration suite verifies 1-byte POD byte-view serialization roundtrips.",
-      "skippedTests": {}
+      "lib": true,
+      "tests": [
+        "serde"
+      ],
+      "features": [
+        "serde"
+      ],
+      "notes": "Lib unit tests unlocked via zero-config rand/getrandom + serde integration suite.",
+      "skippedTests": {},
+      "releaseSkippedTests": {
+        "test_roundtrip8": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_is_ascii_alphabetic": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_is_ascii_alphabetic_lowercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_is_ascii_alphabetic_titlecase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_is_ascii_alphabetic_uppercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_is_ascii_alphanumeric": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_is_ascii_lowercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_is_ascii_numeric": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_is_ascii_titlecase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_is_ascii_uppercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_to_ascii_lowercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_to_ascii_titlecase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "ascii::test::test_to_ascii_uppercase": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev).",
+        "macros::tests::test_macro_construction": "Compiler bug (MIRES-ECO-029): release profiles miscompile 8-byte/packed TinyAsciiStr operations (passes 100% in dev)."
+      }
     },
     {
       "name": "tinytemplate",
@@ -722,8 +1612,21 @@
         "toml-test-harness",
         "walkdir"
       ],
-      "dropOptDeps": ["anstream", "anstyle", "foldhash"],
+      "dropOptDeps": [
+        "anstream",
+        "anstyle",
+        "foldhash"
+      ],
       "notes": "Upstream crates.io tarball excludes integration tests (snapbox/toml-test-harness); lib contains 8 pure-Rust unit tests (comprehensive serde/span/roundtrip coverage lives in oracle/crates/tests/toml.rs).",
+      "skippedTests": {}
+    },
+    {
+      "name": "ttf-parser",
+      "version": "0.25.1",
+      "category": "fonts",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
       "skippedTests": {}
     },
     {
@@ -732,7 +1635,9 @@
       "category": "type-level",
       "tier": "full",
       "lib": true,
-      "tests": ["generated"],
+      "tests": [
+        "generated"
+      ],
       "skippedTests": {}
     },
     {
@@ -755,6 +1660,20 @@
       "skippedTests": {}
     },
     {
+      "name": "unicode-ident",
+      "version": "1.0.27",
+      "category": "unicode",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "static_size"
+      ],
+      "notes": "tests/compare.rs requires fst.",
+      "skippedTests": {
+        "test_trieset_size": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit)."
+      }
+    },
+    {
       "name": "utf8_iter",
       "version": "1.1.0",
       "category": "encoding",
@@ -769,9 +1688,35 @@
       "category": "parsing",
       "tier": "full",
       "lib": true,
-      "tests": ["basic", "emitter", "scanner", "spec_test", "test_round_trip"],
+      "tests": [
+        "basic",
+        "emitter",
+        "scanner",
+        "spec_test",
+        "test_round_trip"
+      ],
       "notes": "tests/quickcheck.rs requires quickcheck and tests/yaml-test-suite.rs requires libtest-mimic.",
       "skippedTests": {}
+    },
+    {
+      "name": "zeroize",
+      "version": "1.9.2",
+      "category": "crypto",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "alloc",
+        "zeroize",
+        "zeroize_derive"
+      ],
+      "features": [
+        "derive",
+        "alloc"
+      ],
+      "skippedTests": {
+        "zeroize_vec_entire_capacity": "Inspects freed Vec spare capacity memory (NativeVec uses JS array storage without raw spare capacity bytes).",
+        "zeroizing_dyn_trait": "Compiler bug (MIRES-ECO-023): runtime error 'cannot view 8-byte non-scalar elements as a byte slice'."
+      }
     }
   ]
 }

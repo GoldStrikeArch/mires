@@ -192,15 +192,35 @@ function parseCargoLock(lockText) {
 function semverCompat(reqStr, versions) {
   if (!versions || versions.length === 0) return false;
   if (!reqStr || reqStr === "*") return true;
-  const cleaned = reqStr.replace(/^[\^~>=<\s]+/, "").split(",")[0].trim();
-  const parts = cleaned.split(".").map(Number);
-  const maj = parts[0] || 0;
-  const min = parts[1];
+  const clauses = reqStr.split(",").map((s) => s.trim()).filter(Boolean);
   return versions.some((v) => {
     const vp = v.split("-")[0].split("+")[0].split(".").map(Number);
-    if (maj > 0) return vp[0] === maj && (min === undefined || vp[1] >= min);
-    if (min !== undefined && min > 0) return vp[0] === 0 && vp[1] === min;
-    return vp[0] === 0 && vp[1] === 0;
+    const cmp = (a, b) => {
+      for (let i = 0; i < 3; i++) {
+        const d = (a[i] || 0) - (b[i] || 0);
+        if (d !== 0) return d;
+      }
+      return 0;
+    };
+    return clauses.every((clause) => {
+      const m = clause.match(/^(>=|<=|>|<|=|\^|~)?\s*([0-9][0-9.]*)$/);
+      if (!m) return true;
+      const op = m[1] || "^";
+      const parts = m[2].split(".").map(Number);
+      const maj = parts[0] || 0;
+      const min = parts[1];
+      const pat = parts[2];
+      if (op === ">=") return cmp(vp, [maj, min ?? 0, pat ?? 0]) >= 0;
+      if (op === ">") return cmp(vp, [maj, min ?? 0, pat ?? 0]) > 0;
+      if (op === "<=") return cmp(vp, [maj, min ?? 999999, pat ?? 999999]) <= 0;
+      if (op === "<") return cmp(vp, [maj, min ?? 0, pat ?? 0]) < 0;
+      if (op === "=") return vp[0] === maj && (min === undefined || vp[1] === min) && (pat === undefined || vp[2] === pat);
+      if (op === "~") return vp[0] === maj && (min === undefined || vp[1] === min) && (pat === undefined || vp[2] >= pat);
+      // Caret (^) semver
+      if (maj > 0) return vp[0] === maj && cmp(vp, [maj, min ?? 0, pat ?? 0]) >= 0;
+      if (min !== undefined && min > 0) return vp[0] === 0 && vp[1] === min && (pat === undefined || vp[2] >= pat);
+      return vp[0] === 0 && vp[1] === 0 && (pat === undefined || vp[2] === pat);
+    });
   });
 }
 
@@ -372,18 +392,18 @@ function rewriteCargoToml(rawToml, lockPkgs, crateCfg) {
     if (sec.header === "[features]") {
       hasFeaturesSec = true;
       let cleaned = sec.lines.slice(1).join("\n");
-      for (const cf of clearFeatures) {
-        const esc = escapeRegExp(cf);
-        cleaned = cleaned.replace(
-          new RegExp(`^\\s*"?${esc}"?\\s*=\\s*\\[[\\s\\S]*?\\]`, "gm"),
-          `"${cf}" = []`,
-        );
-      }
       for (const dep of removedOptDeps) {
         const esc = escapeRegExp(dep);
         cleaned = cleaned.replace(
           new RegExp(`"(?:dep:)?${esc}(?:\\??/[^"]+)?"\\s*,?`, "g"),
           "",
+        );
+      }
+      for (const cf of clearFeatures) {
+        const esc = escapeRegExp(cf);
+        cleaned = cleaned.replace(
+          new RegExp(`^\\s*"?${esc}"?\\s*=\\s*\\[[\\s\\S]*?\\]`, "gm"),
+          `"${cf}" = []`,
         );
       }
       const existingFeats = new Set(
@@ -404,6 +424,9 @@ function rewriteCargoToml(rawToml, lockPkgs, crateCfg) {
   }
 
   let out = "[workspace]\n\n" + keptSections.map((s) => s.lines.join("\n")).join("\n") + "\n";
+  if (crateCfg.enableGetrandom02Custom) {
+    out += `\n[dev-dependencies.mires_getrandom_02_custom]\npackage = "getrandom"\nversion = "0.2"\nfeatures = ["custom"]\n`;
+  }
   for (const t of keepTests) {
     const esc = escapeRegExp(t);
     if (!new RegExp(`\\[\\[test\\]\\][\\s\\S]*?name\\s*=\\s*"${esc}"`).test(out)) {
