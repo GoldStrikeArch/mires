@@ -1276,11 +1276,28 @@ for (const [label, report] of [
     root.rootFiber,
     (f) => typeof f.type === "function" && f.type.displayName === "TodoRow"
   );
-  assert.deepEqual(
-    todoRowFibers.map((f) => f.key),
-    ["1", "2", "3"],
-    `${label}: TodoRow component fibers must be keyed ["1", "2", "3"]`
-  );
+  if (label === "dev") {
+    assert.deepEqual(
+      todoRowFibers.map((f) => f.key),
+      ["1", "2", "3"],
+      `${label}: TodoRow component fibers must be keyed ["1", "2", "3"] in dev mode`
+    );
+  } else {
+    assert.equal(
+      todoRowFibers.length,
+      0,
+      `${label}: pure hook-free TodoRow should flatten away wrapper fibers in release mode`
+    );
+    const todoRowLiFibers = findFibers(
+      root.rootFiber,
+      (f) => f.type === "li" && typeof f.props?.["data-testid"] === "string" && f.props["data-testid"].startsWith("todo-row-")
+    );
+    assert.deepEqual(
+      todoRowLiFibers.map((f) => f.key),
+      ["1", "2", "3"],
+      `${label}: flattened TodoRow host <li> fibers must carry keys ["1", "2", "3"]`
+    );
+  }
   assert.ok(textContent(newRow).includes("Ship Wave 5B"));
   assert.equal(newRow.props["aria-checked"], false);
   assert.equal(newRow.props.className, "todo-row");

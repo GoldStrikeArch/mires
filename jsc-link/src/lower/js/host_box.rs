@@ -3,7 +3,7 @@
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::repr::{Op, ValueId};
 use rcgjs_object::jir::semantic::{ItemId, TypeId};
-use rcgjs_object::jir::types::{EnumRepr, FieldKey, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{EnumRepr, FieldKey, RepresentationCandidate, TypeKind, TypeTable};
 use rcgjs_object::jsast::{self, Expr};
 use rcgjs_object::ptr;
 
@@ -19,12 +19,61 @@ pub(super) fn is_marker(marker: &str) -> bool {
         "boxnew"
             | "boxref"
             | "boxmut"
+            | "boxval"
             | "boxtake"
             | "boxdrop"
             | "boxalive"
             | "rawpack"
             | "rawunpack"
     )
+}
+
+/// Fast-path classification for `rcgjs.host.boxval(cell)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BoxValMode {
+    /// Zero-sized type: check liveness/borrows, yield `undefined`.
+    Zst,
+    /// Primitive / opaque handle / immutable ref with `!needs_clone`: return `__rt.box_val(cell)`.
+    Direct,
+    /// Native `{ s, cap }` `alloc::string::String`: return `__rt.box_val_nstr(cell)`.
+    NativeString,
+}
+
+fn classify_box_val(cx: &JsCx<'_>, op: &Op) -> Option<BoxValMode> {
+    let rcgjs_object::jir::repr::OpKind::Call { args, .. } = &op.kind else {
+        return None;
+    };
+    if args.len() != 1 {
+        return None;
+    }
+    let result_id = op.result?;
+    let result_ty = cx.ty_of(result_id).ok()?;
+    if cx.table.is_zst(result_ty) {
+        return Some(BoxValMode::Zst);
+    }
+    let desc = cx.table.get(result_ty)?;
+    if cx.heap().native_string_enabled && desc.meta.candidate == RepresentationCandidate::String {
+        return Some(BoxValMode::NativeString);
+    }
+    if cx.table.needs_clone(result_ty) {
+        return None;
+    }
+    let peeled = cx.table.peeled(result_ty);
+    match value::kind(cx.table, peeled)? {
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Reference { mutable: false, .. } => Some(BoxValMode::Direct),
+        _ => None,
+    }
+}
+
+/// Whether `rcgjs.host.boxval` can lower directly without running the Rust `Clone::clone` fallback.
+pub(super) fn can_intercept_boxval(cx: &JsCx<'_>, op: &Op) -> bool {
+    classify_box_val(cx, op).is_some()
 }
 
 /// Lowers one `rcgjs.host.box*` or `rcgjs.host.raw*` marker call.
@@ -37,6 +86,7 @@ pub(super) fn lower_marker(
     match marker {
         "boxnew" => lower_box_new(cx, args),
         "boxref" | "boxmut" => lower_box_borrow(cx, marker, args),
+        "boxval" => lower_box_val(cx, op, args),
         "boxtake" => lower_box_take(cx, op, args),
         "boxdrop" => lower_box_drop(cx, args),
         "boxalive" => lower_box_alive(cx, args),
@@ -46,6 +96,31 @@ pub(super) fn lower_marker(
             OpClass::Host,
             format!("`rcgjs.host.{other}` is not a HostBox marker"),
         )),
+    }
+}
+
+/// Lowers `rcgjs.host.boxval(cell)` to a closure-free `__rt.box_val(cell)` / `__rt.box_val_nstr(cell)`.
+fn lower_box_val(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
+    let [cell] = args else {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.boxval` takes one box handle argument",
+        ));
+    };
+    let Some(mode) = classify_box_val(cx, op) else {
+        return Err(decline(
+            OpClass::Host,
+            "`rcgjs.host.boxval` result type is not eligible for direct value read",
+        ));
+    };
+    let cell_expr = cx.expr_of(*cell)?;
+    match mode {
+        BoxValMode::Zst => Ok(jsast::seq(vec![
+            jsast::rt_call("box_val", vec![cell_expr]),
+            jsast::undefined(),
+        ])),
+        BoxValMode::Direct => Ok(jsast::rt_call("box_val", vec![cell_expr])),
+        BoxValMode::NativeString => Ok(jsast::rt_call("box_val_nstr", vec![cell_expr])),
     }
 }
 
@@ -1832,6 +1907,83 @@ console.log("RAW_PACK_UNPACK_OK");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "RAW_PACK_UNPACK_OK"
+        );
+    }
+
+    #[test]
+    fn boxval_lowers_directly_for_primitives_zst_and_native_string() {
+        let mut interns = build_interns();
+        let items = ItemIndex::new();
+        let glue = DropGlueIndex::new();
+        let heap_nstr = HeapPlan {
+            native_string_enabled: true,
+            ..HeapPlan::default()
+        };
+
+        assert_eq!(
+            lower_single_call(
+                &mut interns,
+                "boxval",
+                &[(HANDLE, "cell")],
+                I32,
+                &items,
+                &glue,
+                None,
+            )
+            .unwrap(),
+            "__rt.box_val(cell)"
+        );
+        assert_eq!(
+            lower_single_call(
+                &mut interns,
+                "boxval",
+                &[(HANDLE, "cell")],
+                UNIT,
+                &items,
+                &glue,
+                None,
+            )
+            .unwrap(),
+            "__rt.box_val(cell), undefined"
+        );
+        assert_eq!(
+            lower_single_call(
+                &mut interns,
+                "boxval",
+                &[(HANDLE, "cell")],
+                NATIVE_STRING,
+                &items,
+                &glue,
+                Some(&heap_nstr),
+            )
+            .unwrap(),
+            "__rt.box_val_nstr(cell)"
+        );
+        assert!(
+            lower_single_call(
+                &mut interns,
+                "boxval",
+                &[(HANDLE, "cell")],
+                NATIVE_STRING,
+                &items,
+                &glue,
+                None,
+            )
+            .is_err(),
+            "String without native_string_enabled must not intercept boxval"
+        );
+        assert!(
+            lower_single_call(
+                &mut interns,
+                "boxval",
+                &[(HANDLE, "cell")],
+                INDIRECT_COPY,
+                &items,
+                &glue,
+                Some(&heap_nstr),
+            )
+            .is_err(),
+            "arbitrary indirect struct must fall back to Clone::clone"
         );
     }
 }

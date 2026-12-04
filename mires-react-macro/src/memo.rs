@@ -107,7 +107,7 @@ struct FnParam<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum DepPlace {
+pub(crate) enum DepPlace {
     Ident(Ident),
     Field(Ident, Ident),
 }
@@ -617,9 +617,11 @@ fn transform_local_stmt(
     {
         if let Some(eff) = env.resolve_effective_deps(&raw_places) {
             if env.is_strict_subset(&eff.root_sources) && !eff.places.is_empty() {
+                let mut inner_expr = (*init.expr).clone();
+                rewrite_keyed_lists_in_expr(&mut inner_expr, alloc, cache_ident);
                 let ty_ann = extract_pat_type(&local.pat);
                 if let Some(wrapped) =
-                    emit_memo_eval_expr(&init.expr, ty_ann, &eff.places, env, alloc, cache_ident)
+                    emit_memo_eval_expr(&inner_expr, ty_ann, &eff.places, env, alloc, cache_ident)
                 {
                     register_derived_local(
                         &local.pat,
@@ -671,6 +673,8 @@ fn transform_local_stmt(
                 eb.block.stmts = inner_stmts;
             }
         }
+    } else if let Some(init_mut) = local.init.as_mut() {
+        rewrite_keyed_lists_in_expr(&mut init_mut.expr, alloc, cache_ident);
     }
     local
 }
@@ -751,9 +755,14 @@ fn try_fuse_local_pair(
     }
 
     let ty_ann = extract_pat_type(&loc2.pat);
-    let init2_expr = &init2.expr;
+    let mut loc1_rewritten = loc1.clone();
+    if let Some(i1) = loc1_rewritten.init.as_mut() {
+        rewrite_keyed_lists_in_expr(&mut i1.expr, alloc, cache_ident);
+    }
+    let mut init2_expr = (*init2.expr).clone();
+    rewrite_keyed_lists_in_expr(&mut init2_expr, alloc, cache_ident);
     let combined_expr: Expr = syn::parse2(quote! {{
-        #loc1
+        #loc1_rewritten
         #init2_expr
     }})
     .ok()?;
@@ -864,6 +873,11 @@ fn transform_return_expr(
             if let Some(last_arg) = call.args.last_mut() {
                 transform_return_expr(last_arg, env, alloc, cache_ident);
             }
+            if call.args.len() == 2 {
+                if let Some(rewritten) = try_memoize_provider_call(call, env, alloc, cache_ident) {
+                    *expr = rewritten;
+                }
+            }
         }
         Expr::Block(eb) if eb.label.is_none() => match eb.block.stmts.last_mut() {
             Some(Stmt::Expr(tail, None)) => {
@@ -910,12 +924,19 @@ impl NodeExpander for MemoRsxExpander<'_> {
 
         if let Some(eff) = self.env.resolve_effective_deps(&raw_places) {
             // Case 3A: Pure static subtree (0 reactive deps; only literals, consts, and STABLE
-            // bindings like StateSetters and cached Callbacks). Cache once on sentinel!
+            // bindings like StateSetters and cached Callbacks).
             if eff.root_sources.is_empty() {
-                let slot = self.alloc.alloc();
-                let cache = self.cache_ident;
                 let mut plain = PlainExpander;
                 let inner = plain.expand_node(node);
+                // Zero-capture pure HTML/Fragment subtrees with no local bindings, custom
+                // components, or event handlers hoist to module-level `js_once` (0 `c(N)` slots!).
+                if raw_places.is_empty() && !rsx_node_has_component_or_event(node) {
+                    return quote! {
+                        ::mires_react::__private::mires::js_once(|| #inner)
+                    };
+                }
+                let slot = self.alloc.alloc();
+                let cache = self.cache_ident;
                 return quote! {{
                     if #cache.is_sentinel(#slot) {
                         let __mires_el = #inner;
@@ -1692,7 +1713,7 @@ fn extract_tuple2_idents(pat: &Pat) -> Option<(Ident, Ident)> {
 // Early-return, diverging-tail, hook, impurity, and move-analysis walkers
 // ---------------------------------------------------------------------------------------------
 
-fn is_diverging_tail(stmts: &[Stmt]) -> bool {
+pub(crate) fn is_diverging_tail(stmts: &[Stmt]) -> bool {
     let Some(last) = stmts.last() else {
         return false;
     };
@@ -1706,7 +1727,7 @@ fn is_diverging_tail(stmts: &[Stmt]) -> bool {
         .any(|name| path_ends_with(path, name))
 }
 
-fn contains_early_return(block: &Block) -> bool {
+pub(crate) fn contains_early_return(block: &Block) -> bool {
     block.stmts.iter().any(stmt_has_early_return)
 }
 
@@ -1768,7 +1789,7 @@ fn expr_has_early_return(expr: &Expr) -> bool {
     }
 }
 
-fn block_has_hook(block: &Block) -> bool {
+pub(crate) fn block_has_hook(block: &Block) -> bool {
     block.stmts.iter().any(stmt_has_hook)
 }
 
@@ -2868,4 +2889,411 @@ fn is_rsx_macro(mac: &ExprMacro) -> bool {
 
 fn path_ends_with(path: &Path, name: &str) -> bool {
     path.segments.last().is_some_and(|seg| seg.ident == name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Breakthroughs #1, #2, #3 helpers: Context provider memo, static hoisting, leaf deps, KeyedCache
+// ---------------------------------------------------------------------------------------------
+
+fn rsx_node_has_component_or_event(node: &RsxNode) -> bool {
+    match node {
+        RsxNode::Component(_) => true,
+        RsxNode::Html(el) => {
+            el.attrs.iter().any(|a| matches!(a, HtmlAttr::Event { .. }))
+                || el.children.iter().any(rsx_child_prevents_module_hoist)
+        }
+        RsxNode::Fragment(frag) => frag.children.iter().any(rsx_child_prevents_module_hoist),
+    }
+}
+
+fn rsx_child_prevents_module_hoist(child: &RsxChild) -> bool {
+    match child {
+        RsxChild::Node(n) => rsx_node_has_component_or_event(n),
+        RsxChild::Text(_) => false,
+        RsxChild::Expr(e) => !is_pure_constant_expr(e),
+    }
+}
+
+fn try_memoize_provider_call(
+    call: &syn::ExprMethodCall,
+    env: &BindingEnv,
+    alloc: &mut SlotAlloc,
+    cache_ident: &Ident,
+) -> Option<Expr> {
+    let val_arg = call.args.first()?;
+    let children_arg = call.args.get(1)?;
+    if expr_is_impure(val_arg, env, false) {
+        return None;
+    }
+    let known = env.known_locals();
+    let raw_places = collect_free_places_expr(val_arg, &known);
+    let eff = env.resolve_effective_deps(&raw_places)?;
+    if eff.places.len() > MAX_RSX_SUBTREE_DEPS {
+        return None;
+    }
+
+    let recv = &call.receiver;
+    if eff.places.is_empty() {
+        let box_slot = alloc.alloc();
+        return syn::parse2(quote! {{
+            let __mires_ctx_val = if #cache_ident.is_sentinel(#box_slot) {
+                let __mires_bv = ::mires_react::__private::mires::HostBox::new(#val_arg).as_value();
+                #cache_ident.set(#box_slot, __mires_bv);
+                __mires_bv
+            } else {
+                #cache_ident.get(#box_slot)
+            };
+            (#recv).__mires_provider_boxed(__mires_ctx_val, #children_arg)
+        }})
+        .ok();
+    }
+
+    let dep_slots: Vec<u32> = eff.places.iter().map(|_| alloc.alloc()).collect();
+    let box_slot = alloc.alloc();
+    let dep_vars: Vec<Ident> = (0..eff.places.len())
+        .map(|i| format_ident!("__mires_d{i}", span = Span::mixed_site()))
+        .collect();
+    let probe_stmts = eff.places.iter().zip(&dep_vars).map(|(place, dv)| {
+        let probe = place.to_probe_tokens(env);
+        quote! { let #dv = #probe; }
+    });
+    let dirty_checks = dep_slots.iter().zip(&dep_vars).map(|(slot, dv)| {
+        quote! { #cache_ident.dep_key_changed(#slot, #dv) }
+    });
+    let store_deps = dep_slots.iter().zip(&dep_vars).map(|(slot, dv)| {
+        quote! { #cache_ident.set_dep_key(#slot, #dv); }
+    });
+
+    syn::parse2(quote! {{
+        #[allow(
+            unused_imports,
+            reason = "autoref fallback trait for memoization"
+        )]
+        use ::mires_react::__private::MemoDepFallback as _;
+        #(#probe_stmts)*
+        let __mires_ctx_val = if #(#dirty_checks)||* {
+            let __mires_bv = ::mires_react::__private::mires::HostBox::new(#val_arg).as_value();
+            #(#store_deps)*
+            #cache_ident.set(#box_slot, __mires_bv);
+            __mires_bv
+        } else {
+            #cache_ident.get(#box_slot)
+        };
+        (#recv).__mires_provider_boxed(__mires_ctx_val, #children_arg)
+    }})
+    .ok()
+}
+
+/// Collects minimal leaf dependency places accessed from `params` across `block`.
+///
+/// If a parameter `p` is only accessed via 1-level field projections (`p.a`, `p.b`), returns
+/// `DepPlace::Field(p, a)`, `DepPlace::Field(p, b)`; if `p` is ever used whole, collapses to
+/// `DepPlace::Ident(p)`.
+pub(crate) fn collect_param_leaf_deps(params: &[Ident], block: &Block) -> Vec<DepPlace> {
+    let known: HashSet<String> = params
+        .iter()
+        .map(ToString::to_string)
+        .filter(|name| !name.starts_with('_'))
+        .collect();
+    if known.is_empty() {
+        return Vec::new();
+    }
+    let mut collector = PlaceCollector::new(&known);
+    for stmt in &block.stmts {
+        collector.visit_stmt(stmt);
+    }
+    collector.places
+}
+
+/// Returns `true` when `block`'s tail expression is a direct unkeyed HTML `rsx! { <tag ...> }`
+/// (guaranteeing a freshly allocated React element whose `.key` can be assigned in place).
+pub(crate) fn block_tail_is_fresh_unkeyed_html_rsx(block: &Block) -> bool {
+    let Some(last) = block.stmts.last() else {
+        return false;
+    };
+    let tokens = match last {
+        Stmt::Expr(expr, None) => match unwrap_expr(expr) {
+            Expr::Macro(mac) if is_rsx_macro(mac) => Some(mac.mac.tokens.clone()),
+            _ => None,
+        },
+        Stmt::Macro(sm) if sm.semi_token.is_none() && path_ends_with(&sm.mac.path, "rsx") => {
+            Some(sm.mac.tokens.clone())
+        }
+        _ => None,
+    };
+    let Some(tokens) = tokens else {
+        return false;
+    };
+    matches!(
+        rsx::parse_rsx_tokens(tokens),
+        Ok(RsxNode::Html(HtmlElement { key: None, .. }))
+    )
+}
+
+enum KeyedCacheSource<'a> {
+    MemoSlot {
+        alloc: &'a mut SlotAlloc,
+        cache_ident: &'a Ident,
+    },
+    SubParams {
+        count: &'a mut usize,
+    },
+}
+
+/// Rewrites keyed custom-component `.map(...).collect()` lists inside `expr` to use parent-owned
+/// [`KeyedCache`] slots in `cache_ident`.
+fn rewrite_keyed_lists_in_expr(expr: &mut Expr, alloc: &mut SlotAlloc, cache_ident: &Ident) {
+    let mut src = KeyedCacheSource::MemoSlot { alloc, cache_ident };
+    rewrite_keyed_expr(expr, &mut src);
+}
+
+/// Rewrites keyed custom-component `.map(...).collect()` lists inside a flattened component's
+/// `block` to use passed-in `__mires_sub0`, `__mires_sub1`, ... `KeyedCache` parameters, returning
+/// the number of child caches required.
+pub(crate) fn rewrite_keyed_lists_with_caches(block: &mut Block) -> usize {
+    let mut count = 0usize;
+    let mut src = KeyedCacheSource::SubParams { count: &mut count };
+    rewrite_keyed_block(block, &mut src);
+    count
+}
+
+fn rewrite_keyed_block(block: &mut Block, src: &mut KeyedCacheSource<'_>) {
+    for stmt in &mut block.stmts {
+        match stmt {
+            Stmt::Local(l) => {
+                if let Some(init) = &mut l.init {
+                    rewrite_keyed_expr(&mut init.expr, src);
+                    if let Some((_, div)) = &mut init.diverge {
+                        rewrite_keyed_expr(div, src);
+                    }
+                }
+            }
+            Stmt::Expr(e, _) => rewrite_keyed_expr(e, src),
+            Stmt::Item(_) | Stmt::Macro(_) => {}
+        }
+    }
+}
+
+fn is_deferred_closure_call(call: &ExprCall) -> bool {
+    if is_callback_new_call(&Expr::Call(call.clone())) {
+        return true;
+    }
+    let Expr::Path(p) = unwrap_expr(&call.func) else {
+        return false;
+    };
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    if let Some(last) = segs.last() {
+        if matches!(
+            last.as_str(),
+            "use_memo" | "use_effect" | "use_effect_with_cleanup" | "use_state" | "use_ref"
+        ) {
+            return true;
+        }
+    }
+    segs.len() >= 2 && segs[segs.len() - 2] == "JsFn" && segs[segs.len() - 1] == "new"
+}
+
+fn rewrite_keyed_expr(expr: &mut Expr, src: &mut KeyedCacheSource<'_>) {
+    // Try matching `<iter>.map(|...| ... rsx! { <Comp key={k} ... /> }).collect()`.
+    if let Expr::MethodCall(collect_mc) = expr {
+        if collect_mc.method == "collect" && collect_mc.args.is_empty() {
+            if let Some(wrapped) = try_rewrite_keyed_collect(collect_mc, src) {
+                *expr = wrapped;
+                return;
+            }
+        }
+    }
+
+    match expr {
+        Expr::Block(eb) => rewrite_keyed_block(&mut eb.block, src),
+        Expr::MethodCall(mc) => {
+            rewrite_keyed_expr(&mut mc.receiver, src);
+            for arg in &mut mc.args {
+                rewrite_keyed_expr(arg, src);
+            }
+        }
+        Expr::Call(ec) => {
+            if is_deferred_closure_call(ec) {
+                return;
+            }
+            rewrite_keyed_expr(&mut ec.func, src);
+            for arg in &mut ec.args {
+                rewrite_keyed_expr(arg, src);
+            }
+        }
+        Expr::Closure(cl) => rewrite_keyed_expr(&mut cl.body, src),
+        Expr::If(ei) => {
+            rewrite_keyed_expr(&mut ei.cond, src);
+            rewrite_keyed_block(&mut ei.then_branch, src);
+            if let Some((_, else_e)) = &mut ei.else_branch {
+                rewrite_keyed_expr(else_e, src);
+            }
+        }
+        Expr::Match(em) => {
+            rewrite_keyed_expr(&mut em.expr, src);
+            for arm in &mut em.arms {
+                rewrite_keyed_expr(&mut arm.body, src);
+            }
+        }
+        Expr::Paren(ep) => rewrite_keyed_expr(&mut ep.expr, src),
+        Expr::Group(eg) => rewrite_keyed_expr(&mut eg.expr, src),
+        Expr::Tuple(et) => {
+            for e in &mut et.elems {
+                rewrite_keyed_expr(e, src);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn try_rewrite_keyed_collect(
+    collect_mc: &mut syn::ExprMethodCall,
+    src: &mut KeyedCacheSource<'_>,
+) -> Option<Expr> {
+    let mut recv = collect_mc.receiver.as_mut();
+    loop {
+        match recv {
+            Expr::Paren(p) => recv = &mut p.expr,
+            Expr::Group(g) => recv = &mut g.expr,
+            _ => break,
+        }
+    }
+    let Expr::MethodCall(map_mc) = recv else {
+        return None;
+    };
+    if !matches!(map_mc.method.to_string().as_str(), "map" | "filter_map") || map_mc.args.len() != 1
+    {
+        return None;
+    }
+    let Expr::Closure(cl) = unwrap_expr_mut(&mut map_mc.args[0]) else {
+        return None;
+    };
+    if !closure_body_has_tail_keyed_component(&cl.body) {
+        return None;
+    }
+
+    let (kc_ident, kc_init) = match src {
+        KeyedCacheSource::MemoSlot { alloc, cache_ident } => {
+            let slot = alloc.alloc();
+            let id = Ident::new("__mires_kc", Span::mixed_site());
+            let init = quote! {
+                let #id = ::mires_react::__private::KeyedCache::from_slot(#cache_ident, #slot);
+            };
+            (id, init)
+        }
+        KeyedCacheSource::SubParams { count } => {
+            let idx = **count;
+            **count += 1;
+            let id = format_ident!("__mires_sub{idx}");
+            (id, quote! {})
+        }
+    };
+
+    rewrite_tail_keyed_component_in_expr(&mut cl.body, &kc_ident);
+    let rewritten_collect = Expr::MethodCall(collect_mc.clone());
+
+    syn::parse2(quote! {{
+        #kc_init
+        #kc_ident.begin_list();
+        let __mires_list = #rewritten_collect;
+        #kc_ident.finish_list();
+        __mires_list
+    }})
+    .ok()
+}
+
+fn unwrap_expr_mut(mut expr: &mut Expr) -> &mut Expr {
+    loop {
+        match expr {
+            Expr::Paren(p) => expr = &mut p.expr,
+            Expr::Group(g) => expr = &mut g.expr,
+            _ => return expr,
+        }
+    }
+}
+
+fn rsx_tokens_are_keyed_component(tokens: TokenStream) -> bool {
+    matches!(
+        rsx::parse_rsx_tokens(tokens),
+        Ok(RsxNode::Component(ComponentElement { key: Some(_), .. }))
+    )
+}
+
+fn closure_body_has_tail_keyed_component(expr: &Expr) -> bool {
+    match unwrap_expr(expr) {
+        Expr::Macro(mac) if is_rsx_macro(mac) => {
+            rsx_tokens_are_keyed_component(mac.mac.tokens.clone())
+        }
+        Expr::Block(eb) if eb.label.is_none() => match eb.block.stmts.last() {
+            Some(Stmt::Expr(tail, None)) => closure_body_has_tail_keyed_component(tail),
+            Some(Stmt::Macro(sm))
+                if sm.semi_token.is_none() && path_ends_with(&sm.mac.path, "rsx") =>
+            {
+                rsx_tokens_are_keyed_component(sm.mac.tokens.clone())
+            }
+            _ => false,
+        },
+        Expr::Call(ec) if ec.args.len() == 1 => {
+            let is_some = matches!(
+                unwrap_expr(&ec.func),
+                Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Some")
+            );
+            is_some && closure_body_has_tail_keyed_component(&ec.args[0])
+        }
+        _ => false,
+    }
+}
+
+fn expand_keyed_component_cached(tokens: TokenStream, kc_ident: &Ident) -> Option<Expr> {
+    let RsxNode::Component(comp) = rsx::parse_rsx_tokens(tokens).ok()? else {
+        return None;
+    };
+    let key = comp.key.as_ref()?;
+    let mut plain = PlainExpander;
+    let built_props = rsx::expand_component_props(&comp, &mut plain);
+    let key_expr = rsx::expand_key_val(key, &mut plain);
+    let path = &comp.path;
+    syn::parse2(quote! {
+        #path::__mires_render_keyed_cached(&#kc_ident, #key_expr, #built_props)
+    })
+    .ok()
+}
+
+fn rewrite_tail_keyed_component_in_expr(expr: &mut Expr, kc_ident: &Ident) {
+    match unwrap_expr_mut(expr) {
+        Expr::Macro(mac) if is_rsx_macro(mac) => {
+            if let Some(rewritten) = expand_keyed_component_cached(mac.mac.tokens.clone(), kc_ident)
+            {
+                *expr = rewritten;
+            }
+        }
+        Expr::Block(eb) if eb.label.is_none() => match eb.block.stmts.last_mut() {
+            Some(Stmt::Expr(tail, None)) => rewrite_tail_keyed_component_in_expr(tail, kc_ident),
+            Some(stmt @ Stmt::Macro(_)) => {
+                let maybe_tokens = match stmt {
+                    Stmt::Macro(sm)
+                        if sm.semi_token.is_none() && path_ends_with(&sm.mac.path, "rsx") =>
+                    {
+                        Some(sm.mac.tokens.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(tokens) = maybe_tokens {
+                    if let Some(rewritten) = expand_keyed_component_cached(tokens, kc_ident) {
+                        *stmt = Stmt::Expr(rewritten, None);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Expr::Call(ec) if ec.args.len() == 1 => {
+            rewrite_tail_keyed_component_in_expr(&mut ec.args[0], kc_ident);
+        }
+        _ => {}
+    }
 }

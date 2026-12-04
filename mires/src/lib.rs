@@ -97,6 +97,7 @@ pub use mires_js::{
     js_arr2, js_arr3, js_arr4, js_arr5, js_arr6, js_arr7, js_arr8, js_arr9, js_obj0, js_obj1,
     js_obj10, js_obj11, js_obj12, js_obj2, js_obj3, js_obj4, js_obj5, js_obj6, js_obj7, js_obj8,
     js_obj9, js_prop_get, js_prop_set, js_slot_get, js_slot_set, raw_pack_props, raw_unpack_props,
+    ssr_escape_html, ssr_join_vec, vec_into_js_array,
 };
 
 /// Internal handle slab backing `#[js_export] impl` JavaScript classes.

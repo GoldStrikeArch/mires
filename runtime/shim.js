@@ -12533,3 +12533,57 @@ globalThis.__rt.js_getrandom_bytes = (ptr, len) => {
   }
   return 0;
 };
+
+// Fast closure-free HostBox value read (`rcgjs.host.boxval`), zero-copy NativeVec -> JS Array
+// (`rcgjs.host.vecarr` / `rcgjs.host.ssrjoin`), and compiled React 19 SSR HTML escaping
+// (`rcgjs.host.ssresc`). Append below, do not reorder.
+globalThis.__rt.box_val = (cell) => {
+  if (!cell || typeof cell.$b !== "number") throw new TypeError("invalid mires HostBox handle");
+  if (cell.$b === -2) throw new Error("mires HostBox value was already taken or dropped");
+  if (cell.$b < 0) throw new Error("mires HostBox is already mutably borrowed");
+  return cell.$v;
+};
+globalThis.__rt.box_val_nstr = (cell) => {
+  if (!cell || typeof cell.$b !== "number") throw new TypeError("invalid mires HostBox handle");
+  if (cell.$b === -2) throw new Error("mires HostBox value was already taken or dropped");
+  if (cell.$b < 0) throw new Error("mires HostBox is already mutably borrowed");
+  const s = cell.$v.s;
+  return { s: s, cap: s.length };
+};
+globalThis.__rt.nv_to_arr = (v) => {
+  const n = v.len;
+  if (n === 0) return [];
+  const b = v.buf;
+  if (b.length !== n) b.length = n;
+  return b;
+};
+globalThis.__rt.nv_ssr_join = (v) => {
+  const n = v.len;
+  if (n === 0) return "";
+  const b = v.buf;
+  if (b.length !== n) b.length = n;
+  return b.join("");
+};
+const _ssr_esc_re = /[&<>"']/;
+globalThis.__rt.ssr_esc = (s) => {
+  const str = typeof s === "string" ? s : "" + s;
+  const m = _ssr_esc_re.exec(str);
+  if (m === null) return str;
+  let out = "";
+  let last = 0;
+  for (let i = m.index, n = str.length; i < n; i++) {
+    let esc;
+    switch (str.charCodeAt(i)) {
+      case 34: esc = "&quot;"; break;
+      case 38: esc = "&amp;"; break;
+      case 39: esc = "&#x27;"; break;
+      case 60: esc = "&lt;"; break;
+      case 62: esc = "&gt;"; break;
+      default: continue;
+    }
+    if (last !== i) out += str.slice(last, i);
+    out += esc;
+    last = i + 1;
+  }
+  return last !== str.length ? out + str.slice(last) : out;
+};

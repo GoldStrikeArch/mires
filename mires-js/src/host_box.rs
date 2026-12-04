@@ -299,12 +299,20 @@ impl<T> HostBox<T> {
     /// # Panics
     ///
     /// Panics if the box is mutably borrowed or no longer alive.
+    #[inline(always)]
     #[must_use]
     pub fn get_cloned(&self) -> T
     where
         T: Clone,
     {
-        self.with_ref_fn(Clone::clone)
+        #[cfg(mires)]
+        {
+            host_box_val(self.clone())
+        }
+        #[cfg(not(mires))]
+        {
+            self.with_ref_fn(Clone::clone)
+        }
     }
 
     /// Replaces the contained value with `value`, returning the previous value.
@@ -436,6 +444,17 @@ where
 // ---------------------------------------------------------------------------------------------
 // `mires` target markers lowered by `jsc-link/src/lower/js/host_box.rs`
 // ---------------------------------------------------------------------------------------------
+
+#[cfg(mires)]
+#[allow(
+    unsafe_code,
+    reason = "host box marker link_section lowered by rustc_codegen_js"
+)]
+#[unsafe(link_section = "rcgjs.host.boxval")]
+#[inline(never)]
+fn host_box_val<T: Clone>(cell: HostBox<T>) -> T {
+    cell.with_ref_fn(Clone::clone)
+}
 
 #[cfg(mires)]
 #[allow(

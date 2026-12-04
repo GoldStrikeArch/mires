@@ -13,6 +13,7 @@ pub mod hooks;
 mod memo_cache;
 pub mod prelude;
 pub mod server;
+mod ssr;
 
 #[doc(hidden)]
 #[path = "private.rs"]
@@ -629,7 +630,96 @@ mod tests {
             let _ = crate::__private::jsx_component_keyed(comp, props, key);
             let _ = crate::__private::jsxs_component_unkeyed(comp, props);
             let _ = crate::__private::jsxs_component_keyed(comp, props, key);
+
+            // Breakthroughs #1-#4 runtime contracts: KeyedCache, scalar-array MemoDep, SSR helpers.
+            let arr_dep = [1_i32, 2, 3, 4];
+            assert!(MemoDepProbe(&arr_dep).__mires_dep_key().is_some());
+            let kc = crate::__private::KeyedCache::from_slot(cache, 7);
+            kc.begin_list();
+            let prev = kc.get_prev(key);
+            let _sub = crate::__private::KeyedCache::entry_child_cache(prev, 0);
+            kc.put_next(key, crate::__private::arr1(el.as_value()));
+            kc.finish_list();
+            let _ = crate::__private::set_fresh_element_key(el, key);
+            let _ = crate::__private::clone_element_with_key(el, key);
+            let _ = crate::__private::ssr_html_element(crate::__private::ssr_add(
+                crate::__private::ssr_attr_normal(" class=\"", "a"),
+                crate::__private::ssr_child(42_i32),
+            ));
         }
         let _keep: fn(Element, ReactNode, Component<i32>) = check_phase_b_helpers;
+    }
+
+    #[test]
+    fn breakthroughs_components_flattened_keyed_cache_context_and_ssr_typecheck() {
+        #[derive(Clone)]
+        struct ItemRow {
+            id: i32,
+            vals: [i32; 4],
+            label: String,
+        }
+
+        #[component]
+        fn LeafCell(cell_id: i32, val: i32, active: bool, on_pick: Callback<i32>) -> Element {
+            rsx! {
+                <td data-id={cell_id} aria-selected={active} on_click={move |_| on_pick.emit(cell_id)}>
+                    {val}
+                </td>
+            }
+        }
+
+        #[component]
+        fn NestedRow(row: ItemRow, active_id: i32, on_pick: Callback<i32>) -> Element {
+            let rid = row.id;
+            let cells: Vec<Element> = row
+                .vals
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let cid = rid * 4 + (i as i32);
+                    let cb = on_pick.clone();
+                    rsx! { <LeafCell key={i as i32} cell_id={cid} val={v} active={cid == active_id} on_pick={cb} /> }
+                })
+                .collect();
+            rsx! {
+                <tr data-row={rid} title={row.label}>
+                    {cells}
+                </tr>
+            }
+        }
+
+        #[component(export)]
+        pub fn GridApp() -> Element {
+            let (rows, _set_rows) = use_state(|| {
+                vec![ItemRow {
+                    id: 0,
+                    vals: [1, 2, 3, 4],
+                    label: String::from("r0"),
+                }]
+            });
+            let (active, set_active) = use_state(|| 0_i32);
+            let active_val = active.get();
+            let on_pick = Callback::new(move |id: i32| set_active.set(id));
+            let row_els: Vec<Element> = rows.with(|list| {
+                list.iter()
+                    .map(|r| {
+                        let cb = on_pick.clone();
+                        rsx! { <NestedRow key={r.id} row={r.clone()} active_id={active_val} on_pick={cb} /> }
+                    })
+                    .collect()
+            });
+            let ctx = create_context(active_val);
+            ctx.provider(
+                active_val,
+                rsx! {
+                    <div>
+                        <h1>"Grid"</h1>
+                        <table><tbody>{row_els}</tbody></table>
+                    </div>
+                },
+            )
+        }
+
+        let _keep: fn() -> Element = GridApp;
     }
 }

@@ -49,6 +49,9 @@ impl ReactNode {
     /// Wraps a Rust string slice as a React text node.
     #[must_use]
     pub fn text(text: &str) -> Self {
+        if crate::ssr::is_ssr_active() {
+            return Self::from_value(crate::ssr::escape_html_str(text));
+        }
         Self::from_value(JsValue::erase(text))
     }
 
@@ -107,20 +110,37 @@ impl<P> Component<P> {
 }
 
 /// Converts a Rust value into a renderable [`ReactNode`].
-pub trait IntoReactNode {
+pub trait IntoReactNode: Sized {
     /// Converts `self` into a [`ReactNode`].
     fn into_react_node(self) -> ReactNode;
+
+    /// Converts an owned `Vec<Self>` into a [`ReactNode`] JS array.
+    #[doc(hidden)]
+    #[inline]
+    fn __mires_vec_into_react_node(vec: Vec<Self>) -> ReactNode {
+        ReactNode::from_iter(vec)
+    }
 }
 
 impl IntoReactNode for ReactNode {
     fn into_react_node(self) -> ReactNode {
         self
     }
+
+    #[inline(always)]
+    fn __mires_vec_into_react_node(vec: Vec<Self>) -> ReactNode {
+        ReactNode::from_value(mires::vec_into_js_array(vec))
+    }
 }
 
 impl IntoReactNode for Element {
     fn into_react_node(self) -> ReactNode {
         self.as_node()
+    }
+
+    #[inline(always)]
+    fn __mires_vec_into_react_node(vec: Vec<Self>) -> ReactNode {
+        ReactNode::from_value(mires::vec_into_js_array(vec))
     }
 }
 
@@ -204,8 +224,9 @@ impl<T: IntoReactNode> IntoReactNode for Option<T> {
 }
 
 impl<T: IntoReactNode> IntoReactNode for Vec<T> {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
-        ReactNode::from_iter(self)
+        T::__mires_vec_into_react_node(self)
     }
 }
 

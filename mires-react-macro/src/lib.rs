@@ -4,6 +4,7 @@
 mod component;
 mod memo;
 mod rsx;
+mod ssr;
 
 use proc_macro::TokenStream;
 

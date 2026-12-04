@@ -122,9 +122,47 @@ pub fn intercepts(cx: &JsCx<'_>, op: &Op) -> bool {
         Some(Family::Host(marker)) if is_async_marker(&marker) => cx
             .opts
             .applies(rcgjs_object::opts::OptimizerPass::FuturePoller),
+        Some(Family::Host(marker)) if marker == "boxval" => {
+            super::host_box::can_intercept_boxval(cx, op)
+        }
+        Some(Family::Host(marker)) if matches!(marker.as_str(), "vecarr" | "ssrjoin") => {
+            can_intercept_native_vec_arr(cx, op)
+        }
         Some(_) => true,
         None => false,
     }
+}
+
+/// Whether `rcgjs.host.vecarr` / `rcgjs.host.ssrjoin` can lower directly to `__rt.nv_to_arr` /
+/// `__rt.nv_ssr_join` on a JS-Array-backed `NativeVec<T, Global>` whose elements need no string
+/// boundary conversion.
+fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
+    if !cx.heap().native_vec_enabled {
+        return false;
+    }
+    let OpKind::Call { args, .. } = &op.kind else {
+        return false;
+    };
+    let [vec_id] = args.as_slice() else {
+        return false;
+    };
+    let Ok(vec_ty) = cx.ty_of(*vec_id) else {
+        return false;
+    };
+    if cx.soa_vec_layout(vec_ty).is_some() {
+        return false;
+    }
+    let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(cx.table, vec_ty) else {
+        return false;
+    };
+    let Some(elem_desc) = cx.table.get(elem_ty) else {
+        return false;
+    };
+    if elem_desc.layout.zst {
+        return false;
+    }
+    crate::analysis::heap::native_vec_ta_kind(cx.table, cx.interns, elem_ty).is_none()
+        && !crate::lower::bstr::reaches_str(cx.table, elem_ty)
 }
 
 /// Lowers a call the JavaScript lowering intercepts instead of calling the callee's body.
@@ -309,6 +347,24 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
         "slotset" => return lower_slot_set(cx, args),
         "propget" => return lower_prop_get(cx, args),
         "propset" => return lower_prop_set(cx, args),
+        "vecarr" => {
+            let [vec_id] = args else {
+                return wrong("takes one Vec argument");
+            };
+            return Ok(jsast::rt_call("nv_to_arr", vec![cx.expr_of(*vec_id)?]));
+        }
+        "ssrjoin" => {
+            let [vec_id] = args else {
+                return wrong("takes one Vec argument");
+            };
+            return Ok(jsast::rt_call("nv_ssr_join", vec![cx.expr_of(*vec_id)?]));
+        }
+        "ssresc" => {
+            let [s_id] = args else {
+                return wrong("takes one string argument");
+            };
+            return Ok(jsast::rt_call("ssr_esc", vec![lower_host_arg(cx, *s_id)?]));
+        }
         _ => {}
     }
 
@@ -4014,6 +4070,209 @@ console.log("FAST_AST_MARKERS_OK");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "FAST_AST_MARKERS_OK"
+        );
+    }
+
+    #[test]
+    fn vecarr_ssrjoin_and_ssresc_markers_lower_cleanly() {
+        use rcgjs_object::jir::types::{AllocatorIdentity, NominalForm, RepresentationCandidate};
+
+        use crate::analysis::heap::HeapPlan;
+
+        let mut interns = Interns::default();
+        const JS_VAL: TypeId = TypeId(1);
+        const VEC_EL: TypeId = TypeId(2);
+        const STR_REF: TypeId = TypeId(3);
+        const STR_SLICE: TypeId = TypeId(4);
+        const GLOBAL_ALLOC: TypeId = TypeId(5);
+        const U32_TY: TypeId = TypeId(6);
+        const VEC_U32: TypeId = TypeId(7);
+
+        let mut u32_desc = type_desc(
+            U32_TY,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            false,
+            false,
+        );
+        u32_desc.layout.size = Some(4);
+        u32_desc.layout.align = Some(4);
+        interns.intern_type(u32_desc);
+
+        // Opaque host handle ADT (like `Element(HostHandle)`): backed by plain JS Array, not TypedArray.
+        let mut el_desc = type_desc(
+            JS_VAL,
+            TypeKind::Adt {
+                def: def(76),
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: Vec::new(),
+                niche: None,
+            },
+            false,
+            false,
+        );
+        el_desc.layout.size = Some(4);
+        el_desc.layout.align = Some(4);
+        interns.intern_type(el_desc);
+
+        let mut alloc_desc = type_desc(GLOBAL_ALLOC, TypeKind::Tuple(Vec::new()), false, false);
+        alloc_desc.layout.zst = true;
+        alloc_desc.meta.allocator = AllocatorIdentity::Global;
+        interns.intern_type(alloc_desc);
+
+        let mut vec_desc = type_desc(
+            VEC_EL,
+            TypeKind::Adt {
+                def: def(77),
+                args: vec![JS_VAL, GLOBAL_ALLOC],
+                form: NominalForm::Struct,
+                variants: Vec::new(),
+                niche: None,
+            },
+            true,
+            true,
+        );
+        vec_desc.meta.candidate = RepresentationCandidate::Vec;
+        vec_desc.meta.allocator = AllocatorIdentity::Global;
+        interns.intern_type(vec_desc);
+
+        let mut vec_u32_desc = type_desc(
+            VEC_U32,
+            TypeKind::Adt {
+                def: def(77),
+                args: vec![U32_TY, GLOBAL_ALLOC],
+                form: NominalForm::Struct,
+                variants: Vec::new(),
+                niche: None,
+            },
+            true,
+            true,
+        );
+        vec_u32_desc.meta.candidate = RepresentationCandidate::Vec;
+        vec_u32_desc.meta.allocator = AllocatorIdentity::Global;
+        interns.intern_type(vec_u32_desc);
+
+        interns.intern_type(type_desc(STR_SLICE, TypeKind::Str, true, false));
+        interns.intern_type(type_desc(
+            STR_REF,
+            TypeKind::Reference {
+                pointee: STR_SLICE,
+                mutable: false,
+            },
+            false,
+            false,
+        ));
+
+        let s_vecarr = interns.intern_str("rcgjs.host.vecarr");
+        let s_ssrjoin = interns.intern_str("rcgjs.host.ssrjoin");
+        let s_ssresc = interns.intern_str("rcgjs.host.ssresc");
+        let s_fn = interns.intern_str("dummy");
+
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![VEC_EL, STR_REF, VEC_U32],
+            result: JS_VAL,
+        };
+        let mut b = FuncBuilder::new(item(910), sig);
+        let p_vec = b.param(VEC_EL, NO_ORIGIN);
+        let p_str = b.param(STR_REF, NO_ORIGIN);
+        let p_ta = b.param(VEC_U32, NO_ORIGIN);
+        for (sec, arg) in [
+            (s_vecarr, p_vec),
+            (s_ssrjoin, p_vec),
+            (s_ssresc, p_str),
+            (s_vecarr, p_ta),
+        ] {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(911),
+                        link_name: s_fn,
+                    },
+                    function: None,
+                    args: vec![arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: Some(HostPayload::Marker {
+                        section: sec,
+                        def: def(911),
+                        helpers: Vec::new(),
+                    }),
+                },
+                JS_VAL,
+                NO_ORIGIN,
+            );
+        }
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(p_vec, "v".to_owned());
+        plan.names.insert(p_str, "s".to_owned());
+        plan.names.insert(p_ta, "ta".to_owned());
+        let opts = Opts {
+            str_repr: rcgjs_object::opts::StrRepr::Utf16,
+            ..Opts::default()
+        };
+        let summary = empty_summary();
+
+        // Without native_vec_enabled, vecarr & ssrjoin do NOT intercept (use Rust fallback).
+        let cx_off = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+        let ops = &func.blocks[RBlockId(0)].plain_ops;
+        assert!(!intercepts(&cx_off, &ops[0]));
+        assert!(!intercepts(&cx_off, &ops[1]));
+        assert!(intercepts(&cx_off, &ops[2]));
+        assert!(!intercepts(&cx_off, &ops[3]));
+
+        // With native_vec_enabled, JS-Array NativeVec intercepts, while TypedArray Vec<u32> does not.
+        let heap_on = HeapPlan {
+            native_vec_enabled: true,
+            ..HeapPlan::default()
+        };
+        let items = ItemIndex::new();
+        let mut cx_on = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                heap: Some(&heap_on),
+                ..ProgramPlans::default()
+            },
+        );
+        assert!(intercepts(&cx_on, &ops[0]));
+        assert!(intercepts(&cx_on, &ops[1]));
+        assert!(!intercepts(&cx_on, &ops[3]));
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_on, &ops[0]).unwrap()),
+            "__rt.nv_to_arr(v)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_on, &ops[1]).unwrap()),
+            "__rt.nv_ssr_join(v)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_on, &ops[2]).unwrap()),
+            "__rt.ssr_esc(s)"
         );
     }
 }

@@ -16,9 +16,19 @@ pub use crate::events::{
     ChangeEvent, FocusEvent, FormEvent, KeyboardEvent, MouseEvent, SyntheticEvent,
 };
 pub use crate::memo_cache::{
-    memo_eval_probe, memo_sentinel, MemoCache, MemoDep, MemoDepFallback, MemoDepProbe,
+    memo_eval_probe, memo_sentinel, KeyedCache, MemoCache, MemoDep, MemoDepFallback, MemoDepProbe,
     MemoEvalBoxed, MemoEvalProbe, MemoSlot, MemoSlotBoxed, MemoSlotProbe,
 };
+pub use crate::ssr::{
+    escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_child,
+    ssr_html_element, ssr_html_node, ssr_with_context, SsrAttrVal, SsrChild,
+};
+
+/// Immediately aborts an active compiled SSR pass and falls back to `react-dom/server`.
+#[inline(always)]
+pub fn ssr_bailout() -> ! {
+    crate::ssr::bailout_to_react_ssr()
+}
 pub use crate::{
     Component, Element, IntoEventHandler, IntoKey, IntoPropValue, IntoReactNode, ReactNode,
 };
@@ -27,6 +37,77 @@ use crate::element::{
     raw_fragment, raw_jsx_tag, raw_jsx_tag_keyed, raw_jsx_type, raw_jsx_type_keyed, raw_jsxs_tag,
     raw_jsxs_tag_keyed, raw_jsxs_type, raw_jsxs_type_keyed,
 };
+
+#[cfg(all(mires, not(debug_assertions)))]
+mires::js_bindings! {
+    #[js(call = "Symbol.for", global)]
+    fn symbol_for(key: &str) -> mires::JsValue;
+}
+
+#[cfg(all(mires, not(debug_assertions)))]
+#[inline(always)]
+fn react_element_type() -> mires::JsValue {
+    mires::js_once(|| symbol_for("react.transitional.element"))
+}
+
+#[cfg(all(mires, not(debug_assertions)))]
+#[inline(always)]
+fn react_fragment_type() -> mires::JsValue {
+    mires::js_once(raw_fragment)
+}
+
+#[inline(always)]
+fn coerce_element_key(key: mires::JsValue) -> mires::JsValue {
+    if key.is_undefined() || key.is_null() {
+        mires::JsValue::null()
+    } else {
+        mires::JsValue::erase("") + key
+    }
+}
+
+#[cfg(all(mires, not(debug_assertions)))]
+#[inline(always)]
+fn direct_element_unkeyed(el_type: mires::JsValue, props: mires::JsObject) -> Element {
+    Element::from_value_unchecked(
+        mires::js_obj5(
+            "$$typeof",
+            react_element_type(),
+            "type",
+            el_type,
+            "key",
+            mires::JsValue::null(),
+            "ref",
+            mires::JsValue::null(),
+            "props",
+            props.as_value(),
+        )
+        .as_value(),
+    )
+}
+
+#[cfg(all(mires, not(debug_assertions)))]
+#[inline(always)]
+fn direct_element_keyed(
+    el_type: mires::JsValue,
+    props: mires::JsObject,
+    key: mires::JsValue,
+) -> Element {
+    Element::from_value_unchecked(
+        mires::js_obj5(
+            "$$typeof",
+            react_element_type(),
+            "type",
+            el_type,
+            "key",
+            coerce_element_key(key),
+            "ref",
+            mires::JsValue::null(),
+            "props",
+            props.as_value(),
+        )
+        .as_value(),
+    )
+}
 
 /// Allocates a fresh empty JavaScript props object (`{}`).
 #[inline(always)]
@@ -149,70 +230,177 @@ pub fn children_from_slice(children: &[ReactNode]) -> ReactNode {
     }
 }
 
-/// Creates an unkeyed React element for an intrinsic tag via `react/jsx-runtime`'s `jsx`.
+/// Creates an unkeyed React element for an intrinsic tag (direct React 19 literal in release
+/// `mires` builds, `react/jsx-runtime`'s `jsx` in debug/native builds).
 #[inline(always)]
 #[must_use]
 pub fn jsx_tag_unkeyed(tag: &str, props: mires::JsObject) -> Element {
-    raw_jsx_tag(tag, props)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_unkeyed(mires::JsValue::erase(tag), props)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsx_tag(tag, props)
+    }
 }
 
-/// Creates a keyed React element for an intrinsic tag via `react/jsx-runtime`'s `jsx`.
+/// Creates a keyed React element for an intrinsic tag.
 #[inline(always)]
 #[must_use]
 pub fn jsx_tag_keyed(tag: &str, props: mires::JsObject, key: mires::JsValue) -> Element {
-    raw_jsx_tag_keyed(tag, props, key)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_keyed(mires::JsValue::erase(tag), props, key)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsx_tag_keyed(tag, props, key)
+    }
 }
 
-/// Creates an unkeyed multi-child React element for an intrinsic tag via `react/jsx-runtime`'s `jsxs`.
+/// Creates an unkeyed multi-child React element for an intrinsic tag.
 #[inline(always)]
 #[must_use]
 pub fn jsxs_tag_unkeyed(tag: &str, props: mires::JsObject) -> Element {
-    raw_jsxs_tag(tag, props)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_unkeyed(mires::JsValue::erase(tag), props)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsxs_tag(tag, props)
+    }
 }
 
-/// Creates a keyed multi-child React element for an intrinsic tag via `react/jsx-runtime`'s `jsxs`.
+/// Creates a keyed multi-child React element for an intrinsic tag.
 #[inline(always)]
 #[must_use]
 pub fn jsxs_tag_keyed(tag: &str, props: mires::JsObject, key: mires::JsValue) -> Element {
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_keyed(mires::JsValue::erase(tag), props, key)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsxs_tag_keyed(tag, props, key)
+    }
+}
+
+/// Creates an unkeyed ref-bearing intrinsic element via `react/jsx-runtime`'s `jsx` so `element.ref`
+/// is populated identically to React's JSX runtime.
+#[inline(always)]
+#[must_use]
+pub fn jsx_tag_with_ref_unkeyed(tag: &str, props: mires::JsObject) -> Element {
+    raw_jsx_tag(tag, props)
+}
+
+/// Creates a keyed ref-bearing intrinsic element via `react/jsx-runtime`'s `jsx`.
+#[inline(always)]
+#[must_use]
+pub fn jsx_tag_with_ref_keyed(tag: &str, props: mires::JsObject, key: mires::JsValue) -> Element {
+    raw_jsx_tag_keyed(tag, props, key)
+}
+
+/// Creates an unkeyed multi-child ref-bearing intrinsic element via `react/jsx-runtime`'s `jsxs`.
+#[inline(always)]
+#[must_use]
+pub fn jsxs_tag_with_ref_unkeyed(tag: &str, props: mires::JsObject) -> Element {
+    raw_jsxs_tag(tag, props)
+}
+
+/// Creates a keyed multi-child ref-bearing intrinsic element via `react/jsx-runtime`'s `jsxs`.
+#[inline(always)]
+#[must_use]
+pub fn jsxs_tag_with_ref_keyed(tag: &str, props: mires::JsObject, key: mires::JsValue) -> Element {
     raw_jsxs_tag_keyed(tag, props, key)
 }
 
-/// Creates an unkeyed React `Fragment` element via `react/jsx-runtime`'s `jsx`.
+/// Creates an unkeyed React element for an arbitrary dynamic element type (e.g. Context provider).
+#[inline(always)]
+#[must_use]
+pub fn jsx_type_unkeyed(element_type: mires::JsValue, props: mires::JsObject) -> Element {
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_unkeyed(element_type, props)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsx_type(element_type, props)
+    }
+}
+
+/// Creates an unkeyed React `Fragment` element.
 #[inline(always)]
 #[must_use]
 pub fn jsx_fragment_unkeyed(props: mires::JsObject) -> Element {
-    raw_jsx_type(raw_fragment(), props)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_unkeyed(react_fragment_type(), props)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsx_type(raw_fragment(), props)
+    }
 }
 
-/// Creates a keyed React `Fragment` element via `react/jsx-runtime`'s `jsx`.
+/// Creates a keyed React `Fragment` element.
 #[inline(always)]
 #[must_use]
 pub fn jsx_fragment_keyed(props: mires::JsObject, key: mires::JsValue) -> Element {
-    raw_jsx_type_keyed(raw_fragment(), props, key)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_keyed(react_fragment_type(), props, key)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsx_type_keyed(raw_fragment(), props, key)
+    }
 }
 
-/// Creates an unkeyed multi-child React `Fragment` element via `react/jsx-runtime`'s `jsxs`.
+/// Creates an unkeyed multi-child React `Fragment` element.
 #[inline(always)]
 #[must_use]
 pub fn jsxs_fragment_unkeyed(props: mires::JsObject) -> Element {
-    raw_jsxs_type(raw_fragment(), props)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_unkeyed(react_fragment_type(), props)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsxs_type(raw_fragment(), props)
+    }
 }
 
-/// Creates a keyed multi-child React `Fragment` element via `react/jsx-runtime`'s `jsxs`.
+/// Creates a keyed multi-child React `Fragment` element.
 #[inline(always)]
 #[must_use]
 pub fn jsxs_fragment_keyed(props: mires::JsObject, key: mires::JsValue) -> Element {
-    raw_jsxs_type_keyed(raw_fragment(), props, key)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_keyed(react_fragment_type(), props, key)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsxs_type_keyed(raw_fragment(), props, key)
+    }
 }
 
-/// Creates an unkeyed React element for a typed [`Component`] via `react/jsx-runtime`'s `jsx`.
+/// Creates an unkeyed React element for a typed [`Component`].
 #[inline(always)]
 #[must_use]
 pub fn jsx_component_unkeyed<P>(comp: Component<P>, props: mires::JsObject) -> Element {
-    raw_jsx_type(comp.as_value(), props)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_unkeyed(comp.as_value(), props)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsx_type(comp.as_value(), props)
+    }
 }
 
-/// Creates a keyed React element for a typed [`Component`] via `react/jsx-runtime`'s `jsx`.
+/// Creates a keyed React element for a typed [`Component`].
 #[inline(always)]
 #[must_use]
 pub fn jsx_component_keyed<P>(
@@ -220,17 +408,31 @@ pub fn jsx_component_keyed<P>(
     props: mires::JsObject,
     key: mires::JsValue,
 ) -> Element {
-    raw_jsx_type_keyed(comp.as_value(), props, key)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_keyed(comp.as_value(), props, key)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsx_type_keyed(comp.as_value(), props, key)
+    }
 }
 
-/// Creates an unkeyed multi-child React element for a typed [`Component`] via `jsxs`.
+/// Creates an unkeyed multi-child React element for a typed [`Component`].
 #[inline(always)]
 #[must_use]
 pub fn jsxs_component_unkeyed<P>(comp: Component<P>, props: mires::JsObject) -> Element {
-    raw_jsxs_type(comp.as_value(), props)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_unkeyed(comp.as_value(), props)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsxs_type(comp.as_value(), props)
+    }
 }
 
-/// Creates a keyed multi-child React element for a typed [`Component`] via `jsxs`.
+/// Creates a keyed multi-child React element for a typed [`Component`].
 #[inline(always)]
 #[must_use]
 pub fn jsxs_component_keyed<P>(
@@ -238,7 +440,50 @@ pub fn jsxs_component_keyed<P>(
     props: mires::JsObject,
     key: mires::JsValue,
 ) -> Element {
-    raw_jsxs_type_keyed(comp.as_value(), props, key)
+    #[cfg(all(mires, not(debug_assertions)))]
+    {
+        direct_element_keyed(comp.as_value(), props, key)
+    }
+    #[cfg(not(all(mires, not(debug_assertions))))]
+    {
+        raw_jsxs_type_keyed(comp.as_value(), props, key)
+    }
+}
+
+/// Assigns React's coerced `key` directly onto a freshly constructed element (zero extra object
+/// allocation, preserving the monomorphic React element hidden class).
+#[inline(always)]
+#[must_use]
+pub fn set_fresh_element_key(el: Element, key: mires::JsValue) -> Element {
+    mires::js_prop_set(el.as_value(), "key", coerce_element_key(key));
+    el
+}
+
+/// Returns a shallow clone of `el` with `key` replaced (used when a flattened component might
+/// return a shared/cached element that must not be mutated in place).
+#[inline(always)]
+#[must_use]
+pub fn clone_element_with_key(el: Element, key: mires::JsValue) -> Element {
+    let raw = el.as_value();
+    let k = coerce_element_key(key);
+    if mires::js_prop_get(raw, "key").strictly_equals(k) {
+        return el;
+    }
+    Element::from_value_unchecked(
+        mires::js_obj5(
+            "$$typeof",
+            mires::js_prop_get(raw, "$$typeof"),
+            "type",
+            mires::js_prop_get(raw, "type"),
+            "key",
+            k,
+            "ref",
+            mires::js_prop_get(raw, "ref"),
+            "props",
+            mires::js_prop_get(raw, "props"),
+        )
+        .as_value(),
+    )
 }
 
 /// Creates a React element for an intrinsic tag via `react/jsx-runtime`'s `jsx`.
@@ -338,6 +583,30 @@ pub fn register_component<P>(
   }
   return fn;
 })(#{func}, #{name}, #{refresh_id})"#
+    );
+    Component::<P>::from_value(registered)
+}
+
+/// Like [`register_component`], also attaching the compiled direct-to-HTML SSR renderer
+/// (`fn.__miresSsr`) invoked automatically by `mires_react::server::render_to_string`.
+#[must_use]
+pub fn register_component_with_ssr<P>(
+    func: mires::JsFn<(mires::JsValue,), Element>,
+    ssr_func: mires::JsFn<(mires::JsValue,), Element>,
+    name: &str,
+    refresh_id: &str,
+) -> Component<P> {
+    let registered = mires::js!(
+        r#"((fn, ssr, name, id) => {
+  fn.displayName = name;
+  fn.__miresSsr = ssr;
+  if (typeof globalThis.__miresRefreshRegister === "function") {
+    globalThis.__miresRefreshRegister(fn, id);
+  } else if (typeof globalThis.$RefreshReg$ === "function") {
+    globalThis.$RefreshReg$(fn, id);
+  }
+  return fn;
+})(#{func}, #{ssr_func}, #{name}, #{refresh_id})"#
     );
     Component::<P>::from_value(registered)
 }

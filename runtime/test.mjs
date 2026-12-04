@@ -145,3 +145,46 @@ test("js_getrandom_bytes chunks requests larger than 65536 bytes for WebCrypto q
     assert.notEqual(dest[i], 0, `byte at index ${i} was not written`);
   }
 });
+
+test("box_val and box_val_nstr check borrows/liveness and avoid closures", () => {
+  const rt = makeRuntime();
+  const c = rt.box_new(42);
+  assert.equal(rt.box_val(c), 42);
+  rt.box_ref(c, () => {
+    assert.equal(rt.box_val(c), 42);
+  });
+  rt.box_mut(c, () => {
+    assert.throws(() => rt.box_val(c), /already mutably borrowed/);
+  });
+  rt.box_drop(c);
+  assert.throws(() => rt.box_val(c), /already taken or dropped/);
+  assert.throws(() => rt.box_val(null), { name: "TypeError", message: /invalid mires HostBox handle/ });
+
+  const s = rt.box_new({ s: "hello", cap: 16 });
+  const cloned = rt.box_val_nstr(s);
+  assert.equal(cloned.s, "hello");
+  assert.equal(cloned.cap, 5);
+  assert.notEqual(cloned, s.$v);
+  rt.box_mut(s, () => {
+    assert.throws(() => rt.box_val_nstr(s), /already mutably borrowed/);
+  });
+});
+
+test("nv_to_arr, nv_ssr_join, and ssr_esc handle empty, over-capacity, and HTML escaping", () => {
+  const rt = makeRuntime();
+  const empty = rt.nv_to_arr({ buf: Object.freeze([]), len: 0 });
+  assert.equal(empty.length, 0);
+  const exact = [1, 2, 3];
+  assert.equal(rt.nv_to_arr({ buf: exact, len: 3 }), exact);
+  const over = [1, 2, undefined, undefined];
+  const shrunk = rt.nv_to_arr({ buf: over, len: 2 });
+  assert.equal(shrunk, over);
+  assert.deepEqual(Array.from(shrunk), [1, 2]);
+
+  assert.equal(rt.nv_ssr_join({ buf: Object.freeze([]), len: 0 }), "");
+  assert.equal(rt.nv_ssr_join({ buf: ["<a>", "<b>", undefined], len: 2 }), "<a><b>");
+
+  assert.equal(rt.ssr_esc("plain text 123"), "plain text 123");
+  assert.equal(rt.ssr_esc(`Hi & <"x">'`), "Hi &amp; &lt;&quot;x&quot;&gt;&#x27;");
+  assert.equal(rt.ssr_esc(42), "42");
+});

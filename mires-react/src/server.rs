@@ -20,6 +20,10 @@ js_bindings! {
 /// (`renderToString(element)`).
 #[must_use]
 pub fn render_to_string(element: Element) -> String {
+    #[cfg(mires)]
+    if let Some(html) = crate::ssr::try_compiled_ssr(element) {
+        return html.to_rust_string();
+    }
     raw_render_to_string(element).to_rust_string()
 }
 
@@ -27,5 +31,9 @@ pub fn render_to_string(element: Element) -> String {
 /// (`renderToStaticMarkup(element)`).
 #[must_use]
 pub fn render_to_static_markup(element: Element) -> String {
+    #[cfg(mires)]
+    if let Some(html) = crate::ssr::try_compiled_ssr(element) {
+        return html.to_rust_string();
+    }
     raw_render_to_static_markup(element).to_rust_string()
 }

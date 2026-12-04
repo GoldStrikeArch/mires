@@ -181,7 +181,7 @@ enum TagEnd {
     Open,
 }
 
-fn strip_raw_ident(ident: &Ident) -> String {
+pub(crate) fn strip_raw_ident(ident: &Ident) -> String {
     let raw = ident.to_string();
     raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
 }
@@ -886,6 +886,10 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
     };
 
     let many_children = el.children.len() >= 2;
+    let has_ref = el
+        .attrs
+        .iter()
+        .any(|a| matches!(a, HtmlAttr::Prop { js_name, .. } if js_name == "ref"));
 
     if entries.len() <= MAX_INLINE_OBJ_ENTRIES && !overflow_children {
         let props_expr = build_obj_literal(&entries);
@@ -893,6 +897,7 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
             &el.tag,
             props_expr,
             many_children,
+            has_ref,
             el.key.as_ref(),
             expander,
         );
@@ -924,6 +929,7 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
         &el.tag,
         quote! { #props_ident },
         many_children,
+        has_ref,
         el.key.as_ref(),
         expander,
     );
@@ -957,26 +963,45 @@ fn emit_html_jsx_call<E: NodeExpander>(
     tag: &str,
     props_expr: TokenStream,
     many_children: bool,
+    has_ref: bool,
     key: Option<&KeyValue>,
     expander: &mut E,
 ) -> TokenStream {
-    match (many_children, key) {
-        (false, None) => quote! {
+    match (has_ref, many_children, key) {
+        (false, false, None) => quote! {
             ::mires_react::__private::jsx_tag_unkeyed(#tag, #props_expr)
         },
-        (false, Some(k)) => {
+        (false, false, Some(k)) => {
             let key_expr = expand_key_val(k, expander);
             quote! {
                 ::mires_react::__private::jsx_tag_keyed(#tag, #props_expr, #key_expr)
             }
         }
-        (true, None) => quote! {
+        (false, true, None) => quote! {
             ::mires_react::__private::jsxs_tag_unkeyed(#tag, #props_expr)
         },
-        (true, Some(k)) => {
+        (false, true, Some(k)) => {
             let key_expr = expand_key_val(k, expander);
             quote! {
                 ::mires_react::__private::jsxs_tag_keyed(#tag, #props_expr, #key_expr)
+            }
+        }
+        (true, false, None) => quote! {
+            ::mires_react::__private::jsx_tag_with_ref_unkeyed(#tag, #props_expr)
+        },
+        (true, false, Some(k)) => {
+            let key_expr = expand_key_val(k, expander);
+            quote! {
+                ::mires_react::__private::jsx_tag_with_ref_keyed(#tag, #props_expr, #key_expr)
+            }
+        }
+        (true, true, None) => quote! {
+            ::mires_react::__private::jsxs_tag_with_ref_unkeyed(#tag, #props_expr)
+        },
+        (true, true, Some(k)) => {
+            let key_expr = expand_key_val(k, expander);
+            quote! {
+                ::mires_react::__private::jsxs_tag_with_ref_keyed(#tag, #props_expr, #key_expr)
             }
         }
     }
@@ -1020,7 +1045,10 @@ fn expand_fragment<E: NodeExpander>(frag: &Fragment, expander: &mut E) -> TokenS
     }
 }
 
-fn expand_component<E: NodeExpander>(comp: &ComponentElement, expander: &mut E) -> TokenStream {
+pub(crate) fn expand_component_props<E: NodeExpander>(
+    comp: &ComponentElement,
+    expander: &mut E,
+) -> TokenStream {
     let path = &comp.path;
     let prop_calls: Vec<TokenStream> = comp
         .props
@@ -1062,12 +1090,17 @@ fn expand_component<E: NodeExpander>(comp: &ComponentElement, expander: &mut E) 
         }
     };
 
-    let built_props = quote! {
+    quote! {
         #path::__mires_props_builder()
             #(#prop_calls)*
             #children_call
             .build()
-    };
+    }
+}
+
+fn expand_component<E: NodeExpander>(comp: &ComponentElement, expander: &mut E) -> TokenStream {
+    let path = &comp.path;
+    let built_props = expand_component_props(comp, expander);
 
     match comp.key.as_ref() {
         None => quote! {
@@ -1101,7 +1134,7 @@ fn expand_html_attr_value<E: NodeExpander>(value: &AttrValue, expander: &mut E) 
     }
 }
 
-fn expand_key_val<E: NodeExpander>(key: &KeyValue, expander: &mut E) -> TokenStream {
+pub(crate) fn expand_key_val<E: NodeExpander>(key: &KeyValue, expander: &mut E) -> TokenStream {
     match key {
         KeyValue::Lit(lit) => quote! { ::mires_react::__private::into_key(#lit) },
         KeyValue::Expr(expr) => {
@@ -1231,7 +1264,7 @@ mod tests {
         }
 
         assert!(
-            out.contains(r#"jsx_tag_unkeyed ("input" , __mires_props)"#),
+            out.contains(r#"jsx_tag_with_ref_unkeyed ("input" , __mires_props)"#),
             "{out}"
         );
         assert!(!out.contains("props_set_children"), "{out}");

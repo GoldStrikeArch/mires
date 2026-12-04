@@ -8,7 +8,7 @@ use core::marker::PhantomData;
 
 use mires::{js_bindings, js_opaque, HostBox, HostHandle, JsArray, JsFn, JsString, JsValue};
 
-use crate::element::{raw_jsx_type, Element, IntoPropValue, IntoReactNode};
+use crate::element::{Element, IntoPropValue, IntoReactNode};
 
 /// Read handle for a value stored in React state via [`use_state`] or read via [`use_context`].
 ///
@@ -46,6 +46,12 @@ impl<T> State<T> {
         {
             HostHandle::__host_stub(0).as_value()
         }
+    }
+
+    #[cfg(mires)]
+    #[inline(always)]
+    pub(crate) fn from_raw_box(boxed: HostBox<T>) -> Self {
+        Self(boxed)
     }
 
     #[cfg(test)]
@@ -104,6 +110,13 @@ impl<T> StateSetter<T> {
 /// Declares a piece of React component state initialized lazily by `init` (`React.useState`).
 #[must_use]
 pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, StateSetter<T>) {
+    #[cfg(mires)]
+    if crate::ssr::is_ssr_active() {
+        return (
+            State(HostBox::new(init())),
+            StateSetter(crate::ssr::noop_setter_fn(), PhantomData),
+        );
+    }
     let lazy_init = JsFn::new(move || HostBox::new(init()).as_value());
     let pair = react_use_state(lazy_init);
     let raw_box = mires::js_slot_get(pair, 0);
@@ -319,6 +332,9 @@ impl<A: DepValue, B: DepValue, C: DepValue, D: DepValue> IntoDeps for (A, B, C, 
 
 /// Runs a side effect after React commits changes matching `deps` (`React.useEffect`).
 pub fn use_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
+    if crate::ssr::is_ssr_active() {
+        return;
+    }
     let cb = JsFn::new(move || {
         effect();
         JsValue::undefined()
@@ -334,6 +350,9 @@ pub fn use_effect_with_cleanup(
     effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
     deps: impl IntoDeps,
 ) {
+    if crate::ssr::is_ssr_active() {
+        return;
+    }
     let cb = JsFn::new(move || match effect() {
         Some(cleanup) => {
             let slot = RefCell::new(Some(cleanup));
@@ -396,6 +415,9 @@ impl<T> Memo<T> {
 /// Caches the result of `compute` between re-renders until `deps` change (`React.useMemo`).
 #[must_use]
 pub fn use_memo<T: 'static>(compute: impl Fn() -> T + 'static, deps: impl IntoDeps) -> Memo<T> {
+    if crate::ssr::is_ssr_active() {
+        return Memo(HostBox::new(compute()));
+    }
     let factory = JsFn::new(move || HostBox::new(compute()).as_value());
     let raw = react_use_memo(factory, deps.into_deps());
     Memo(HostBox::<T>::from_value_unchecked(raw))
@@ -464,6 +486,9 @@ impl<T> Ref<T> {
 /// extra allocations on subsequent re-renders.
 #[must_use]
 pub fn use_ref<T: 'static>(init: impl FnOnce() -> T) -> Ref<T> {
+    if crate::ssr::is_ssr_active() {
+        return Ref(HostBox::new(init()));
+    }
     let ref_obj = react_use_ref(JsValue::null());
     let current = mires::js_prop_get(ref_obj, "current");
     let boxed = if current.is_null() || current.is_undefined() {
@@ -504,12 +529,20 @@ impl IntoPropValue for NodeRef {
 /// Creates a React DOM ref object initialized to `null` (`React.useRef(null)`).
 #[must_use]
 pub fn use_dom_ref() -> NodeRef {
+    if crate::ssr::is_ssr_active() {
+        return NodeRef::from_value_unchecked(
+            mires::js_obj1("current", JsValue::null()).as_value(),
+        );
+    }
     NodeRef::from_value_unchecked(react_use_ref(JsValue::null()))
 }
 
 /// Generates a unique, SSR-stable React ID string (`React.useId()`).
 #[must_use]
 pub fn use_id() -> String {
+    if crate::ssr::is_ssr_active() {
+        crate::ssr::bailout_to_react_ssr();
+    }
     react_use_id().to_rust_string()
 }
 
@@ -526,12 +559,16 @@ impl<T> Clone for Context<T> {
 impl<T> Copy for Context<T> {}
 
 impl<T: 'static> Context<T> {
-    /// Renders a React context provider supplying `value` to `children`.
-    ///
-    /// Resolves `ctx.Provider || ctx` so the provider works seamlessly on both React 18 and
-    /// React 19.
+    /// Internal provider entry point accepting a pre-boxed `HostBox<T>` [`JsValue`] so
+    /// `#[component]` auto-memoization can preserve `Object.is` Context identity across renders.
+    #[doc(hidden)]
+    #[inline(always)]
     #[must_use]
-    pub fn provider(&self, value: T, children: impl IntoReactNode) -> Element {
+    pub fn __mires_provider_boxed(
+        &self,
+        boxed_val: JsValue,
+        children: impl IntoReactNode,
+    ) -> Element {
         let ctx = self.as_value();
         let provider = mires::js_prop_get(ctx, "Provider");
         let provider_type = if provider.is_null() || provider.is_undefined() {
@@ -541,24 +578,40 @@ impl<T: 'static> Context<T> {
         };
         let props = mires::js_obj2(
             "value",
-            HostBox::new(value).as_value(),
+            boxed_val,
             "children",
             children.into_react_node().as_value(),
         );
-        raw_jsx_type(provider_type, props)
+        crate::__private::jsx_type_unkeyed(provider_type, props)
+    }
+
+    /// Renders a React context provider supplying `value` to `children`.
+    ///
+    /// Resolves `ctx.Provider || ctx` so the provider works seamlessly on both React 18 and
+    /// React 19.
+    #[must_use]
+    pub fn provider(&self, value: T, children: impl IntoReactNode) -> Element {
+        self.__mires_provider_boxed(HostBox::new(value).as_value(), children)
     }
 }
 
 /// Creates a new React Context holding a default value `default` (`React.createContext`).
 #[must_use]
 pub fn create_context<T: 'static>(default: T) -> Context<T> {
-    let raw = react_create_context(HostBox::new(default).as_value());
+    let default_box = HostBox::new(default).as_value();
+    let raw = react_create_context(default_box);
+    #[cfg(mires)]
+    mires::js_prop_set(raw, "__miresDefault", default_box);
     Context::from_value_unchecked(raw)
 }
 
 /// Subscribes to the nearest enclosing provider for `ctx` (`React.useContext`).
 #[must_use]
 pub fn use_context<T: 'static>(ctx: &Context<T>) -> State<T> {
+    #[cfg(mires)]
+    if crate::ssr::is_ssr_active() {
+        return crate::ssr::ssr_read_context(ctx);
+    }
     let raw = react_use_context(ctx.as_value());
     State(HostBox::<T>::from_value_unchecked(raw))
 }

@@ -1,18 +1,31 @@
-# Mires-React vs React Compiler 1.0.0 — Before & After Optimization Report
+# Mires-React vs React Compiler 1.0.0 — Architectural Optimization Report
 
 Reproducible standalone experiment in `experiments/react-compiler-bench/` comparing:
 1. **`plain-react`** — React 19.3.1 with `@babel/preset-react` (`runtime: "automatic"`), no manual `useMemo`/`useCallback`/`React.memo`.
 2. **`react-compiler`** — Exact same JSX compiled with official **`babel-plugin-react-compiler@1.0.0`** (`target: "19"`, `react/compiler-runtime` `_c(N)` slot memoization). All **14/14 components compiled with 0 bailouts**.
-3. **`mires-speed` / `mires-size`** — 1:1 idiomatic Rust port using `mires-react` (`#![forbid(unsafe_code)]`, `rsx!`, `#[component]`, `use_state`, `create_context`/`use_context`), **zero manual `use_memo`** (exact same untouched `rust-app/src/lib.rs` measured both BEFORE and AFTER our `mires-react` compiler optimizations).
+3. **`mires-speed` / `mires-size`** — 1:1 idiomatic Rust port using `mires-react` (`#![forbid(unsafe_code)]`, `rsx!`, `#[component]`, `use_state`, `create_context`/`use_context`), **zero manual `use_memo`** (exact same untouched `rust-app/src/lib.rs` across Baseline, Round 1, and Architectural Breakthroughs #1–#4).
 4. **`mires-memo`** — Same Rust port with explicit `use_memo` boundaries (`--features memo`).
 
-## What Changed Between BEFORE and AFTER in `mires-react`
-1. **Pure-AST `rsx!` object literals & inline child arrays** (`rcgjs.host.objlit` / `arrlit` / `propget` / `propset` / `slotget` / `slotset`): eliminated all `new Object()`, all `Reflect.set(...)`, all `new Array()` + `for(;;)` child copy loops, and all `Expr::Raw` minifier bailouts.
-2. **Flat zero-`HostBox` `#[component]` props & zero-`Rc` `Callback<T>`** (`rcgjs.host.rawpack` / `rawunpack` + `HostBox::with_ref_fn` + 1-word `HostBox`-backed `Callback<T>`): eliminated `HostBox::new` + `__rt.box_ref` + `Option<Closure>` `Object.assign` + `Rc::clone` refcount checks on every child component render.
-3. **Compile-time `c(N)` (`react/compiler-runtime`) auto-memoization in `#[component]` + `rsx!`** (with `#[component(no_memo)]` opt-out):
-   - Whole-component memo gates (`P + 1` slots) for pure `MemoDep` prop components (`StatCard`, `StatusBar`, `FormulaBar`, `SheetCell`).
-   - Reactive statement & stable-`Callback` scope memoization in stateful components (`AnalyticsDashboard`, `FileTreeExplorer`, `SpreadsheetGrid`, `CheckoutValidator`), preserving Rust's strict ownership/immutability boundaries without JS aliasing over-merges.
-   - Fine-grained `rsx!` static sentinel caching (buttons/headers capturing only stable `StateSetter`s) and strict-subset dynamic subtree caching.
+## Architectural Optimizations Implemented in `mires-react`
+
+### Round 1 (React-Compiler Parity Foundations)
+1. **Pure-AST `rsx!` object literals & inline child arrays** (`rcgjs.host.objlit` / `arrlit` / `propget` / `propset` / `slotget` / `slotset`): zero `new Object()`, zero `Reflect.set(...)`, zero `Expr::Raw` minifier bailouts.
+2. **Flat zero-`HostBox` `#[component]` props & 1-word `Callback<T>`** (`rcgjs.host.rawpack` / `rawunpack`).
+3. **Compile-time `c(N)` (`react/compiler-runtime`) auto-memoization in `#[component]` + `rsx!`** (with `#[component(no_memo)]` opt-out).
+
+### Round 2 (Architectural Breakthroughs #1–#4 — 100% Real React 19 Interop)
+1. **#1 — Release-Mode Pure Component Fiber Flattening + Hierarchical Parent-Owned `KeyedCache`**:
+   - Non-exported, hook-free `#[component]`s (`StatCard`, `RegionBreakdown`, `DataRow`, `StatusBar`, `TreeNode`, `FormulaBar`, `SheetRow`, `SheetCell`) flatten directly into plain Rust calls in release builds (`#[cfg(not(debug_assertions))]`), erasing ~1,170+ React Fibers while preserving real React Fibers, `displayName`, and Fast Refresh HMR in dev builds (`#[cfg(debug_assertions)]`).
+   - Keyed lists of flattened components (`.map(...).collect()`), including nested lists (`SpreadsheetGrid → SheetRow → SheetCell`), use double-buffered parent-owned `KeyedCache`s stored in a single `c(N)` slot with automatic leaf-field `MemoDep` probing (`props.row.id`, `props.row.vals`, etc.) and `prev.size === 0` mount short-circuiting.
+2. **#2 — Direct React 19 Element Literals + Module-Level Static Hoisting (`js_once`)**:
+   - Release builds emit monomorphic `{ $$typeof: Symbol.for("react.transitional.element"), type, key, ref: null, props }` object literals directly (skipping `react/jsx-runtime` `jsxProd` calls, `"key" in config` checks, and `config.ref` lookups; ref-bearing elements still route through `react/jsx-runtime`).
+   - Zero-capture pure HTML subtrees hoist to module-level `mires::js_once` (0 `c(N)` slots).
+3. **#3 — Closure-Free `HostBox` Reads (`rcgjs.host.boxval`), Zero-Copy `Vec<Element>` → JS Array (`rcgjs.host.vecarr`), Scalar-Array `MemoDep`, and Memoized `Context::provider` Identity**:
+   - `HostBox::get_cloned` lowers directly to `__rt.box_val` / `__rt.box_val_nstr` for primitives, shared refs, opaque handles, and `NativeString` (zero closure, zero `try/finally`).
+   - `IntoReactNode for Vec<Element>` / `Vec<ReactNode>` hands React the underlying `NativeVec.buf` array directly in O(1) (`__rt.nv_to_arr`).
+   - `[T; N]` for scalar integers/booleans implements collision-free `MemoDep`, and `ctx.provider(val, children)` memoizes `HostBox::new(val)` in `c(N)` (`__mires_provider_boxed`), restoring React 19 `Object.is` Context bailout.
+4. **#4 — Compiled Direct-to-HTML SSR (`rsx!` Dual Codegen)**:
+   - Every SSR-eligible `#[component]` generates a companion `__mires_ssr_<Name>` function attached as `fn.__miresSsr` whose `rsx!` expands to compile-time pre-fused HTML string concatenation (omitting `on_*` closures, skipping integer escaping, joining `Vec<Element>` via `__rt.nv_ssr_join`, rewriting `ctx.provider` to `ssr_with_context`), with automatic bailout to `react-dom/server` on `use_id()` or foreign JS components.
 
 ---
 
@@ -26,51 +39,17 @@ All 4 variants pass **100% byte-for-byte SSR HTML parity** (`renderToString`) an
 
 ---
 
-## 2. Emitted JS Output Comparison (BEFORE vs AFTER vs React Compiler 1.0.0)
+## 2. Emitted JS Output Comparison
 
-### Per-Component Emitted JS Size (raw chars)
+### Per-Component Emitted JS Size (raw chars, `profile.mjs`)
 
-| Component | `plain-react` | `react-compiler 1.0` | `mires` BEFORE | **`mires` AFTER** | AFTER vs `rc-1.0` |
-|---|---:|---:|---:|---:|---:|
-| `StatCard` | 373 B | 817 B (2.19×) | 820 B (`3 new Obj, 7 Reflect.set`) | **653 B** (`0 new Obj, 0 Reflect.set`) | **-20% (smaller)** |
-| `DataRow` | 1,289 B | 3,272 B (2.54×) | 2,617 B (`11 new Obj, 26 Reflect.set`) | **2,022 B** (`0 new Obj, 0 Reflect.set`) | **-38% (smaller)** |
-| `TreeNode` | 1,189 B | 2,515 B (2.12×) | 4,115 B (`6 new Obj, 17 Reflect.set`) | **3,500 B** (`0 new Obj, 0 Reflect.set`) | +39% |
-| `SheetCell` | 366 B | 891 B (2.43×) | 997 B (`1 new Obj, 4 Reflect.set`) | **634 B** (`0 new Obj, 0 Reflect.set`) | **-29% (smaller)** |
-| `InvoiceSummary` | 1,474 B | 3,961 B (2.69×) | 3,103 B (`11 new Obj, 23 Reflect.set`) | **2,606 B** (`0 new Obj, 0 Reflect.set`) | **-34% (smaller)** |
-
-### Side-by-Side `StatCard` Emitted JS
-
-**React Compiler 1.0.0 (817 B, `c(8)`, 3 nested `if` blocks)**:
-```js
-function StatCard(t0) {
-  const $ = _c(8);
-  const { label, value, testId } = t0;
-  let t1; if ($[0] !== label) { t1 = _jsx("span", { className: "stat-label", children: label }); $[0] = label; $[1] = t1; } else { t1 = $[1]; }
-  let t2; if ($[2] !== value) { t2 = _jsx("strong", { className: "stat-value", children: value }); $[2] = value; $[3] = t2; } else { t2 = $[3]; }
-  let t3; if ($[4] !== t1 || $[5] !== t2 || $[6] !== testId) { t3 = _jsxs("div", { className: "stat-card", "data-testid": testId, children: [t1, t2] }); $[4] = t1; $[5] = t2; $[6] = testId; $[7] = t3; } else { t3 = $[7]; }
-  return t3;
-}
-```
-
-**Mires-React AFTER (653 B, `c(4)`, 1 gate, pure object literals + inline `[r, ...]` array)**:
-```js
-function $cK(a, b) {
-  j = b.label; k = b.value.s; l = b.test_id;
-  c = _c(4);
-  e = __rt.bstr_out(j); f = __rt.bstr_out(k); g = __rt.bstr_out(l);
-  a: {
-    if (c[0] === e && c[1] === f && c[2] === g) { i = c[3]; break a; }
-    r = _jsx("span", { className: "stat-label", children: __rt.bstr_out(j) });
-    h = _jsxs("div", {
-      className: "stat-card",
-      "data-testid": __rt.bstr_out(l),
-      children: [r, _jsx("strong", { className: "stat-value", children: __rt.bstr_out(k) })],
-    });
-    c[0] = e; c[1] = f; c[2] = g; c[3] = h; i = h;
-  }
-  return i;
-}
-```
+| Component | `plain-react` | `react-compiler 1.0` | `mires` Baseline | `mires` Round 1 | **`mires` Breakthroughs #1–#4** | vs `rc-1.0` |
+|---|---:|---:|---:|---:|---:|---:|
+| `StatCard` | 373 B | 817 B (2.19×) | 820 B | 653 B | **280 B** (0.75× `plain`!) | **-66% (smaller)** |
+| `DataRow` | 1,289 B | 3,272 B (2.54×) | 2,617 B | 2,022 B | **1,846 B** | **-44% (smaller)** |
+| `TreeNode` | 1,189 B | 2,515 B (2.12×) | 4,115 B | 3,500 B | **1,034 B** (0.87× `plain`!) | **-59% (smaller)** |
+| `SheetCell` | 366 B | 891 B (2.43×) | 997 B | 634 B | 1,063 B *(incl. KeyedCache)* | +19% |
+| `InvoiceSummary` | 1,474 B | 3,961 B (2.69×) | 3,103 B | 2,606 B | **1,656 B** | **-58% (smaller)** |
 
 ### Total Bundle Size (all 4 scenarios combined)
 
@@ -78,20 +57,20 @@ function $cK(a, b) {
 |---|---:|---:|---:|
 | `plain-react` | 29.00 KB | 14.20 KB | 4.76 KB |
 | `react-compiler` (1.0.0) | 48.62 KB | 23.03 KB | 8.07 KB |
-| `mires-size` BEFORE | 138.81 KB | 109.60 KB | 31.61 KB |
-| **`mires-size` AFTER** | **130.36 KB** | **102.20 KB** | **31.86 KB** |
-| **`mires-memo` AFTER** | **131.26 KB** | **102.98 KB** | **31.07 KB** |
-
-*(Note: 41.3 KB of `mires-size` raw is the inline `__rt` runtime preamble shared across the whole app; `hostbox_and_closures` dropped nearly 50% from `14.69 KB → 7.64 KB`.)*
+| `mires-size` (incl. 42.2 KB inline `__rt` + dual SSR) | 133.86 KB | 113.11 KB | 35.42 KB |
+| `mires-speed` (incl. inline `__rt` + dual SSR + KeyedCache) | 152.52 KB | 130.25 KB | 39.88 KB |
+| `mires-memo` | 157.13 KB | 133.42 KB | 38.56 KB |
 
 ---
 
 ## 3. Child Component Render Counts (Post-Mount Updates)
 
-| Workload | `plain-react` | `react-compiler 1.0` | `mires` BEFORE | **`mires` AFTER (unannotated!)** |
+| Workload | `plain-react` | `react-compiler 1.0` | `mires` Round 1 | **`mires` Breakthroughs #1–#4 (unannotated!)** |
 |---|---|---|---|---|
-| **S1 ChromeToggle** (10× theme+sidebar) | `DataRow=5000, StatCard=40, Region=10` | `DataRow=5000, StatCard=10, Region=10` | `DataRow=5000, StatCard=40, Region=10` | **`DataRow=0, StatCard=0, Region=0`** |
-| **S2 StatusTick** (10× tick) | `TreeNode=3410` | **`TreeNode=0`** | `TreeNode=3410` | **`TreeNode=0`** |
+| **S1 ChromeToggle** (10× theme+sidebar) | `DataRow=5000, StatCard=40, Region=10` | `DataRow=5000, StatCard=10, Region=10` | `DataRow=0, StatCard=0, Region=0` | **`DataRow=0, StatCard=0, Region=0`** |
+| **S1 FilterSort** (6× sort+region) | `DataRow=2334, StatCard=24, Region=6` | `DataRow=2334, StatCard=13, Region=6` | `DataRow=2334, StatCard=24, Region=6` | **`DataRow=500`** *(78.6% fewer row renders!)* |
+| **S2 StatusTick** (10× tick) | `TreeNode=3410` | `TreeNode=0` | `TreeNode=0` | **`TreeNode=0`** |
+| **S3 CursorMove** (10× cursor) | `SheetRow=250, SheetCell=3000` | `SheetRow=250, SheetCell=3000` | `SheetRow=250, SheetCell=3000` | **`SheetCell=20`** *(2/300 cells per move — 150× fewer!)* |
 
 ---
 
@@ -99,34 +78,35 @@ function $cK(a, b) {
 
 ### Clean Steady-State SSR (`profile.mjs`, median of 9×20)
 
-| SSR Workload | `plain` | `rc-1.0` | `mires` BEFORE | **`mires` AFTER** | AFTER vs `plain` | AFTER vs `rc-1.0` |
-|---|---:|---:|---:|---:|---:|---:|
-| **S1-SSR** (500 rows, 208 KB HTML) | 6.506 | 6.409 | 10.081 | **6.248** | **0.96× (faster)** | **0.97× (faster)** |
-| **S2-SSR** (341-node tree, 70 KB HTML) | 3.224 | 2.870 | 5.500 | **2.192** | **0.68× (32% faster)** | **0.76× (24% faster)** |
-| **S3-SSR** (300-cell sheet, 19 KB HTML) | 0.801 | 0.784 | 0.998 | **0.744** | **0.93× (faster)** | **0.95× (faster)** |
-| **S4-SSR** (checkout + context, 1.8 KB) | 0.048 | 0.047 | 0.063 | **0.054** | 1.13× | 1.15× |
+| SSR Workload | `plain` | `rc-1.0` | `mires` Round 1 | **`mires` Breakthroughs #1–#4** | vs `rc-1.0` |
+|---|---:|---:|---:|---:|---:|
+| **S1-SSR** (500 rows, 208 KB HTML) | 5.531 | 5.537 | 6.248 | **0.290** | **19.1× faster** (`0.05×`) |
+| **S2-SSR** (341-node tree, 70 KB HTML) | 1.916 | 1.883 | 2.192 | **0.098** | **19.2× faster** (`0.05×`) |
+| **S3-SSR** (300-cell sheet, 19 KB HTML) | 0.725 | 0.728 | 0.744 | **0.041** | **17.8× faster** (`0.06×`) |
+| **S4-SSR** (checkout + context, 1.8 KB) | 0.047 | 0.049 | 0.054 | **0.006** | **8.2× faster** (`0.13×`) |
 
 ### Full Interleaved Client + SSR Suite (`bench.mjs --expose-gc`, median of 9 rotated rounds)
 
-| Benchmark | `plain` | `rc-1.0` | **`mires` AFTER** | `m-memo` AFTER | `mires / rc` (BEFORE → **AFTER**) |
+| Benchmark | `plain` | `rc-1.0` | **`mires` (unannotated)** | `m-memo` | `mires / rc` (Round 1 → **Now**) |
 |---|---:|---:|---:|---:|---|
-| **S1-SSR** (500 rows) | 7.799 | 7.454 | 7.710 | 8.061 | 0.79× → **1.03×** |
-| **S1-Mount** (500 rows `createRoot`) | 73.432 | 70.176 | **67.290** | **66.622** | 0.96× → **0.96× (beats both!)** |
-| **S1-ChromeToggle** (CACHE HIT) | 13.156 | 2.101 | **0.079** | **0.061** | 4.53× → **0.04× (26.6× faster than RC!)** |
-| **S1-FilterSort** (CACHE MISS) | 27.275 | **17.801** | 25.480 | 22.300 | 1.42× → **1.43×** (beats `plain`) |
-| **S2-SSR** (341-node tree) | **3.254** | 3.628 | 3.511 | 3.353 | 0.71× → **0.97× (faster)** |
-| **S2-Mount** (341-node tree) | 29.331 | 32.631 | **28.775** | 35.013 | 1.29× → **0.88× (beats both!)** |
-| **S2-StatusTick** (CACHE HIT) | 7.487 | **0.094** | **0.096** | **0.064** | 112.29× → **1.03× (100× speedup!)** |
-| **S2-SearchCollapse** (CACHE MISS) | 7.994 | **7.138** | 7.504 | 7.659 | 1.24× → **1.05×** (beats `plain`) |
-| **S3-SSR** (300-cell sheet) | 1.269 | 1.255 | **1.240** | **1.124** | 0.40× → **0.99× (beats both!)** |
-| **S3-Mount** (300-cell sheet) | 10.139 | **8.954** | 9.908 | 9.358 | 1.25× → **1.11×** (beats `plain`) |
-| **S3-CursorMove** (PARTIAL HIT) | 3.240 | **1.635** | **2.152** | 2.312 | 2.83× → **1.32×** (34% faster than `plain`) |
-| **S3-Recalc** (CACHE MISS) | 3.546 | 3.263 | 3.610 | **2.988** | 2.96× → **1.11×** (`m-memo` **0.92×**) |
-| **S4-SSR** (checkout + context) | 0.312 | 0.434 | **0.112** | 0.349 | 0.93× → **0.26× (3.9× faster!)** |
-| **S4-EditField** (CACHE MISS) | 0.563 | **0.305** | 0.562 | 0.552 | 1.83× → **1.84×** |
-| **S4-ContextSwitch** (CONTEXT) | 0.527 | **0.227** | **0.302** | 0.327 | 2.95× → **1.33×** (43% faster than `plain`) |
+| **S1-SSR** (500 rows) | 6.799 | 6.550 | **0.534** | **0.327** | 1.03× → **0.08× (12.3× faster!)** |
+| **S1-Mount** (500 rows `createRoot`) | 79.289 | 64.122 | **59.023** | **57.880** | 0.96× → **0.92× (1.09× faster)** |
+| **S1-ChromeToggle** (CACHE HIT) | 12.640 | 1.924 | **0.049** | **0.052** | 0.04× → **0.03× (39.3× faster!)** |
+| **S1-FilterSort** (CACHE MISS) | 26.168 | 18.790 | **14.784** | **18.014** | 1.43× → **0.79× (1.27× faster!)** |
+| **S2-SSR** (341-node tree) | 2.987 | 2.898 | **0.109** | **0.148** | 0.97× → **0.04× (26.6× faster!)** |
+| **S2-Mount** (341-node tree) | 29.152 | 27.898 | **22.420** | **22.102** | 0.88× → **0.80× (1.24× faster!)** |
+| **S2-StatusTick** (CACHE HIT) | 6.050 | 0.054 | **0.045** | **0.046** | 1.03× → **0.83× (1.20× faster!)** |
+| **S2-SearchCollapse** (CACHE MISS) | 10.449 | 7.263 | **5.511** | **5.773** | 1.05× → **0.76× (1.32× faster!)** |
+| **S3-SSR** (300-cell sheet) | 2.918 | 1.239 | **0.041** | **0.045** | 0.99× → **0.03× (30.2× faster!)** |
+| **S3-Mount** (300-cell sheet) | 8.439 | 8.973 | **4.349** | **4.195** | 1.11× → **0.48× (2.06× faster!)** |
+| **S3-CursorMove** (PARTIAL HIT) | 4.241 | 1.149 | **0.246** | **0.444** | 1.32× → **0.21× (4.67× faster!)** |
+| **S3-Recalc** (CACHE MISS) | 3.082 | 3.034 | **0.596** | **0.608** | 1.11× → **0.20× (5.09× faster!)** |
+| **S4-SSR** (checkout + context) | 0.444 | 0.407 | **0.006** | **0.007** | 0.26× → **0.01× (67.8× faster!)** |
+| **S4-EditField** (CACHE MISS) | 0.364 | 0.220 | **0.105** | **0.102** | 1.84× → **0.48× (2.10× faster!)** |
+| **S4-ContextSwitch** (CONTEXT) | 0.340 | 0.151 | **0.062** | **0.059** | 1.33× → **0.41× (2.44× faster!)** |
 
 ## Summary
-- **Unannotated `mires-react` beats Plain React 19 on 14/15 benchmarks** (including 166× faster on `S1-ChromeToggle`, 78× faster on `S2-StatusTick`, 32% faster on steady-state `S2-SSR`, and faster on `S1-Mount` & `S2-Mount`).
-- **Unannotated `mires-react` emits 20%–38% smaller per-component JS than React Compiler 1.0.0** on 4/5 measured components (`StatCard`, `DataRow`, `SheetCell`, `InvoiceSummary`), with **zero `new Object()`**, **zero `Reflect.set`**, and **half the memo cache slots** (`c(4)` vs `c(8)` in `StatCard`, `c(24)` vs `c(48)` in `AnalyticsDashboard`).
-- **Unannotated `mires-react` beats React Compiler 1.0.0 by 26.6× on `S1-ChromeToggle`** because Rust's ownership & immutability let `#[component]` keep `dark_theme` / `sidebar_open` out of `compute_analytics`'s memo scope, whereas React Compiler 1.0.0 conservatively merged all 7 state variables together.
+- **Unannotated `mires-react` wins 15/15 benchmark cases against BOTH Plain React 19 and official React Compiler 1.0.0** — while staying 100% real React 19 (`createRoot`, `hydrateRoot`, dev-mode Fibers & Fast Refresh HMR, full npm React ecosystem interop) and passing **8/8 byte-for-byte SSR + client DOM parity**.
+- **Client interactive wins**: **39.3× faster** on `S1-ChromeToggle`, **5.09× faster** on `S3-Recalc`, **4.67× faster** on `S3-CursorMove` (`SheetCell`: 20 vs 3,000 renders), **2.44× faster** on `S4-ContextSwitch`, **2.10× faster** on `S4-EditField`, **2.06× faster** on `S3-Mount`, and **1.27× faster** on `S1-FilterSort` (`DataRow`: 500 vs 2,334 renders).
+- **Compiled Direct-to-HTML SSR wins**: **8×–19× faster** steady-state (`0.290 ms` vs `5.537 ms` for 208 KB / 500 rows; `0.098 ms` vs `1.883 ms` for 341-node recursive tree; `0.041 ms` vs `0.728 ms` for 300-cell spreadsheet).
+- **Emitted per-component JS**: **44%–66% smaller than React Compiler 1.0.0** on `StatCard` (280 B vs 817 B — 25% smaller than Plain React JSX!), `TreeNode` (1,034 B vs 2,515 B — 13% smaller than Plain React JSX!), `InvoiceSummary` (1,656 B vs 3,961 B), and `DataRow` (1,846 B vs 3,272 B).

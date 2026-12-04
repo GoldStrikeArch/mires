@@ -1,0 +1,578 @@
+//! Compiled direct-to-HTML SSR companion codegen for `#[component]` and `rsx!`.
+//!
+//! For every SSR-eligible `#[component]`, generates a hidden companion function
+//! `__mires_ssr_<Name>(...) -> Element` whose `rsx!` invocations expand into pre-fused compile-time
+//! HTML string concatenation (omitting event-handler closures, skipping VDOM object allocations,
+//! and rewriting `ctx.provider(val, body)` into `ssr_with_context(&ctx, val, || body)` so nested
+//! child SSR calls observe the provided context value).
+
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote, quote_spanned};
+use syn::{Block, Expr, Ident, ItemFn, Stmt, Type};
+
+use crate::rsx::{self, AttrValue, ComponentElement, HtmlAttr, HtmlElement, RsxChild, RsxNode};
+
+/// Returns `true` when `item_fn` can compile to a direct-to-HTML SSR companion function.
+pub(crate) fn is_ssr_eligible(item_fn: &ItemFn) -> bool {
+    !item_fn.block.stmts.is_empty() && !crate::memo::is_diverging_tail(&item_fn.block.stmts)
+}
+
+/// Returns `true` when `item_fn` is safe to register as a top-level `fn.__miresSsr` entry point
+/// for `render_to_string(<Comp ... />)`.
+///
+/// Components whose parameters mention `ReactNode` or `Element` could receive pre-built VDOM or
+/// unescaped text nodes constructed outside an active SSR pass when rendered as the root; they
+/// still emit `__mires_ssr_render` for internal calls from parent SSR functions where `SSR_ACTIVE`
+/// is already set. Components directly calling `use_id()` skip root registration so they go
+/// straight to `react-dom/server` without throwing a bailout.
+pub(crate) fn can_register_root_ssr(item_fn: &ItemFn, param_tys: &[&Type]) -> bool {
+    if !is_ssr_eligible(item_fn) || block_calls_use_id(&item_fn.block) {
+        return false;
+    }
+    !param_tys
+        .iter()
+        .any(|ty| type_mentions_react_node_or_el(ty))
+}
+
+/// Generates the hidden companion SSR function `__mires_ssr_<Name>(...) -> Element`.
+pub(crate) fn generate_ssr_companion(
+    orig_fn: &ItemFn,
+    ssr_fn_ident: &Ident,
+    cfg_attrs: &[&syn::Attribute],
+) -> TokenStream {
+    let mut ssr_fn = orig_fn.clone();
+    ssr_fn.vis = syn::Visibility::Inherited;
+    ssr_fn
+        .attrs
+        .retain(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"));
+    ssr_fn.sig.ident = ssr_fn_ident.clone();
+    rewrite_block_for_ssr(&mut ssr_fn.block);
+
+    quote! {
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[allow(
+            non_snake_case,
+            unused_variables,
+            unused_mut,
+            dead_code,
+            clippy::all,
+            reason = "generated direct-to-HTML SSR companion function"
+        )]
+        #ssr_fn
+    }
+}
+
+fn type_mentions_react_node_or_el(ty: &Type) -> bool {
+    match ty {
+        Type::Path(tp) => tp.path.segments.iter().any(|seg| {
+            let name = seg.ident.to_string();
+            if name == "ReactNode" || name == "Element" {
+                return true;
+            }
+            if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                ab.args.iter().any(|arg| match arg {
+                    syn::GenericArgument::Type(inner) => type_mentions_react_node_or_el(inner),
+                    _ => false,
+                })
+            } else {
+                false
+            }
+        }),
+        Type::Reference(r) => type_mentions_react_node_or_el(&r.elem),
+        Type::Tuple(t) => t.elems.iter().any(type_mentions_react_node_or_el),
+        Type::Array(a) => type_mentions_react_node_or_el(&a.elem),
+        Type::Slice(s) => type_mentions_react_node_or_el(&s.elem),
+        Type::Group(g) => type_mentions_react_node_or_el(&g.elem),
+        Type::Paren(p) => type_mentions_react_node_or_el(&p.elem),
+        _ => false,
+    }
+}
+
+fn block_calls_use_id(block: &Block) -> bool {
+    block.stmts.iter().any(|stmt| match stmt {
+        Stmt::Local(l) => l.init.as_ref().is_some_and(|i| {
+            expr_calls_use_id(&i.expr)
+                || i.diverge
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_calls_use_id(e))
+        }),
+        Stmt::Expr(e, _) => expr_calls_use_id(e),
+        Stmt::Item(_) | Stmt::Macro(_) => false,
+    })
+}
+
+fn expr_calls_use_id(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(ec) => {
+            if let Expr::Path(p) = &*ec.func {
+                if p.path.segments.last().is_some_and(|s| s.ident == "use_id") {
+                    return true;
+                }
+            }
+            expr_calls_use_id(&ec.func) || ec.args.iter().any(expr_calls_use_id)
+        }
+        Expr::MethodCall(mc) => {
+            expr_calls_use_id(&mc.receiver) || mc.args.iter().any(expr_calls_use_id)
+        }
+        Expr::Block(eb) => block_calls_use_id(&eb.block),
+        Expr::If(ei) => {
+            expr_calls_use_id(&ei.cond)
+                || block_calls_use_id(&ei.then_branch)
+                || ei
+                    .else_branch
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_calls_use_id(e))
+        }
+        Expr::Match(em) => {
+            expr_calls_use_id(&em.expr)
+                || em.arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(|(_, g)| expr_calls_use_id(g))
+                        || expr_calls_use_id(&a.body)
+                })
+        }
+        Expr::Closure(cl) => expr_calls_use_id(&cl.body),
+        Expr::Paren(ep) => expr_calls_use_id(&ep.expr),
+        Expr::Group(eg) => expr_calls_use_id(&eg.expr),
+        Expr::Tuple(et) => et.elems.iter().any(expr_calls_use_id),
+        Expr::Array(ea) => ea.elems.iter().any(expr_calls_use_id),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AST Rewriter for SSR Companion Body
+// ---------------------------------------------------------------------------------------------
+
+fn rewrite_block_for_ssr(block: &mut Block) {
+    for stmt in &mut block.stmts {
+        match stmt {
+            Stmt::Local(local) => {
+                if let Some(init) = &mut local.init {
+                    rewrite_expr_for_ssr(&mut init.expr);
+                    if let Some((_, div)) = &mut init.diverge {
+                        rewrite_expr_for_ssr(div);
+                    }
+                }
+            }
+            Stmt::Expr(expr, _) => {
+                rewrite_expr_for_ssr(expr);
+            }
+            Stmt::Macro(sm) if path_ends_with(&sm.mac.path, "rsx") => {
+                if let Ok(node) = rsx::parse_rsx_tokens(sm.mac.tokens.clone()) {
+                    let expanded = expand_rsx_node_ssr(&node);
+                    if let Ok(expr) = syn::parse2::<Expr>(expanded) {
+                        *stmt = Stmt::Expr(expr, sm.semi_token);
+                    }
+                }
+            }
+            Stmt::Item(_) | Stmt::Macro(_) => {}
+        }
+    }
+}
+
+fn rewrite_expr_for_ssr(expr: &mut Expr) {
+    match expr {
+        Expr::Macro(mac) if path_ends_with(&mac.mac.path, "rsx") => {
+            if let Ok(node) = rsx::parse_rsx_tokens(mac.mac.tokens.clone()) {
+                let expanded = expand_rsx_node_ssr(&node);
+                if let Ok(parsed) = syn::parse2::<Expr>(expanded) {
+                    *expr = parsed;
+                }
+            }
+        }
+        Expr::MethodCall(mc) if mc.method == "provider" && mc.args.len() == 2 => {
+            rewrite_expr_for_ssr(&mut mc.receiver);
+            for arg in &mut mc.args {
+                rewrite_expr_for_ssr(arg);
+            }
+            let recv = &mc.receiver;
+            let val_arg = &mc.args[0];
+            let body_arg = &mc.args[1];
+            if let Ok(rewritten) = syn::parse2::<Expr>(quote! {
+                ::mires_react::__private::ssr_with_context(&(#recv), #val_arg, || #body_arg)
+            }) {
+                *expr = rewritten;
+            }
+        }
+        Expr::MethodCall(mc) => {
+            rewrite_expr_for_ssr(&mut mc.receiver);
+            for arg in &mut mc.args {
+                rewrite_expr_for_ssr(arg);
+            }
+        }
+        Expr::Call(ec) => {
+            rewrite_expr_for_ssr(&mut ec.func);
+            for arg in &mut ec.args {
+                rewrite_expr_for_ssr(arg);
+            }
+        }
+        Expr::Block(eb) => rewrite_block_for_ssr(&mut eb.block),
+        Expr::If(ei) => {
+            rewrite_expr_for_ssr(&mut ei.cond);
+            rewrite_block_for_ssr(&mut ei.then_branch);
+            if let Some((_, else_expr)) = &mut ei.else_branch {
+                rewrite_expr_for_ssr(else_expr);
+            }
+        }
+        Expr::Match(em) => {
+            rewrite_expr_for_ssr(&mut em.expr);
+            for arm in &mut em.arms {
+                if let Some((_, g)) = &mut arm.guard {
+                    rewrite_expr_for_ssr(g);
+                }
+                rewrite_expr_for_ssr(&mut arm.body);
+            }
+        }
+        Expr::Closure(cl) => rewrite_expr_for_ssr(&mut cl.body),
+        Expr::Paren(ep) => rewrite_expr_for_ssr(&mut ep.expr),
+        Expr::Group(eg) => rewrite_expr_for_ssr(&mut eg.expr),
+        Expr::Tuple(et) => {
+            for e in &mut et.elems {
+                rewrite_expr_for_ssr(e);
+            }
+        }
+        Expr::Array(ea) => {
+            for e in &mut ea.elems {
+                rewrite_expr_for_ssr(e);
+            }
+        }
+        Expr::Binary(eb) => {
+            rewrite_expr_for_ssr(&mut eb.left);
+            rewrite_expr_for_ssr(&mut eb.right);
+        }
+        Expr::Unary(eu) => rewrite_expr_for_ssr(&mut eu.expr),
+        Expr::Reference(er) => rewrite_expr_for_ssr(&mut er.expr),
+        Expr::Field(ef) => rewrite_expr_for_ssr(&mut ef.base),
+        Expr::Index(ei) => {
+            rewrite_expr_for_ssr(&mut ei.expr);
+            rewrite_expr_for_ssr(&mut ei.index);
+        }
+        Expr::Cast(ec) => rewrite_expr_for_ssr(&mut ec.expr),
+        Expr::Let(el) => rewrite_expr_for_ssr(&mut el.expr),
+        Expr::Assign(ea) => {
+            rewrite_expr_for_ssr(&mut ea.left);
+            rewrite_expr_for_ssr(&mut ea.right);
+        }
+        Expr::Return(er) => {
+            if let Some(val) = &mut er.expr {
+                rewrite_expr_for_ssr(val);
+            }
+        }
+        Expr::ForLoop(ef) => {
+            rewrite_expr_for_ssr(&mut ef.expr);
+            rewrite_block_for_ssr(&mut ef.body);
+        }
+        Expr::While(ew) => {
+            rewrite_expr_for_ssr(&mut ew.cond);
+            rewrite_block_for_ssr(&mut ew.body);
+        }
+        Expr::Loop(el) => rewrite_block_for_ssr(&mut el.body),
+        Expr::Struct(es) => {
+            for f in &mut es.fields {
+                rewrite_expr_for_ssr(&mut f.expr);
+            }
+            if let Some(rest) = &mut es.rest {
+                rewrite_expr_for_ssr(rest);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn path_ends_with(path: &syn::Path, name: &str) -> bool {
+    path.segments.last().is_some_and(|s| s.ident == name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compile-time fused HTML string expansion for `rsx!`
+// ---------------------------------------------------------------------------------------------
+
+enum SsrPart {
+    Static(String),
+    Dyn(TokenStream),
+}
+
+#[derive(Default)]
+struct SsrParts {
+    parts: Vec<SsrPart>,
+}
+
+impl SsrParts {
+    fn push_static(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(SsrPart::Static(prev)) = self.parts.last_mut() {
+            prev.push_str(s);
+        } else {
+            self.parts.push(SsrPart::Static(s.to_owned()));
+        }
+    }
+
+    fn push_dyn(&mut self, tokens: TokenStream) {
+        self.parts.push(SsrPart::Dyn(tokens));
+    }
+
+    fn into_js_value_tokens(self) -> TokenStream {
+        let mut iter = self.parts.into_iter().map(|part| match part {
+            SsrPart::Static(s) => quote! { ::mires_react::__private::mires::JsValue::erase(#s) },
+            SsrPart::Dyn(t) => t,
+        });
+        let Some(first) = iter.next() else {
+            return quote! { ::mires_react::__private::mires::JsValue::erase("") };
+        };
+        iter.fold(first, |acc, next| {
+            quote! { ::mires_react::__private::ssr_add(#acc, #next) }
+        })
+    }
+}
+
+fn expand_rsx_node_ssr(node: &RsxNode) -> TokenStream {
+    let mut parts = SsrParts::default();
+    emit_node_into_parts(node, &mut parts);
+    let html = parts.into_js_value_tokens();
+    quote! { ::mires_react::__private::ssr_html_element(#html) }
+}
+
+fn emit_node_into_parts(node: &RsxNode, parts: &mut SsrParts) {
+    match node {
+        RsxNode::Html(el) => emit_html_into_parts(el, parts),
+        RsxNode::Fragment(frag) => {
+            for child in &frag.children {
+                emit_child_into_parts(child, parts);
+            }
+        }
+        RsxNode::Component(comp) => {
+            let call = expand_component_ssr(comp);
+            parts.push_dyn(quote! { ::mires_react::__private::ssr_child(#call) });
+        }
+    }
+}
+
+fn emit_html_into_parts(el: &HtmlElement, parts: &mut SsrParts) {
+    // `<textarea>` / `<select>` map `value`/`defaultValue` to inner content or `<option selected>`
+    // in React SSR; bail out to `react-dom/server` for exact fidelity.
+    if matches!(el.tag.as_str(), "textarea" | "select") {
+        parts.push_dyn(quote! { ::mires_react::__private::ssr_bailout() });
+        return;
+    }
+
+    parts.push_static("<");
+    parts.push_static(&el.tag);
+
+    for attr in &el.attrs {
+        match attr {
+            HtmlAttr::Event { .. } => {
+                // Event handlers are omitted during SSR and their closures are never evaluated.
+            }
+            HtmlAttr::Prop { js_name, value } => {
+                if matches!(js_name.as_str(), "ref" | "key" | "children") {
+                    continue;
+                }
+                if js_name == "dangerouslySetInnerHTML" {
+                    parts.push_dyn(quote! { ::mires_react::__private::ssr_bailout() });
+                    return;
+                }
+                let html_name = react_prop_to_html_attr(js_name);
+                let is_bool_attr = is_html_boolean_attr(html_name);
+                let is_data_aria = html_name.starts_with("aria-") || html_name.starts_with("data-");
+
+                match value {
+                    AttrValue::Lit(lit) => {
+                        parts.push_static(" ");
+                        parts.push_static(html_name);
+                        parts.push_static("=\"");
+                        parts.push_static(&escape_html_static(&lit.value()));
+                        parts.push_static("\"");
+                    }
+                    AttrValue::BoolTrue(_) => {
+                        if is_bool_attr {
+                            parts.push_static(" ");
+                            parts.push_static(html_name);
+                            parts.push_static("=\"\"");
+                        } else if is_data_aria {
+                            parts.push_static(" ");
+                            parts.push_static(html_name);
+                            parts.push_static("=\"true\"");
+                        }
+                    }
+                    AttrValue::Expr(expr) => {
+                        let mut rewritten = expr.clone();
+                        rewrite_expr_for_ssr(&mut rewritten);
+                        if is_bool_attr {
+                            let static_attr = format!(" {html_name}=\"\"");
+                            parts.push_dyn(quote! {
+                                ::mires_react::__private::ssr_attr_bool(#static_attr, #rewritten)
+                            });
+                        } else if is_data_aria {
+                            let prefix = format!(" {html_name}=\"");
+                            parts.push_dyn(quote! {
+                                ::mires_react::__private::ssr_attr_data_aria(#prefix, #rewritten)
+                            });
+                        } else {
+                            let prefix = format!(" {html_name}=\"");
+                            parts.push_dyn(quote! {
+                                ::mires_react::__private::ssr_attr_normal(#prefix, #rewritten)
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if is_void_html_tag(&el.tag) {
+        parts.push_static("/>");
+        return;
+    }
+
+    parts.push_static(">");
+    for child in &el.children {
+        emit_child_into_parts(child, parts);
+    }
+    parts.push_static("</");
+    parts.push_static(&el.tag);
+    parts.push_static(">");
+}
+
+fn emit_child_into_parts(child: &RsxChild, parts: &mut SsrParts) {
+    match child {
+        RsxChild::Node(node) => emit_node_into_parts(node, parts),
+        RsxChild::Text(lit) => parts.push_static(&escape_html_static(&lit.value())),
+        RsxChild::Expr(expr) => {
+            let mut rewritten = expr.clone();
+            rewrite_expr_for_ssr(&mut rewritten);
+            parts.push_dyn(quote! { ::mires_react::__private::ssr_child(#rewritten) });
+        }
+    }
+}
+
+fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
+    let path = &comp.path;
+    let prop_calls: Vec<TokenStream> = comp
+        .props
+        .iter()
+        .map(|prop| {
+            let ident = &prop.ident;
+            match &prop.value {
+                AttrValue::Lit(lit) => {
+                    let raw = rsx::strip_raw_ident(ident);
+                    let lit_setter = format_ident!("__mires_lit_{raw}", span = ident.span());
+                    quote_spanned! { lit.span() => .#lit_setter(#lit) }
+                }
+                AttrValue::Expr(expr) => {
+                    let mut rewritten = expr.clone();
+                    rewrite_expr_for_ssr(&mut rewritten);
+                    quote! { .#ident(#rewritten) }
+                }
+                AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
+            }
+        })
+        .collect();
+
+    let children_call = if comp.children.is_empty() {
+        quote! {}
+    } else {
+        let mut child_parts = SsrParts::default();
+        for child in &comp.children {
+            emit_child_into_parts(child, &mut child_parts);
+        }
+        let html = child_parts.into_js_value_tokens();
+        quote! { .children(::mires_react::__private::ssr_html_node(#html)) }
+    };
+
+    quote! {
+        #path::__mires_ssr_render(
+            #path::__mires_props_builder()
+                #(#prop_calls)*
+                #children_call
+                .build()
+        )
+    }
+}
+
+fn react_prop_to_html_attr(js_name: &str) -> &str {
+    match js_name {
+        "className" => "class",
+        "htmlFor" => "for",
+        "tabIndex" => "tabindex",
+        "autoFocus" => "autofocus",
+        "autoComplete" => "autocomplete",
+        "maxLength" => "maxlength",
+        "minLength" => "minlength",
+        "colSpan" => "colspan",
+        "rowSpan" => "rowspan",
+        "contentEditable" => "contenteditable",
+        "crossOrigin" => "crossorigin",
+        "spellCheck" => "spellcheck",
+        "noValidate" => "novalidate",
+        "autoPlay" => "autoplay",
+        "playsInline" => "playsinline",
+        "defaultValue" => "value",
+        "defaultChecked" => "checked",
+        other => other,
+    }
+}
+
+fn is_html_boolean_attr(html_name: &str) -> bool {
+    matches!(
+        html_name,
+        "disabled"
+            | "checked"
+            | "readOnly"
+            | "selected"
+            | "hidden"
+            | "required"
+            | "multiple"
+            | "open"
+            | "autofocus"
+            | "novalidate"
+            | "autoplay"
+            | "playsinline"
+            | "controls"
+            | "loop"
+            | "muted"
+            | "defer"
+            | "async"
+            | "reversed"
+            | "ismap"
+            | "default"
+            | "formnovalidate"
+    )
+}
+
+fn is_void_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn escape_html_static(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            other => out.push(other),
+        }
+    }
+    out
+}

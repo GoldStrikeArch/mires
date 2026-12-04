@@ -5112,7 +5112,14 @@ fn independent_host(payload: &HostPayload, interns: &Interns, speed: bool) -> bo
             rcgjs_object::host::HostOperation::from_marker(marker).is_some()
                 || matches!(
                     marker,
-                    "objlit" | "arrlit" | "slotget" | "slotset" | "propget" | "propset" | "rawpack"
+                    "objlit"
+                        | "arrlit"
+                        | "slotget"
+                        | "slotset"
+                        | "propget"
+                        | "propset"
+                        | "rawpack"
+                        | "ssresc"
                 )
                 || (speed
                     && matches!(
@@ -5125,6 +5132,9 @@ fn independent_host(payload: &HostPayload, interns: &Interns, speed: bool) -> bo
                             | "base64url"
                             | "base64urlnative"
                             | "base64urlsupported"
+                            | "boxval"
+                            | "vecarr"
+                            | "ssrjoin"
                     ))
         }
         HostPayload::Block(_) | HostPayload::Map { .. } if speed => true,

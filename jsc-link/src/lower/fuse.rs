@@ -906,7 +906,17 @@ impl<'a> Planner<'a> {
             {
                 let eval = if matches!(
                     marker,
-                    "objlit" | "arrlit" | "slotget" | "slotset" | "propget" | "propset" | "rawpack"
+                    "objlit"
+                        | "arrlit"
+                        | "slotget"
+                        | "slotset"
+                        | "propget"
+                        | "propset"
+                        | "rawpack"
+                        | "boxval"
+                        | "vecarr"
+                        | "ssrjoin"
+                        | "ssresc"
                 ) {
                     OperandEvaluation::EagerOnce
                 } else {

@@ -21,6 +21,21 @@ js_bindings! {
 js_bindings! {
     #[js(call = "Symbol.for", global)]
     fn symbol_for(key: &str) -> JsValue;
+
+    #[js(new = "Map", global)]
+    fn js_map_new() -> JsValue;
+
+    #[js(get = "size")]
+    fn js_map_size(map: JsValue) -> u32;
+
+    #[js(method = "get")]
+    fn js_map_get(map: JsValue, key: JsValue) -> JsValue;
+
+    #[js(method = "set")]
+    fn js_map_set(map: JsValue, key: JsValue, val: JsValue) -> JsValue;
+
+    #[js(method = "clear")]
+    fn js_map_clear(map: JsValue);
 }
 
 /// Returns React 19's `Symbol.for("react.memo_cache_sentinel")`, cached once per module via
@@ -122,6 +137,121 @@ impl MemoCache {
     }
 }
 
+/// Parent-owned double-buffered keyed element cache (`{ p: Map, n: Map }`) stored in a single
+/// [`MemoCache`] slot for flattened pure hook-free components rendered in keyed lists.
+///
+/// Swapping `p` and `n` after each render automatically evicts unmounted keys on the next render
+/// (preventing unbounded memory growth) while preserving O(1) hits across re-sorts and cursor
+/// moves and short-circuiting initial mounts via `p.size === 0`.
+#[derive(Clone, Copy)]
+pub struct KeyedCache(JsValue);
+
+impl KeyedCache {
+    /// Loads (or lazily allocates) the `KeyedCache` stored at `$[slot]`.
+    #[inline(always)]
+    #[must_use]
+    pub fn from_slot(cache: MemoCache, slot: u32) -> Self {
+        let raw = cache.get(slot);
+        if raw.strictly_equals(memo_sentinel()) {
+            let fresh = Self::new_detached();
+            cache.set(slot, fresh.0);
+            fresh
+        } else {
+            Self(raw)
+        }
+    }
+
+    /// Allocates a standalone double-buffered `KeyedCache` (used for nested child caches inside a
+    /// flattened component's cache entry).
+    #[inline(always)]
+    #[must_use]
+    pub fn new_detached() -> Self {
+        Self(mires::js_obj2("p", js_map_new(), "n", js_map_new()).as_value())
+    }
+
+    /// Ensures the staging `next` map is empty before iterating a keyed list.
+    #[inline(always)]
+    pub fn begin_list(&self) {
+        let next = mires::js_prop_get(self.0, "n");
+        if js_map_size(next) != 0 {
+            js_map_clear(next);
+        }
+    }
+
+    /// Promotes `next` to `prev` and clears the old `prev` map so unmounted keys are reclaimed.
+    #[inline(always)]
+    pub fn finish_list(&self) {
+        let old_prev = mires::js_prop_get(self.0, "p");
+        let next = mires::js_prop_get(self.0, "n");
+        mires::js_prop_set(self.0, "p", next);
+        if js_map_size(old_prev) != 0 {
+            js_map_clear(old_prev);
+        }
+        mires::js_prop_set(self.0, "n", old_prev);
+    }
+
+    /// Looks up the previous render's cached entry for `key`, returning `undefined` immediately on
+    /// initial mount (`p.size === 0`).
+    #[inline(always)]
+    #[must_use]
+    pub fn get_prev(&self, key: JsValue) -> JsValue {
+        let prev = mires::js_prop_get(self.0, "p");
+        if js_map_size(prev) == 0 {
+            JsValue::undefined()
+        } else {
+            js_map_get(prev, key)
+        }
+    }
+
+    /// Stores `entry` in the active render's `next` map under `key`.
+    #[inline(always)]
+    pub fn put_next(&self, key: JsValue, entry: JsValue) {
+        let next = mires::js_prop_get(self.0, "n");
+        let _ = js_map_set(next, key, entry);
+    }
+
+    /// Extracts the cached [`Element`] at slot `0` of a cache entry array.
+    #[inline(always)]
+    #[must_use]
+    pub fn entry_element(entry: JsValue) -> Element {
+        Element::from_value_unchecked(mires::js_slot_get(entry, 0))
+    }
+
+    /// Checks whether `entry[slot] === next_dep`, returning `false` when `next_dep` is `None`.
+    #[inline(always)]
+    #[must_use]
+    pub fn entry_dep_eq(entry: JsValue, slot: u32, next_dep: Option<JsValue>) -> bool {
+        match next_dep {
+            Some(val) => mires::js_slot_get(entry, slot).strictly_equals(val),
+            None => false,
+        }
+    }
+
+    /// Reuses an existing child [`KeyedCache`] stored in `prev_entry[1][sub_idx]` (when present),
+    /// or allocates a fresh detached [`KeyedCache`].
+    #[inline(always)]
+    #[must_use]
+    pub fn entry_child_cache(prev_entry: JsValue, sub_idx: u32) -> Self {
+        if !prev_entry.is_undefined() {
+            let subs = mires::js_slot_get(prev_entry, 1);
+            if !subs.is_undefined() {
+                let existing = mires::js_slot_get(subs, sub_idx);
+                if !existing.is_undefined() {
+                    return Self(existing);
+                }
+            }
+        }
+        Self::new_detached()
+    }
+
+    /// Returns the raw underlying JS `{ p, n }` object value.
+    #[inline(always)]
+    #[must_use]
+    pub fn as_value(&self) -> JsValue {
+        self.0
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Autoref-dispatched MemoDep + MemoDepProbe
 // ---------------------------------------------------------------------------------------------
@@ -159,6 +289,33 @@ macro_rules! impl_memo_dep_erase {
 }
 
 impl_memo_dep_erase!(bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64, char);
+
+macro_rules! impl_memo_dep_scalar_array {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl<const N: usize> MemoDep for [$ty; N] {
+                #[inline(always)]
+                fn to_memo_dep(&self) -> JsValue {
+                    #[cfg(mires)]
+                    {
+                        let mut acc = JsValue::erase("");
+                        let sep = JsValue::erase(",");
+                        for &item in self {
+                            acc = acc + sep + JsValue::erase(item);
+                        }
+                        acc
+                    }
+                    #[cfg(not(mires))]
+                    {
+                        host_stub_value()
+                    }
+                }
+            }
+        )*
+    };
+}
+
+impl_memo_dep_scalar_array!(bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
 impl MemoDep for str {
     #[inline(always)]
