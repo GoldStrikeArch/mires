@@ -823,12 +823,12 @@ impl<'a> InlineCx<'a> {
         share_interns: bool,
         eligible_callers: Option<BTreeSet<JsName>>,
     ) -> Self {
-        // Run aggressive speed-first inlining only in the post-representation O pass (which only
-        // runs when `opts.is_optimized()`), so pre-repr carrier analysis
-        // (`NativeVec`/`NativeMap`/`HostString`) always sees clean, un-poisoned standard-library
-        // boundaries.
-        let _ = config.profile;
-        let speed = config.allow_std_post_repr;
+        // Run aggressive speed-first inlining only in the post-representation O pass for non-size
+        // optimized profiles (`ReleaseSpeed`), keeping `ReleaseSize` on the compact size-first
+        // `CostModel` (tight shared-callee cap, net <= 0 growth rule, small program budget) and
+        // keeping pre-repr carrier analysis (`NativeVec`/`NativeMap`/`HostString`) clean.
+        let speed =
+            config.allow_std_post_repr && config.profile != Some(crate::opts::Profile::ReleaseSize);
         let sizes = config.sizes.clone();
         let cost = CostModel::new(speed, config.program_bytes);
         let mut recursive = HashSet::new();
@@ -3574,7 +3574,7 @@ impl SiteCollector<'_> {
         let speed = self.speed;
         match semantic {
             CallSemantic::Ordinary => true,
-            CallSemantic::RawParts if self.config.allow_std_post_repr && speed => true,
+            CallSemantic::RawParts if self.config.allow_std_post_repr => true,
             // A `str` identity (`js-str=bytes` only) stays a call: `lower/js/call.rs` spells it as
             // the string operation it is, which inlining its body would take away.
             CallSemantic::Standard(std_op)

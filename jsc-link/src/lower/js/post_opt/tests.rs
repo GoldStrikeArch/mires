@@ -1321,7 +1321,7 @@ fn lowers_dense_ascii_luts_and_rejects_non_numeric_and_sparse() {
     };
     // Pricing trial (`allow_duplicating = false`) must NOT emit 128-byte LUTs.
     let mut trial = pos.clone();
-    run_speed_post_opts_with_mode(&mut trial, false, &HashSet::new());
+    run_speed_post_opts_with_mode(&mut trial, PostOptMode::Probe, &HashSet::new());
     assert!(
         !jsast::stmt_to_string(&trial).contains("Uint8Array"),
         "pricing trial must not bloat AST with inline Uint8Array LUTs"
@@ -3474,5 +3474,96 @@ fn post_opt_v7_outline_large_switch_arms_respects_min_cases_and_unwind() {
     assert!(
         hoisted_small.is_empty(),
         "2-case enum switch must NOT be outlined"
+    );
+}
+
+#[test]
+fn size_first_post_opt_skips_code_expanding_passes_while_keeping_shrinking_folds() {
+    let mk_decl = || Stmt::FunctionDecl {
+        name: "mixed_opts".to_owned(),
+        params: vec!["obj".to_owned(), "arr".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("i".to_owned(), None),
+                ("sum".to_owned(), None),
+                ("prop".to_owned(), None),
+                ("fold_me".to_owned(), None),
+            ]),
+            // Constant fold (should happen in BOTH SizeFirst and SpeedFirst).
+            jsast::assign_stmt(
+                jsast::id("fold_me"),
+                jsast::binary(BinOp::Add, Expr::Num(20.0), Expr::Num(22.0)),
+            ),
+            // Reflect.get (expanded to ternary in SpeedFirst, kept compact in SizeFirst).
+            jsast::assign_stmt(
+                jsast::id("prop"),
+                jsast::method_call(
+                    jsast::id("Reflect"),
+                    "get",
+                    vec![jsast::id("obj"), Expr::Str("k".to_owned())],
+                ),
+            ),
+            // 4-iteration constant-trip loop (unrolled in SpeedFirst, kept compact in SizeFirst).
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            jsast::assign_stmt(jsast::id("sum"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), Expr::Num(4.0)),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("sum"),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::id("sum"),
+                            jsast::index(jsast::id("arr"), jsast::id("i")),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("i"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::binary(BinOp::Add, jsast::id("sum"), jsast::id("prop")),
+                jsast::id("fold_me"),
+            ))),
+        ],
+    };
+
+    let empty = HashSet::new();
+    let mut size_decl = mk_decl();
+    run_speed_post_opts_with_mode(&mut size_decl, PostOptMode::SizeFirst, &empty);
+    let size_js = jsast::stmt_to_string(&size_decl);
+
+    let mut speed_decl = mk_decl();
+    run_speed_post_opts_with_mode(&mut speed_decl, PostOptMode::SpeedFirst, &empty);
+    let speed_js = jsast::stmt_to_string(&speed_decl);
+
+    assert!(
+        size_js.contains("42") && !size_js.contains("20 + 22"),
+        "SizeFirst must still run constant folding:\n{size_js}"
+    );
+    assert!(
+        size_js.contains("while (i < 4)"),
+        "SizeFirst must NOT unroll constant-trip loops:\n{size_js}"
+    );
+    assert!(
+        !size_js.contains("typeof obj === \"object\""),
+        "SizeFirst must NOT expand Reflect.get into a multi-clause ternary:\n{size_js}"
+    );
+    assert!(
+        !speed_js.contains("while (i < 4)") && speed_js.contains("typeof obj === \"object\""),
+        "SpeedFirst must keep loop unrolling and Reflect.get fast-path:\n{speed_js}"
+    );
+    assert!(
+        size_js.len() < speed_js.len(),
+        "SizeFirst output ({} B) must be smaller than SpeedFirst ({} B)",
+        size_js.len(),
+        speed_js.len()
     );
 }

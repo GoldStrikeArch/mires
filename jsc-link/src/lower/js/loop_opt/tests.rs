@@ -835,7 +835,11 @@ fn immutable_slice_hoists_across_call_and_replaces_lhs_member_base() {
         ],
     };
     let imm: std::collections::HashSet<String> = ["s".to_owned()].into_iter().collect();
-    super::super::post_opt::run_speed_post_opts_with_mode(&mut decl, true, &imm);
+    super::super::post_opt::run_speed_post_opts_with_mode(
+        &mut decl,
+        super::super::post_opt::PostOptMode::SpeedFirst,
+        &imm,
+    );
     let s = jsast::stmt_to_string(&decl);
     assert!(
         s.contains("$hb_0 = s.buf;") && s.contains("$ho_0 = s.off;"),

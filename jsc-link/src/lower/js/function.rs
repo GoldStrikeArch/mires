@@ -1883,12 +1883,18 @@ fn finish(
                 fn_opt::run_post_sroa_passes(params, body);
             }
         }
+        let is_size_profile = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSize);
         if run_post_opt {
             if input.final_lowering {
+                let mode = if is_size_profile {
+                    super::post_opt::PostOptMode::SizeFirst
+                } else {
+                    super::post_opt::PostOptMode::SpeedFirst
+                };
                 with_lowering_facts(facts.clone(), || {
                     super::post_opt::run_speed_post_opts_with_mode(
                         &mut decl,
-                        true,
+                        mode,
                         immutable_slices,
                     );
                 });
@@ -1897,7 +1903,11 @@ fn finish(
                     super::post_opt::run_inline_probe_fold_const(&mut decl);
                 }
             } else {
-                super::post_opt::run_speed_post_opts_with_mode(&mut decl, false, immutable_slices);
+                super::post_opt::run_speed_post_opts_with_mode(
+                    &mut decl,
+                    super::post_opt::PostOptMode::Probe,
+                    immutable_slices,
+                );
             }
         }
         if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
@@ -1930,7 +1940,7 @@ fn finish(
                 }
             }
         }
-        if run_post_opt && input.final_lowering && input.opts.is_optimized() {
+        if run_post_opt && input.final_lowering && input.opts.is_optimized() && !is_size_profile {
             crate::profile::time("post_opt.outline_switch", || {
                 super::post_opt::outline_large_switch_arms(
                     &mut decl,

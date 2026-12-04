@@ -27,23 +27,33 @@ pub(crate) use coalesce::{coalesce_disjoint_locals_decl, recursive_function_name
 pub(super) use fold::{is_already_i32_expr, is_proven_nonneg_i31};
 pub(crate) use outline::outline_large_switch_arms;
 
+/// Mode governing which post-lowering AST passes run on a `Stmt::FunctionDecl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PostOptMode {
+    /// Inline / ABI cost-pricing trial: run only cheap allocation-sensitive folding (`fold_const`
+    /// and `elide_dead_fresh_slice_clones`).
+    Probe,
+    /// `Profile::ReleaseSize`: run all size-shrinking and size-neutral cleanups, while skipping
+    /// code-duplicating / table-expanding speed passes (loop unrolling, loop-versioned BCE,
+    /// counted-push hoisting, inline `compare_bytes` loops, dense 128/256-byte ASCII LUTs,
+    /// `Reflect.get` ternary expansion, and speculative LICM hoisting).
+    SizeFirst,
+    /// `Profile::ReleaseSpeed` (and default optimized builds): run all speed post-optimizations.
+    SpeedFirst,
+}
+
 /// Entry point called from unit tests (runs all speed post-opts including code-duplicating
 /// loop unrolling and loop-versioned BCE).
 #[cfg(test)]
 pub(super) fn run_speed_post_opts(decl: &mut Stmt) {
     let empty = HashSet::new();
-    run_speed_post_opts_with_mode(decl, true, &empty);
+    run_speed_post_opts_with_mode(decl, PostOptMode::SpeedFirst, &empty);
 }
 
 /// Entry point called from `function::finish` on a lowered `Stmt::FunctionDecl`.
-///
-/// `allow_duplicating` is `false` during inline / ABI / representation cost-pricing trials so
-/// code-duplicating speed optimizations (constant-trip loop unrolling and hot/cold loop-versioned
-/// BCE) do not distort size budgets or block tiny inlines (`into_iter`, `read_be`) and flat-ABI
-/// slice scalarization (`compress512`, `compress256`).
 pub(super) fn run_speed_post_opts_with_mode(
     decl: &mut Stmt,
-    allow_duplicating: bool,
+    mode: PostOptMode,
     immutable_slices: &HashSet<String>,
 ) {
     let Stmt::FunctionDecl { params, body, .. } = decl else {
@@ -66,13 +76,13 @@ pub(super) fn run_speed_post_opts_with_mode(
         });
     }
 
-    // During inline / ABI cost-pricing probes (`allow_duplicating == false`), skip the remaining
-    // V8/JSC speed-only micro-passes (unrolling, loop versioning, LUTs, LICM, Smi loop rewrites,
-    // etc.): they do not eliminate allocations, and running them on tens of thousands of throwaway
-    // probe lowerings burns link time with zero change to final emitted code.
-    if !allow_duplicating {
+    // During inline / ABI cost-pricing probes (`PostOptMode::Probe`), skip the remaining
+    // post-lowering passes: they do not eliminate allocations, and running them on tens of
+    // thousands of throwaway probe lowerings burns link time with zero change to final code.
+    if mode == PostOptMode::Probe {
         return;
     }
+    let speed_first = mode == PostOptMode::SpeedFirst;
 
     // 1b. Fast-path dead-`lo` `$__mires_i64_f64_to_bits(x)` sign-bit tests (`f64::is_sign_negative`
     //     in `f64::min`/`f64::max`), then re-fold any exposed constant branches (`c === 1`).
@@ -117,7 +127,8 @@ pub(super) fn run_speed_post_opts_with_mode(
 
     // 4. Unroll small pure constant-trip loops (`2..=10` iters, `sha3::permute`), then re-fold
     //    exposed constant arithmetic (`Math.imul`, `% 10`, `+ 1`) and dead bounds guards.
-    if run_loop_opt
+    if speed_first
+        && run_loop_opt
         && crate::profile::time("post_opt.unroll", || {
             loop_opt::unroll_small_const_loops(body)
         })
@@ -139,50 +150,56 @@ pub(super) fn run_speed_post_opts_with_mode(
     //    `__rt.tail_ref(x).$p` loads, sink pure index loads past short-circuit guards, then
     //    version hot checked loops with a single exact pre-loop guard.
     let mut extra_decls: Vec<(String, Option<Expr>)> = Vec::new();
-    crate::profile::time("post_opt.cse_charcode", || {
-        dce_copy::cse_dominating_char_code_at(body, &mut local_names, &mut extra_decls);
-    });
+    if speed_first {
+        crate::profile::time("post_opt.cse_charcode", || {
+            dce_copy::cse_dominating_char_code_at(body, &mut local_names, &mut extra_decls);
+        });
+    }
     crate::profile::time("post_opt.cse_tail_ref", || {
         dce_copy::cse_tail_ref_props(body, &mut local_names, &mut extra_decls);
     });
-    crate::profile::time("post_opt.hoist_soa", || {
-        dce_copy::hoist_immutable_soa_props(
-            body,
-            immutable_slices,
-            &mut local_names,
-            &mut extra_decls,
-        );
-    });
-    if run_loop_opt {
-        crate::profile::time("post_opt.hoist_props", || {
-            loop_opt::hoist_loop_invariant_props(
+    if speed_first {
+        crate::profile::time("post_opt.hoist_soa", || {
+            dce_copy::hoist_immutable_soa_props(
                 body,
+                immutable_slices,
                 &mut local_names,
                 &mut extra_decls,
-                immutable_slices,
             );
         });
-    }
-    crate::profile::time("post_opt.sink_index_load", || {
-        dce_copy::sink_pure_index_load_past_guard(body, &local_names);
-    });
-    if run_loop_opt {
-        crate::profile::time("post_opt.version_loops", || {
-            loop_opt::version_checked_loops(body);
+        if run_loop_opt {
+            crate::profile::time("post_opt.hoist_props", || {
+                loop_opt::hoist_loop_invariant_props(
+                    body,
+                    &mut local_names,
+                    &mut extra_decls,
+                    immutable_slices,
+                );
+            });
+        }
+        crate::profile::time("post_opt.sink_index_load", || {
+            dce_copy::sink_pure_index_load_past_guard(body, &local_names);
         });
+        if run_loop_opt {
+            crate::profile::time("post_opt.version_loops", || {
+                loop_opt::version_checked_loops(body);
+            });
+        }
     }
     crate::profile::time("post_opt.cleanup_loop_copies", || {
         dce_copy::cleanup_dead_local_assigns_and_loop_copies(body, &local_names);
     });
-    crate::profile::time("post_opt.cse_env_slice", || {
-        dce_copy::cse_straight_line_env_slice_loads(body, &mut local_names, &mut extra_decls);
-    });
-    crate::profile::time("post_opt.counted_vec_push", || {
-        dce_copy::hoist_counted_vec_push_loops(body, &mut local_names, &mut extra_decls);
-    });
-    crate::profile::time("post_opt.ta_cmp_eq", || {
-        dce_copy::inline_typed_array_compare_bytes_eq(body, &mut local_names, &mut extra_decls);
-    });
+    if speed_first {
+        crate::profile::time("post_opt.cse_env_slice", || {
+            dce_copy::cse_straight_line_env_slice_loads(body, &mut local_names, &mut extra_decls);
+        });
+        crate::profile::time("post_opt.counted_vec_push", || {
+            dce_copy::hoist_counted_vec_push_loops(body, &mut local_names, &mut extra_decls);
+        });
+        crate::profile::time("post_opt.ta_cmp_eq", || {
+            dce_copy::inline_typed_array_compare_bytes_eq(body, &mut local_names, &mut extra_decls);
+        });
+    }
 
     // 6b. Fold proven-integer two-sided range checks `(c >= A && c <= B)` -> `(c - A >>> 0) <= (B - A)`
     //     (including `if (A <= c) { b = c <= B; } else { b = false; }` and negated `||` forms).
@@ -195,7 +212,7 @@ pub(super) fn run_speed_post_opts_with_mode(
     // 6c. Lower dense ASCII delimiter membership (`>= 6` byte constants in `0..=255` tested against
     //     a proven-numeric value, in `||`/`&&` chains or 2-arm `switch` statements) into a 128- or
     //     256-byte `Uint8Array` LUT (hoisted & deduplicated to module scope by `hoist_consts`).
-    if !local_names.contains("Uint8Array") {
+    if speed_first && !local_names.contains("Uint8Array") {
         crate::profile::time("post_opt.ascii_luts", || {
             switch_lut::lower_dense_ascii_luts(body);
         });
@@ -226,7 +243,7 @@ pub(super) fn run_speed_post_opts_with_mode(
     }
 
     // 7. Spec-identical `Reflect.get(o, k)` fast-path + dominated object-guard CSE.
-    if !local_names.contains("Reflect") {
+    if speed_first && !local_names.contains("Reflect") {
         crate::profile::time("post_opt.reflect_get", || {
             dce_copy::optimize_reflect_get(body);
         });

@@ -2891,6 +2891,7 @@ impl Intrinsic<'_, '_> {
         }
         let heap = self.cx.heap();
         if !(self.cx.opts.is_optimized()
+            && self.cx.opts.profile != Some(rcgjs_object::opts::Profile::ReleaseSize)
             && heap.typed_heap_enabled
             && !heap.non_rc_raw_alloc_reachable
             && !self.cx.byte_views.raw_byte_derefs)
