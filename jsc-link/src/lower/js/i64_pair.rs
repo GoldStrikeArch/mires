@@ -4109,11 +4109,130 @@ fn elide_dead_bigint_unpack_repack_impl(
     let effective_facts = owned_facts.as_ref().unwrap_or(facts);
 
     // Phase 1: Elide non-escaping `NonZeroU64` niche pack-unpack locals (`n = (d => d === 0n ? null : d)(pack(lo, hi))`).
-    elide_nonzero_u64_niche_packs(body);
+    elide_nonzero_u64_niche_packs(body, effective_facts);
 
     // Phase 2: Straight-line unpack-repack and pack-unpack elision across all blocks.
+    let proven_locals = collect_proven_bigint_locals(body, effective_facts);
     let mut env = BigIntElideEnv::default();
-    elide_bigint_in_block(body, &mut env, effective_facts);
+    elide_bigint_in_block(body, &mut env, effective_facts, &proven_locals);
+}
+
+/// Returns `true` if `id` is a non-local runtime scratch / flat-ABI spill register (`$r1..$rN`,
+/// `$__mires_i64_*`) that any function call can clobber.
+fn is_scratch_or_spill_global(id: &str) -> bool {
+    if id.starts_with("$__mires_") {
+        return true;
+    }
+    if let Some(rest) = id.strip_prefix("$r") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Collects identifiers proven to be non-captured, unshadowed function-local bindings (declared at
+/// the top level of `body` or listed as formal integer/BigInt params in `facts`). Only these
+/// identifiers are invariant across arbitrary function calls; module-scope globals and flat-ABI
+/// spill return registers (`$r1..$rN`) are NOT in this set and must be invalidated on every call.
+fn collect_proven_bigint_locals(body: &[Stmt], facts: &LoweringFacts) -> HashSet<String> {
+    let mut locals: HashSet<String> = HashSet::new();
+    let mut shadowed: HashSet<String> = HashSet::new();
+    for stmt in body {
+        match stmt {
+            Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                locals.insert(n.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (n, _) in decls {
+                    locals.insert(n.clone());
+                }
+            }
+            Stmt::FunctionDecl { name, .. } => {
+                shadowed.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+    for p in facts
+        .u64_bigint_params
+        .iter()
+        .chain(facts.i64_bigint_params.iter())
+        .chain(facts.u32_int_params.iter())
+        .chain(facts.i32_int_params.iter())
+    {
+        locals.insert(p.clone());
+    }
+
+    // Any block-scoped `let`/`const`/catch binding inside a nested statement could shadow a
+    // top-level name; exclude those conservatively.
+    struct NestedDeclScan<'a>(&'a mut HashSet<String>);
+    impl Visit for NestedDeclScan<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            match s {
+                Stmt::FunctionDecl { name, .. } => {
+                    self.0.insert(name.clone());
+                    return;
+                }
+                Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                    self.0.insert(n.clone());
+                }
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        self.0.insert(n.clone());
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.0.insert(binding.clone());
+                }
+                _ => {}
+            }
+            jsast::walk_stmt(self, s);
+        }
+        fn visit_expr(&mut self, e: &Expr) {
+            if !matches!(e, Expr::Arrow(..)) {
+                jsast::walk_expr(self, e);
+            }
+        }
+    }
+    for stmt in body {
+        match stmt {
+            Stmt::Let(_, init) => {
+                if let Some(e) = init {
+                    NestedDeclScan(&mut shadowed).visit_expr(e);
+                }
+            }
+            Stmt::Const(_, e) => NestedDeclScan(&mut shadowed).visit_expr(e),
+            Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    if let Some(e) = init {
+                        NestedDeclScan(&mut shadowed).visit_expr(e);
+                    }
+                }
+            }
+            Stmt::FunctionDecl { .. } => {}
+            other => NestedDeclScan(&mut shadowed).visit_stmt(other),
+        }
+    }
+
+    for s in &shadowed {
+        locals.remove(s);
+    }
+    let captured = super::ast_util::collect_closure_captured(
+        body,
+        &locals,
+        super::ast_util::ClosureShadowMode::RespectShadowing,
+    );
+    for c in captured {
+        locals.remove(&c);
+    }
+    locals
+}
+
+fn atom_is_call_invariant(expr: &Expr, proven_locals: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) | Expr::Undefined => true,
+        Expr::Ident(id) => proven_locals.contains(id),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Default)]
@@ -4151,16 +4270,93 @@ impl BigIntElideEnv {
         self.canon_i64_locals.remove(id);
     }
 
-    fn invalidate_heap(&mut self) {
-        self.unpacked_lo
-            .retain(|_, src| matches!(src, Expr::Ident(_)));
-        self.unpacked_hi
-            .retain(|_, src| matches!(src, Expr::Ident(_)));
+    /// Invalidates all heap-backed expressions AND all non-local / closure-captured identifiers
+    /// (such as flat-ABI spill return registers `$r1..$rN`, `$__mires_i64_*` scratch globals, and
+    /// module-level mutable statics) that an intervening call or heap store could overwrite.
+    fn invalidate_heap(&mut self, proven_locals: &HashSet<String>) {
+        self.unpacked_lo.retain(|dst, src| {
+            proven_locals.contains(dst)
+                && matches!(src, Expr::Ident(id) if proven_locals.contains(id))
+        });
+        self.unpacked_hi.retain(|dst, src| {
+            proven_locals.contains(dst)
+                && matches!(src, Expr::Ident(id) if proven_locals.contains(id))
+        });
+        self.packed_var.retain(|dst, (lo, hi)| {
+            proven_locals.contains(dst)
+                && atom_is_call_invariant(lo, proven_locals)
+                && atom_is_call_invariant(hi, proven_locals)
+        });
         self.packed_cell0.clear();
+        self.canon_u64_locals
+            .retain(|id| proven_locals.contains(id));
+        self.canon_i64_locals
+            .retain(|id| proven_locals.contains(id));
     }
 }
 
-fn rewrite_bigint_expr(expr: &mut Expr, env: &BigIntElideEnv, facts: &LoweringFacts) {
+/// Returns `true` when `expr` contains any call outside pure `BigInt`/`Number` pack/unpack helpers
+/// or any embedded assignment / mutation that could alter evaluation-order state within `expr`.
+fn expr_has_non_bigint_effect(expr: &Expr) -> bool {
+    let mut hit = false;
+    struct EffectScan<'a>(&'a mut bool);
+    impl Visit for EffectScan<'_> {
+        fn visit_expr(&mut self, e: &Expr) {
+            if *self.0 || matches!(e, Expr::Arrow(..)) {
+                return;
+            }
+            match e {
+                Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::New(..) | Expr::Raw(_) => {
+                    *self.0 = true;
+                }
+                Expr::Call(callee, args) => {
+                    let is_pure_builtin = matches!(
+                        callee.as_ref(),
+                        Expr::Ident(id) if id == "BigInt" || id == "Number"
+                    ) || matches!(
+                        callee.as_ref(),
+                        Expr::Member(obj, prop)
+                            if matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt")
+                                && matches!(prop.as_str(), "asIntN" | "asUintN")
+                    );
+                    if !is_pure_builtin {
+                        *self.0 = true;
+                        return;
+                    }
+                    for a in args {
+                        self.visit_expr(a);
+                    }
+                }
+                _ => jsast::walk_expr(self, e),
+            }
+        }
+    }
+    EffectScan(&mut hit).visit_expr(expr);
+    hit
+}
+
+fn rewrite_bigint_expr(
+    expr: &mut Expr,
+    env: &BigIntElideEnv,
+    facts: &LoweringFacts,
+    proven_locals: &HashSet<String>,
+) {
+    // If `expr` itself contains an impure call or nested assignment, avoid substituting mutable
+    // heap/non-local sources or any ident written inside `expr` across intra-expression order.
+    let safe_env;
+    let effective_env = if expr_has_non_bigint_effect(expr) {
+        let mut cloned = env.clone();
+        cloned.invalidate_heap(proven_locals);
+        let mut written = HashSet::new();
+        super::ast_util::collect_written_idents_expr(expr, &mut written);
+        for id in written {
+            cloned.invalidate_ident(&id);
+        }
+        safe_env = cloned;
+        &safe_env
+    } else {
+        env
+    };
     // Bottom-up so nested packs/unpacks simplify cleanly first.
     struct Walk<'a> {
         env: &'a BigIntElideEnv,
@@ -4268,7 +4464,11 @@ fn rewrite_bigint_expr(expr: &mut Expr, env: &BigIntElideEnv, facts: &LoweringFa
             }
         }
     }
-    Walk { env, facts }.visit_expr_mut(expr);
+    Walk {
+        env: effective_env,
+        facts,
+    }
+    .visit_expr_mut(expr);
 }
 
 fn record_bigint_binding(env: &mut BigIntElideEnv, dst: &str, rhs: &Expr) {
@@ -4324,18 +4524,32 @@ fn record_bigint_binding(env: &mut BigIntElideEnv, dst: &str, rhs: &Expr) {
     }
 }
 
-fn process_bigint_stmt_expr(expr: &mut Expr, env: &mut BigIntElideEnv, facts: &LoweringFacts) {
+fn invalidate_expr_effects(expr: &Expr, env: &mut BigIntElideEnv, proven_locals: &HashSet<String>) {
+    let mut written = HashSet::new();
+    super::ast_util::collect_written_idents_expr(expr, &mut written);
+    for id in written {
+        env.invalidate_ident(&id);
+    }
+    if super::ast_util::expr_has_call(expr) && !is_pure_bigint_expr_call(expr) {
+        env.invalidate_heap(proven_locals);
+    }
+}
+
+fn process_bigint_stmt_expr(
+    expr: &mut Expr,
+    env: &mut BigIntElideEnv,
+    facts: &LoweringFacts,
+    proven_locals: &HashSet<String>,
+) {
     match expr {
         Expr::Seq(items) => {
             for item in items {
-                process_bigint_stmt_expr(item, env, facts);
+                process_bigint_stmt_expr(item, env, facts, proven_locals);
             }
         }
         Expr::Assign(lhs, rhs) => {
-            rewrite_bigint_expr(rhs, env, facts);
-            if super::ast_util::expr_has_call(rhs) && !is_pure_bigint_expr_call(rhs) {
-                env.invalidate_heap();
-            }
+            rewrite_bigint_expr(rhs, env, facts, proven_locals);
+            invalidate_expr_effects(rhs, env, proven_locals);
             if let Expr::Ident(dst) = lhs.as_ref() {
                 let dst = dst.clone();
                 record_bigint_binding(env, &dst, rhs);
@@ -4344,79 +4558,104 @@ fn process_bigint_stmt_expr(expr: &mut Expr, env: &mut BigIntElideEnv, facts: &L
             if let Expr::Index(base, idx) = lhs.as_ref() {
                 if let (Expr::Ident(c), Some(0)) = (base.as_ref(), const_i32(idx)) {
                     let c = c.clone();
-                    env.invalidate_heap();
+                    env.invalidate_heap(proven_locals);
                     if let Some((_, lo, hi)) = match_bigint_pack(rhs) {
                         let lo_s = strip_i32_u32_wrap(lo);
                         let hi_s = strip_i32_u32_wrap(hi);
-                        if is_pure_atom(lo_s) && is_pure_atom(hi_s) {
+                        if is_pure_atom(lo_s)
+                            && is_pure_atom(hi_s)
+                            && !super::ast_util::expr_reads_ident(lo_s, &c)
+                            && !super::ast_util::expr_reads_ident(hi_s, &c)
+                        {
                             env.packed_cell0.insert(c, (lo_s.clone(), hi_s.clone()));
                         }
                     }
                     return;
                 }
             }
-            rewrite_bigint_expr(lhs, env, facts);
-            env.invalidate_heap();
+            rewrite_bigint_expr(lhs, env, facts, proven_locals);
+            invalidate_expr_effects(lhs, env, proven_locals);
+            env.invalidate_heap(proven_locals);
         }
         other => {
-            rewrite_bigint_expr(other, env, facts);
+            rewrite_bigint_expr(other, env, facts, proven_locals);
             let mut w = HashSet::new();
             super::ast_util::collect_written_idents_expr(other, &mut w);
             for id in w {
                 env.invalidate_ident(&id);
             }
             if super::ast_util::expr_has_call(other) {
-                env.invalidate_heap();
+                env.invalidate_heap(proven_locals);
             }
         }
     }
 }
 
 fn is_pure_bigint_expr_call(expr: &Expr) -> bool {
-    match_bigint_pack(expr).is_some()
-        || match_bigint_unpack_lo(expr).is_some()
-        || match_bigint_unpack_hi(expr).is_some()
+    if let Some((_, lo, hi)) = match_bigint_pack(expr) {
+        return !expr_has_non_bigint_effect(lo) && !expr_has_non_bigint_effect(hi);
+    }
+    if let Some((src, _)) = match_bigint_unpack_lo(expr) {
+        return !expr_has_non_bigint_effect(src);
+    }
+    if let Some((src, _)) = match_bigint_unpack_hi(expr) {
+        return !expr_has_non_bigint_effect(src);
+    }
+    false
 }
 
-fn elide_bigint_in_block(stmts: &mut [Stmt], env: &mut BigIntElideEnv, facts: &LoweringFacts) {
+fn case_ends_without_fallthrough(body: &[Stmt]) -> bool {
+    matches!(
+        body.last(),
+        Some(Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) | Stmt::Throw(_))
+    )
+}
+
+fn elide_bigint_in_block(
+    stmts: &mut [Stmt],
+    env: &mut BigIntElideEnv,
+    facts: &LoweringFacts,
+    proven_locals: &HashSet<String>,
+) {
     for stmt in stmts.iter_mut() {
         match stmt {
             Stmt::FunctionDecl { .. } => {}
-            Stmt::ExprStmt(e) => process_bigint_stmt_expr(e, env, facts),
+            Stmt::ExprStmt(e) => process_bigint_stmt_expr(e, env, facts, proven_locals),
+            Stmt::Let(n, None) => {
+                env.invalidate_ident(n);
+            }
             Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
-                rewrite_bigint_expr(rhs, env, facts);
-                if super::ast_util::expr_has_call(rhs) && !is_pure_bigint_expr_call(rhs) {
-                    env.invalidate_heap();
-                }
+                rewrite_bigint_expr(rhs, env, facts, proven_locals);
+                invalidate_expr_effects(rhs, env, proven_locals);
                 let n = n.clone();
                 record_bigint_binding(env, &n, rhs);
             }
             Stmt::Lets(decls) => {
                 for (n, init) in decls {
                     if let Some(rhs) = init {
-                        rewrite_bigint_expr(rhs, env, facts);
-                        if super::ast_util::expr_has_call(rhs) && !is_pure_bigint_expr_call(rhs) {
-                            env.invalidate_heap();
-                        }
+                        rewrite_bigint_expr(rhs, env, facts, proven_locals);
+                        invalidate_expr_effects(rhs, env, proven_locals);
                         record_bigint_binding(env, n, rhs);
+                    } else {
+                        env.invalidate_ident(n);
                     }
                 }
             }
             Stmt::Return(Some(e)) | Stmt::Throw(e) => {
-                rewrite_bigint_expr(e, env, facts);
+                rewrite_bigint_expr(e, env, facts, proven_locals);
             }
             Stmt::If(c, then_b, else_b) => {
-                rewrite_bigint_expr(c, env, facts);
+                rewrite_bigint_expr(c, env, facts, proven_locals);
                 let mut w = HashSet::new();
                 super::ast_util::collect_written_idents_expr(c, &mut w);
                 for id in &w {
                     env.invalidate_ident(id);
                 }
-                if super::ast_util::expr_has_call(c) {
-                    env.invalidate_heap();
+                if super::ast_util::expr_has_call(c) && !is_pure_bigint_expr_call(c) {
+                    env.invalidate_heap(proven_locals);
                 }
                 let mut t_env = env.clone();
-                elide_bigint_in_block(then_b, &mut t_env, facts);
+                elide_bigint_in_block(then_b, &mut t_env, facts, proven_locals);
                 super::ast_util::collect_written_idents_stmts_with(
                     then_b,
                     &mut w,
@@ -4424,7 +4663,7 @@ fn elide_bigint_in_block(stmts: &mut [Stmt], env: &mut BigIntElideEnv, facts: &L
                 );
                 if let Some(eb) = else_b {
                     let mut e_env = env.clone();
-                    elide_bigint_in_block(eb, &mut e_env, facts);
+                    elide_bigint_in_block(eb, &mut e_env, facts, proven_locals);
                     super::ast_util::collect_written_idents_stmts_with(
                         eb,
                         &mut w,
@@ -4434,14 +4673,29 @@ fn elide_bigint_in_block(stmts: &mut [Stmt], env: &mut BigIntElideEnv, facts: &L
                 for id in w {
                     env.invalidate_ident(&id);
                 }
-                env.invalidate_heap();
+                env.invalidate_heap(proven_locals);
             }
-            Stmt::Block(b) => elide_bigint_in_block(b, env, facts),
+            Stmt::Block(b) => elide_bigint_in_block(b, env, facts, proven_locals),
             Stmt::Labeled(_, inner) => {
-                elide_bigint_in_block(std::slice::from_mut(inner.as_mut()), env, facts);
-                env.invalidate_heap();
+                let mut inner_env = env.clone();
+                elide_bigint_in_block(
+                    std::slice::from_mut(inner.as_mut()),
+                    &mut inner_env,
+                    facts,
+                    proven_locals,
+                );
+                let mut w = HashSet::new();
+                super::ast_util::collect_written_idents_stmts_with(
+                    std::slice::from_ref(inner.as_ref()),
+                    &mut w,
+                    super::ast_util::WriteScanMode::ALL,
+                );
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_heap(proven_locals);
             }
-            Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+            Stmt::LoopForever(_, b) => {
                 let mut w = HashSet::new();
                 super::ast_util::collect_written_idents_stmts_with(
                     b,
@@ -4451,40 +4705,76 @@ fn elide_bigint_in_block(stmts: &mut [Stmt], env: &mut BigIntElideEnv, facts: &L
                 for id in &w {
                     env.invalidate_ident(id);
                 }
-                env.invalidate_heap();
+                env.invalidate_heap(proven_locals);
                 let mut inner_env = env.clone();
-                elide_bigint_in_block(b, &mut inner_env, facts);
+                elide_bigint_in_block(b, &mut inner_env, facts, proven_locals);
                 for id in w {
                     env.invalidate_ident(&id);
                 }
-                env.invalidate_heap();
+                env.invalidate_heap(proven_locals);
+            }
+            Stmt::While(cond, b) => {
+                let mut w = HashSet::new();
+                super::ast_util::collect_written_idents_expr(cond, &mut w);
+                super::ast_util::collect_written_idents_stmts_with(
+                    b,
+                    &mut w,
+                    super::ast_util::WriteScanMode::ALL,
+                );
+                for id in &w {
+                    env.invalidate_ident(id);
+                }
+                env.invalidate_heap(proven_locals);
+                rewrite_bigint_expr(cond, env, facts, proven_locals);
+                let mut inner_env = env.clone();
+                invalidate_expr_effects(cond, &mut inner_env, proven_locals);
+                elide_bigint_in_block(b, &mut inner_env, facts, proven_locals);
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_heap(proven_locals);
             }
             Stmt::Switch(d, cases) => {
-                rewrite_bigint_expr(d, env, facts);
+                rewrite_bigint_expr(d, env, facts, proven_locals);
+                invalidate_expr_effects(d, env, proven_locals);
                 let mut w = HashSet::new();
+                let mut prev_fell_through = false;
+                let mut prev_writes: HashSet<String> = HashSet::new();
                 for c in cases {
                     let mut c_env = env.clone();
-                    elide_bigint_in_block(&mut c.body, &mut c_env, facts);
+                    if prev_fell_through {
+                        for id in &prev_writes {
+                            c_env.invalidate_ident(id);
+                        }
+                        c_env.invalidate_heap(proven_locals);
+                    }
+                    elide_bigint_in_block(&mut c.body, &mut c_env, facts, proven_locals);
+                    let mut case_w = HashSet::new();
                     super::ast_util::collect_written_idents_stmts_with(
                         &c.body,
-                        &mut w,
+                        &mut case_w,
                         super::ast_util::WriteScanMode::ALL,
                     );
+                    if !case_ends_without_fallthrough(&c.body) {
+                        prev_fell_through = true;
+                        prev_writes.extend(case_w.iter().cloned());
+                    } else {
+                        prev_fell_through = false;
+                        prev_writes.clear();
+                    }
+                    w.extend(case_w);
                 }
                 for id in w {
                     env.invalidate_ident(&id);
                 }
-                env.invalidate_heap();
+                env.invalidate_heap(proven_locals);
             }
             Stmt::TryCatch { body, handler, .. } => {
                 let mut b_env = env.clone();
-                elide_bigint_in_block(body, &mut b_env, facts);
-                env.unpacked_lo.clear();
-                env.unpacked_hi.clear();
-                env.packed_var.clear();
-                env.packed_cell0.clear();
+                elide_bigint_in_block(body, &mut b_env, facts, proven_locals);
+                *env = BigIntElideEnv::default();
                 let mut h_env = BigIntElideEnv::default();
-                elide_bigint_in_block(handler, &mut h_env, facts);
+                elide_bigint_in_block(handler, &mut h_env, facts, proven_locals);
             }
             _ => {}
         }
@@ -4494,8 +4784,12 @@ fn elide_bigint_in_block(stmts: &mut [Stmt], env: &mut BigIntElideEnv, facts: &L
 /// Elides local `NonZeroU64` niche wrappers `n = (d => d === 0n ? null : d)(pack(lo, hi))`
 /// when `n` is a single-def local that is ONLY ever compared against `null` (`=== null` /
 /// `!== null`) and unpacked via `BigInt.asIntN(32, n)` / `n >> 32n` while `lo` and `hi` are
-/// never reassigned in the function.
-fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
+/// never reassigned or clobbered across the function.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass NonZeroU64 niche discovery, soundness filtering, and AST rewrite"
+)]
+fn elide_nonzero_u64_niche_packs(body: &mut [Stmt], facts: &LoweringFacts) {
     let mut local_names: HashSet<String> = HashSet::new();
     for s in body.iter() {
         match s {
@@ -4514,22 +4808,44 @@ fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
         return;
     }
 
+    let proven_locals = collect_proven_bigint_locals(body, facts);
     let mut def_counts: HashMap<String, usize> = HashMap::new();
     let mut write_counts: HashMap<String, usize> = HashMap::new();
+    let mut last_write_ord: HashMap<String, usize> = HashMap::new();
+    let mut cand_def_ord: HashMap<String, usize> = HashMap::new();
+    let mut loop_written: HashSet<String> = HashSet::new();
+    let mut closure_idents: HashSet<String> = HashSet::new();
     let mut candidates: HashMap<String, (Expr, Expr)> = HashMap::new();
     let mut disqualified: HashSet<String> = HashSet::new();
+    let mut has_non_bigint_call = false;
 
     struct NicheScan<'a> {
         local_names: &'a HashSet<String>,
         def_counts: &'a mut HashMap<String, usize>,
         write_counts: &'a mut HashMap<String, usize>,
+        last_write_ord: &'a mut HashMap<String, usize>,
+        cand_def_ord: &'a mut HashMap<String, usize>,
+        loop_written: &'a mut HashSet<String>,
+        closure_idents: &'a mut HashSet<String>,
         candidates: &'a mut HashMap<String, (Expr, Expr)>,
         disqualified: &'a mut HashSet<String>,
+        has_non_bigint_call: &'a mut bool,
+        loop_depth: usize,
+        ord: usize,
     }
     impl NicheScan<'_> {
+        fn record_write(&mut self, dst: &str) {
+            self.ord += 1;
+            *self.write_counts.entry(dst.to_owned()).or_insert(0) += 1;
+            self.last_write_ord.insert(dst.to_owned(), self.ord);
+            if self.loop_depth > 0 {
+                self.loop_written.insert(dst.to_owned());
+            }
+        }
         fn check_def(&mut self, dst: &str, rhs: &Expr) {
             *self.def_counts.entry(dst.to_owned()).or_insert(0) += 1;
-            *self.write_counts.entry(dst.to_owned()).or_insert(0) += 1;
+            self.record_write(dst);
+            let def_ord = self.ord;
             if let Some((_, lo, hi)) = match_nonzero_u64_pack_iife(rhs) {
                 let lo_s = strip_i32_u32_wrap(lo);
                 let hi_s = strip_i32_u32_wrap(hi);
@@ -4539,6 +4855,13 @@ fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
                     && !super::ast_util::expr_reads_ident(lo_s, dst)
                     && !super::ast_util::expr_reads_ident(hi_s, dst)
                 {
+                    if let Expr::Ident(id) = lo_s {
+                        self.disqualified.insert(id.clone());
+                    }
+                    if let Expr::Ident(id) = hi_s {
+                        self.disqualified.insert(id.clone());
+                    }
+                    self.cand_def_ord.insert(dst.to_owned(), def_ord);
                     self.candidates
                         .insert(dst.to_owned(), (lo_s.clone(), hi_s.clone()));
                     return;
@@ -4551,7 +4874,19 @@ fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
     impl Visit for NicheScan<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
-                Stmt::FunctionDecl { .. } => {}
+                Stmt::FunctionDecl { body, .. } => {
+                    struct FnRead<'a>(&'a mut HashSet<String>, &'a mut HashSet<String>);
+                    impl Visit for FnRead<'_> {
+                        fn visit_expr(&mut self, e: &Expr) {
+                            if let Expr::Ident(id) = e {
+                                self.0.insert(id.clone());
+                                self.1.insert(id.clone());
+                            }
+                            jsast::walk_expr(self, e);
+                        }
+                    }
+                    FnRead(self.disqualified, self.closure_idents).visit_stmts(body);
+                }
                 Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => self.check_def(n, rhs),
                 Stmt::Lets(decls) => {
                     for (n, init) in decls {
@@ -4568,23 +4903,49 @@ fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
                     self.visit_expr(lhs);
                     self.visit_expr(rhs);
                 }
+                Stmt::LoopForever(_, b) => {
+                    self.loop_depth += 1;
+                    self.visit_stmts(b);
+                    self.loop_depth -= 1;
+                }
+                Stmt::While(c, b) => {
+                    self.loop_depth += 1;
+                    self.visit_expr(c);
+                    self.visit_stmts(b);
+                    self.loop_depth -= 1;
+                }
                 _ => jsast::walk_stmt(self, stmt),
             }
         }
         fn visit_expr(&mut self, expr: &Expr) {
             if matches!(expr, Expr::Arrow(..)) {
                 // Any variable read inside a nested closure is disqualified.
-                struct ClosureRead<'a>(&'a mut HashSet<String>);
+                struct ClosureRead<'a>(&'a mut HashSet<String>, &'a mut HashSet<String>);
                 impl Visit for ClosureRead<'_> {
                     fn visit_expr(&mut self, e: &Expr) {
                         if let Expr::Ident(id) = e {
                             self.0.insert(id.clone());
+                            self.1.insert(id.clone());
                         }
                         jsast::walk_expr(self, e);
                     }
                 }
-                ClosureRead(self.disqualified).visit_expr(expr);
+                ClosureRead(self.disqualified, self.closure_idents).visit_expr(expr);
                 return;
+            }
+            if let Expr::Call(callee, _) = expr {
+                let is_pure_builtin = matches!(
+                    callee.as_ref(),
+                    Expr::Ident(id) if id == "BigInt" || id == "Number"
+                ) || matches!(
+                    callee.as_ref(),
+                    Expr::Member(obj, prop)
+                        if matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt")
+                            && matches!(prop.as_str(), "asIntN" | "asUintN")
+                );
+                if !is_pure_builtin {
+                    *self.has_non_bigint_call = true;
+                }
             }
             // Allowed read 1: `n === null` / `n !== null` / `null === n` / `null !== n`.
             if let Expr::Binary(JsBinOp::StrictEq | JsBinOp::StrictNe, l, r) = expr {
@@ -4603,7 +4964,7 @@ fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
             }
             if let Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) = expr {
                 if let Expr::Ident(dst) = lhs.as_ref() {
-                    *self.write_counts.entry(dst.clone()).or_insert(0) += 1;
+                    self.record_write(dst);
                     self.disqualified.insert(dst.clone());
                 }
                 self.visit_expr(lhs);
@@ -4621,19 +4982,49 @@ fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
         local_names: &local_names,
         def_counts: &mut def_counts,
         write_counts: &mut write_counts,
+        last_write_ord: &mut last_write_ord,
+        cand_def_ord: &mut cand_def_ord,
+        loop_written: &mut loop_written,
+        closure_idents: &mut closure_idents,
         candidates: &mut candidates,
         disqualified: &mut disqualified,
+        has_non_bigint_call: &mut has_non_bigint_call,
+        loop_depth: 0,
+        ord: 0,
     }
     .visit_stmts(body);
 
-    // Retain only single-def candidates whose `lo`/`hi` idents are written at most once (immutable
-    // across the function) so replacing unpacks of `n` with `lo | 0` / `hi | 0` is always sound.
+    // Retain only single-def candidates whose `lo`/`hi` atoms cannot change between `n`'s
+    // definition and any unpack of `n`.
     candidates.retain(|name, (lo, hi)| {
-        if disqualified.contains(name) || def_counts.get(name).copied() != Some(1) {
+        if disqualified.contains(name)
+            || !proven_locals.contains(name)
+            || def_counts.get(name).copied() != Some(1)
+        {
             return false;
         }
+        let Some(def_ord) = cand_def_ord.get(name).copied() else {
+            return false;
+        };
         let atom_stable = |e: &Expr| match e {
-            Expr::Ident(id) => write_counts.get(id).copied().unwrap_or(0) <= 1,
+            Expr::Ident(id) => {
+                if is_scratch_or_spill_global(id)
+                    || closure_idents.contains(id)
+                    || loop_written.contains(id)
+                {
+                    return false;
+                }
+                let writes = write_counts.get(id).copied().unwrap_or(0);
+                if proven_locals.contains(id) {
+                    writes == 0
+                        || (writes == 1
+                            && last_write_ord.get(id).copied().is_some_and(|w| w < def_ord))
+                } else {
+                    // Unclassified identifier (e.g. a formal parameter when `facts` is empty):
+                    // never reassigned anywhere in `body`, and never clobbered by a call.
+                    writes == 0 && !has_non_bigint_call
+                }
+            }
             Expr::Num(_) | Expr::RawNum(_) => true,
             _ => false,
         };
@@ -4662,6 +5053,25 @@ fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
                         return;
                     }
                     self.visit_expr_mut(rhs);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(rhs) = init {
+                            if let Some((lo, hi)) = self.0.get(n) {
+                                *rhs = jsast::cond(
+                                    jsast::binary(
+                                        JsBinOp::StrictEq,
+                                        jsast::binary(JsBinOp::BitOr, lo.clone(), hi.clone()),
+                                        jsast::num(0.0),
+                                    ),
+                                    jsast::null(),
+                                    jsast::num(1.0),
+                                );
+                            } else {
+                                self.visit_expr_mut(rhs);
+                            }
+                        }
+                    }
                 }
                 Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
                     if let Expr::Ident(n) = lhs.as_ref() {
@@ -5690,6 +6100,178 @@ for (const a of sEdges) {{
                 && unsigned_nz_js.contains("BigInt(hi >>> 0)"),
             "NonZeroU64 repack must preserve unsigned >>> 0 inside BigInt(...):\n{unsigned_nz_js}"
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "regression suite covering MIRES-ECO-028 spill-global invalidation, NonZeroU64 niche guards, and control-flow soundness"
+    )]
+    fn bigint_elide_invalidates_spill_globals_and_control_flow_across_calls() {
+        // 1. MIRES-ECO-028 (`ropey` RopeSlice::new_with_range): unpacking a non-local flat-ABI
+        //    spill global `$r1` into locals `(s_lo, s_hi)` BEFORE a second call that overwrites
+        //    `$r1` MUST NOT rewrite the post-call repack back to `$r1`, while a genuine local `r`
+        //    unpacked across the same call still elides safely!
+        let (r_lo, r_hi) = unpack_bigint_exprs(jsast::id("r"));
+        let (sp_lo, sp_hi) = unpack_bigint_exprs(jsast::id("$r1"));
+        let mut spill_body = vec![
+            jsast::lets(vec![
+                ("r".into(), None),
+                ("r_lo".into(), None),
+                ("r_hi".into(), None),
+                ("s_lo".into(), None),
+                ("s_hi".into(), None),
+                ("r2".into(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::id("r"),
+                jsast::call(jsast::id("get_pair"), vec![jsast::num(1.0)]),
+            ),
+            jsast::assign_stmt(jsast::id("r_lo"), r_lo),
+            jsast::assign_stmt(jsast::id("r_hi"), r_hi),
+            jsast::assign_stmt(jsast::id("s_lo"), sp_lo),
+            jsast::assign_stmt(jsast::id("s_hi"), sp_hi),
+            jsast::assign_stmt(
+                jsast::id("r2"),
+                jsast::call(jsast::id("get_pair"), vec![jsast::num(2.0)]),
+            ),
+            Stmt::Return(Some(jsast::array(vec![
+                pack_bigint(false, jsast::id("r_lo"), jsast::id("r_hi")),
+                pack_bigint(false, jsast::id("s_lo"), jsast::id("s_hi")),
+                jsast::id("r2"),
+                jsast::id("$r1"),
+            ]))),
+        ];
+        let u64_facts = LoweringFacts {
+            all_bigints_u64: true,
+            ..Default::default()
+        };
+        elide_dead_bigint_unpack_repack(&mut spill_body, &u64_facts);
+        let spill_js = jsast::stmt_to_string(&jsast::function("two_calls", vec![], spill_body));
+        assert!(
+            spill_js.contains("return [r,"),
+            "true local `r` should still elide across call:\n{spill_js}"
+        );
+        assert!(
+            !spill_js.contains("return [r, $r1,"),
+            "non-local spill global `$r1` MUST NOT be reused across overwriting call:\n{spill_js}"
+        );
+
+        // 2. Non-local spill atom inside `packed_var`: `p = pack($r1, hi); clobber(); unpack(p)`
+        //    must NOT replace `unpack(p)` with `$r1` after `clobber()`.
+        let (p_lo, _p_hi) = unpack_bigint_exprs(jsast::id("p"));
+        let mut packed_spill_body = vec![
+            jsast::lets(vec![("p".into(), None), ("out".into(), None)]),
+            jsast::assign_stmt(
+                jsast::id("p"),
+                pack_bigint(false, jsast::id("$r1"), jsast::num(0.0)),
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("clobber_r1"), vec![])),
+            jsast::assign_stmt(jsast::id("out"), p_lo),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        elide_dead_bigint_unpack_repack(&mut packed_spill_body, &LoweringFacts::default());
+        let packed_spill_js =
+            jsast::stmt_to_string(&jsast::function("packed_spill", vec![], packed_spill_body));
+        assert!(
+            packed_spill_js.contains("BigInt.asIntN(32, p)"),
+            "packed_var referencing `$r1` must be invalidated by intervening call:\n{packed_spill_js}"
+        );
+
+        // 3. `NonZeroU64` niche pack whose `lo` is a spill global `$r1` must NOT elide.
+        let (nz_lo, nz_hi) = unpack_bigint_exprs(jsast::id("nz"));
+        let nz_spill_iife = jsast::call(
+            Expr::Arrow(
+                vec!["d".into()],
+                ArrowBody::Expr(Box::new(jsast::cond(
+                    jsast::binary(JsBinOp::StrictEq, jsast::id("d"), jsast::bigint(0u32)),
+                    jsast::null(),
+                    jsast::id("d"),
+                ))),
+            ),
+            vec![pack_bigint(false, jsast::id("$r1"), jsast::num(0.0))],
+        );
+        let mut nz_spill_body = vec![
+            jsast::lets(vec![("nz".into(), None), ("out".into(), None)]),
+            jsast::assign_stmt(jsast::id("nz"), nz_spill_iife),
+            Stmt::ExprStmt(jsast::call(jsast::id("clobber_r1"), vec![])),
+            Stmt::If(
+                jsast::binary(JsBinOp::StrictNe, jsast::id("nz"), jsast::null()),
+                vec![jsast::assign_stmt(
+                    jsast::id("out"),
+                    pack_bigint(false, nz_lo, nz_hi),
+                )],
+                None,
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        elide_dead_bigint_unpack_repack(&mut nz_spill_body, &LoweringFacts::default());
+        let nz_spill_js =
+            jsast::stmt_to_string(&jsast::function("nz_spill", vec![], nz_spill_body));
+        assert!(
+            !nz_spill_js.contains("($r1 | 0) === 0 ? null : 1"),
+            "NonZeroU64 niche pack reading `$r1` must not elide across call:\n{nz_spill_js}"
+        );
+
+        // 4. `Stmt::Labeled` with early `break` after mutating a local must invalidate that local
+        //    at label exit so a following repack does not use a stale pre-label source.
+        let (l_lo, l_hi) = unpack_bigint_exprs(jsast::id("x"));
+        let mut labeled_body = vec![
+            jsast::lets(vec![("lo".into(), None), ("hi".into(), None)]),
+            jsast::assign_stmt(jsast::id("lo"), l_lo),
+            jsast::assign_stmt(jsast::id("hi"), l_hi),
+            Stmt::Labeled(
+                "blk".into(),
+                Box::new(Stmt::Block(vec![Stmt::If(
+                    jsast::id("flag"),
+                    vec![
+                        jsast::assign_stmt(jsast::id("lo"), jsast::num(7.0)),
+                        Stmt::Break(Some("blk".into())),
+                    ],
+                    None,
+                )])),
+            ),
+            Stmt::Return(Some(pack_bigint(false, jsast::id("lo"), jsast::id("hi")))),
+        ];
+        elide_dead_bigint_unpack_repack(&mut labeled_body, &u64_facts);
+        let labeled_js = jsast::stmt_to_string(&jsast::function(
+            "labeled_break",
+            vec!["x".into(), "flag".into()],
+            labeled_body,
+        ));
+        assert!(
+            !labeled_js.contains("return x;"),
+            "labeled block break writing `lo` must prevent folding repack to `x`:\n{labeled_js}"
+        );
+
+        // Execute all 4 scenarios in Node to prove exact runtime semantics!
+        let script = format!(
+            "let $r1 = 0n;\n\
+             function get_pair(k) {{ $r1 = k === 1 ? 100n : 200n; return k === 1 ? 10n : 20n; }}\n\
+             function clobber_r1() {{ $r1 = 999; }}\n\
+             {spill_js}\n{packed_spill_js}\n{nz_spill_js}\n{labeled_js}\n\
+             const [a, b, c, d] = two_calls();\n\
+             if (a !== 10n || b !== 100n || c !== 20n || d !== 200n) throw new Error('two_calls: ' + [a,b,c,d]);\n\
+             $r1 = 42;\n\
+             if (packed_spill() !== 42) throw new Error('packed_spill: ' + packed_spill());\n\
+             $r1 = 77;\n\
+             if (nz_spill() !== 77n) throw new Error('nz_spill: ' + nz_spill());\n\
+             if (labeled_break(0x0000000100000005n, true) !== 0x0000000100000007n) throw new Error('labeled_break true');\n\
+             if (labeled_break(0x0000000100000005n, false) !== 0x0000000100000005n) throw new Error('labeled_break false');\n\
+             console.log('OK');\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node verification failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
     }
 
     #[test]

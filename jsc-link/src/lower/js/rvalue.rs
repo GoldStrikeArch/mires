@@ -2740,11 +2740,15 @@ impl<'a> JsCx<'a> {
             return Some(fold_dyn_byte_splat_int(elem, bits, signed, int32_only));
         }
         if let Expr::Ident(var_name) = value {
-            let val_id = self
+            let mut matching = self
                 .plan
                 .names
                 .iter()
-                .find_map(|(&v, name)| (name == var_name).then_some(v))?;
+                .filter_map(|(&v, name)| (name == var_name).then_some(v));
+            let val_id = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
             match self.extract_byte_splat_source(val_id, width)? {
                 ByteSplatSource::Const(byte) => {
                     return Some(fold_const_byte_splat_int(byte, bits, signed, int32_only));
@@ -2764,27 +2768,122 @@ impl<'a> JsCx<'a> {
         None
     }
 
+    /// True iff `v` has a lowered JS name in `self.plan.names` that is not shared with any other
+    /// `ValueId` (so no phi/coalesced write can overwrite that JS binding between definition and use).
+    fn has_unique_plan_name(&self, v: ValueId) -> bool {
+        let Some(name) = self.plan.names.get(&v) else {
+            return false;
+        };
+        self.plan
+            .names
+            .iter()
+            .filter(|(_, n)| *n == name)
+            .take(2)
+            .count()
+            == 1
+    }
+
+    /// Proves that none of the byte-array values in `chain` (nor any transitive `Move` alias, which
+    /// shares the same JS array object without cloning) is ever mutated, borrowed, passed to a call
+    /// or terminator edge, or otherwise escaped in `self.func`.
+    fn byte_splat_chain_is_unmutated(&self, chain: &[ValueId]) -> bool {
+        let mut checked = std::collections::BTreeSet::new();
+        let mut frontier: std::collections::BTreeSet<ValueId> = chain.iter().copied().collect();
+        while !frontier.is_empty() {
+            let batch = std::mem::take(&mut frontier);
+            for &v in &batch {
+                checked.insert(v);
+            }
+            for block in &self.func.blocks {
+                let mut bad_term = false;
+                block.term.for_each_use(|u| {
+                    if batch.contains(&u) {
+                        bad_term = true;
+                    }
+                });
+                if bad_term {
+                    return false;
+                }
+                for op in block.all_ops() {
+                    let mut uses_batch = false;
+                    op.kind.for_each_use(|u| {
+                        if batch.contains(&u) {
+                            uses_batch = true;
+                        }
+                    });
+                    if !uses_batch {
+                        continue;
+                    }
+                    match &op.kind {
+                        // `Copy` of `[u8; N]` clones the array, so mutations to the copy cannot
+                        // affect the source value. (If the copy is on `chain`, it is already in
+                        // `checked`/`batch`.)
+                        OpKind::Copy(_) => {}
+                        // `Move` forwards the same JS array object without cloning, so any
+                        // downstream mutation/escape through the moved result mutates the source.
+                        OpKind::Move(_) => {
+                            if let Some(res) = op.result {
+                                if !checked.contains(&res) {
+                                    frontier.insert(res);
+                                }
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            to,
+                            ..
+                        } if self.table.int_info(*to).is_some() => {}
+                        OpKind::Intrinsic { name, args, .. }
+                            if matches!(
+                                self.interns.str(*name),
+                                Some("transmute" | "transmute_unchecked")
+                            ) && args.len() == 1
+                                && op.result.is_some_and(|r| {
+                                    self.table.int_info(self.func.values[r].ty).is_some()
+                                }) => {}
+                        OpKind::Field { .. } => {}
+                        OpKind::Drop {
+                            glue: rcgjs_object::jir::semantic::DropGlue::None,
+                            ..
+                        } => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Resolves `operand` through `Copy`/`Move` to a `Repeat { v, count: width }` or homogeneous
-    /// `Aggregate` of `width` byte elements, provided reading `v` at the transmute site cannot
-    /// reorder side effects.
+    /// `Aggregate` of `width` byte elements, provided the byte array is never mutated/aliased
+    /// before the transmute and reading `v` at the transmute site cannot reorder side effects.
     fn extract_byte_splat_source(&self, operand: ValueId, width: u64) -> Option<ByteSplatSource> {
         let mut cur = operand;
         let mut seen = std::collections::BTreeSet::new();
+        let mut chain = Vec::new();
         while seen.insert(cur) {
+            chain.push(cur);
             let op = self.def_of(cur)?;
             match &op.kind {
                 OpKind::Copy(v) | OpKind::Move(v) => cur = *v,
                 OpKind::Repeat { v, count } if *count == width => {
+                    if !self.byte_splat_chain_is_unmutated(&chain) {
+                        return None;
+                    }
                     if let Some(c) = self.resolve_const_byte(*v) {
                         return Some(ByteSplatSource::Const(c));
                     }
-                    if self.is_inline(cur) || !self.is_inline(*v) {
+                    if self.is_inline(cur) || (!self.is_inline(*v) && self.has_unique_plan_name(*v))
+                    {
                         return Some(ByteSplatSource::Value(*v));
                     }
                     return None;
                 }
                 OpKind::Aggregate { fields, .. } if fields.len() == width as usize => {
                     let first = *fields.first()?;
+                    if !self.byte_splat_chain_is_unmutated(&chain) {
+                        return None;
+                    }
                     if let Some(c) = self.resolve_const_byte(first) {
                         if fields[1..]
                             .iter()
@@ -2794,7 +2893,8 @@ impl<'a> JsCx<'a> {
                         }
                     }
                     if fields[1..].iter().all(|f| *f == first)
-                        && (self.is_inline(cur) || !self.is_inline(first))
+                        && (self.is_inline(cur)
+                            || (!self.is_inline(first) && self.has_unique_plan_name(first)))
                     {
                         return Some(ByteSplatSource::Value(first));
                     }
@@ -2836,7 +2936,7 @@ impl<'a> JsCx<'a> {
                         if c == count && table.peeled(self.func.values[v].ty) == peeled_el {
                             let safe_elem = self.resolve_const_byte(v).is_some()
                                 || self.is_inline(res)
-                                || !self.is_inline(v);
+                                || (!self.is_inline(v) && self.has_unique_plan_name(v));
                             if !safe_elem {
                                 return false;
                             }
@@ -2857,29 +2957,9 @@ impl<'a> JsCx<'a> {
                     uses[u.0 as usize].push(Some(op));
                 }
             }
-            match &block.term {
-                rcgjs_object::jir::repr::RTerm::Return(Some(v))
-                | rcgjs_object::jir::repr::RTerm::Throw(Some(v)) => {
-                    uses[v.0 as usize].push(None);
-                }
-                rcgjs_object::jir::repr::RTerm::Switch { scrut, .. } => {
-                    uses[scrut.0 as usize].push(None);
-                    for (_, args) in block.term.edges() {
-                        for a in args {
-                            uses[a.0 as usize].push(None);
-                        }
-                    }
-                }
-                rcgjs_object::jir::repr::RTerm::Goto(..)
-                | rcgjs_object::jir::repr::RTerm::Invoke { .. } => {
-                    for (_, args) in block.term.edges() {
-                        for a in args {
-                            uses[a.0 as usize].push(None);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            block.term.for_each_use(|u| {
+                uses[u.0 as usize].push(None);
+            });
         }
         let mut seen = std::collections::BTreeSet::new();
         let mut queue = seeds;
@@ -2903,7 +2983,9 @@ impl<'a> JsCx<'a> {
                         ..
                     } if matches!(table.int_info(*to), Some((_, b)) if b == target_bits)
                         && ((target_bits == 64 && self.is_i64_ty(*to))
-                            || (target_bits != 64 && !self.is_inline(*cast_src))) => {}
+                            || (target_bits != 64
+                                && !self.is_inline(*cast_src)
+                                && self.has_unique_plan_name(*cast_src))) => {}
                     OpKind::Intrinsic { name, .. }
                         if matches!(
                             self.interns.str(*name),
@@ -3948,6 +4030,419 @@ mod tests {
         assert!(
             out.status.success(),
             "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "MIR regression suite verifying mutated [0u8; 8]/[0u8; 4] repeats and aggregates never fold to constant 0"
+    )]
+    fn mutated_byte_repeat_and_aggregate_do_not_fold_as_splat() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::lower::js::{host, unsize, ItemSummary};
+        use crate::lower::{LowerInput, NestedClone};
+        use crate::opts::{Opts, Profile};
+        use rcgjs_object::item::{Availability, ItemKind, JsName, Linkage, SemanticKey};
+        use rcgjs_object::jir::origin::OriginId;
+        use rcgjs_object::jir::repr::{
+            Carrier, Func, Op, Proj, RBlock, RBlockId, RTerm, Root, ValueDef,
+        };
+        use rcgjs_object::jir::semantic::{
+            AbiSignature, Body, BodyKind, BodySemantic, ConstTree, ItemId, Signature,
+        };
+        use rcgjs_object::jir::ItemClass;
+        use rcgjs_object::object::BlobRef;
+
+        let mut interns = Interns::default();
+        let t_u8 = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_u64 = TypeId(3);
+        let t_arr4 = TypeId(4);
+        let t_arr8 = TypeId(5);
+        let t_mut_u8 = TypeId(6);
+
+        interns.types.insert(scalar_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            Some((false, 8)),
+        ));
+        interns.types.insert(scalar_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            Some((false, 32)),
+        ));
+        let mut u64_d = scalar_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                bits: 64,
+            },
+            8,
+            Some((false, 64)),
+        );
+        u64_d.js.int = Some(IntFacts {
+            signed: false,
+            bits: 64,
+            repr: IntRepr::BigInt,
+        });
+        interns.types.insert(u64_d);
+        for (id, len) in [(4, 4u64), (5, 8u64)] {
+            let mut d = scalar_desc(
+                id,
+                TypeKind::Array {
+                    element: t_u8,
+                    length: len,
+                },
+                len,
+                None,
+            );
+            d.js.is_indirect = true;
+            interns.types.insert(d);
+        }
+        let mut ref_u8 = scalar_desc(
+            6,
+            TypeKind::Reference {
+                pointee: t_u8,
+                mutable: true,
+            },
+            4,
+            None,
+        );
+        ref_u8.js.pointer_form = Some(rcgjs_object::jir::types::PointerForm::Slot);
+        interns.types.insert(ref_u8);
+
+        let lower_fn = |name: &str, func: &Func| -> String {
+            let body = Body {
+                item: func.item,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            };
+            let summary = ItemSummary {
+                key: SemanticKey {
+                    link_name: name.to_owned(),
+                    item: None,
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: Availability::Available,
+                deps: Vec::new(),
+                abi: None,
+                physical: None,
+                kind: ItemKind::Fn,
+                linkage: Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: ItemClass::default(),
+            };
+            let js_name = JsName::new(name.to_owned());
+            let opts = Opts {
+                optimizer: crate::opts::OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                ..Opts::default()
+            };
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: &body,
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                spills: &[],
+                abi: None,
+                final_lowering: false,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                bigints: None,
+                byte_views: ByteViewPlan {
+                    raw_byte_derefs: false,
+                    elide_scale_scalar: true,
+                },
+                heap: None,
+                nested_clone: NestedClone::default(),
+                fat_str: false,
+            };
+            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+        };
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+
+        // 1. MIRES-ECO-001 / 029 / 030: `let mut buf = [0u8; 8]; buf[0] = x; u64::from_ne_bytes(buf)`.
+        let mk_mutated_repeat = |hash: u64, arr_ty: TypeId, len: u64, out_ty: TypeId| Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_u8],
+                result: out_ty,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_u8),     // 0: param x
+                vdef(t_u8),     // 1: const 0u8
+                vdef(arr_ty),   // 2: [0u8; N]
+                vdef(t_mut_u8), // 3: &mut buf[0]
+                vdef(arr_ty),   // 4: Move(buf)
+                vdef(out_ty),   // 5: transmute(buf)
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(1),
+                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    ),
+                    mk_op(
+                        Some(2),
+                        OpKind::Repeat {
+                            v: ValueId(1),
+                            count: len,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(2)),
+                            path: vec![Proj::ConstantIndex {
+                                offset: 0,
+                                min_length: len,
+                                from_end: false,
+                            }],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(3),
+                            v: ValueId(0),
+                        },
+                    ),
+                    mk_op(Some(4), OpKind::Move(ValueId(2))),
+                    mk_op(
+                        Some(5),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(4),
+                            from: arr_ty,
+                            to: out_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(5))),
+            }]),
+        };
+
+        // 2. Mutation through a `Move` alias: `m = Move(buf); m[0] = x; c = Copy(buf); transmute(c)`.
+        let f_move_alias = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 203,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_u8],
+                result: t_u64,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_u8),     // 0: param x
+                vdef(t_u8),     // 1: const 0u8
+                vdef(t_arr8),   // 2: [0u8; 8]
+                vdef(t_arr8),   // 3: Move(2)
+                vdef(t_mut_u8), // 4: &mut v3[0]
+                vdef(t_arr8),   // 5: Copy(2)
+                vdef(t_u64),    // 6: transmute(5)
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(1),
+                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    ),
+                    mk_op(
+                        Some(2),
+                        OpKind::Repeat {
+                            v: ValueId(1),
+                            count: 8,
+                        },
+                    ),
+                    mk_op(Some(3), OpKind::Move(ValueId(2))),
+                    mk_op(
+                        Some(4),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(3)),
+                            path: vec![Proj::ConstantIndex {
+                                offset: 0,
+                                min_length: 8,
+                                from_end: false,
+                            }],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(4),
+                            v: ValueId(0),
+                        },
+                    ),
+                    mk_op(Some(5), OpKind::Copy(ValueId(2))),
+                    mk_op(
+                        Some(6),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(5),
+                            from: t_arr8,
+                            to: t_u64,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(6))),
+            }]),
+        };
+
+        // 3. Homogeneous `Aggregate([0; 8])` mutated before `Transmute` to `u64`.
+        let f_mutated_agg = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 204,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_u8],
+                result: t_u64,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_u8),     // 0: param x
+                vdef(t_u8),     // 1: const 0u8
+                vdef(t_arr8),   // 2: [0,0,0,0,0,0,0,0]
+                vdef(t_mut_u8), // 3: &mut v2[0]
+                vdef(t_u64),    // 4: transmute(2)
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(1),
+                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    ),
+                    mk_op(
+                        Some(2),
+                        OpKind::Aggregate {
+                            ty: t_arr8,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(1); 8],
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(2)),
+                            path: vec![Proj::ConstantIndex {
+                                offset: 0,
+                                min_length: 8,
+                                from_end: false,
+                            }],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(3),
+                            v: ValueId(0),
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(2),
+                            from: t_arr8,
+                            to: t_u64,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        };
+
+        let js_u64 = lower_fn("mut_u64", &mk_mutated_repeat(201, t_arr8, 8, t_u64));
+        let js_u32 = lower_fn("mut_u32", &mk_mutated_repeat(202, t_arr4, 4, t_u32));
+        let js_alias = lower_fn("mut_alias_u64", &f_move_alias);
+        let js_agg = lower_fn("mut_agg_u64", &f_mutated_agg);
+
+        let script = format!(
+            "{js_u64}\n{js_u32}\n{js_alias}\n{js_agg}\n\
+             for (const x of [0, 1, 42, 0x7f, 0x80, 0xff]) {{\n\
+               if (mut_u64(x) !== BigInt(x)) throw new Error('mut_u64(' + x + ')=' + mut_u64(x));\n\
+               if (mut_u32(x) !== x) throw new Error('mut_u32(' + x + ')=' + mut_u32(x));\n\
+               if (mut_alias_u64(x) !== BigInt(x)) throw new Error('mut_alias_u64(' + x + ')=' + mut_alias_u64(x));\n\
+               if (mut_agg_u64(x) !== BigInt(x)) throw new Error('mut_agg_u64(' + x + ')=' + mut_agg_u64(x));\n\
+             }}\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "mutated byte splat regression failed:\n{}\n{}\nJS:\n{js_u64}\n{js_u32}\n{js_alias}\n{js_agg}",
+            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
