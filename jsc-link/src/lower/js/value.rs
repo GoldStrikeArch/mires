@@ -1352,7 +1352,9 @@ pub fn clone_expr_with(
                         ])
                     })
                 }
-                RepresentationCandidate::BTreeMap if nested_clone.map => {
+                RepresentationCandidate::BTreeMap | RepresentationCandidate::LinkedHashMap
+                    if nested_clone.map =>
+                {
                     clone_once(value, "$cm", |v| {
                         jsast::cond(
                             jsast::binary(
@@ -1361,6 +1363,57 @@ pub fn clone_expr_with(
                                 jsast::undefined(),
                             ),
                             v.clone(),
+                            struct_clone(v),
+                        )
+                    })
+                }
+                _ if nested_clone.map
+                    && matches!(
+                        descriptor.meta.boundary_kind,
+                        rcgjs_object::jir::types::BoundaryKind::StdHashMap
+                            | rcgjs_object::jir::types::BoundaryKind::StdHashSet
+                    ) =>
+                {
+                    clone_once(value, "$cm", |v| {
+                        jsast::cond(
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(v.clone(), "size"),
+                                jsast::undefined(),
+                            ),
+                            v.clone(),
+                            struct_clone(v),
+                        )
+                    })
+                }
+                RepresentationCandidate::IndexMap | RepresentationCandidate::IndexSet
+                    if nested_clone.map =>
+                {
+                    clone_once(value, "$cm", |v| {
+                        jsast::cond(
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(v.clone(), "m"),
+                                jsast::undefined(),
+                            ),
+                            v.clone(),
+                            struct_clone(v),
+                        )
+                    })
+                }
+                RepresentationCandidate::MapIter if nested_clone.map => {
+                    clone_once(value, "$ci", |v| {
+                        jsast::cond(
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(v.clone(), "a"),
+                                jsast::undefined(),
+                            ),
+                            jsast::object_of(vec![
+                                ("a", jsast::member(v.clone(), "a")),
+                                ("i", jsast::member(v.clone(), "i")),
+                                ("e", jsast::member(v.clone(), "e")),
+                            ]),
                             struct_clone(v),
                         )
                     })

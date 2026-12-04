@@ -461,6 +461,21 @@ pub enum RepresentationCandidate {
     Vec,
     String,
     BTreeMap,
+    /// `hashlink::linked_hash_map::LinkedHashMap<K, V, S>`.
+    /// `AllocatorIdentity::Global` records that `S` is `hashlink::DefaultHashBuilder`.
+    LinkedHashMap,
+    /// `indexmap::map::IndexMap<K, V, S>`.
+    /// `AllocatorIdentity::Global` records that `S` is `std`/`mires_std` `RandomState`.
+    IndexMap,
+    /// `indexmap::set::IndexSet<T, S>`.
+    /// `AllocatorIdentity::Global` records that `S` is `std`/`mires_std` `RandomState`.
+    IndexSet,
+    /// Iterator struct belonging to a candidate `LinkedHashMap`, `IndexMap`, or `IndexSet`
+    /// (`Iter`, `Keys`, `Values`, `IntoIter`).
+    MapIter,
+    /// ADT enum whose `PartialEq`, `Eq`, and `Hash` impls are `#[automatically_derived]` and
+    /// recursively pure structural over all variant fields (e.g. `yaml_rust2::Yaml`).
+    StructuralEqEnum,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1439,6 +1454,42 @@ impl TypeTable {
                 if !matches!(descriptor.kind, TypeKind::Adt { .. }) {
                     return Err(VerifyError::new(
                         "late-IR host/opaque boundary kind attached to a non-ADT type",
+                    ));
+                }
+            }
+        }
+        match descriptor.meta.candidate {
+            RepresentationCandidate::None
+            | RepresentationCandidate::Box
+            | RepresentationCandidate::Vec
+            | RepresentationCandidate::String
+            | RepresentationCandidate::BTreeMap => {}
+            RepresentationCandidate::LinkedHashMap
+            | RepresentationCandidate::IndexMap
+            | RepresentationCandidate::IndexSet
+            | RepresentationCandidate::MapIter => {
+                if !matches!(
+                    descriptor.kind,
+                    TypeKind::Adt {
+                        form: NominalForm::Struct,
+                        ..
+                    }
+                ) {
+                    return Err(VerifyError::new(
+                        "late-IR map/iterator representation candidate attached to a non-struct type",
+                    ));
+                }
+            }
+            RepresentationCandidate::StructuralEqEnum => {
+                if !matches!(
+                    descriptor.kind,
+                    TypeKind::Adt {
+                        form: NominalForm::Enum,
+                        ..
+                    }
+                ) {
+                    return Err(VerifyError::new(
+                        "late-IR StructuralEqEnum candidate attached to a non-enum type",
                     ));
                 }
             }

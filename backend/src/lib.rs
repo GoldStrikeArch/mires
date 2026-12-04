@@ -35,12 +35,18 @@ extern crate rustc_type_ir;
 extern crate rustc_driver;
 
 use std::any::Any;
+use std::sync::OnceLock;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::Mutability;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::WorkProductMap;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs;
+use rustc_middle::ty::{self, TyCtxt};
+use rustc_middle::util::Providers;
 use rustc_session::config::OutputFilenames;
 use rustc_session::Session;
 use rustc_span::{sym, Symbol};
@@ -63,11 +69,275 @@ mod unwind_check;
 mod value;
 mod vtable;
 
+static DEFAULT_LOCAL_CODEGEN_FN_ATTRS: OnceLock<
+    for<'tcx> fn(TyCtxt<'tcx>, LocalDefId) -> CodegenFnAttrs,
+> = OnceLock::new();
+static DEFAULT_EXTERN_CODEGEN_FN_ATTRS: OnceLock<
+    for<'tcx> fn(TyCtxt<'tcx>, DefId) -> CodegenFnAttrs,
+> = OnceLock::new();
+
+/// Whether `def_id` is a targeted candidate map/iterator method whose rustc MIR inlining is
+/// suppressed via `codegen_fn_attrs` (`InlineAttr::Never`) so `jsc-link`'s native collection
+/// planner sees intact method call boundaries without patching external crates.
+pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    let crate_sym = tcx.crate_name(def_id.krate);
+    let crate_name = crate_sym.as_str();
+    if !matches!(crate_name, "hashlink" | "indexmap" | "mires_std" | "std") {
+        return false;
+    }
+    if tcx.def_kind(def_id) != DefKind::AssocFn {
+        return false;
+    }
+    let Some(method_sym) = tcx.opt_item_name(def_id) else {
+        return false;
+    };
+    let method = method_sym.as_str();
+    let Some(parent) = tcx.opt_parent(def_id) else {
+        return false;
+    };
+    if !matches!(tcx.def_kind(parent), DefKind::Impl { .. }) {
+        return false;
+    }
+    let self_ty = tcx.type_of(parent).skip_binder();
+    let owner_ty = match *self_ty.kind() {
+        ty::Ref(_, inner, Mutability::Not) => inner,
+        _ => self_ty,
+    };
+    let ty::Adt(adt_def, _) = *owner_ty.kind() else {
+        return false;
+    };
+    let adt_did = adt_def.did();
+    if adt_did.krate != def_id.krate {
+        return false;
+    }
+    let type_sym = tcx.item_name(adt_did);
+    let type_name = type_sym.as_str();
+    let mod_sym = tcx.opt_parent(adt_did).and_then(|p| tcx.opt_item_name(p));
+    let mod_name = mod_sym.as_ref().map(Symbol::as_str);
+    let grand_mod_sym = tcx
+        .opt_parent(adt_did)
+        .and_then(|p| tcx.opt_parent(p))
+        .and_then(|gp| tcx.opt_item_name(gp));
+    let grand_mod_name = grand_mod_sym.as_ref().map(Symbol::as_str);
+
+    match (crate_name, grand_mod_name, mod_name, type_name) {
+        ("hashlink", _, Some("linked_hash_map"), "LinkedHashMap") => matches!(
+            method,
+            "new"
+                | "with_capacity"
+                | "default"
+                | "len"
+                | "is_empty"
+                | "clear"
+                | "insert"
+                | "replace"
+                | "get"
+                | "get_mut"
+                | "get_key_value"
+                | "contains_key"
+                | "remove"
+                | "remove_entry"
+                | "front"
+                | "back"
+                | "pop_front"
+                | "pop_back"
+                | "to_back"
+                | "iter"
+                | "keys"
+                | "values"
+                | "into_iter"
+                | "clone"
+                | "drop"
+                | "reserve"
+                | "shrink_to_fit"
+        ),
+        ("hashlink", _, Some("linked_hash_map"), "Iter" | "Keys" | "Values" | "IntoIter") => {
+            matches!(
+                method,
+                "next" | "next_back" | "size_hint" | "len" | "clone" | "default" | "drop"
+            )
+        }
+        ("indexmap", _, Some("map"), "IndexMap") => matches!(
+            method,
+            "new"
+                | "with_capacity"
+                | "default"
+                | "len"
+                | "is_empty"
+                | "clear"
+                | "insert"
+                | "insert_full"
+                | "get"
+                | "get_mut"
+                | "get_key_value"
+                | "get_key_value_mut"
+                | "get_full"
+                | "get_full_mut"
+                | "get_index"
+                | "get_index_mut"
+                | "get_index_of"
+                | "contains_key"
+                | "remove"
+                | "remove_entry"
+                | "swap_remove"
+                | "swap_remove_entry"
+                | "swap_remove_full"
+                | "swap_remove_index"
+                | "shift_remove"
+                | "shift_remove_entry"
+                | "shift_remove_full"
+                | "shift_remove_index"
+                | "pop"
+                | "first"
+                | "first_mut"
+                | "last"
+                | "last_mut"
+                | "iter"
+                | "keys"
+                | "values"
+                | "into_iter"
+                | "clone"
+                | "reserve"
+                | "reserve_exact"
+                | "shrink_to_fit"
+                | "shrink_to"
+        ),
+        ("indexmap", Some("map"), Some("iter"), "Iter" | "Keys" | "Values" | "IntoIter") => {
+            matches!(
+                method,
+                "next"
+                    | "next_back"
+                    | "size_hint"
+                    | "len"
+                    | "count"
+                    | "nth"
+                    | "nth_back"
+                    | "clone"
+                    | "default"
+                    | "drop"
+            )
+        }
+        ("indexmap", _, Some("set"), "IndexSet") => matches!(
+            method,
+            "new"
+                | "with_capacity"
+                | "default"
+                | "len"
+                | "is_empty"
+                | "clear"
+                | "insert"
+                | "insert_full"
+                | "contains"
+                | "get"
+                | "get_full"
+                | "get_index"
+                | "get_index_of"
+                | "remove"
+                | "swap_remove"
+                | "swap_remove_full"
+                | "swap_remove_index"
+                | "shift_remove"
+                | "shift_remove_full"
+                | "shift_remove_index"
+                | "take"
+                | "swap_take"
+                | "shift_take"
+                | "pop"
+                | "first"
+                | "last"
+                | "iter"
+                | "into_iter"
+                | "clone"
+                | "reserve"
+                | "reserve_exact"
+                | "shrink_to_fit"
+                | "shrink_to"
+        ),
+        ("indexmap", Some("set"), Some("iter"), "Iter" | "IntoIter") => matches!(
+            method,
+            "next"
+                | "next_back"
+                | "size_hint"
+                | "len"
+                | "count"
+                | "nth"
+                | "nth_back"
+                | "clone"
+                | "default"
+                | "drop"
+        ),
+        ("mires_std" | "std", _, Some("hash_map" | "map"), "HashMap") => matches!(
+            method,
+            "new"
+                | "with_capacity"
+                | "default"
+                | "len"
+                | "is_empty"
+                | "clear"
+                | "contains_key"
+                | "get"
+                | "get_mut"
+                | "insert"
+                | "remove"
+                | "reserve"
+                | "shrink_to_fit"
+                | "shrink_to"
+                | "drop"
+        ),
+        ("mires_std" | "std", _, Some("hash_set" | "set"), "HashSet") => matches!(
+            method,
+            "new"
+                | "with_capacity"
+                | "default"
+                | "len"
+                | "is_empty"
+                | "clear"
+                | "contains"
+                | "insert"
+                | "remove"
+                | "reserve"
+                | "shrink_to_fit"
+                | "shrink_to"
+                | "drop"
+        ),
+        _ => false,
+    }
+}
+
+fn provide_local_codegen_fn_attrs(tcx: TyCtxt<'_>, def_id: LocalDefId) -> CodegenFnAttrs {
+    let orig = DEFAULT_LOCAL_CODEGEN_FN_ATTRS
+        .get()
+        .expect("default local codegen_fn_attrs provider initialized");
+    let mut attrs = orig(tcx, def_id);
+    if should_prevent_mir_inline(tcx, def_id.to_def_id()) {
+        attrs.inline = rustc_hir::attrs::InlineAttr::Never;
+    }
+    attrs
+}
+
+fn provide_extern_codegen_fn_attrs(tcx: TyCtxt<'_>, def_id: DefId) -> CodegenFnAttrs {
+    let orig = DEFAULT_EXTERN_CODEGEN_FN_ATTRS
+        .get()
+        .expect("default extern codegen_fn_attrs provider initialized");
+    let mut attrs = orig(tcx, def_id);
+    if should_prevent_mir_inline(tcx, def_id) {
+        attrs.inline = rustc_hir::attrs::InlineAttr::Never;
+    }
+    attrs
+}
+
 pub struct JsCodegenBackend;
 
 impl CodegenBackend for JsCodegenBackend {
     fn name(&self) -> &'static str {
         "js"
+    }
+
+    fn provide(&self, providers: &mut Providers) {
+        let _ = DEFAULT_LOCAL_CODEGEN_FN_ATTRS.set(providers.queries.codegen_fn_attrs);
+        providers.queries.codegen_fn_attrs = provide_local_codegen_fn_attrs;
+        let _ = DEFAULT_EXTERN_CODEGEN_FN_ATTRS.set(providers.extern_queries.codegen_fn_attrs);
+        providers.extern_queries.codegen_fn_attrs = provide_extern_codegen_fn_attrs;
     }
 
     fn init(&self, sess: &Session) {

@@ -499,12 +499,23 @@ impl<'a> JsCx<'a> {
                     }
                     return Ok(stmts);
                 }
-                let candidate_safe = match desc.meta.candidate {
-                    RepresentationCandidate::None => true,
+                let candidate_safe = !matches!(
+                    desc.meta.boundary_kind,
+                    rcgjs_object::jir::types::BoundaryKind::StdHashMap
+                        | rcgjs_object::jir::types::BoundaryKind::StdHashSet
+                        if self.nested_clone.map || !self.all_baseline_carriers()
+                ) && match desc.meta.candidate {
+                    RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum => {
+                        true
+                    }
                     RepresentationCandidate::Vec
                     | RepresentationCandidate::String
                     | RepresentationCandidate::Box => self.all_baseline_carriers(),
-                    RepresentationCandidate::BTreeMap => {
+                    RepresentationCandidate::BTreeMap
+                    | RepresentationCandidate::LinkedHashMap
+                    | RepresentationCandidate::IndexMap
+                    | RepresentationCandidate::IndexSet
+                    | RepresentationCandidate::MapIter => {
                         !self.nested_clone.map && self.all_baseline_carriers()
                     }
                 };

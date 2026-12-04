@@ -36,6 +36,26 @@ fn element_drop_is_trivially_nonthrowing_inner(
     if !desc.layout.needs_drop {
         return true;
     }
+    if desc.meta.allocator == AllocatorIdentity::Global {
+        match (&desc.kind, desc.meta.candidate) {
+            (
+                TypeKind::Adt { args, .. },
+                RepresentationCandidate::LinkedHashMap | RepresentationCandidate::IndexMap,
+            ) => {
+                return args.first().is_some_and(|k| {
+                    element_drop_is_trivially_nonthrowing_inner(table, *k, visited)
+                }) && args.get(1).is_some_and(|v| {
+                    element_drop_is_trivially_nonthrowing_inner(table, *v, visited)
+                });
+            }
+            (TypeKind::Adt { args, .. }, RepresentationCandidate::IndexSet) => {
+                return args.first().is_some_and(|t| {
+                    element_drop_is_trivially_nonthrowing_inner(table, *t, visited)
+                });
+            }
+            _ => {}
+        }
+    }
     if desc.layout.has_own_drop {
         let std_container = matches!(
             desc.meta.candidate,

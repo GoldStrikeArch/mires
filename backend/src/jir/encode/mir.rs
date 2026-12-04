@@ -167,12 +167,16 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     self.tcx().def_kind(def_id),
                     rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
                 ) {
-                    match self.tcx().codegen_fn_attrs(def_id).inline {
-                        rustc_hir::attrs::InlineAttr::Never => InlineHint::Never,
-                        rustc_hir::attrs::InlineAttr::Hint => InlineHint::Hint,
-                        rustc_hir::attrs::InlineAttr::Always
-                        | rustc_hir::attrs::InlineAttr::Force { .. } => InlineHint::Always,
-                        rustc_hir::attrs::InlineAttr::None => InlineHint::None,
+                    if crate::should_prevent_mir_inline(self.tcx(), def_id) {
+                        InlineHint::None
+                    } else {
+                        match self.tcx().codegen_fn_attrs(def_id).inline {
+                            rustc_hir::attrs::InlineAttr::Never => InlineHint::Never,
+                            rustc_hir::attrs::InlineAttr::Hint => InlineHint::Hint,
+                            rustc_hir::attrs::InlineAttr::Always
+                            | rustc_hir::attrs::InlineAttr::Force { .. } => InlineHint::Always,
+                            rustc_hir::attrs::InlineAttr::None => InlineHint::None,
+                        }
                     }
                 } else {
                     InlineHint::None

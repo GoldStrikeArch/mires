@@ -104,12 +104,21 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
                     "len".to_owned(),
                 ]));
             }
-            let candidate_safe = match desc.meta.candidate {
-                RepresentationCandidate::None => true,
+            let candidate_safe = !matches!(
+                desc.meta.boundary_kind,
+                rcgjs_object::jir::types::BoundaryKind::StdHashMap
+                    | rcgjs_object::jir::types::BoundaryKind::StdHashSet
+                    if cx.nested_clone.map || !cx.all_baseline_carriers()
+            ) && match desc.meta.candidate {
+                RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum => true,
                 RepresentationCandidate::Vec
                 | RepresentationCandidate::String
                 | RepresentationCandidate::Box => cx.all_baseline_carriers(),
-                RepresentationCandidate::BTreeMap => {
+                RepresentationCandidate::BTreeMap
+                | RepresentationCandidate::LinkedHashMap
+                | RepresentationCandidate::IndexMap
+                | RepresentationCandidate::IndexSet
+                | RepresentationCandidate::MapIter => {
                     !cx.nested_clone.map && cx.all_baseline_carriers()
                 }
             };

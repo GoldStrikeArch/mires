@@ -308,6 +308,71 @@ struct SiteCapQuery<'a> {
     trivial_leaf: bool,
 }
 
+/// Protects candidate native map/set/iterator methods and drop glues from being inlined before
+/// Phase B1 (`plan::native_types::plan_and_commit`), keeping collection call boundaries intact.
+fn is_pre_repr_protected_map_callee(
+    callee: &JsName,
+    callee_func: &Func,
+    callee_interns: &Interns,
+) -> bool {
+    use rcgjs_object::jir::types::{BoundaryKind, RepresentationCandidate};
+
+    let table = &callee_interns.types;
+    let is_candidate_desc = |ty: TypeId| -> Option<u64> {
+        let mut target = ty;
+        if let Some(d) = table.get(table.peeled(ty)) {
+            if let TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } =
+                d.kind
+            {
+                target = pointee;
+            }
+        }
+        // Check unpeeled first for `#[repr(transparent)]` `HostHashMap`.
+        let desc = table
+            .get(target)
+            .filter(|d| d.meta.boundary_kind == BoundaryKind::HostHashMap)
+            .or_else(|| table.get(table.peeled(target)))?;
+        let is_map_or_iter = matches!(
+            desc.meta.candidate,
+            RepresentationCandidate::BTreeMap
+                | RepresentationCandidate::LinkedHashMap
+                | RepresentationCandidate::IndexMap
+                | RepresentationCandidate::IndexSet
+                | RepresentationCandidate::MapIter
+        ) || matches!(
+            desc.meta.boundary_kind,
+            BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
+        );
+        if !is_map_or_iter {
+            return None;
+        }
+        match &desc.kind {
+            TypeKind::Adt { def, .. } => Some(def.crate_id),
+            _ => None,
+        }
+    };
+
+    if callee.as_str().starts_with("core$ptr$drop_glue$") {
+        return callee_func
+            .sig
+            .arguments
+            .first()
+            .and_then(|&arg_ty| is_candidate_desc(arg_ty))
+            .is_some();
+    }
+
+    let callee_crate = callee_func.item.definition.crate_id;
+    let recv_match = callee_func
+        .sig
+        .arguments
+        .first()
+        .and_then(|&arg_ty| is_candidate_desc(arg_ty))
+        .is_some_and(|cid| cid == callee_crate);
+    let ret_match =
+        is_candidate_desc(callee_func.sig.result).is_some_and(|cid| cid == callee_crate);
+    recv_match || ret_match
+}
+
 /// Whether a callee qualifies for the `ReleaseSpeed` cap- and budget-exempt tiny-leaf fast path.
 fn is_speed_tiny_exempt(callee_func: &Func, callee_bytes: u64, trivial_leaf: bool) -> bool {
     trivial_leaf
@@ -3150,7 +3215,10 @@ impl SiteCollector<'_> {
                             && d.meta.allocator
                                 == rcgjs_object::jir::types::AllocatorIdentity::Global)
                 });
+        let is_pre_repr_map_callee = !self.config.allow_std_post_repr
+            && is_pre_repr_protected_map_callee(callee, callee_func, callee_interns);
         is_protected_drop_glue
+            || is_pre_repr_map_callee
             || self
                 .config
                 .items

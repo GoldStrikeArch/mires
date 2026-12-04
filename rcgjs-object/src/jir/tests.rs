@@ -1125,6 +1125,141 @@ fn script_manifest_versions_match_rust_constants() {
     );
 }
 
+#[test]
+fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip() {
+    let mut table = TypeTable::new();
+    let i32_desc = scalar(
+        1,
+        TypeKind::Integer {
+            signed: true,
+            bits: 32,
+        },
+        4,
+    );
+    table.insert(i32_desc.clone());
+
+    let mk_struct = |id: u128, candidate: RepresentationCandidate| TypeDescriptor {
+        id: TypeId(id),
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: id as u64,
+            },
+            args: vec![TypeId(1)],
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: super::interns::StrId(0),
+                fields: Vec::new(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(8),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta {
+            candidate,
+            allocator: AllocatorIdentity::Global,
+            ..TypeMeta::default()
+        },
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: TypeId(id),
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+
+    for (id, cand) in [
+        (2, RepresentationCandidate::LinkedHashMap),
+        (3, RepresentationCandidate::IndexMap),
+        (4, RepresentationCandidate::IndexSet),
+        (5, RepresentationCandidate::MapIter),
+    ] {
+        table.insert(mk_struct(id, cand));
+    }
+
+    let enum_desc = TypeDescriptor {
+        id: TypeId(6),
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 4,
+                local_hash: 6,
+            },
+            args: Vec::new(),
+            form: NominalForm::Enum,
+            variants: vec![VariantDescriptor {
+                name: super::interns::StrId(0),
+                fields: Vec::new(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(4),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta {
+            candidate: RepresentationCandidate::StructuralEqEnum,
+            ..TypeMeta::default()
+        },
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: TypeId(6),
+            unsized_tail: None,
+            enum_repr: Some(EnumRepr::Tag { fieldless: true }),
+            is_primitive_enum: true,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    table.insert(enum_desc);
+    table.verify().expect("valid new candidates verify");
+
+    let encoded = postcard::to_allocvec(&table).expect("encode table");
+    let decoded: TypeTable = postcard::from_bytes(&encoded).expect("decode table");
+    assert_eq!(decoded, table);
+
+    // Negative: StructuralEqEnum on a struct must be rejected.
+    let mut bad_enum_cand = TypeTable::new();
+    bad_enum_cand.insert(i32_desc.clone());
+    bad_enum_cand.insert(mk_struct(10, RepresentationCandidate::StructuralEqEnum));
+    assert!(bad_enum_cand.verify().is_err());
+
+    // Negative: LinkedHashMap on a primitive must be rejected.
+    let mut bad_prim = i32_desc;
+    bad_prim.meta.candidate = RepresentationCandidate::LinkedHashMap;
+    let mut bad_prim_table = TypeTable::new();
+    bad_prim_table.insert(bad_prim);
+    assert!(bad_prim_table.verify().is_err());
+}
+
 impl Interns {
     /// The id already interned for `value`, for tests that hold an immutable table.
     fn string_index_for_test(&self, value: &str) -> super::interns::StrId {

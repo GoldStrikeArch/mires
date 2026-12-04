@@ -4,7 +4,7 @@
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_hir::Mutability;
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::{sym, Symbol};
 
 use rcgjs_object::jir::semantic::StandardOperation;
@@ -1288,17 +1288,7 @@ pub(crate) fn type_meta<'tcx>(
     let (candidate, abi, boundary, allocator, boundary_kind) = match ty.kind() {
         ty::Adt(definition, arguments) => {
             let did = definition.did();
-            let candidate = if definition.is_box() {
-                RepresentationCandidate::Box
-            } else if tcx.lang_items().string() == Some(did) {
-                RepresentationCandidate::String
-            } else {
-                match tcx.get_diagnostic_name(did) {
-                    Some(sym::Vec) => RepresentationCandidate::Vec,
-                    Some(name) if name.as_str() == "BTreeMap" => RepresentationCandidate::BTreeMap,
-                    _ => RepresentationCandidate::None,
-                }
-            };
+            let candidate = classify_representation_candidate(tcx, ty, *definition, arguments);
             let abi = if definition.repr().transparent() {
                 NominalAbi::Transparent
             } else if definition.repr().c() {
@@ -1311,14 +1301,23 @@ pub(crate) fn type_meta<'tcx>(
             } else {
                 PinnedBoundary::None
             };
-            let alloc_arg = match candidate {
-                RepresentationCandidate::BTreeMap => 2,
-                _ => 1,
+            let matches_default = match candidate {
+                RepresentationCandidate::Box | RepresentationCandidate::Vec => {
+                    allocator_matches_global(tcx, arguments, 1)
+                }
+                RepresentationCandidate::BTreeMap => allocator_matches_global(tcx, arguments, 2),
+                RepresentationCandidate::LinkedHashMap => {
+                    linked_hash_map_uses_default_hasher(tcx, did, arguments)
+                }
+                RepresentationCandidate::IndexMap => {
+                    index_collection_uses_default_random_state(tcx, arguments, 2)
+                }
+                RepresentationCandidate::IndexSet => {
+                    index_collection_uses_default_random_state(tcx, arguments, 1)
+                }
+                _ => None,
             };
-            let allocator = allocator_identity(
-                candidate,
-                allocator_matches_global(tcx, arguments, alloc_arg),
-            );
+            let allocator = allocator_identity(candidate, matches_default);
             let boundary_kind = classify_boundary_cached(tcx, did, boundary_cache);
             (candidate, abi, boundary, allocator, boundary_kind)
         }
@@ -1339,6 +1338,273 @@ pub(crate) fn type_meta<'tcx>(
         boundary_kind,
         // Interned into `TypeMeta::tag_key` by `TypeCx::type_id` via `enum_tag_key`.
         tag_key: None,
+    }
+}
+
+fn classify_representation_candidate<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    definition: ty::AdtDef<'tcx>,
+    _arguments: ty::GenericArgsRef<'tcx>,
+) -> RepresentationCandidate {
+    let did = definition.did();
+    if definition.is_box() {
+        return RepresentationCandidate::Box;
+    }
+    if tcx.lang_items().string() == Some(did) {
+        return RepresentationCandidate::String;
+    }
+    match tcx.get_diagnostic_name(did) {
+        Some(sym::Vec) => return RepresentationCandidate::Vec,
+        Some(name) if name.as_str() == "BTreeMap" => return RepresentationCandidate::BTreeMap,
+        _ => {}
+    }
+    if definition.is_struct() {
+        let crate_sym = tcx.crate_name(did.krate);
+        let crate_name = crate_sym.as_str();
+        let item_sym = tcx.item_name(did);
+        let item_name = item_sym.as_str();
+        let mod_sym = tcx.opt_parent(did).and_then(|p| tcx.opt_item_name(p));
+        let mod_name = mod_sym.as_ref().map(Symbol::as_str);
+        let grand_mod_sym = tcx
+            .opt_parent(did)
+            .and_then(|p| tcx.opt_parent(p))
+            .and_then(|gp| tcx.opt_item_name(gp));
+        let grand_mod_name = grand_mod_sym.as_ref().map(Symbol::as_str);
+        match (crate_name, grand_mod_name, mod_name, item_name) {
+            ("hashlink", _, Some("linked_hash_map"), "LinkedHashMap") => {
+                return RepresentationCandidate::LinkedHashMap;
+            }
+            ("hashlink", _, Some("linked_hash_map"), "Iter" | "Keys" | "Values" | "IntoIter") => {
+                return RepresentationCandidate::MapIter;
+            }
+            ("indexmap", _, Some("map"), "IndexMap") => {
+                return RepresentationCandidate::IndexMap;
+            }
+            ("indexmap", Some("map"), Some("iter"), "Iter" | "Keys" | "Values" | "IntoIter") => {
+                return RepresentationCandidate::MapIter;
+            }
+            ("indexmap", _, Some("set"), "IndexSet") => {
+                return RepresentationCandidate::IndexSet;
+            }
+            ("indexmap", Some("set"), Some("iter"), "Iter" | "IntoIter") => {
+                return RepresentationCandidate::MapIter;
+            }
+            _ => {}
+        }
+    }
+    if definition.is_enum() && is_structural_eq_enum(tcx, ty, definition) {
+        return RepresentationCandidate::StructuralEqEnum;
+    }
+    RepresentationCandidate::None
+}
+
+fn linked_hash_map_uses_default_hasher<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    map_did: DefId,
+    arguments: ty::GenericArgsRef<'tcx>,
+) -> Option<bool> {
+    let hasher = arguments.types().nth(2)?;
+    Some(matches!(
+        hasher.kind(),
+        ty::Adt(def, args)
+            if def.did().krate == map_did.krate
+                && tcx.item_name(def.did()).as_str() == "DefaultHashBuilder"
+                && args.is_empty()
+    ))
+}
+
+fn index_collection_uses_default_random_state<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arguments: ty::GenericArgsRef<'tcx>,
+    arg_index: usize,
+) -> Option<bool> {
+    let hasher = arguments.types().nth(arg_index)?;
+    Some(matches!(
+        hasher.kind(),
+        ty::Adt(def, args)
+            if matches!(tcx.crate_name(def.did().krate).as_str(), "std" | "mires_std")
+                && tcx.item_name(def.did()).as_str() == "RandomState"
+                && args.is_empty()
+    ))
+}
+
+fn impl_is_automatically_derived<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    trait_def: DefId,
+    args: &[ty::GenericArg<'tcx>],
+) -> bool {
+    let trait_ref = ty::TraitRef::new(tcx, trait_def, args.iter().copied());
+    matches!(
+        tcx.codegen_select_candidate(typing_env().as_query_input(trait_ref)),
+        Ok(rustc_middle::traits::ImplSource::UserDefined(src))
+            if tcx.is_automatically_derived(src.impl_def_id)
+    )
+}
+
+fn has_derived_structural_eq_and_hash<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    if ty.has_non_region_param() || ty.has_infer() || ty.has_placeholders() || ty.references_error()
+    {
+        return false;
+    }
+    let Some(partial_eq_trait) = tcx.lang_items().eq_trait() else {
+        return false;
+    };
+    let Some(eq_trait) = tcx.get_diagnostic_item(sym::Eq) else {
+        return false;
+    };
+    let Some(hash_trait) = tcx.get_diagnostic_item(sym::Hash) else {
+        return false;
+    };
+    impl_is_automatically_derived(tcx, partial_eq_trait, &[ty.into(), ty.into()])
+        && impl_is_automatically_derived(tcx, eq_trait, &[ty.into()])
+        && impl_is_automatically_derived(tcx, hash_trait, &[ty.into()])
+}
+
+fn is_structural_eq_enum<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    definition: ty::AdtDef<'tcx>,
+) -> bool {
+    if !definition.is_enum()
+        || definition.variants().len() < 2
+        || definition.repr().transparent()
+        || !ty.is_sized(tcx, typing_env())
+    {
+        return false;
+    }
+    if tcx
+        .layout_of(typing_env().as_query_input(ty))
+        .is_ok_and(|l| l.is_zst())
+    {
+        return false;
+    }
+    if !has_derived_structural_eq_and_hash(tcx, ty) {
+        return false;
+    }
+    let mut visited = FxHashSet::default();
+    visited.insert(ty);
+    let ty::Adt(_, args) = *ty.kind() else {
+        return false;
+    };
+    definition.variants().iter().all(|variant| {
+        variant.fields.iter().all(|field| {
+            let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+            is_pure_structural_eq_hash_ty(tcx, field_ty, &mut visited)
+        })
+    })
+}
+
+fn is_pure_structural_eq_hash_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    visited: &mut FxHashSet<Ty<'tcx>>,
+) -> bool {
+    if ty.has_non_region_param() || ty.has_infer() || ty.has_placeholders() || ty.references_error()
+    {
+        return false;
+    }
+    let ty = tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(ty));
+    if !visited.insert(ty) {
+        return true;
+    }
+    match *ty.kind() {
+        ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Str | ty::Never => true,
+        ty::Ref(_, pointee, Mutability::Not) => {
+            is_pure_structural_eq_hash_ty(tcx, pointee, visited)
+        }
+        ty::Tuple(elems) => elems
+            .iter()
+            .all(|e| is_pure_structural_eq_hash_ty(tcx, e, visited)),
+        ty::Array(elem, _) | ty::Slice(elem) => is_pure_structural_eq_hash_ty(tcx, elem, visited),
+        ty::Adt(def, args) => {
+            let did = def.did();
+            let lang = tcx.lang_items();
+            if lang.string() == Some(did) {
+                return true;
+            }
+            if def.is_box() {
+                return args
+                    .types()
+                    .next()
+                    .is_some_and(|inner| is_pure_structural_eq_hash_ty(tcx, inner, visited));
+            }
+            if lang.option_type() == Some(did) {
+                return args
+                    .types()
+                    .next()
+                    .is_some_and(|inner| is_pure_structural_eq_hash_ty(tcx, inner, visited));
+            }
+            if let Some(diag) = tcx.get_diagnostic_name(did) {
+                match diag.as_str() {
+                    "Vec" | "BTreeSet" => {
+                        return args.types().next().is_some_and(|inner| {
+                            is_pure_structural_eq_hash_ty(tcx, inner, visited)
+                        });
+                    }
+                    "Result" | "BTreeMap" => {
+                        let mut ts = args.types();
+                        return ts
+                            .next()
+                            .is_some_and(|a| is_pure_structural_eq_hash_ty(tcx, a, visited))
+                            && ts
+                                .next()
+                                .is_some_and(|b| is_pure_structural_eq_hash_ty(tcx, b, visited));
+                    }
+                    _ => {}
+                }
+            }
+            if def.is_struct() {
+                let crate_sym = tcx.crate_name(did.krate);
+                let crate_name = crate_sym.as_str();
+                let item_sym = tcx.item_name(did);
+                let item_name = item_sym.as_str();
+                let mod_sym = tcx.opt_parent(did).and_then(|p| tcx.opt_item_name(p));
+                let mod_name = mod_sym.as_ref().map(Symbol::as_str);
+                match (crate_name, mod_name, item_name) {
+                    ("hashlink", Some("linked_hash_map"), "LinkedHashMap") => {
+                        let mut ts = args.types();
+                        return linked_hash_map_uses_default_hasher(tcx, did, args) == Some(true)
+                            && ts
+                                .next()
+                                .is_some_and(|k| is_pure_structural_eq_hash_ty(tcx, k, visited))
+                            && ts
+                                .next()
+                                .is_some_and(|v| is_pure_structural_eq_hash_ty(tcx, v, visited));
+                    }
+                    ("indexmap", Some("map"), "IndexMap") => {
+                        let mut ts = args.types();
+                        return index_collection_uses_default_random_state(tcx, args, 2)
+                            == Some(true)
+                            && ts
+                                .next()
+                                .is_some_and(|k| is_pure_structural_eq_hash_ty(tcx, k, visited))
+                            && ts
+                                .next()
+                                .is_some_and(|v| is_pure_structural_eq_hash_ty(tcx, v, visited));
+                    }
+                    ("indexmap", Some("set"), "IndexSet") => {
+                        return index_collection_uses_default_random_state(tcx, args, 1)
+                            == Some(true)
+                            && args
+                                .types()
+                                .next()
+                                .is_some_and(|t| is_pure_structural_eq_hash_ty(tcx, t, visited));
+                    }
+                    _ => {}
+                }
+            }
+            if def.is_union() || !has_derived_structural_eq_and_hash(tcx, ty) {
+                return false;
+            }
+            def.variants().iter().all(|variant| {
+                variant.fields.iter().all(|field| {
+                    let fty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+                    is_pure_structural_eq_hash_ty(tcx, fty, visited)
+                })
+            })
+        }
+        _ => false,
     }
 }
 
@@ -1401,11 +1667,16 @@ fn allocator_identity(
     matches_global: Option<bool>,
 ) -> AllocatorIdentity {
     match candidate {
-        RepresentationCandidate::None => AllocatorIdentity::NotApplicable,
+        RepresentationCandidate::None
+        | RepresentationCandidate::MapIter
+        | RepresentationCandidate::StructuralEqEnum => AllocatorIdentity::NotApplicable,
         RepresentationCandidate::String => AllocatorIdentity::Global,
         RepresentationCandidate::Box
         | RepresentationCandidate::Vec
-        | RepresentationCandidate::BTreeMap => match matches_global {
+        | RepresentationCandidate::BTreeMap
+        | RepresentationCandidate::LinkedHashMap
+        | RepresentationCandidate::IndexMap
+        | RepresentationCandidate::IndexSet => match matches_global {
             Some(true) => AllocatorIdentity::Global,
             Some(false) => AllocatorIdentity::Custom,
             None => AllocatorIdentity::Unknown,

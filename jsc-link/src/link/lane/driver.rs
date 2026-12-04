@@ -304,6 +304,7 @@ impl<'a> LaneDriver<'a> {
         let mut stage_b2 = self.plan_and_price_abi(&mut stage_b1);
         let synth = self.prepare_synthetic_names(
             &stage_b2.plan,
+            &stage_b1.repr,
             &stage_b1.work_table,
             stage_b1.fat_region.enabled,
         );
@@ -315,6 +316,7 @@ impl<'a> LaneDriver<'a> {
             &stage_a.enum_plan,
             &stage_b2.abi_clone_names,
             &stage_b1.fat_region,
+            &stage_b1.repr.synth_consts,
             synth,
         );
         self.commit_outcomes(result, &stage_b1, &stage_b2, added_items)
@@ -1580,6 +1582,7 @@ impl<'a> LaneDriver<'a> {
     fn prepare_synthetic_names(
         &mut self,
         plan: &AbiPlan,
+        repr: &ReprOutcome,
         work_table: &BTreeMap<JsName, LinkItem>,
         fat_region_enabled: bool,
     ) -> SyntheticNames {
@@ -1589,6 +1592,10 @@ impl<'a> LaneDriver<'a> {
         for register in plan.spill_names() {
             self.defined.insert(register.clone());
             self.live.insert(register.clone());
+        }
+        for const_name in repr.synth_consts.keys() {
+            self.defined.insert(const_name.clone());
+            self.live.insert(const_name.clone());
         }
         if let Some(sentinel) = plan.sentinel_err_name() {
             self.defined.insert(sentinel.clone());
@@ -1766,6 +1773,10 @@ impl<'a> LaneDriver<'a> {
         // nothing, so nothing it touched can decline. Each keeps its refusal accounting, so the
         // sidecar still says what was considered on a run that kept none of it.
         stage_b2.plan = stage_b2.plan.emptied();
+        for const_name in stage_b1.repr.synth_consts.keys() {
+            self.defined.remove(const_name);
+            self.live.remove(const_name);
+        }
         stage_b1.repr = stage_b1.repr.emptied();
         for clone in &stage_b2.abi_clone_names {
             self.defined.remove(clone);
@@ -1908,6 +1919,7 @@ impl<'a> LaneDriver<'a> {
         enum_plan: &EnumReprPlan,
         abi_clone_names: &BTreeSet<JsName>,
         fat_region: &InstalledFatRegion,
+        repr_synth_consts: &BTreeMap<JsName, jsast::Expr>,
         synth: SyntheticNames,
     ) -> bool {
         // The spill registers the plan needs are items like any other, and they have to be in the
@@ -1963,6 +1975,11 @@ impl<'a> LaneDriver<'a> {
         // references (`ConstTree::Reference`, e.g. `&RawWakerVTable::new(...)`) BEFORE
         // `hoist_consts::run` so internal tag encoding and `apply` process them in lockstep.
         let mut const_refs: BTreeMap<JsName, jsast::Expr> = BTreeMap::new();
+        for (const_name, expr) in repr_synth_consts {
+            const_refs
+                .entry(const_name.clone())
+                .or_insert_with(|| expr.clone());
+        }
         for (_, res, _, _) in lowered.iter_mut() {
             if let Ok(lowering) = res {
                 for (const_name, expr) in std::mem::take(&mut lowering.hoisted_consts) {
