@@ -597,6 +597,21 @@ fn analyze_reachable_graph(
     let initial_count = reachable.len();
     decode_reachable_bodies(dcx, table, &mut reachable, true, opts);
     let mut lane_run = lane::run(dcx, table, &reachable, opts);
+    if crate::opt::witness::strict_zero_failures() {
+        eprintln!(
+            "[witness] recorded={} failed={}",
+            lane_run.witnesses_recorded(),
+            lane_run.witnesses_failed()
+        );
+        if lane_run.witnesses_failed() > 0 {
+            dcx.err(format!(
+                "witness verification failed: {} witness failure(s) out of {} recorded \
+                 (--assert-zero-witness-failures / RCGJS_WITNESS_STRICT=1)",
+                lane_run.witnesses_failed(),
+                lane_run.witnesses_recorded(),
+            ));
+        }
+    }
     if table.values().any(|item| {
         item.jir
             .body

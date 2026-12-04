@@ -17,12 +17,12 @@ use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
 
 const USAGE: &str = "\
 usage:
-  jsc-link --manifest <path> [--test-main <crate>]
+  jsc-link --manifest <path> [--test-main <crate>] [--assert-zero-witness-failures]
   jsc-link --link --out <path> [--obj <path>]... [--rlib <path>]... [--root <name>]... \
 [--chunk <name:entry>]... [--profile dev|release|release-speed|release-size] \
 [--opt on|off] [--minify on|locals|off] [--modules esm|script] \
 [--runtime inline|external|none] [--shim-module <spec>] [--dts] [--source-map] \
-[--test-main <crate>]
+[--test-main <crate>] [--assert-zero-witness-failures]
   jsc-link --print-manifest <path>
   jsc-link --verify-artifacts <path>
   jsc-link --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>";
@@ -132,7 +132,8 @@ fn run_manifest_mode(args: &[String]) -> ExitCode {
     };
 
     if let Some(crate_name) = parsed.test_main {
-        let plan = jsc_link::LinkPlan::from_manifest(manifest).test_main_crate(crate_name);
+        let mut plan = jsc_link::LinkPlan::from_manifest(manifest).test_main_crate(crate_name);
+        plan.assert_zero_witness_failures = parsed.assert_zero_witness_failures;
         let result = jsc_link::link_plan(&plan);
         return if result.is_ok() {
             ExitCode::SUCCESS
@@ -141,6 +142,8 @@ fn run_manifest_mode(args: &[String]) -> ExitCode {
         };
     }
 
+    let _strict_guard =
+        jsc_link::StrictZeroFailuresGuard::scoped(parsed.assert_zero_witness_failures);
     match jsc_link::run(&manifest) {
         0 => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,

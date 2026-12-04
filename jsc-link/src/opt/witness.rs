@@ -12,6 +12,7 @@ mod invoke_check;
 use std::cell::OnceCell;
 use std::fmt;
 use std::num::NonZeroU128;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use crate::analysis::arena::ProgramBoundsFacts;
@@ -830,14 +831,87 @@ struct BoundsSite {
     length: ValueId,
 }
 
-/// Whether the independent checks run: always in debug builds, and wherever
-/// `RCGJS_WITNESS_CHECK=1` asks for them (CI on release artifacts).
+/// Process-wide override set by `jsc-link --assert-zero-witness-failures` /
+/// `--no-assert-zero-witness-failures`: `0` = defer to env, `1` = force false, `2` = force true.
+static STRICT_CLI_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+const STRICT_FORCE_OFF: u8 = 1;
+const STRICT_FORCE_ON: u8 = 2;
+
+/// Parses a boolean environment flag (`0`, `false`, `off`, `no`, or empty => `false`).
+fn parse_env_flag(value: &std::ffi::OsStr) -> bool {
+    let s = value.to_string_lossy();
+    let trimmed = s.trim();
+    !(trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no"))
+}
+
+/// RAII guard that temporarily overrides strict zero-witness-failure mode for the duration of a
+/// link call and restores the prior override on drop.
+pub struct StrictZeroFailuresGuard {
+    previous: Option<u8>,
+}
+
+impl StrictZeroFailuresGuard {
+    /// Installs `override_strict` when `Some`, or returns a no-op guard when `None`.
+    pub fn scoped(override_strict: Option<bool>) -> Self {
+        let Some(strict) = override_strict else {
+            return Self { previous: None };
+        };
+        let encoded = if strict {
+            STRICT_FORCE_ON
+        } else {
+            STRICT_FORCE_OFF
+        };
+        let previous = STRICT_CLI_OVERRIDE.swap(encoded, Ordering::Relaxed);
+        Self {
+            previous: Some(previous),
+        }
+    }
+}
+
+impl Drop for StrictZeroFailuresGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.previous {
+            STRICT_CLI_OVERRIDE.store(prev, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether a non-zero `witnesses.failed` count must fail the link with a diagnostic error.
+///
+/// Activated by `--assert-zero-witness-failures`, `RCGJS_WITNESS_STRICT=1`, or
+/// `RCGJS_ASSERT_ZERO_WITNESS_FAILURES=1`, unless fault injection (`RCGJS_WITNESS_FAULT`) is
+/// intentionally active or `--no-assert-zero-witness-failures` explicitly disabled it.
+pub fn strict_zero_failures() -> bool {
+    if env_witness_fault().is_some() {
+        return false;
+    }
+    match STRICT_CLI_OVERRIDE.load(Ordering::Relaxed) {
+        STRICT_FORCE_OFF => return false,
+        STRICT_FORCE_ON => return true,
+        _ => {}
+    }
+    static STRICT_ENV: OnceLock<bool> = OnceLock::new();
+    *STRICT_ENV.get_or_init(|| {
+        std::env::var_os("RCGJS_WITNESS_STRICT")
+            .or_else(|| std::env::var_os("RCGJS_ASSERT_ZERO_WITNESS_FAILURES"))
+            .is_some_and(|v| parse_env_flag(&v))
+    })
+}
+
+/// Whether the independent checks run: always in debug builds, whenever strict zero-witness
+/// enforcement is active, and wherever `RCGJS_WITNESS_CHECK` is truthy (CI on release artifacts).
 pub fn enabled() -> bool {
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || strict_zero_failures() {
         return true;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("RCGJS_WITNESS_CHECK").is_some())
+    *ENABLED
+        .get_or_init(|| std::env::var_os("RCGJS_WITNESS_CHECK").is_some_and(|v| parse_env_flag(&v)))
 }
 
 /// Cached process-wide `RCGJS_WITNESS_FAULT` value, if set.
@@ -3598,5 +3672,19 @@ mod tests {
         }
         .check(&func, &tbl)
         .is_err());
+    }
+
+    #[test]
+    fn parse_env_flag_distinguishes_truthy_and_falsy_values() {
+        use std::ffi::OsStr;
+        assert!(parse_env_flag(OsStr::new("1")));
+        assert!(parse_env_flag(OsStr::new("true")));
+        assert!(parse_env_flag(OsStr::new("ON")));
+        assert!(parse_env_flag(OsStr::new("yes")));
+        assert!(!parse_env_flag(OsStr::new("")));
+        assert!(!parse_env_flag(OsStr::new("0")));
+        assert!(!parse_env_flag(OsStr::new("false")));
+        assert!(!parse_env_flag(OsStr::new("OFF")));
+        assert!(!parse_env_flag(OsStr::new("no")));
     }
 }

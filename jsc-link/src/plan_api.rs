@@ -26,6 +26,7 @@ pub struct LinkPlan {
     pub opts: Opts,
     pub sources: BTreeMap<String, String>,
     pub test_main_crate: Option<String>,
+    pub assert_zero_witness_failures: Option<bool>,
 }
 
 impl LinkPlan {
@@ -47,6 +48,7 @@ impl LinkPlan {
             opts: manifest.opts,
             sources: manifest.sources.into_iter().collect(),
             test_main_crate: None,
+            assert_zero_witness_failures: None,
         }
     }
 
@@ -98,6 +100,13 @@ impl LinkPlan {
     /// `crate_name`.
     pub fn test_main_crate(mut self, crate_name: impl Into<String>) -> Self {
         self.test_main_crate = Some(crate_name.into());
+        self
+    }
+
+    /// Requires zero optimizer witness verification failures during this link (hard-fails the link
+    /// if any witness check rejects a rewrite).
+    pub fn assert_zero_witness_failures(mut self, strict: bool) -> Self {
+        self.assert_zero_witness_failures = Some(strict);
         self
     }
 
@@ -184,6 +193,8 @@ pub fn link_plan(plan: &LinkPlan) -> LinkResult {
         None
     };
 
+    let _strict_guard =
+        crate::opt::witness::StrictZeroFailuresGuard::scoped(plan.assert_zero_witness_failures);
     let errors = crate::link::run_with_test_main(&manifest, test_main_symbol.as_deref());
     let manifest_path = if errors == 0 {
         plan.output
@@ -330,17 +341,20 @@ pub fn is_crate_main_symbol(ident: &str) -> bool {
 // CLI argument parsers for `--manifest [--test-main]` and `--link`
 // -------------------------------------------------------------------------------------------
 
-/// Parsed arguments for `jsc-link --manifest <path> [--test-main <crate>]`.
+/// Parsed arguments for `jsc-link --manifest <path> [--test-main <crate>] [--assert-zero-witness-failures]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManifestCliArgs {
     pub manifest: PathBuf,
     pub test_main: Option<String>,
+    pub assert_zero_witness_failures: Option<bool>,
 }
 
-/// Parses arguments for `--manifest <path>` with optional `--test-main <crate>` in either order.
+/// Parses arguments for `--manifest <path>` with optional `--test-main <crate>` and
+/// `--assert-zero-witness-failures` / `--no-assert-zero-witness-failures` in any order.
 pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
     let mut manifest: Option<PathBuf> = None;
     let mut test_main: Option<String> = None;
+    let mut assert_zero_witness_failures: Option<bool> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -360,6 +374,13 @@ pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
                 let crate_name = take_value(args, &mut i, flag, inline)?;
                 test_main = Some(crate_name);
             }
+            "--assert-zero-witness-failures" => {
+                assert_zero_witness_failures = Some(parse_optional_bool_flag(flag, inline)?);
+            }
+            "--no-assert-zero-witness-failures" => {
+                reject_value(flag, inline)?;
+                assert_zero_witness_failures = Some(false);
+            }
             other => {
                 return Err(format!("unknown option `{other}`"));
             }
@@ -371,6 +392,7 @@ pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
     Ok(ManifestCliArgs {
         manifest,
         test_main,
+        assert_zero_witness_failures,
     })
 }
 
@@ -492,6 +514,13 @@ pub fn parse_link_args(args: &[String]) -> Result<LinkPlan, String> {
             "--test-main" => {
                 let value = take_value(args, &mut i, flag, inline)?;
                 plan.test_main_crate = Some(value);
+            }
+            "--assert-zero-witness-failures" => {
+                plan.assert_zero_witness_failures = Some(parse_optional_bool_flag(flag, inline)?);
+            }
+            "--no-assert-zero-witness-failures" => {
+                reject_value(flag, inline)?;
+                plan.assert_zero_witness_failures = Some(false);
             }
             other => {
                 return Err(format!("unknown option `{other}` for `--link`"));
@@ -1100,6 +1129,7 @@ mod tests {
             ManifestCliArgs {
                 manifest: PathBuf::from("m.bin"),
                 test_main: None,
+                assert_zero_witness_failures: None,
             }
         );
 
@@ -1112,10 +1142,47 @@ mod tests {
         let expected = ManifestCliArgs {
             manifest: PathBuf::from("m.bin"),
             test_main: Some("shared".to_owned()),
+            assert_zero_witness_failures: None,
         };
         assert_eq!(after, expected);
         assert_eq!(before, expected);
         assert_eq!(inline, expected);
+
+        let strict_on = parse_manifest_args(&strs(&[
+            "--manifest",
+            "m.bin",
+            "--assert-zero-witness-failures",
+        ]))
+        .unwrap();
+        assert_eq!(strict_on.assert_zero_witness_failures, Some(true));
+
+        let strict_off = parse_manifest_args(&strs(&[
+            "--manifest",
+            "m.bin",
+            "--no-assert-zero-witness-failures",
+        ]))
+        .unwrap();
+        assert_eq!(strict_off.assert_zero_witness_failures, Some(false));
+
+        let link_strict = parse_link_args(&strs(&[
+            "--out",
+            "out.mjs",
+            "--obj",
+            "a.o",
+            "--assert-zero-witness-failures",
+        ]))
+        .unwrap();
+        assert_eq!(link_strict.assert_zero_witness_failures, Some(true));
+
+        let link_non_strict = parse_link_args(&strs(&[
+            "--out",
+            "out.mjs",
+            "--obj",
+            "a.o",
+            "--no-assert-zero-witness-failures",
+        ]))
+        .unwrap();
+        assert_eq!(link_non_strict.assert_zero_witness_failures, Some(false));
 
         assert!(parse_manifest_args(&strs(&["--test-main", "shared"])).is_err());
         assert!(parse_manifest_args(&strs(&["--manifest", "a", "--manifest", "b"])).is_err());

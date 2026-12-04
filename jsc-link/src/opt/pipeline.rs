@@ -486,7 +486,10 @@ fn checked(
         cx.facts,
         cx.effects,
     );
-    if check_res.is_err() {
+    if let Err(err) = check_res {
+        if witness::strict_zero_failures() {
+            eprintln!("[witness] failure: {err:?}");
+        }
         stats.witnesses_failed += 1;
         return Err(Decline::Proof(ProofDecline::Witness));
     }

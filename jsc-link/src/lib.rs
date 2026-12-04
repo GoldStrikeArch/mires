@@ -34,4 +34,5 @@ pub(crate) use rcgjs_object::{
 };
 
 pub use link::run;
+pub use opt::witness::StrictZeroFailuresGuard;
 pub use plan_api::{link_plan, LinkPlan, LinkResult};

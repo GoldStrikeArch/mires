@@ -383,6 +383,16 @@ impl LaneRun {
         self.fat_str
     }
 
+    /// Total optimizer witnesses recorded across per-item passes and O-group passes.
+    pub(crate) fn witnesses_recorded(&self) -> u64 {
+        self.witnesses_recorded
+    }
+
+    /// Total optimizer witnesses that failed independent verification.
+    pub(crate) fn witnesses_failed(&self) -> u64 {
+        self.witnesses_failed
+    }
+
     /// The items the lowerer declined. The exit gate's number.
     pub(crate) fn fallback_count(&self) -> usize {
         self.outcomes

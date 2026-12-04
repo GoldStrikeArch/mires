@@ -131,6 +131,7 @@ function parseArgs(argv) {
     process.platform === "win32" ? "cargo-mires.exe" : "cargo-mires",
   );
   let witness = process.env.RCGJS_WITNESS_CHECK ?? "1";
+  let assertZeroWitnessFailures = null;
   let includeWasm = true;
   let includeNative = true;
   let timeAllProfiles = false;
@@ -174,6 +175,10 @@ function parseArgs(argv) {
       witness = argv[++i].trim();
     } else if (a.startsWith("--witness=")) {
       witness = a.slice("--witness=".length).trim();
+    } else if (a === "--assert-zero-witness-failures") {
+      assertZeroWitnessFailures = true;
+    } else if (a === "--no-assert-zero-witness-failures") {
+      assertZeroWitnessFailures = false;
     } else if (a === "--no-wasm") {
       includeWasm = false;
     } else if (a === "--no-native") {
@@ -194,8 +199,10 @@ Options:
   --warmup <N>               Warmup samples per run (default: 3)
   --json <path>              Receipt JSON output path (default: build/oracle/bench-receipt.json)
   --cargo-mires <path>       Path to cargo-mires binary
-  --witness <0|1>            RCGJS_WITNESS_CHECK value during build (default: 1)
-  --time-all-profiles        Also execute release-size bundles when included in --profiles
+  --witness <0|1>                   RCGJS_WITNESS_CHECK value during build (default: 1)
+  --assert-zero-witness-failures    Hard-fail build if any optimizer witness fails (default: on when --witness 1)
+  --no-assert-zero-witness-failures Allow silent witness fallbacks during build
+  --time-all-profiles               Also execute release-size bundles when included in --profiles
   --no-wasm                  Skip LLVM wasm32 build & execution
   --no-native                Skip native rustc -O reference build & execution
   -v, --verbose              Print build logs
@@ -246,6 +253,8 @@ Options:
     }
   }
 
+  const strictWitness = assertZeroWitnessFailures ?? (witness === "1");
+
   return {
     workloads: only ? WORKLOADS.filter((w) => only.includes(w.name)) : WORKLOADS,
     profiles: selectedProfiles,
@@ -257,6 +266,7 @@ Options:
     scorecardPath: path.join(path.dirname(jsonPath), "bench-scorecard.md"),
     cargoMires,
     witness,
+    assertZeroWitnessFailures: strictWitness,
     includeWasm,
     includeNative,
     timeAllProfiles,
@@ -452,7 +462,7 @@ function buildWasm(workload, verbose) {
   };
 }
 
-function buildMires(cargoMires, workload, profile, witness, verbose) {
+function buildMires(cargoMires, workload, profile, witness, assertZeroWitnessFailures, verbose) {
   const outDir = path.join(WORK_DIR, "mires-out", workload.name, profile);
   const targetDir = path.join(WORK_DIR, "mires-target");
   fs.rmSync(outDir, { recursive: true, force: true });
@@ -462,9 +472,21 @@ function buildMires(cargoMires, workload, profile, witness, verbose) {
     ...process.env,
     CARGO_NET_OFFLINE: "true",
     RCGJS_STR_PROV_DEBUG: "1",
-    RCGJS_WITNESS_CHECK: witness,
   };
   delete env.CARGO_INCREMENTAL;
+  if (witness === "1") {
+    env.RCGJS_WITNESS_CHECK = "1";
+    if (assertZeroWitnessFailures) {
+      env.RCGJS_WITNESS_STRICT = "1";
+    } else {
+      delete env.RCGJS_WITNESS_STRICT;
+      delete env.RCGJS_ASSERT_ZERO_WITNESS_FAILURES;
+    }
+  } else {
+    delete env.RCGJS_WITNESS_CHECK;
+    delete env.RCGJS_WITNESS_STRICT;
+    delete env.RCGJS_ASSERT_ZERO_WITNESS_FAILURES;
+  }
 
   const started = Date.now();
   const res = spawnSync(
@@ -500,6 +522,16 @@ function buildMires(cargoMires, workload, profile, witness, verbose) {
 
   const stderr = res.stderr || "";
   const fatStrMatch = stderr.match(/\[str-prov\] result: fat_str=(true|false)/);
+  const witnessMatches = [...stderr.matchAll(/\[witness\] recorded=(\d+) failed=(\d+)/g)];
+  const lastWitness = witnessMatches[witnessMatches.length - 1];
+  const witnesses = lastWitness
+    ? { recorded: Number(lastWitness[1]), failed: Number(lastWitness[2]) }
+    : null;
+  if (assertZeroWitnessFailures && witness === "1" && witnesses && witnesses.failed > 0) {
+    throw new Error(
+      `Witness verification reported ${witnesses.failed} failure(s) out of ${witnesses.recorded} recorded on ${workload.name} [${profile}]`,
+    );
+  }
   const sizes = measureDirJsBytes(outDir);
   const entryPath = path.join(outDir, `${workload.pkg}.mjs`);
   const entryText = fs.readFileSync(entryPath, "utf8");
@@ -512,6 +544,7 @@ function buildMires(cargoMires, workload, profile, witness, verbose) {
     entryPath,
     buildMs,
     fatStr,
+    witnesses,
     sizes,
   };
 }
@@ -955,10 +988,18 @@ function main() {
     }
 
     for (const profile of cfg.profiles) {
-      const built = buildMires(cfg.cargoMires, w, profile, cfg.witness, cfg.verbose);
+      const built = buildMires(
+        cfg.cargoMires,
+        w,
+        profile,
+        cfg.witness,
+        cfg.assertZeroWitnessFailures,
+        cfg.verbose,
+      );
       const profRecord = {
         buildMs: built.buildMs,
         fatStr: built.fatStr,
+        witnesses: built.witnesses,
         sizes: built.sizes,
         timings: {},
       };
@@ -967,8 +1008,11 @@ function main() {
           `  WARN: ${w.name} [${profile}] fat_str=${built.fatStr} (expected ${w.expectedFatStr})`,
         );
       }
+      const witnessNote = built.witnesses
+        ? ` witnesses=${built.witnesses.recorded}/${built.witnesses.failed}fail`
+        : "";
       console.log(
-        `  mires[${profile}]: fat_str=${built.fatStr} size=${fmtKB(built.sizes.raw)} / gz ${fmtKB(built.sizes.gzip9)} / br ${fmtKB(built.sizes.brotli11)} (build ${built.buildMs}ms)`,
+        `  mires[${profile}]: fat_str=${built.fatStr}${witnessNote} size=${fmtKB(built.sizes.raw)} / gz ${fmtKB(built.sizes.gzip9)} / br ${fmtKB(built.sizes.brotli11)} (build ${built.buildMs}ms)`,
       );
 
       if (timedProfiles.includes(profile)) {
