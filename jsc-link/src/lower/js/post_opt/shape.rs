@@ -5139,10 +5139,10 @@ fn stmts_definitely_throw(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::Labeled(_, inner) => {
-                if stmts_definitely_throw(std::slice::from_ref(inner.as_ref())) {
-                    return true;
-                }
+            Stmt::Labeled(_, inner)
+                if stmts_definitely_throw(std::slice::from_ref(inner.as_ref())) =>
+            {
+                return true;
             }
             _ => {}
         }

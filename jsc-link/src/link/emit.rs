@@ -388,7 +388,7 @@ fn rename_unit_items(
 /// or to `const` bindings). Both `"let"` and `"var"` are 3 UTF-16 code units, so `item.map`
 /// columns remain unchanged.
 fn rewrite_esm_static_let_to_var(item: &mut LinkItem, opts: &Opts) {
-    if item.kind != ItemKind::Static || opts.modules != Modules::Esm || !opts.var_hoisted_locals() {
+    if item.kind != ItemKind::Static || opts.modules != Modules::Esm || !opts.esm_var_statics() {
         return;
     }
     let Some(tok) = crate::jslex::Lexer::new(&item.js).find(|tok| !tok.is_trivia()) else {
@@ -397,8 +397,7 @@ fn rewrite_esm_static_let_to_var(item: &mut LinkItem, opts: &Opts) {
     if tok.kind != TokenKind::Ident || tok.text(&item.js) != "let" {
         return;
     }
-    if !item.js[tok.end..]
-        .as_bytes()
+    if !item.js.as_bytes()[tok.end..]
         .first()
         .is_some_and(u8::is_ascii_whitespace)
     {
@@ -2367,7 +2366,7 @@ assert.strictEqual(bare('ok'), 'ok');
         assert_eq!(renamed_esm[1].js, "// hi\nvar $__mires_i64_hi = 0;\n");
         assert_eq!(renamed_esm[2].js, "const $c1 = 42;\n");
 
-        // ESM + ReleaseSpeed with optimizer off keeps `let ` (matching `var_hoisted_locals`).
+        // ESM + ReleaseSpeed with optimizer off keeps `let ` (matching `esm_var_statics`).
         let esm_speed_unopt = Opts {
             modules: Modules::Esm,
             profile: Some(crate::opts::Profile::ReleaseSpeed),

@@ -4050,6 +4050,251 @@ mod unit {
     }
 
     #[test]
+    fn forward_slice_views_prefers_exact_u8_ref_over_peeled_newtype_u8_ref() {
+        // Regression test for `crates/miniz_oxide` `opt/sroa: JIR-R deref` verifier failure:
+        // If `TypeTable` contains `&Newtype(u8)` (e.g. `&MaybeUninit<u8>`, whose `peeled` type
+        // is `u8`) with a lower `TypeId` than `&u8`, `find_imm_u8_ref_ty` must still select exact
+        // `&u8` so `Deref(BorrowView)` returning `u8` passes `Func::verify`.
+        use crate::jir::semantic::{CastKind, ConstTree};
+
+        const NEWTYPE_U8: TypeId = TypeId(28);
+        const REF_NEWTYPE_U8: TypeId = TypeId(29);
+        const U8: TypeId = TypeId(30);
+        const U32: TypeId = TypeId(31);
+        const SLICE_U8: TypeId = TypeId(32);
+        const REF_SLICE_U8: TypeId = TypeId(33);
+        const RAW_U8: TypeId = TypeId(34);
+        const REF_U8: TypeId = TypeId(35);
+        const ARR4_U8: TypeId = TypeId(36);
+        const RAW_ARR4: TypeId = TypeId(37);
+        const REF_ARR4: TypeId = TypeId(38);
+        const RAW_SLICE_U8: TypeId = TypeId(39);
+
+        let mut tbl = table();
+        let int_desc = |id: TypeId, bits: u32| {
+            let mut d = descriptor(
+                id,
+                TypeKind::Integer {
+                    signed: false,
+                    bits,
+                },
+                js(id, Vec::new(), false),
+            );
+            d.layout.size = Some(u64::from(bits / 8));
+            d.layout.align = Some(u64::from(bits / 8));
+            d.js.int = Some(crate::jir::types::IntFacts {
+                signed: false,
+                bits,
+                repr: crate::jir::types::IntRepr::Number,
+            });
+            d
+        };
+        tbl.insert(int_desc(U8, 8));
+        tbl.insert(int_desc(U32, 32));
+        // Transparent newtype wrapping `u8`, inserted at lower TypeIds than `REF_U8`.
+        let mut nt_desc = descriptor(
+            NEWTYPE_U8,
+            TypeKind::Tuple(vec![U8]),
+            js(U8, Vec::new(), false),
+        );
+        nt_desc.layout.size = Some(1);
+        nt_desc.layout.align = Some(1);
+        tbl.insert(nt_desc);
+        tbl.insert(descriptor(
+            REF_NEWTYPE_U8,
+            TypeKind::Reference {
+                pointee: NEWTYPE_U8,
+                mutable: false,
+            },
+            js(REF_NEWTYPE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            SLICE_U8,
+            TypeKind::Slice(U8),
+            js(SLICE_U8, Vec::new(), true),
+        ));
+        tbl.insert(descriptor(
+            REF_SLICE_U8,
+            TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            js(REF_SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            RAW_SLICE_U8,
+            TypeKind::RawPointer {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            js(RAW_SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            RAW_U8,
+            TypeKind::RawPointer {
+                pointee: U8,
+                mutable: false,
+            },
+            js(RAW_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_U8,
+            TypeKind::Reference {
+                pointee: U8,
+                mutable: false,
+            },
+            js(REF_U8, Vec::new(), false),
+        ));
+        let mut arr4_d = descriptor(
+            ARR4_U8,
+            TypeKind::Array {
+                element: U8,
+                length: 4,
+            },
+            js(ARR4_U8, Vec::new(), true),
+        );
+        arr4_d.layout.size = Some(4);
+        tbl.insert(arr4_d);
+        tbl.insert(descriptor(
+            RAW_ARR4,
+            TypeKind::RawPointer {
+                pointee: ARR4_U8,
+                mutable: false,
+            },
+            js(RAW_ARR4, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_ARR4,
+            TypeKind::Reference {
+                pointee: ARR4_U8,
+                mutable: false,
+            },
+            js(REF_ARR4, Vec::new(), false),
+        ));
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 72,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![REF_SLICE_U8],
+                result: U8,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE_U8, NO_ORIGIN);
+        let raw_s = b.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Value(slice),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            RAW_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let base_p = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_s,
+                from: RAW_SLICE_U8,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            NO_ORIGIN,
+        );
+        let c4 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let sv = b.op(
+            entry,
+            OpKind::SliceView {
+                ptr: base_p,
+                len: c4,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let sv_raw = b.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Value(sv),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            RAW_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let arr_ptr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: sv_raw,
+                from: RAW_SLICE_U8,
+                to: RAW_ARR4,
+            },
+            RAW_ARR4,
+            NO_ORIGIN,
+        );
+        let arr_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr_ptr),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_ARR4,
+            NO_ORIGIN,
+        );
+        let arr_val = b.op(entry, OpKind::Deref(arr_ref), ARR4_U8, NO_ORIGIN);
+        let elem_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr_val),
+                path: vec![Proj::ConstantIndex {
+                    offset: 1,
+                    min_length: 4,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_U8,
+            NO_ORIGIN,
+        );
+        let out = b.op(entry, OpKind::Deref(elem_ref), U8, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(out)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-func verify");
+
+        run(&mut func, &tbl);
+        func.verify(&tbl)
+            .expect("post-func verify must not pick &Newtype(u8) for u8 Deref");
+        assert!(
+            func.blocks[entry].plain_ops.iter().all(|op| {
+                !matches!(op.kind, OpKind::BorrowView { .. })
+                    || op
+                        .result
+                        .is_none_or(|r| func.values[r].ty != REF_NEWTYPE_U8)
+            }),
+            "BorrowView must use exact &u8 rather than &Newtype(u8)"
+        );
+    }
+
+    #[test]
     fn decompose_byte_ptr_stores_splits_u32_and_array_writes_into_u8_stores() {
         use crate::jir::semantic::CastKind;
 

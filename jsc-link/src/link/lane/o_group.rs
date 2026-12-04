@@ -542,8 +542,8 @@ struct PrePruneRangeOutcome {
     witnesses_failed: u32,
 }
 
-/// Runs `opt/range` (with optional interprocedural `effects`) + transactional witness verification
-/// + cleanup `dce` on functions containing `BoundsCheck` asserts right before `prune_invoke`, so
+/// Runs `opt/range` (with optional interprocedural `effects`), transactional witness verification,
+/// and cleanup `dce` on functions containing `BoundsCheck` asserts right before `prune_invoke`, so
 /// proven-safe bounds checks do not force `DirectThrow(UnwindingAssert)` and keep `RTerm::Invoke`.
 fn run_pre_prune_range(
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,

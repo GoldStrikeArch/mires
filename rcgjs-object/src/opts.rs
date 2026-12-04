@@ -566,13 +566,24 @@ impl Opts {
         matches!(self.optimizer, OptimizerMode::On)
     }
 
+    /// Whether module-level ESM `ItemKind::Static` `let` bindings should be rewritten to `var`.
+    ///
+    /// Active under optimized [`Profile::ReleaseSpeed`] builds to eliminate cross-function ESM
+    /// Module Environment Record TDZ checks on mutable statics while preserving `let` in `dev`,
+    /// `release-size`, and unprofiled builds.
+    pub const fn esm_var_statics(&self) -> bool {
+        self.is_optimized() && matches!(self.profile, Some(Profile::ReleaseSpeed))
+    }
+
     /// Whether hoisted top-level function locals should be emitted with `var` instead of `let`.
     ///
-    /// Active under optimized [`Profile::ReleaseSpeed`] builds to avoid JS engine TDZ checks on
-    /// function-top hoisted locals while preserving `let` in `dev`, `release-size`, and
-    /// unprofiled builds.
+    /// Disabled by default: modern V8 (TurboFan/Maglev) and JavaScriptCore (DFG/FTL) already
+    /// eliminate TDZ checks on function-top `let` declarations, while widening function locals to
+    /// `var` regresses JSC register allocation/tier-up (e.g. `toml` and `pulldown-cmark` on Bun)
+    /// and yields no net gain on V8 over keeping lexical `let` inside functions alongside
+    /// [`Self::esm_var_statics`] at module scope.
     pub const fn var_hoisted_locals(&self) -> bool {
-        self.is_optimized() && matches!(self.profile, Some(Profile::ReleaseSpeed))
+        false
     }
 
     /// Whether a rendered source file is inside the configured workspace.
@@ -1234,6 +1245,7 @@ mod tests {
         assert_eq!(dev.optimizer, OptimizerMode::Off);
         assert_eq!(dev.optimizer_passes, OptimizerPassMask::ALL);
         assert!(!dev.is_optimized());
+        assert!(!dev.esm_var_statics());
         assert!(!dev.var_hoisted_locals());
         assert_eq!(dev.ecma_target, EcmaTarget::Latest);
         assert_eq!(dev.str_repr, StrRepr::Bytes);
@@ -1284,7 +1296,8 @@ mod tests {
             assert_eq!(opts.profile, Some(expected_profile), "{name}");
             assert_eq!(opts.ecma_target, expected_target, "{name}");
             assert_eq!(opts.optimizer_passes, expected_passes, "{name}");
-            assert_eq!(opts.var_hoisted_locals(), expected_var, "{name}");
+            assert_eq!(opts.esm_var_statics(), expected_var, "{name}");
+            assert!(!opts.var_hoisted_locals(), "{name}");
             assert_eq!(opts.str_repr, StrRepr::Bytes, "{name}");
             assert_eq!(opts.minify, MinifyMode::All, "{name}");
             assert!(opts.minify.is_enabled(), "{name}");
@@ -1430,6 +1443,7 @@ mod tests {
         assert_eq!(unprofiled_opt.profile, None);
         assert_eq!(unprofiled_opt.ecma_target, EcmaTarget::Latest);
         assert!(unprofiled_opt.applies(OptimizerPass::LinkDedup));
+        assert!(!unprofiled_opt.esm_var_statics());
         assert!(!unprofiled_opt.var_hoisted_locals());
 
         // `ReleaseSpeed` defaults to `Latest` and disables `LinkDedup` while keeping all other
@@ -1446,7 +1460,8 @@ mod tests {
         ] {
             assert!(speed.applies(pass), "{pass:?}");
         }
-        assert!(speed.var_hoisted_locals());
+        assert!(speed.esm_var_statics());
+        assert!(!speed.var_hoisted_locals());
 
         // `ReleaseSize` keeps `Es2018` and `LinkDedup` enabled.
         let size = opts_of("js-profile=release-size");
@@ -1454,6 +1469,7 @@ mod tests {
         for pass in OptimizerPass::ORDERED {
             assert!(size.applies(pass), "{pass:?}");
         }
+        assert!(!size.esm_var_statics());
         assert!(!size.var_hoisted_locals());
 
         // Explicit `js-ecma-target=2018` beats `release-speed` on either side.
@@ -1498,7 +1514,8 @@ mod tests {
             assert!(opts.applies(OptimizerPass::Sroa), "{line}");
         }
 
-        // Disabling the optimizer turns off `var_hoisted_locals` too.
+        // Disabling the optimizer turns off `esm_var_statics` too.
+        assert!(!opts_of("js-profile=release-speed js-opt=off").esm_var_statics());
         assert!(!opts_of("js-profile=release-speed js-opt=off").var_hoisted_locals());
 
         // Malformed delta specs report an error.

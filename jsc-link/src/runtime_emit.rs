@@ -396,11 +396,13 @@ enum RenderKind {
     InlineDirect,
 }
 
+type MinimalShimSubset = (Vec<String>, BTreeSet<String>, BTreeMap<String, String>);
+
 fn resolve_minimal_subset(
     index: &ShimIndex,
     direct: &BTreeSet<String>,
     prune_dead_branches: bool,
-) -> Result<(Vec<String>, BTreeSet<String>, BTreeMap<String, String>), String> {
+) -> Result<MinimalShimSubset, String> {
     let mut needed = index.closure(direct);
     let missing: Vec<&str> = needed
         .iter()
@@ -2822,7 +2824,7 @@ fn is_object_method_name(ctx: &FnMangleCtx<'_>, idx: usize) -> bool {
         return false;
     }
     ctx.delim.pair_close.get(&(idx + 1)).is_some_and(|&cp| {
-        cp + 1 <= body_end
+        cp < body_end
             && tokens[cp + 1].token.kind == TokenKind::Punct
             && tokens[cp + 1].token.text(source) == "{"
     })
@@ -3211,10 +3213,10 @@ fn find_stmt_end(ctx: &FnMangleCtx<'_>, start: usize, depth: usize) -> Option<us
     if first.token.kind == TokenKind::Ident {
         match text {
             "if" => {
-                if start + 1 <= limit && tokens[start + 1].token.text(source) == "(" {
+                if start < limit && tokens[start + 1].token.text(source) == "(" {
                     let cp = *ctx.delim.pair_close.get(&(start + 1))?;
                     let then_end = find_stmt_end(ctx, cp + 1, depth + 1)?;
-                    if then_end + 1 <= limit
+                    if then_end < limit
                         && tokens[then_end + 1].token.kind == TokenKind::Ident
                         && tokens[then_end + 1].token.text(source) == "else"
                     {
@@ -3246,7 +3248,7 @@ fn find_stmt_end(ctx: &FnMangleCtx<'_>, start: usize, depth: usize) -> Option<us
                     && tokens[body_end + 2].token.text(source) == "("
                 {
                     let cp = *ctx.delim.pair_close.get(&(body_end + 2))?;
-                    if cp + 1 <= limit && tokens[cp + 1].token.text(source) == ";" {
+                    if cp < limit && tokens[cp + 1].token.text(source) == ";" {
                         return Some(cp + 1);
                     }
                     return Some(cp);
@@ -3254,18 +3256,18 @@ fn find_stmt_end(ctx: &FnMangleCtx<'_>, start: usize, depth: usize) -> Option<us
                 return None;
             }
             "switch" => {
-                if start + 1 <= limit && tokens[start + 1].token.text(source) == "(" {
+                if start < limit && tokens[start + 1].token.text(source) == "(" {
                     let cp = *ctx.delim.pair_close.get(&(start + 1))?;
-                    if cp + 1 <= limit && tokens[cp + 1].token.text(source) == "{" {
+                    if cp < limit && tokens[cp + 1].token.text(source) == "{" {
                         return ctx.delim.pair_close.get(&(cp + 1)).copied();
                     }
                 }
                 return None;
             }
             "try" => {
-                if start + 1 <= limit && tokens[start + 1].token.text(source) == "{" {
+                if start < limit && tokens[start + 1].token.text(source) == "{" {
                     let mut end = *ctx.delim.pair_close.get(&(start + 1))?;
-                    while end + 1 <= limit && tokens[end + 1].token.kind == TokenKind::Ident {
+                    while end < limit && tokens[end + 1].token.kind == TokenKind::Ident {
                         match tokens[end + 1].token.text(source) {
                             "catch" => {
                                 let mut b = end + 2;
@@ -3395,7 +3397,7 @@ fn collect_local_edits_for_fn(
         // mark inner idents unsafe so shorthand keys and defaults are never renamed.
         if tok.token.kind == TokenKind::Punct && matches!(text, "{" | "[") {
             if let Some(&close) = delim.pair_close.get(&idx) {
-                let followed_by_destr = close + 1 <= span.body_end
+                let followed_by_destr = close < span.body_end
                     && ((tokens[close + 1].token.kind == TokenKind::Punct
                         && tokens[close + 1].token.text(source) == "=")
                         || (tokens[close + 1].token.kind == TokenKind::Ident
@@ -3410,7 +3412,7 @@ fn collect_local_edits_for_fn(
             continue;
         }
         let prev_text = (idx > span.params_start).then(|| tokens[idx - 1].token.text(source));
-        let next_tok = (idx + 1 <= span.body_end).then_some(&tokens[idx + 1]);
+        let next_tok = (idx < span.body_end).then_some(&tokens[idx + 1]);
         let next_text = next_tok.map(|t| t.token.text(source));
         let in_brace = tok.enclosing_delim == Some(DelimKind::Brace);
 

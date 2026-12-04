@@ -657,7 +657,6 @@ fn matches_len_minus_const(
 }
 
 fn find_imm_ref_ty(table: &TypeTable, target_ty: TypeId) -> Option<TypeId> {
-    let peeled = table.peeled(target_ty);
     table
         .descriptors()
         .iter()
@@ -668,7 +667,7 @@ fn find_imm_ref_ty(table: &TypeTable, target_ty: TypeId) -> Option<TypeId> {
                     TypeKind::Reference {
                         pointee,
                         mutable: false
-                    } if table.peeled(pointee) == peeled
+                    } if pointee == target_ty
                 )
         })
         .map(|d| d.id)

@@ -6860,4 +6860,257 @@ mod tests {
             "shared `&str` static reached transitively through `!R` outer static must fail closed"
         );
     }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "self-contained fixture constructing functions for transitive shared_clones region test"
+    )]
+    fn shared_clone_callee_propagates_transitively_into_shared_clones() {
+        // Regression test for the `DebugTuple` region-leak bug (`coretests::result::test_fmt_default`):
+        // When `!R` (`main`) calls `shared_mid` (which is also called from `R_up` `fat_entry`, so
+        // `shared_mid` enters `shared_clones` with its original copy remaining in `!R`), any
+        // `R \ R_up` callee `shared_leaf` reachable only from `shared_mid` is transitively
+        // reachable from `!R` and MUST also be classified into `shared_clones` rather than
+        // `fat_only`.
+        let mut fb = FixtureBuilder::new();
+        let entry_sym = fb.interns.intern_str("fat_entry");
+        let mid_sym = fb.interns.intern_str("shared_mid");
+        let leaf_sym = fb.interns.intern_str("shared_leaf");
+        let lit_sym = fb.interns.intern_str("hello");
+
+        // Exported `main()` (!R) calls both `fat_entry()` and `shared_mid("hello")`.
+        let main_fn = make_func(
+            99,
+            1,
+            vec![],
+            fb.usize_ty,
+            vec![fb.usize_ty, fb.ref_str_ty, fb.unit_ty],
+            vec![
+                op(
+                    Some(0),
+                    OpKind::Call {
+                        callee: Callee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 99,
+                                    local_hash: 2,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: entry_sym,
+                        },
+                        function: None,
+                        args: vec![],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                        host: None,
+                    },
+                ),
+                op(Some(1), OpKind::Const(ConstTree::Str(lit_sym))),
+                op(
+                    Some(2),
+                    OpKind::Call {
+                        callee: Callee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 99,
+                                    local_hash: 3,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: mid_sym,
+                        },
+                        function: None,
+                        args: vec![ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                        host: None,
+                    },
+                ),
+            ],
+            RTerm::Return(Some(ValueId(0))),
+        );
+
+        // `fat_entry()` is in `R_up` (triggers fat_str via ptr sub) and calls `shared_mid("hello")`.
+        let fat_entry_fn = make_func(
+            99,
+            2,
+            vec![],
+            fb.usize_ty,
+            vec![
+                fb.ref_str_ty,
+                fb.ptr_u8_ty,
+                fb.usize_ty,
+                fb.usize_ty,
+                fb.unit_ty,
+            ],
+            vec![
+                op(Some(0), OpKind::Const(ConstTree::Str(lit_sym))),
+                op(
+                    Some(1),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: fb.ref_str_ty,
+                        to: fb.ptr_u8_ty,
+                    },
+                ),
+                op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(1),
+                        from: fb.ptr_u8_ty,
+                        to: fb.usize_ty,
+                    },
+                ),
+                op(
+                    Some(3),
+                    OpKind::Binary {
+                        op: BinaryOp::Sub,
+                        l: ValueId(2),
+                        r: ValueId(2),
+                        ty: fb.usize_ty,
+                    },
+                ),
+                op(
+                    Some(4),
+                    OpKind::Call {
+                        callee: Callee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 99,
+                                    local_hash: 3,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: mid_sym,
+                        },
+                        function: None,
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                        host: None,
+                    },
+                ),
+            ],
+            RTerm::Return(Some(ValueId(3))),
+        );
+
+        // `shared_mid(&str)` is called from both `main` (!R) and `fat_entry` (R_up), and calls
+        // `shared_leaf(&str)` (which has NO direct caller in pure !R).
+        let shared_mid_fn = make_func(
+            99,
+            3,
+            vec![fb.ref_str_ty],
+            fb.unit_ty,
+            vec![fb.unit_ty],
+            vec![op(
+                Some(1),
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 4,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: leaf_sym,
+                    },
+                    function: None,
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+            )],
+            RTerm::Return(None),
+        );
+
+        let shared_leaf_fn = make_func(
+            99,
+            4,
+            vec![fb.ref_str_ty],
+            fb.unit_ty,
+            vec![],
+            vec![],
+            RTerm::Return(None),
+        );
+
+        let (main_k, main_item, main_f) = fb.make_item(
+            "main",
+            "user",
+            99,
+            1,
+            Linkage::exported("main".into()),
+            &["fat_entry", "shared_mid"],
+            main_fn,
+        );
+        let (entry_k, entry_item, entry_f) = fb.make_item(
+            "fat_entry",
+            "user",
+            99,
+            2,
+            Linkage::internal(),
+            &["shared_mid"],
+            fat_entry_fn,
+        );
+        let (mid_k, mid_item, mid_f) = fb.make_item(
+            "shared_mid",
+            "user",
+            99,
+            3,
+            Linkage::internal(),
+            &["shared_leaf"],
+            shared_mid_fn,
+        );
+        let (leaf_k, leaf_item, leaf_f) = fb.make_item(
+            "shared_leaf",
+            "user",
+            99,
+            4,
+            Linkage::internal(),
+            &[],
+            shared_leaf_fn,
+        );
+
+        let mut table = BTreeMap::new();
+        table.insert(main_k.clone(), main_item);
+        table.insert(entry_k.clone(), entry_item);
+        table.insert(mid_k.clone(), mid_item);
+        table.insert(leaf_k.clone(), leaf_item);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(main_k, Ok(main_f));
+        funcs.insert(entry_k.clone(), Ok(entry_f));
+        funcs.insert(mid_k.clone(), Ok(mid_f));
+        funcs.insert(leaf_k.clone(), Ok(leaf_f));
+
+        let region = compute_fat_region_with_mode(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &crate::lower::js::unsize::VtableIndex::new(),
+            &[],
+            false,
+            true,
+            StrProvenanceMode::Auto,
+        );
+        assert!(region.enabled, "region should activate around fat_entry");
+        assert!(region.fat_only.contains(&entry_k));
+        assert!(
+            region.shared_clones.contains(&mid_k),
+            "shared_mid must be in shared_clones"
+        );
+        assert!(
+            region.shared_clones.contains(&leaf_k),
+            "shared_leaf (called only by shared_mid) must transitively enter shared_clones"
+        );
+        assert!(
+            !region.fat_only.contains(&leaf_k),
+            "shared_leaf must NOT be misclassified as fat_only"
+        );
+    }
 }

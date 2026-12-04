@@ -859,7 +859,7 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
             "__mires_ct".to_owned(),
             "function __mires_ct() { return 'user'; }\n".to_owned(),
         );
-        let owned = vec![
+        let owned = [
             collision_item,
             make_exported_fn(
                 zero_ctor.clone(),

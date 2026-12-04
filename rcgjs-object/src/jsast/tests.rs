@@ -2014,7 +2014,7 @@ fn print_options_from_opts_matches_profile_defaults() {
             style: Style::Compact,
             target: EcmaTarget::Latest,
             str_repr: crate::opts::StrRepr::Bytes,
-            var_hoisted_locals: true,
+            var_hoisted_locals: false,
         }
     );
     assert_eq!(
