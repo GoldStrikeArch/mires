@@ -34,6 +34,7 @@ pub mod range;
 pub mod slice_forward;
 pub mod slice_iter;
 pub(crate) mod tx;
+pub(crate) mod type_id_fold;
 pub mod witness;
 
 #[allow(unused_imports, reason = "re-exported for optimizer unit tests")]

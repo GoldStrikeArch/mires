@@ -2123,6 +2123,37 @@ pub(crate) fn classify_pod_elem_dag(
     Some((total_size / elem_size, jsast::array(builder.nodes)))
 }
 
+/// Builds an element-indexed POD DAG for a fixed-length (possibly nested) array type
+/// `[[T; R]; C]` in units of its leaf element `elem_ty`, used for equal-size nested-array
+/// reshapes such as `nalgebra::ArrayStorage::reshape_generic` (`[[f64; 2]; 3] -> [[f64; 3]; 2]`).
+pub(crate) fn classify_nested_array_elem_dag(
+    table: &TypeTable,
+    interns: &Interns,
+    arr_ty: TypeId,
+    elem_ty: TypeId,
+) -> Option<(u64, Expr)> {
+    let arr = table.peeled(arr_ty);
+    let elem = table.peeled(elem_ty);
+    if arr == elem {
+        return None;
+    }
+    let desc = table.get(arr)?;
+    if !desc.layout.sized || desc.layout.zst || !matches!(desc.kind, TypeKind::Array { .. }) {
+        return None;
+    }
+    let total_size = desc.layout.size?;
+    let elem_size = value::size_of(table, elem)?;
+    if total_size == 0 || elem_size == 0 || !total_size.is_multiple_of(elem_size) {
+        return None;
+    }
+    let mut builder = PodElemDagBuilder::new(table, interns, elem, elem_size, false);
+    let root = builder.build(arr, 0)?;
+    if root + 1 != builder.nodes.len() || !builder.has_leaf {
+        return None;
+    }
+    Some((total_size / elem_size, jsast::array(builder.nodes)))
+}
+
 /// Finds the unique non-ZST direct leaf scalar type of a zero-padding homogeneous aggregate
 /// (`Struct` or `Tuple`) and returns `(leaf_ty, count, dag)`.
 pub(crate) fn classify_pod_elem_dag_auto(

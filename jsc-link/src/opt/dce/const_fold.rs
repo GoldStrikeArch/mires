@@ -463,8 +463,9 @@ pub(super) fn fold_constant_comparisons(
     witnesses: &mut Vec<Witness>,
 ) -> bool {
     let mut constants: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
+    let mut const_type_ids: BTreeMap<ValueId, u128> = BTreeMap::new();
     for _ in 0..8 {
-        let before = constants.len();
+        let before = constants.len() + const_type_ids.len();
         for block in &func.blocks {
             for op in block.all_ops() {
                 let Some(result) = op.result else {
@@ -477,9 +478,31 @@ pub(super) fn fold_constant_comparisons(
                     OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
                         constants.insert(result, (*bits, *bytes));
                     }
+                    OpKind::Const(tree) => {
+                        if let Some((_, bits)) =
+                            crate::opt::type_id_fold::extract_const_type_id(tree)
+                        {
+                            const_type_ids.insert(result, bits);
+                        }
+                    }
                     OpKind::Copy(src) | OpKind::Move(src) => {
                         if let Some(c) = constants.get(src).copied() {
                             constants.insert(result, c);
+                        }
+                        if let Some(&bits) = const_type_ids.get(src) {
+                            const_type_ids.insert(result, bits);
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v,
+                        to,
+                        ..
+                    } => {
+                        if let Some(&bits) = const_type_ids.get(v) {
+                            if table.int_info(*to).is_some_and(|(_, b)| b == 128) {
+                                constants.insert(result, (bits, 16));
+                            }
                         }
                     }
                     OpKind::Cast {
@@ -534,7 +557,7 @@ pub(super) fn fold_constant_comparisons(
                 }
             }
         }
-        if constants.len() == before {
+        if constants.len() + const_type_ids.len() == before {
             break;
         }
     }

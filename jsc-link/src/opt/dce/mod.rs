@@ -99,6 +99,36 @@ impl CfgCache {
     }
 }
 
+/// Always-on constant-CFG simplification used after compile-time `TypeId` folding so dead
+/// type-specialized branches (`if TypeId::of::<A>() == TypeId::of::<B>()`) are pruned before
+/// lowering and reachability in both `dev` and `release`.
+pub(crate) fn prune_constant_cfg(func: &mut Func, table: &TypeTable) -> bool {
+    let mut changed = false;
+    let mut cfg = CfgCache::new();
+    let mut witnesses = Vec::new();
+    for _ in 0..ROUNDS {
+        let mut round = false;
+        round |= const_fold::fold_constant_comparisons(func, table, &mut witnesses);
+        if const_fold::fold_constant_switches(func, table, &mut witnesses) {
+            cfg.invalidate();
+            round = true;
+        }
+        if jump_thread::remove_unreachable_blocks(func, &cfg) {
+            cfg.invalidate();
+            round = true;
+        }
+        round |= cleanup::remove_trivial_params(func, true);
+        changed |= round;
+        if !round {
+            break;
+        }
+    }
+    if changed || cleanup::has_orphaned_values(func) {
+        cleanup::compact_values(func);
+    }
+    changed
+}
+
 /// [`run_with`] under default options, discarding witnesses: the tests' spelling.
 #[cfg(test)]
 pub(crate) fn run(func: &mut Func, table: &TypeTable) -> bool {

@@ -2380,6 +2380,14 @@ impl<'a> JsCx<'a> {
         let (Some(from_size), Some(to_size)) = (size_of(table, from), size_of(table, to)) else {
             return unsupported(self);
         };
+        if same_array_repr(table, from, to, 0) {
+            return Ok(value);
+        }
+        if let Some(reshaped) =
+            self.try_cast_nested_array_reshape(from, to, from_size, to_size, &value)
+        {
+            return Ok(reshaped);
+        }
         let is_vec_alloc_hook = matches!(
             self.items.get(&self.func.item).and_then(|e| e.standard),
             Some(
@@ -5088,6 +5096,45 @@ impl<'a> JsCx<'a> {
     }
 
     /// Windows a thin pointer into a `*const/mut [E; N]` slot when `from` matches `E` or is a
+    /// Equal-size distinct-shape nested array reshape (e.g. `nalgebra::ArrayStorage::reshape_generic`
+    /// casting `[[f64; 2]; 3] -> [[f64; 3]; 2]`): unwindows to the shared leaf element and re-wraps
+    /// via `__rt.pod_unelem_view`.
+    fn try_cast_nested_array_reshape(
+        &self,
+        from: TypeId,
+        to: TypeId,
+        from_size: u64,
+        to_size: u64,
+        value: &Expr,
+    ) -> Option<Expr> {
+        if from_size != to_size || from_size == 0 {
+            return None;
+        }
+        let table = self.table;
+        let (from_leaf, from_dims) = peel_nested_arrays(table, from)?;
+        let (to_leaf, to_dims) = peel_nested_arrays(table, to)?;
+        let from_total = from_dims
+            .iter()
+            .try_fold(1u64, |acc, &n| acc.checked_mul(n))?;
+        let to_total = to_dims
+            .iter()
+            .try_fold(1u64, |acc, &n| acc.checked_mul(n))?;
+        if from_leaf != to_leaf || from_dims == to_dims || from_total == 0 || from_total != to_total
+        {
+            return None;
+        }
+        let (count, dag) =
+            super::pod_codec::classify_nested_array_elem_dag(table, self.interns, to, to_leaf)?;
+        let mut flat = value.clone();
+        for len in from_dims {
+            flat = Self::lower_unwindow(flat, len);
+        }
+        Some(jsast::rt_call(
+            "pod_unelem_view",
+            vec![flat, jsast::num(count as f64), dag],
+        ))
+    }
+
     /// 1-byte pointer re-keyed to `E` (`ptr.rs::cast_pointer_to_array`).
     #[allow(
         clippy::too_many_arguments,
@@ -5111,7 +5158,8 @@ impl<'a> JsCx<'a> {
         let element = table.peeled(to_element);
         let width = *length;
         let element_size = size_of(table, element);
-        let keyed = if element == from {
+        let same_elem = same_array_repr(table, element, from, 0);
+        let keyed = if same_elem {
             Some(value.clone())
         } else if from_size == 1
             && !table.is_indirect(from)
@@ -5184,10 +5232,10 @@ impl<'a> JsCx<'a> {
         } else {
             None
         }?;
-        if width == 1 && element == from {
+        if width == 1 && same_elem {
             return Some(jsast::rt_call("pod_window_slot", vec![keyed]));
         }
-        if element != from {
+        if !same_elem {
             return Some(jsast::rt_call(
                 "pod_window_slot",
                 vec![keyed, jsast::num(width as f64)],
@@ -7025,6 +7073,47 @@ fn is_distinct_homogeneous_elems_pair(
         return false;
     };
     super::pod_codec::classify_pod_elem_dag(table, interns, to, leaf_ty, true).is_some()
+}
+
+/// Whether `a` and `b` have identical JS array representation after peeling transparent wrappers
+/// (e.g. `[[MaybeUninit<f64>; 3]; 3]` vs `[[f64; 3]; 3]` in `nalgebra::DefaultAllocator::assume_init`).
+fn same_array_repr(table: &TypeTable, a: TypeId, b: TypeId, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let a = table.peeled(a);
+    let b = table.peeled(b);
+    if a == b {
+        return true;
+    }
+    match (value::kind(table, a), value::kind(table, b)) {
+        (
+            Some(TypeKind::Array {
+                element: ea,
+                length: la,
+            }),
+            Some(TypeKind::Array {
+                element: eb,
+                length: lb,
+            }),
+        ) if la == lb => same_array_repr(table, *ea, *eb, depth + 1),
+        _ => false,
+    }
+}
+
+/// Peels nested `TypeKind::Array` layers (outermost-first), returning `(leaf_peeled, dims)` when
+/// `ty` is at least one array layer deep.
+fn peel_nested_arrays(table: &TypeTable, ty: TypeId) -> Option<(TypeId, Vec<u64>)> {
+    let mut cur = table.peeled(ty);
+    let mut dims = Vec::new();
+    while let Some(TypeKind::Array { element, length }) = value::kind(table, cur) {
+        dims.push(*length);
+        cur = table.peeled(*element);
+        if dims.len() > 8 {
+            return None;
+        }
+    }
+    (!dims.is_empty()).then_some((cur, dims))
 }
 
 /// Whether `from` and `to` are two distinct homogeneous-byte aggregates (e.g.

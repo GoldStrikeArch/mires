@@ -237,10 +237,10 @@
     },
     {
       "id": "MIRES-ECO-015",
-      "status": "open",
+      "status": "fixed",
       "crate": "nalgebra",
       "version": "0.34.2",
-      "test": "Matrix / DMatrix / SVD instantiation",
+      "test": "Matrix / DMatrix / reshape_generic / BLAS / LU / QR / Cholesky / Eigen / Schur / SVD",
       "profiles": [
         "dev",
         "release-size",
@@ -248,11 +248,11 @@
       ],
       "kind": "compile_refusal",
       "error": "rustc_codegen_js cannot cast MaybeUninit<f64> -> [[f64; N]; M] (default_allocator.rs:58) and type_id-guarded Matrix<Dyn,Dyn> -> Matrix<Const<2>,Const<2>> / SVD pointer casts (linalg/svd.rs:132-140)",
-      "mitigation": "Documented as compile-blocked candidate in oracle/CRATES-FINDINGS.md §2.1; glam, euclid, kurbo, geo, lyon, spade onboarded instead."
+      "mitigation": "Fixed via same_array_repr & try_cast_nested_array_reshape in jsc-link/src/lower/js/{ptr,pod_codec}.rs and always-on Stage A TypeId::of constant-folding & dead-branch pruning in jsc-link/src/opt/{type_id_fold,dce}.rs + driver.rs. Added oracle/crates/tests/nalgebra.rs wired into oracle/run-oracle.mjs (verified 3/3 x 3 profiles with --diff and RCGJS_WITNESS_CHECK=1)."
     },
     {
       "id": "MIRES-ECO-016",
-      "status": "open",
+      "status": "deferred",
       "crate": "bumpalo",
       "version": "3.20.4",
       "test": "bumpalo::Bump::new() / alloc",
@@ -261,9 +261,9 @@
         "release-size",
         "release-speed"
       ],
-      "kind": "compile_refusal",
-      "error": "bumpalo-3.20.4/src/lib.rs:436: JIR encoding declined: a pointer into part of a static is not encoded in a constant (type *const u8)",
-      "mitigation": "Documented as compile-blocked candidate in oracle/CRATES-FINDINGS.md §2.1."
+      "kind": "runtime_boundary",
+      "error": "Barrier 1 (compile): bumpalo-3.20.4/src/lib.rs:436 static byte-pointer constant in EMPTY_CHUNK. Barrier 2 (runtime): new_chunk casts data.add(464) as *mut ChunkFooter (size 32, 464 % 32 == 16) and sub-allocates/resets heterogeneous types (ChunkFooter, u32, &str, String, [u64; 4]) inside a single raw alloc() slab.",
+      "mitigation": "Documented runtime boundary of Mires's single-element-size retype-once heap-block model (CONTRACT.md, pinned by guard_heap_retype.rs). Deferred unless adding heterogeneous byte-slab arena storage."
     },
     {
       "id": "MIRES-ECO-017",

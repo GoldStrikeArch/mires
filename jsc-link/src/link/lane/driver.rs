@@ -559,6 +559,11 @@ impl<'a> LaneDriver<'a> {
                 }
             }
         }
+        crate::opt::type_id_fold::fold_const_type_id_branches(
+            self.table,
+            &self.live,
+            &mut pristine_funcs,
+        );
         if self.opts.is_optimized() {
             fold_unused_custom_panic_hook(self.table, &self.live, &mut pristine_funcs);
         }
@@ -2079,6 +2084,7 @@ impl<'a> LaneDriver<'a> {
             let ctx = self.indexes.ctx();
             build_funcs(self.table, &self.original_names, &ctx)
         };
+        crate::opt::type_id_fold::fold_const_type_id_branches(self.table, &self.live, &mut funcs);
         if self.opts.is_optimized() {
             fold_unused_custom_panic_hook(self.table, &self.live, &mut funcs);
         }
