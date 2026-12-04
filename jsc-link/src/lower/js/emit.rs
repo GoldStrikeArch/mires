@@ -1337,8 +1337,18 @@ impl<'a> JsCx<'a> {
         match self.state.pending_return.take() {
             Some(super::PendingReturn::Sentinel(pending)) => self.emit_sentinel_return(pending),
             Some(super::PendingReturn::I64Pair(lo, hi)) => {
-                let spill = jsast::id(spill_name_of(self.spills, 1));
-                Ok(jsast::ret(jsast::seq(vec![jsast::assign(spill, hi), lo])))
+                let spill_str = spill_name_of(self.spills, 1);
+                let spill = jsast::id(spill_str.clone());
+                if super::ast_util::expr_mentions_ident(&lo, &spill_str) {
+                    let tmp = jsast::id(self.alloc_temp());
+                    Ok(jsast::ret(jsast::seq(vec![
+                        jsast::assign(tmp.clone(), lo),
+                        jsast::assign(spill, hi),
+                        tmp,
+                    ])))
+                } else {
+                    Ok(jsast::ret(jsast::seq(vec![jsast::assign(spill, hi), lo])))
+                }
             }
             Some(super::PendingReturn::Value(value)) => {
                 let tagged = self
@@ -1384,15 +1394,40 @@ impl<'a> JsCx<'a> {
                         "physical return lanes do not agree with its type",
                     ));
                 };
-                let tag = lanes.remove(0);
-                let mut sequence = Vec::with_capacity(lanes.len() + 2);
+                let mut tag = lanes.remove(0);
+                let spill_names: Vec<String> = (0..lanes.len())
+                    .map(|index| spill_name_of(self.spills, index as u32 + 1))
+                    .collect();
+                let mut pre_assigns = Vec::new();
+                for j in 1..lanes.len() {
+                    if spill_names[..j]
+                        .iter()
+                        .any(|s| super::ast_util::expr_mentions_ident(&lanes[j], s))
+                    {
+                        let tmp = jsast::id(self.alloc_temp());
+                        let expr = std::mem::replace(&mut lanes[j], tmp.clone());
+                        pre_assigns.push(jsast::assign(tmp, expr));
+                    }
+                }
+                if spill_names
+                    .iter()
+                    .any(|s| super::ast_util::expr_mentions_ident(&tag, s))
+                {
+                    let tmp = jsast::id(self.alloc_temp());
+                    let expr = std::mem::replace(&mut tag, tmp.clone());
+                    pre_assigns.push(jsast::assign(tmp, expr));
+                }
+                let mut sequence = Vec::with_capacity(
+                    usize::from(setup.is_some()) + pre_assigns.len() + lanes.len() + 1,
+                );
                 sequence.extend(setup);
-                sequence.extend(lanes.into_iter().enumerate().map(|(index, payload)| {
-                    jsast::assign(
-                        jsast::id(spill_name_of(self.spills, index as u32 + 1)),
-                        payload,
-                    )
-                }));
+                sequence.extend(pre_assigns);
+                sequence.extend(
+                    spill_names
+                        .into_iter()
+                        .zip(lanes)
+                        .map(|(name, payload)| jsast::assign(jsast::id(name), payload)),
+                );
                 sequence.push(tag);
                 Ok(jsast::ret(jsast::seq(sequence)))
             }
