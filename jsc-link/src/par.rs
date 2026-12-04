@@ -24,6 +24,10 @@ pub(crate) fn num_threads() -> usize {
     })
 }
 
+/// Stack size for parallel worker threads (8 MiB, matching the typical main-thread stack limit on
+/// macOS/Linux so multi-threaded linking never has less stack headroom than `RCGJS_THREADS=1`).
+const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// Applies `f` to every element of `items` in parallel using dynamic work-stealing and returns
 /// results in the exact input index order.
 pub(crate) fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
@@ -37,17 +41,20 @@ pub(crate) fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> 
     let buckets: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                scope.spawn(|| {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= n {
-                            break;
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_SIZE)
+                    .spawn_scoped(scope, || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= n {
+                                break;
+                            }
+                            local.push((idx, f(&items[idx])));
                         }
-                        local.push((idx, f(&items[idx])));
-                    }
-                    local
-                })
+                        local
+                    })
+                    .expect("spawn jsc-link worker thread")
             })
             .collect();
         handles
@@ -75,22 +82,25 @@ pub(crate) fn map_owned<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sy
     let buckets: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                scope.spawn(|| {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= n {
-                            break;
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_SIZE)
+                    .spawn_scoped(scope, || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= n {
+                                break;
+                            }
+                            let item = slots[idx]
+                                .lock()
+                                .expect("slot lock poisoned")
+                                .take()
+                                .expect("each index is claimed at most once");
+                            local.push((idx, f(item)));
                         }
-                        let item = slots[idx]
-                            .lock()
-                            .expect("slot lock poisoned")
-                            .take()
-                            .expect("each index is claimed at most once");
-                        local.push((idx, f(item)));
-                    }
-                    local
-                })
+                        local
+                    })
+                    .expect("spawn jsc-link worker thread")
             })
             .collect();
         handles

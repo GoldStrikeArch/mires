@@ -183,7 +183,7 @@ impl JsCx<'_> {
 
     /// Recursive transmute helper returning `Ok(None)` instead of emitting a zombie when no
     /// lossless value/structural/POD lowering applies.
-    fn try_transmute(
+    pub(super) fn try_transmute(
         &mut self,
         from_ty: TypeId,
         to_ty: TypeId,
@@ -3617,6 +3617,256 @@ mod type_id_tests {
         assert!(
             js_unwrap.contains("a[0]") && !js_unwrap.contains("transmute"),
             "expected `a[0]` unwrap without zombie, got:\n{js_unwrap}"
+        );
+    }
+
+    #[test]
+    fn union_field_pun_lowers_zerocopy_transmute_unchecked_static_and_dynamic() {
+        // Mirrors `zerocopy::util::transmute_unchecked` (`MIRES-ECO-004`):
+        //   union Transmute<Src, Dst> { src: ManuallyDrop<Src>, dst: ManuallyDrop<Dst> }
+        //   ManuallyDrop::into_inner(Transmute { src: ManuallyDrop::new(x) }.dst)
+        // Must lower `.dst` by transmuting from `.src` instead of reading `undefined`!
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(720);
+        let arr4_ty = TypeId(721);
+        let unalign_arr4_ty = TypeId(722);
+        let u32_ty = TypeId(723);
+        let union_same_ty = TypeId(724);
+        let union_pod_ty = TypeId(725);
+
+        let mut d_u8 = int_desc(u8_ty, false, 8);
+        d_u8.js.byte_element = true;
+        interns.intern_type(d_u8);
+
+        let mut d_arr4 = base_desc(
+            arr4_ty,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            4,
+        );
+        d_arr4.js.is_indirect = true;
+        d_arr4.js.needs_clone = true;
+        interns.intern_type(d_arr4);
+
+        let s_unalign = interns.intern_str("Unalign");
+        let k_zero = FieldKey::Index(0);
+        let mut d_unalign = base_desc(
+            unalign_arr4_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 722,
+                },
+                args: vec![arr4_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_unalign,
+                    fields: vec![FieldDescriptor {
+                        key: k_zero,
+                        ty: arr4_ty,
+                        offset: 0,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            4,
+        );
+        d_unalign.js.is_indirect = true;
+        d_unalign.js.peeled = arr4_ty;
+        d_unalign.js.transparent = Some(rcgjs_object::jir::types::TransparentField {
+            field: 0,
+            ty: arr4_ty,
+        });
+        interns.intern_type(d_unalign);
+
+        interns.intern_type(int_desc(u32_ty, false, 32));
+
+        let s_trans = interns.intern_str("Transmute");
+        let k_src = FieldKey::Name(interns.intern_str("src"));
+        let k_dst = FieldKey::Name(interns.intern_str("dst"));
+        let mut d_union_same = base_desc(
+            union_same_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 724,
+                },
+                args: vec![unalign_arr4_ty, arr4_ty],
+                form: NominalForm::Union,
+                variants: vec![VariantDescriptor {
+                    name: s_trans,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: k_src,
+                            ty: unalign_arr4_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_dst,
+                            ty: arr4_ty,
+                            offset: 0,
+                        },
+                    ],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            4,
+        );
+        d_union_same.js.is_indirect = true;
+        interns.intern_type(d_union_same);
+
+        let mut d_union_pod = base_desc(
+            union_pod_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 725,
+                },
+                args: vec![arr4_ty, u32_ty],
+                form: NominalForm::Union,
+                variants: vec![VariantDescriptor {
+                    name: s_trans,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: k_src,
+                            ty: arr4_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_dst,
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                    ],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            4,
+        );
+        d_union_pod.js.is_indirect = true;
+        interns.intern_type(d_union_pod);
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 726,
+            },
+            instantiation: 1,
+        };
+        let e = FuncBuilder::ENTRY;
+
+        // 1. Static SSA `Transmute { src: x }.dst` for `Unalign<[u8; 4]> -> [u8; 4]`.
+        let mut b = FuncBuilder::new(item, sig(vec![unalign_arr4_ty], arr4_ty));
+        let p = b.param(unalign_arr4_ty, NO_ORIGIN);
+        let u = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: union_same_ty,
+                variant: 0,
+                active_field: Some(0),
+                fields: vec![p],
+            },
+            union_same_ty,
+            NO_ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Field {
+                base: u,
+                variant: None,
+                field: 1,
+            },
+            arr4_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_same = lower_fn(
+            &interns,
+            "unalign_into_inner",
+            &b.finish(),
+            &[(0, "x")],
+            EcmaTarget::Es2018,
+        );
+        assert!(
+            !js_same.contains(".dst"),
+            "static union pun Unalign<[u8; 4]> -> [u8; 4] must not read undefined `.dst`:\n{js_same}"
+        );
+
+        // 2. Static SSA cross-type POD union pun `[u8; 4] -> u32`.
+        let mut b = FuncBuilder::new(item, sig(vec![arr4_ty], u32_ty));
+        let p = b.param(arr4_ty, NO_ORIGIN);
+        let u = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: union_pod_ty,
+                variant: 0,
+                active_field: Some(0),
+                fields: vec![p],
+            },
+            union_pod_ty,
+            NO_ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Field {
+                base: u,
+                variant: None,
+                field: 1,
+            },
+            u32_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_pod = lower_fn(
+            &interns,
+            "bytes_to_u32_union",
+            &b.finish(),
+            &[(0, "bytes")],
+            EcmaTarget::Es2018,
+        );
+        assert!(
+            !js_pod.contains(".dst") && js_pod.contains("<< 8") && js_pod.contains(">>> 0"),
+            "static POD union pun [u8; 4] -> u32 must pack little-endian u32:\n{js_pod}"
+        );
+
+        // 3. Dynamic union param `u.dst` fallback checks `u.dst !== undefined` then `u.src`.
+        let mut b = FuncBuilder::new(item, sig(vec![union_same_ty], arr4_ty));
+        let u_param = b.param(union_same_ty, NO_ORIGIN);
+        let out = b.op(
+            e,
+            OpKind::Field {
+                base: u_param,
+                variant: None,
+                field: 1,
+            },
+            arr4_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_dyn = lower_fn(
+            &interns,
+            "read_dynamic_union_dst",
+            &b.finish(),
+            &[(0, "u")],
+            EcmaTarget::Es2018,
+        );
+        assert!(
+            js_dyn.contains("u.dst !== undefined") && js_dyn.contains("u.src"),
+            "dynamic union `.dst` read must fall back to `.src` when `.dst` is undefined:\n{js_dyn}"
         );
     }
 }

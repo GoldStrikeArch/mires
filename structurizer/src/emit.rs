@@ -458,78 +458,122 @@ impl<'a, S, C> Emitter<'a, S, C> {
     }
 
     /// Emits a block and everything it dominates that needs a scope.
+    ///
+    /// Straight-line `Goto` chains and trailing outermost merge continuations iterate in place
+    /// instead of recursing, so functions with thousands of sequential blocks or diamonds (e.g.
+    /// unrolled FFT butterflies) use O(1) Rust call-stack space.
     fn compile_block_no_loop(
         &mut self,
-        pc: BlockId,
+        mut pc: BlockId,
         stack: &mut Vec<Scope>,
         ft: Ft,
-        depth: u32,
+        mut depth: u32,
     ) -> Result<Emitted, StructureError> {
-        let (stmts, branch) = self.take_block(pc)?;
+        let mut emitted = Emitted::fallthrough(Vec::new());
+        loop {
+            let (stmts, branch) = self.take_block(pc)?;
+            emitted.code.push(Region::Block(stmts));
+            emitted.flow = Flow::FallsThrough;
 
-        // A block dominated by this one needs a scope of its own when control
-        // can reach it from more than one place: several forward edges, or
-        // several leaves of this block's decision tree.
-        let mut new_scopes: Vec<BlockId> = self.dom.children[pc.index()]
-            .iter()
-            .copied()
-            .filter(|&c| branch.nbbranch(c) >= 2 || self.order.is_merge_node(c))
-            .collect();
-        // A cycle among sibling subtrees is a loop with more than one entry,
-        // which no arrangement of labeled blocks can jump backward into. The
-        // siblings on such a cycle all become cases of one dispatch instead,
-        // whose selector a jump from any of them can set. Only a graph with a
-        // multi entry loop somewhere pays for the search.
-        let mut cyclic = Vec::new();
-        if self.stats.irreducible {
-            cyclic = crate::loops::cyclic_children(self.order, self.dom, pc);
-            for &member in &cyclic {
-                if !new_scopes.contains(&member) {
-                    new_scopes.push(member);
+            // A block dominated by this one needs a scope of its own when control
+            // can reach it from more than one place: several forward edges, or
+            // several leaves of this block's decision tree.
+            let mut new_scopes: Vec<BlockId> = self.dom.children[pc.index()]
+                .iter()
+                .copied()
+                .filter(|&c| branch.nbbranch(c) >= 2 || self.order.is_merge_node(c))
+                .collect();
+            // A cycle among sibling subtrees is a loop with more than one entry,
+            // which no arrangement of labeled blocks can jump backward into. The
+            // siblings on such a cycle all become cases of one dispatch instead,
+            // whose selector a jump from any of them can set. Only a graph with a
+            // multi entry loop somewhere pays for the search.
+            let mut cyclic = Vec::new();
+            if self.stats.irreducible {
+                cyclic = crate::loops::cyclic_children(self.order, self.dom, pc);
+                for &member in &cyclic {
+                    if !new_scopes.contains(&member) {
+                        new_scopes.push(member);
+                    }
                 }
             }
+            self.order.sort_in_post_order(&mut new_scopes);
+
+            if !cyclic.is_empty() || new_scopes.len() > self.opts.merge_node_max {
+                let after = self.compile_dispatch(branch, &new_scopes, stack, ft, depth)?;
+                emitted.append(after);
+                return Ok(emitted);
+            }
+
+            if new_scopes.is_empty() {
+                // Step straight-line `Goto` chains iteratively when `target` is neither the
+                // fallthrough nor captured by an enclosing scope nor a loop header.
+                if let Branching::Goto(target) = branch {
+                    if ft == Ft::Block(target) {
+                        return Ok(emitted);
+                    }
+                    if !stack.iter().any(|s| s.target == target) && !self.heads_a_loop(target) {
+                        pc = target;
+                        continue;
+                    }
+                }
+                let after = self.compile_branch_or_test(branch, stack, ft, depth)?;
+                emitted.append(after);
+                return Ok(emitted);
+            }
+
+            // Iterative equivalent of nesting one labeled block per scope in `new_scopes`
+            // (`[x_0, x_1, ..., x_{k-1}]`), outermost first.
+            let inner_depth = depth.saturating_add(new_scopes.len() as u32);
+            if inner_depth > MAX_DEPTH {
+                return Err(StructureError::TooDeep);
+            }
+            let labels: Vec<Label> = (0..new_scopes.len()).map(|_| self.fresh_label()).collect();
+            let outer_block = {
+                let mut guard = ScopeGuard::new(stack);
+                for (&x, &label) in new_scopes.iter().zip(labels.iter()) {
+                    guard.push(Scope {
+                        target: x,
+                        label,
+                        kind: SKind::Forward,
+                    });
+                }
+                let last_scope = *new_scopes.last().expect("non-empty new_scopes");
+                let mut cur_code = self
+                    .compile_branch_or_test(branch, &mut guard, Ft::Block(last_scope), inner_depth)?
+                    .code;
+                for i in (1..new_scopes.len()).rev() {
+                    let x = new_scopes[i];
+                    let label = labels[i];
+                    let prev_scope = new_scopes[i - 1];
+                    let mut wrapped = vec![Region::Labeled {
+                        label,
+                        body: Box::new(Region::seq(cur_code)),
+                    }];
+                    let mut after =
+                        self.compile_block(x, &mut guard, Ft::Block(prev_scope), depth + i as u32)?;
+                    wrapped.append(&mut after.code);
+                    guard.pop();
+                    cur_code = wrapped;
+                }
+                let outer_label = labels[0];
+                emitted.code.push(Region::Labeled {
+                    label: outer_label,
+                    body: Box::new(Region::seq(cur_code)),
+                });
+                new_scopes[0]
+            };
+
+            let after_depth = next_depth(depth)?;
+            if !self.heads_a_loop(outer_block) {
+                pc = outer_block;
+                depth = after_depth;
+                continue;
+            }
+            let after = self.compile_block(outer_block, stack, ft, after_depth)?;
+            emitted.append(after);
+            return Ok(emitted);
         }
-        self.order.sort_in_post_order(&mut new_scopes);
-
-        let after = if !cyclic.is_empty() || new_scopes.len() > self.opts.merge_node_max {
-            self.compile_dispatch(branch, &new_scopes, stack, ft, depth)?
-        } else {
-            self.compile_scopes(branch, &new_scopes, stack, ft, depth)?
-        };
-        let mut emitted = Emitted::fallthrough(vec![Region::Block(stmts)]);
-        emitted.append(after);
-        Ok(emitted)
-    }
-
-    /// Nests one labeled block per scope, outermost first, each falling
-    /// through into the one emitted before it.
-    fn compile_scopes(
-        &mut self,
-        branch: Branching,
-        scopes: &[BlockId],
-        stack: &mut Vec<Scope>,
-        ft: Ft,
-        depth: u32,
-    ) -> Result<Emitted, StructureError> {
-        let Some((&x, rest)) = scopes.split_first() else {
-            return self.compile_branch_or_test(branch, stack, ft, depth);
-        };
-        let next = next_depth(depth)?;
-        let label = self.fresh_label();
-        let mut stack = ScopeGuard::new(stack);
-        stack.push(Scope {
-            target: x,
-            label,
-            kind: SKind::Forward,
-        });
-        let inner = self.compile_scopes(branch, rest, &mut stack, Ft::Block(x), next)?;
-        let mut after = self.compile_block(x, &mut stack, ft, next)?;
-        let mut out = vec![Region::Labeled {
-            label,
-            body: Box::new(Region::seq(inner.code)),
-        }];
-        out.append(&mut after.code);
-        Ok(Emitted::new(after.flow, out))
     }
 
     /// Emits the scopes as the cases of one selector driven loop.

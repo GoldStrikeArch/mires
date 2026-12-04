@@ -738,6 +738,35 @@ impl ReachOutcome {
                 self.box_acc.boxed.merge(set);
             }
         }
+        // Close observed direct-field-slot pointer keys backward along ZST erasures and
+        // pointer-to-pointer casts, then mark indirect containers whose borrowed direct fields
+        // (`{ $b: container, $o: "field" }`) may have their address/ordering resolved via `_boxes`.
+        for &(fkey, zkey) in &self.box_acc.slot_to_zst_edges {
+            if self.box_acc.observed_zst_ptrs.contains(&zkey) {
+                self.box_acc.observed_slot_ptrs.insert(fkey);
+            }
+        }
+        loop {
+            let mut changed = false;
+            for &(from_k, to_k) in &self.box_acc.slot_ptr_edges {
+                if self.box_acc.observed_slot_ptrs.contains(&to_k)
+                    && self.box_acc.observed_slot_ptrs.insert(from_k)
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (fkey, set) in std::mem::take(&mut self.box_acc.field_slot_containers) {
+            if self.box_acc.observed_slot_ptrs.contains(&fkey) {
+                self.box_acc
+                    .needs_weakmap_box
+                    .extend(set.boxed_defs.iter().copied());
+                self.box_acc.boxed.merge(set);
+            }
+        }
         self.box_acc
             .needs_weakmap_box
             .extend(self.box_acc.raw_field_projected.boxed_defs.iter().copied());
@@ -5354,6 +5383,129 @@ fn zst_key_of(table: &TypeTable, ty: TypeId) -> ZstKey {
     }
 }
 
+/// Lifetime-independent structural key for a direct non-ZST slot pointee type `F` (e.g. `i32`,
+/// `&str`, `Option<NonZeroU32>`). Borrowing a non-transparent field `f: F` out of an indirect
+/// aggregate `C` produces `{ $b: c, $o: "f" }`; if any site observes the address or ordering of a
+/// pointer to `F` (`__rt.addr`, `ptr_eq`, `offset_from`, etc.), `_addr_resolve` resolves `c` via
+/// `__rt._boxes`, so `C` must retain `_boxes` tracking (`nv_box_track_slot` / `_put`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FieldSlotKey {
+    Int(u32, bool),
+    Float(u32),
+    Bool,
+    Char,
+    Adt(DefinitionId),
+    PtrStr,
+    PtrSlice,
+    PtrDyn,
+    PtrOther,
+    FnPtr,
+    Tuple(usize),
+    Array(u64),
+    Other,
+}
+
+fn is_direct_slot_pointee(table: &TypeTable, ty: TypeId) -> bool {
+    !table.is_zst(ty) && !table.is_indirect(ty) && value::is_slot_pointee(table, ty)
+}
+
+fn field_slot_key_of(table: &TypeTable, ty: TypeId) -> FieldSlotKey {
+    let peeled = table.peeled(ty);
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Integer { bits, signed }) => FieldSlotKey::Int(*bits, *signed),
+        Some(TypeKind::Float { bits }) => FieldSlotKey::Float(*bits),
+        Some(TypeKind::Bool) => FieldSlotKey::Bool,
+        Some(TypeKind::Char) => FieldSlotKey::Char,
+        Some(TypeKind::Adt { def, .. }) => FieldSlotKey::Adt(*def),
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            match table.get(table.peeled(*pointee)).map(|d| &d.kind) {
+                Some(TypeKind::Str) => FieldSlotKey::PtrStr,
+                Some(TypeKind::Slice(_)) => FieldSlotKey::PtrSlice,
+                Some(TypeKind::Dynamic { .. }) => FieldSlotKey::PtrDyn,
+                _ => FieldSlotKey::PtrOther,
+            }
+        }
+        Some(TypeKind::FnPtr { .. }) => FieldSlotKey::FnPtr,
+        Some(TypeKind::Tuple(elems)) => FieldSlotKey::Tuple(elems.len()),
+        Some(TypeKind::Array { length, .. }) => FieldSlotKey::Array(*length),
+        _ => FieldSlotKey::Other,
+    }
+}
+
+/// Records indirect aggregate containers along a `BorrowView`/`RawView` path that projects a
+/// non-transparent field into a direct non-ZST slot pointee `F` (`{ $b: container, $o: "f" }`).
+fn record_field_slot_containers(
+    func: &Func,
+    table: &TypeTable,
+    root: &Root,
+    path: &[Proj],
+    out: &mut BTreeMap<FieldSlotKey, BoxedSet>,
+) {
+    let mut ty = match root {
+        Root::Cell(c) => match func.cells.get(*c) {
+            Some(cell) => cell.ty,
+            None => return,
+        },
+        Root::Value(v) => match func.ty(*v) {
+            Some(t) => t,
+            None => return,
+        },
+    };
+    let mut variant: Option<u32> = None;
+    let mut containers: Vec<TypeId> = Vec::new();
+
+    for proj in path {
+        match proj {
+            Proj::Downcast { variant: v } => {
+                variant = Some(*v);
+            }
+            Proj::Deref => {
+                let Some(pointee) = value::pointee_of(table, ty) else {
+                    return;
+                };
+                ty = pointee;
+                variant = None;
+            }
+            Proj::Field {
+                field,
+                ty: field_ty,
+            } => {
+                let Some(desc) = table.field(ty, variant, *field) else {
+                    return;
+                };
+                let transparent =
+                    matches!(desc.key, rcgjs_object::jir::types::FieldKey::Transparent);
+                if !transparent && table.is_indirect(ty) && value::is_slot_pointee(table, ty) {
+                    containers.push(ty);
+                }
+                ty = *field_ty;
+                variant = None;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                if table.is_indirect(ty) && value::is_slot_pointee(table, ty) {
+                    containers.push(ty);
+                }
+                let element = match value::kind(table, ty) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
+                    _ => return,
+                };
+                ty = element;
+                variant = None;
+            }
+            Proj::Subslice { .. } => {
+                variant = None;
+            }
+        }
+    }
+
+    if !containers.is_empty() && is_direct_slot_pointee(table, ty) {
+        let entry = out.entry(field_slot_key_of(table, ty)).or_default();
+        for c in containers {
+            entry.record(table, c);
+        }
+    }
+}
+
 #[derive(Default)]
 struct BoxScanAcc {
     boxed: BoxedSet,
@@ -5364,6 +5516,10 @@ struct BoxScanAcc {
     zst_erased_refs: BTreeMap<ZstKey, BoxedSet>,
     zst_ptr_edges: BTreeSet<(ZstKey, ZstKey)>,
     observed_zst_ptrs: BTreeSet<ZstKey>,
+    field_slot_containers: BTreeMap<FieldSlotKey, BoxedSet>,
+    slot_ptr_edges: BTreeSet<(FieldSlotKey, FieldSlotKey)>,
+    slot_to_zst_edges: BTreeSet<(FieldSlotKey, ZstKey)>,
+    observed_slot_ptrs: BTreeSet<FieldSlotKey>,
     needs_weakmap_box: BTreeSet<DefinitionId>,
     raw_field_projected: BoxedSet,
 }
@@ -5380,6 +5536,15 @@ impl BoxScanAcc {
         }
         self.zst_ptr_edges.extend(other.zst_ptr_edges);
         self.observed_zst_ptrs.extend(other.observed_zst_ptrs);
+        for (key, set) in other.field_slot_containers {
+            self.field_slot_containers
+                .entry(key)
+                .or_default()
+                .merge(set);
+        }
+        self.slot_ptr_edges.extend(other.slot_ptr_edges);
+        self.slot_to_zst_edges.extend(other.slot_to_zst_edges);
+        self.observed_slot_ptrs.extend(other.observed_slot_ptrs);
         self.needs_weakmap_box.extend(other.needs_weakmap_box);
         self.raw_field_projected.merge(other.raw_field_projected);
     }
@@ -5789,6 +5954,18 @@ fn scan_func_for_boxes_with_tails(
                                 }
                                 if !to_is_dyn {
                                     if let Some(tp) = to_pt {
+                                        if is_direct_slot_pointee(table, from_pt) {
+                                            let fk = field_slot_key_of(table, from_pt);
+                                            if table.is_zst(tp) {
+                                                acc.slot_to_zst_edges
+                                                    .insert((fk, zst_key_of(table, tp)));
+                                            } else if is_direct_slot_pointee(table, tp) {
+                                                let tk = field_slot_key_of(table, tp);
+                                                if fk != tk {
+                                                    acc.slot_ptr_edges.insert((fk, tk));
+                                                }
+                                            }
+                                        }
                                         if table.peeled(from_pt) != table.peeled(tp) {
                                             mark_weakmap_adt(
                                                 table,
@@ -5887,6 +6064,26 @@ fn scan_func_for_boxes_with_tails(
                                     mark!(from_pt);
                                 }
                                 // WeakMap / ZST-pointer observation checks.
+                                if is_direct_slot_pointee(table, from_pt) {
+                                    let fk = field_slot_key_of(table, from_pt);
+                                    if *kind == CastKind::PointerExposeProvenance {
+                                        acc.observed_slot_ptrs.insert(fk);
+                                    } else if let Some(tp) = to_pt {
+                                        if table.is_zst(tp) {
+                                            acc.slot_to_zst_edges
+                                                .insert((fk, zst_key_of(table, tp)));
+                                        } else if is_direct_slot_pointee(table, tp) {
+                                            let tk = field_slot_key_of(table, tp);
+                                            if fk != tk {
+                                                acc.slot_ptr_edges.insert((fk, tk));
+                                            }
+                                        } else if *kind == CastKind::Transmute {
+                                            acc.observed_slot_ptrs.insert(fk);
+                                        }
+                                    } else if *kind == CastKind::Transmute {
+                                        acc.observed_slot_ptrs.insert(fk);
+                                    }
+                                }
                                 let same_non_zst_pt = to_pt.is_some_and(|tp| {
                                     table.peeled(from_pt) == table.peeled(tp)
                                         && !table.is_zst(from_pt)
@@ -5981,6 +6178,15 @@ fn scan_func_for_boxes_with_tails(
                     if let Some(parent_ty) = zst_field_boxed_container(func, table, root, path) {
                         mark!(parent_ty);
                     }
+                    if !is_drop_glue {
+                        record_field_slot_containers(
+                            func,
+                            table,
+                            root,
+                            path,
+                            &mut acc.field_slot_containers,
+                        );
+                    }
                 }
                 OpKind::RawView { root, path, .. } => {
                     if let Some(parent_ty) = zst_field_boxed_container(func, table, root, path) {
@@ -6002,6 +6208,13 @@ fn scan_func_for_boxes_with_tails(
                             root,
                             path,
                             &mut acc.raw_field_projected,
+                        );
+                        record_field_slot_containers(
+                            func,
+                            table,
+                            root,
+                            path,
+                            &mut acc.field_slot_containers,
                         );
                     }
                     if let Some(res) = op.result {
@@ -6053,6 +6266,8 @@ fn scan_func_for_boxes_with_tails(
                         mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
                         if value::is_raw(table, *ty) && table.is_zst(pt) {
                             acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
+                        } else if is_direct_slot_pointee(table, pt) {
+                            acc.observed_slot_ptrs.insert(field_slot_key_of(table, pt));
                         }
                         if matches!(
                             table.get(table.peeled(*ty)).map(|d| &d.kind),
@@ -6085,6 +6300,13 @@ fn scan_func_for_boxes_with_tails(
                                     }
                                     if !value::is_raw(table, dt) {
                                         mark!(pt);
+                                    }
+                                    if matches!(
+                                        iname,
+                                        Some("ptr_guaranteed_cmp" | "offset_from" | "sub_ptr")
+                                    ) && is_direct_slot_pointee(table, pt)
+                                    {
+                                        acc.observed_slot_ptrs.insert(field_slot_key_of(table, pt));
                                     }
                                 }
                             }
@@ -9258,6 +9480,225 @@ mod tests {
         assert!(
             !enum_boxed.plain_box_only && enum_boxed.plan.any_boxed,
             "multi-variant enum raw box must fail closed and keep WeakMap tracking"
+        );
+    }
+
+    #[test]
+    fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed() {
+        // Mirrors `slab::Slab::key_of` (`MIRES-ECO-025`): borrowing a direct non-ZST field
+        // (`&entry.Occupied._0`, producing `{ $b: entry, $o: "_0" }`) from an indirect `Entry<T>`
+        // and later exposing its address via `PointerExposeProvenance` (`*const T as usize`) must
+        // keep `Entry` in `boxed_defs` / `needs_weakmap_box`, even when `Entry<()>` is NullNiche.
+        let run_case = |expose_addr: bool, use_str_payload: bool| -> HeapAnalysis {
+            let mut interns = Interns::new();
+            let i32_ty = TypeId(1);
+            let usize_ty = TypeId(2);
+            let str_ty = TypeId(3);
+            let ref_str_ty = TypeId(4);
+            let payload_ty = if use_str_payload { ref_str_ty } else { i32_ty };
+            let entry_def = DefinitionId {
+                crate_id: 9,
+                local_hash: 205,
+            };
+            let entry_ty = TypeId(10);
+            let ref_entry_ty = TypeId(11);
+            let ref_payload_ty = TypeId(12);
+            let ptr_payload_ty = TypeId(13);
+
+            interns.types.insert(make_desc(
+                1,
+                TypeKind::Integer {
+                    signed: true,
+                    bits: 32,
+                },
+                4,
+                false,
+            ));
+            interns.types.insert(make_desc(
+                2,
+                TypeKind::Integer {
+                    signed: false,
+                    bits: 32,
+                },
+                4,
+                false,
+            ));
+            let mut str_desc = make_desc(3, TypeKind::Str, 0, false);
+            str_desc.layout.sized = false;
+            interns.types.insert(str_desc);
+            interns.types.insert(make_ptr_desc(4, str_ty, false, false));
+
+            let v_vacant = interns.intern_str("Vacant");
+            let v_occupied = interns.intern_str("Occupied");
+            let mut entry_desc = make_desc(
+                10,
+                TypeKind::Adt {
+                    def: entry_def,
+                    form: NominalForm::Enum,
+                    args: vec![payload_ty],
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_vacant,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: usize_ty,
+                                offset: 4,
+                            }],
+                            logical_discr: 0,
+                            physical_tag: None,
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        },
+                        VariantDescriptor {
+                            name: v_occupied,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: payload_ty,
+                                offset: 4,
+                            }],
+                            logical_discr: 1,
+                            physical_tag: None,
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        },
+                    ],
+                    niche: None,
+                },
+                8,
+                true,
+            );
+            entry_desc.js.enum_repr =
+                Some(rcgjs_object::jir::types::EnumRepr::IntTag { fieldless: false });
+            interns.types.insert(entry_desc);
+            interns
+                .types
+                .insert(make_ptr_desc(11, entry_ty, false, false));
+            interns
+                .types
+                .insert(make_ptr_desc(12, payload_ty, false, false));
+            interns
+                .types
+                .insert(make_ptr_desc(13, payload_ty, true, false));
+
+            let mk_op = |res: Option<u32>, kind: OpKind| Op {
+                result: res.map(ValueId),
+                origin: OriginId(0),
+                kind,
+            };
+            let mk_val = |ty: TypeId| ValueDef {
+                ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            };
+
+            let mut values = vec![
+                mk_val(ref_entry_ty),
+                mk_val(ref_payload_ty),
+                mk_val(ptr_payload_ty),
+                mk_val(usize_ty),
+            ];
+            let mut ops = vec![
+                mk_op(
+                    Some(1),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(0)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Downcast { variant: 1 },
+                            Proj::Field {
+                                field: 0,
+                                ty: payload_ty,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(1),
+                        from: ref_payload_ty,
+                        to: ptr_payload_ty,
+                    },
+                ),
+            ];
+            if expose_addr {
+                ops.push(mk_op(
+                    Some(3),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(2),
+                        from: ptr_payload_ty,
+                        to: usize_ty,
+                    },
+                ));
+            } else {
+                values.pop();
+            }
+            let mut root_func = empty_func(1, ops, values);
+            root_func.params = vec![ValueId(0)];
+            root_func.sig.arguments = vec![ref_entry_ty];
+            root_func.sig.result = if expose_addr {
+                usize_ty
+            } else {
+                ref_payload_ty
+            };
+            root_func.blocks[RBlockId(0)].term =
+                RTerm::Return(Some(if expose_addr { ValueId(3) } else { ValueId(1) }));
+
+            let root_item = make_item(
+                "root",
+                "user::root",
+                ItemKind::Fn,
+                true,
+                AllocatorProvider::Default,
+                Some(interns),
+                BodySemantic::Ordinary,
+            );
+            let mut table = BTreeMap::new();
+            let mut funcs = BTreeMap::new();
+            table.insert(JsName::new("root".into()), root_item);
+            funcs.insert(JsName::new("root".into()), Ok(root_func));
+
+            let opts = Opts {
+                optimizer: OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                str_repr: crate::opts::StrRepr::Bytes,
+                ..Opts::default()
+            };
+            analyze_reachable_with_str_prov_ex(
+                &table,
+                &funcs,
+                &BTreeMap::new(),
+                &opts,
+                ByteViewPlan {
+                    raw_byte_derefs: false,
+                    elide_scale_scalar: true,
+                },
+                false,
+                false,
+            )
+        };
+
+        let entry_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 205,
+        };
+        let i32_exposed = run_case(true, false);
+        assert!(
+            i32_exposed.plan.boxed_defs.contains(&entry_def),
+            "exposing address of borrowed &i32 field must keep Entry in boxed_defs"
+        );
+        let str_exposed = run_case(true, true);
+        assert!(
+            str_exposed.plan.boxed_defs.contains(&entry_def),
+            "exposing address of borrowed &&str field must keep Entry in boxed_defs"
+        );
+        let unobserved = run_case(false, false);
+        assert!(
+            !unobserved.plan.boxed_defs.contains(&entry_def),
+            "borrowing &i32 field without observing pointer address must NOT poison boxed_defs"
         );
     }
 }
