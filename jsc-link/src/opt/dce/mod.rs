@@ -117,7 +117,7 @@ pub(crate) fn prune_constant_cfg(func: &mut Func, table: &TypeTable) -> bool {
             cfg.invalidate();
             round = true;
         }
-        round |= cleanup::remove_trivial_params(func, true);
+        round |= cleanup::remove_trivial_params(func, table, true);
         changed |= round;
         if !round {
             break;
@@ -178,7 +178,7 @@ pub fn run_with(
         }
         if !options.no_deletions {
             round |= cleanup::remove_dead_ops(func, options.pure_call);
-            round |= cleanup::remove_trivial_params(func, !options.no_constant_params);
+            round |= cleanup::remove_trivial_params(func, table, !options.no_constant_params);
         }
         changed |= round;
         if !round {
@@ -245,11 +245,17 @@ pub(super) fn built_unpinned(func: &Func, table: &TypeTable) -> BTreeMap<ValueId
             let ty = func.values[result].ty;
             let variant = match &op.kind {
                 OpKind::Aggregate { variant, .. } => *variant,
-                OpKind::Const(ConstTree::Variant { variant, .. }) => *variant,
+                OpKind::Const(ConstTree::Variant { variant, .. })
+                    if table.transparent_field(ty).is_none() =>
+                {
+                    *variant
+                }
                 OpKind::Const(ConstTree::Aggregate(_)) => 0,
                 // A niche-encoded fieldless constant — `None` of `Option<&T>` — is a scalar
                 // whose bit pattern names the variant, the same decode the printer spells.
-                OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                OpKind::Const(ConstTree::Scalar { bits, .. })
+                    if table.transparent_field(ty).is_none() =>
+                {
                     match scalar_variant(table, ty, *bits) {
                         Some(variant) => variant,
                         None => continue,

@@ -7,7 +7,7 @@ use rcgjs_object::index_vec::IndexVec;
 
 use crate::jir::repr::{Carrier, Func, OpKind, Proj, RTerm, Root, ValueDef, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId};
-use crate::jir::types::{EnumRepr, TypeKind};
+use crate::jir::types::{EnumRepr, NominalForm, TypeKind};
 use crate::jir::TypeTable;
 
 use super::super::cfg::{mask, mask_bits};
@@ -50,8 +50,30 @@ fn project_const_tree<'a>(
                 if desc.ty != field_ty {
                     return None;
                 }
+                // Transparent wrappers (`struct S(Result<i32, ()>)`, `ManuallyDrop<T>`, etc.)
+                // encode their `ConstTree` directly at the inner field's type rather than wrapping
+                // it in `ConstTree::Aggregate([inner])`. Projecting the transparent field keeps
+                // `tree` intact and advances `ty`; any sibling ZST field declines safely.
+                if pending_variant.is_none() {
+                    if let Some(inner) = table.transparent_field(ty) {
+                        if field == inner.field && inner.ty == field_ty {
+                            ty = field_ty;
+                            continue;
+                        }
+                        return None;
+                    }
+                }
                 let next_tree = match tree {
                     ConstTree::Variant { variant, fields } => {
+                        if !matches!(
+                            table.get(ty).map(|d| &d.kind),
+                            Some(TypeKind::Adt {
+                                form: NominalForm::Enum,
+                                ..
+                            })
+                        ) {
+                            return None;
+                        }
                         if let Some(expected) = pending_variant {
                             if *variant != expected {
                                 return None;
@@ -197,32 +219,36 @@ pub(super) fn fold_constant_discriminants(func: &mut Func, table: &TypeTable) ->
                 continue;
             };
             let base_ty = func.values[base].ty;
-            let discr = built
-                .get(&base)
-                .and_then(|&(ty, variant)| {
-                    table
-                        .variants(table.peeled(ty))
-                        .get(variant as usize)
-                        .map(|v| v.logical_discr)
-                })
-                .or_else(|| {
-                    let peeled = table.peeled(base_ty);
-                    if table.enum_repr(peeled).is_none() {
-                        return Some(0);
-                    }
-                    let variants = table.variants(peeled);
-                    let mut inhabited = variants.iter().filter(|variant| {
-                        !variant
-                            .fields
-                            .iter()
-                            .any(|field| uninhabited(table, field.ty))
-                    });
-                    let first = inhabited.next();
-                    if inhabited.next().is_some() {
-                        return None;
-                    }
-                    Some(first.map_or(0, |variant| variant.logical_discr))
-                });
+            let discr = if table.transparent_field(base_ty).is_some() {
+                Some(0)
+            } else {
+                built
+                    .get(&base)
+                    .and_then(|&(ty, variant)| {
+                        table
+                            .variants(table.peeled(ty))
+                            .get(variant as usize)
+                            .map(|v| v.logical_discr)
+                    })
+                    .or_else(|| {
+                        let peeled = table.peeled(base_ty);
+                        if table.enum_repr(peeled).is_none() {
+                            return Some(0);
+                        }
+                        let variants = table.variants(peeled);
+                        let mut inhabited = variants.iter().filter(|variant| {
+                            !variant
+                                .fields
+                                .iter()
+                                .any(|field| uninhabited(table, field.ty))
+                        });
+                        let first = inhabited.next();
+                        if inhabited.next().is_some() {
+                            return None;
+                        }
+                        Some(first.map_or(0, |variant| variant.logical_discr))
+                    })
+            };
             let Some(discr) = discr else {
                 continue;
             };
@@ -917,6 +943,9 @@ pub(super) fn fold_constant_switches(
 /// stores no tag at all, has its discriminant known here. `ControlFlow<Infallible, T>` is the case
 /// that matters — `Infallible` is uninhabited, so every `?` switches on a constant.
 fn static_discriminant(table: &TypeTable, ty: TypeId) -> Option<i128> {
+    if table.transparent_field(ty).is_some() {
+        return Some(0);
+    }
     let peeled = table.peeled(ty);
     let Some(repr) = table.enum_repr(peeled) else {
         return Some(0);

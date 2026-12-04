@@ -268,12 +268,11 @@ fn is_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
         || is_immutable_byte_array_ptr(table, ty).is_some()
 }
 
-pub(super) fn null_niche_byte_payload(
+fn null_niche_byte_payload_inner(
     table: &TypeTable,
     ty: TypeId,
 ) -> Option<(u32, u32, u32, TypeId, bool)> {
-    let peeled = table.peeled(ty);
-    let descriptor = table.get(peeled)?;
+    let descriptor = table.get(ty)?;
     let EnumRepr::NullNiche {
         none_variant,
         some_variant,
@@ -307,6 +306,27 @@ pub(super) fn null_niche_byte_payload(
         return None;
     };
     Some((none_variant, some_variant, fidx as u32, field.ty, is_slice))
+}
+
+/// Representation query: whether `ty` (after peeling transparent single-field wrappers) is a
+/// `NullNiche` enum whose `Some` payload is a byte slice or thin byte pointer.
+fn null_niche_byte_payload(table: &TypeTable, ty: TypeId) -> Option<(u32, u32, u32, TypeId, bool)> {
+    null_niche_byte_payload_inner(table, table.peeled(ty))
+}
+
+/// Structural ADT query: whether `ty` *itself* (not a transparent wrapper around it) is a
+/// `NullNiche` enum whose `Some` payload is a byte slice or thin byte pointer. Structural JIR ops
+/// (`Aggregate`, `Field`, `Const(Variant)`, `Discriminant`) must check this instead of the peeled
+/// representation query so a transparent struct `Aggregate { variant: 0 }` wrapping `Option<&[u8]>`
+/// never falsely matches `Option::None` (`none_variant == 0`).
+pub(super) fn direct_null_niche_byte_payload(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<(u32, u32, u32, TypeId, bool)> {
+    if table.get(ty).and_then(|d| d.js.transparent).is_some() {
+        return None;
+    }
+    null_niche_byte_payload_inner(table, ty)
 }
 
 fn classify_ty(table: &TypeTable, ty: TypeId) -> Option<ByteKind> {
@@ -1380,7 +1400,7 @@ impl<'a> ByteViewAnalyzer<'a> {
             }
             OpKind::Const(ConstTree::Variant { variant, .. })
                 if self.func.ty(res).is_some_and(|ty| {
-                    null_niche_byte_payload(self.table, ty)
+                    direct_null_niche_byte_payload(self.table, ty)
                         .is_some_and(|(none_v, _, _, _, _)| *variant == none_v)
                 }) =>
             {
@@ -1392,7 +1412,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                 if self
                     .func
                     .ty(*base)
-                    .and_then(|ty| null_niche_byte_payload(self.table, ty))
+                    .and_then(|ty| direct_null_niche_byte_payload(self.table, ty))
                     .is_some() =>
             {
                 true
@@ -1662,7 +1682,8 @@ impl<'a> ByteViewAnalyzer<'a> {
         if self.agg_fields[r].is_some() && !self.agg_escaped[r] {
             return true;
         }
-        if let Some((none_v, some_v, fidx, _, is_slice)) = null_niche_byte_payload(self.table, *ty)
+        if let Some((none_v, some_v, fidx, _, is_slice)) =
+            direct_null_niche_byte_payload(self.table, *ty)
         {
             if *variant == none_v {
                 self.valid_op_def[r] = true;
@@ -1744,7 +1765,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         if let Some((_, some_v, fidx, _, is_slice)) = self
             .func
             .ty(*base)
-            .and_then(|ty| null_niche_byte_payload(self.table, ty))
+            .and_then(|ty| direct_null_niche_byte_payload(self.table, ty))
         {
             if *variant == Some(some_v) && *field == fidx {
                 let kind = if is_slice {
@@ -2302,7 +2323,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                 {
                     Some(fields[0])
                 } else if let Some((_, some_v, fidx, _, _)) =
-                    null_niche_byte_payload(self.table, *ty)
+                    direct_null_niche_byte_payload(self.table, *ty)
                 {
                     (*variant == some_v)
                         .then(|| fields.get(fidx as usize).copied())
@@ -2324,7 +2345,7 @@ impl<'a> ByteViewAnalyzer<'a> {
             } => {
                 let bty = self.func.ty(*base);
                 let is_niche_ok = bty
-                    .and_then(|t| null_niche_byte_payload(self.table, t))
+                    .and_then(|t| direct_null_niche_byte_payload(self.table, t))
                     .is_some_and(|(_, some_v, fidx, _, _)| {
                         *variant == Some(some_v) && *field == fidx
                     });

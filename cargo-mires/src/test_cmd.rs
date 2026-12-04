@@ -924,11 +924,19 @@ fn parse_single_libtest_line(
     if let Some(rest) = trimmed.strip_prefix("test ") {
         if let Some((lhs, rhs)) = rest.rsplit_once(" ... ") {
             let name = lhs.strip_suffix(" - should panic").unwrap_or(lhs).trim();
-            let outcome = if rhs == "ok" {
+            // Tests writing directly to `std::io::stdout()` without a trailing newline (bypassing
+            // libtest's print-macro capture) appear inline between `... ` and `ok`/`FAILED` on
+            // native `cargo test` (e.g., `test foo::run ... hellook`). Match exact outcomes first,
+            // then trailing status suffixes when `name` is a single token without whitespace.
+            let valid_name = !name.is_empty() && !name.chars().any(char::is_whitespace);
+            let outcome = if rhs == "ok" || (valid_name && rhs.ends_with("ok")) {
                 Some(TestOutcome::Ok)
-            } else if rhs == "FAILED" {
+            } else if rhs == "FAILED" || (valid_name && rhs.ends_with("FAILED")) {
                 Some(TestOutcome::Failed)
-            } else if rhs == "ignored" || rhs.starts_with("ignored,") {
+            } else if rhs == "ignored"
+                || rhs.starts_with("ignored,")
+                || (valid_name && rhs.ends_with("ignored"))
+            {
                 Some(TestOutcome::Ignored)
             } else {
                 None
@@ -1191,6 +1199,38 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
                 .outcomes
                 .get(&("integ_suite".to_owned(), "integ_case".to_owned())),
             Some(&TestOutcome::Ok)
+        );
+    }
+
+    #[test]
+    fn parses_inline_unbuffered_stdout_before_libtest_status() {
+        let stderr = "     Running tests/shard.rs (target/debug/deps/shard-0123456789abcdef)\n";
+        let stdout = "\n\
+running 3 tests\n\
+test coercion_box_dyn_to_ref_dyn::run ... hellook\n\
+test fail_case::run ... oopsFAILED\n\
+test skip_case::run ... noteignored\n\
+\n\
+test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        let native = parse_native_cargo_test_output(stdout, stderr);
+        assert_eq!(
+            native.outcomes.get(&(
+                "shard".to_owned(),
+                "coercion_box_dyn_to_ref_dyn::run".to_owned()
+            )),
+            Some(&TestOutcome::Ok)
+        );
+        assert_eq!(
+            native
+                .outcomes
+                .get(&("shard".to_owned(), "fail_case::run".to_owned())),
+            Some(&TestOutcome::Failed)
+        );
+        assert_eq!(
+            native
+                .outcomes
+                .get(&("shard".to_owned(), "skip_case::run".to_owned())),
+            Some(&TestOutcome::Ignored)
         );
     }
 

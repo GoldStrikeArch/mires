@@ -2141,6 +2141,9 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
         }
         StandardOperation::FormatArgsToString => {
             let [arguments] = args.as_slice() else {
+                if args.iter().any(|&a| marked(view.chase_copies(a))) {
+                    return Err(kernel_decline("marked format! arity"));
+                }
                 return Ok(None);
             };
             if !marked(view.chase_copies(*arguments)) {
@@ -2166,6 +2169,9 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
         }
         StandardOperation::StringFmtWriteFmt => {
             let [receiver, arguments] = args.as_slice() else {
+                if args.iter().any(|&a| marked(view.chase_copies(a))) {
+                    return Err(kernel_decline("marked write_fmt arity"));
+                }
                 return Ok(None);
             };
             if !marked(view.chase_copies(*arguments)) {

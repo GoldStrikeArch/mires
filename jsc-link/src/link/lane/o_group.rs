@@ -929,16 +929,17 @@ fn run_pre_prune_range(
                 if let Some(target) = fault {
                     crate::opt::pipeline::corrupt_witnesses(&mut range_witnesses, target);
                 }
-                if crate::opt::witness::check_all_with_effects(
+                if let Err(err) = crate::opt::witness::check_all_with_effects(
                     &range_witnesses,
                     &rewritten,
                     &interns.types,
                     Some(interns),
                     None,
                     effects,
-                )
-                .is_err()
-                {
+                ) {
+                    if crate::opt::witness::strict_zero_failures() {
+                        eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+                    }
                     return PrePruneRangeOutcome {
                         rewritten: None,
                         asserts_removed: 0,
@@ -977,13 +978,14 @@ fn run_pre_prune_range(
                     if let Some(target) = fault {
                         crate::opt::pipeline::corrupt_witnesses(&mut cleanup_witnesses, target);
                     }
-                    if crate::opt::witness::check_all(
+                    if let Err(err) = crate::opt::witness::check_all(
                         &cleanup_witnesses,
                         &rewritten,
                         &interns.types,
-                    )
-                    .is_err()
-                    {
+                    ) {
+                        if crate::opt::witness::strict_zero_failures() {
+                            eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+                        }
                         return PrePruneRangeOutcome {
                             rewritten: None,
                             asserts_removed: 0,
@@ -1167,8 +1169,19 @@ fn run_summary_pure_call_dce(
             let verified = rewritten
                 .verify_carriers(&interns.types, crate::opt::observed_carriers(&rewritten))
                 .is_ok();
-            let checked = !check_witnesses
-                || crate::opt::witness::check_all(&witnesses, &rewritten, &interns.types).is_ok();
+            let checked = if !check_witnesses {
+                true
+            } else {
+                match crate::opt::witness::check_all(&witnesses, &rewritten, &interns.types) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        if crate::opt::witness::strict_zero_failures() {
+                            eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+                        }
+                        false
+                    }
+                }
+            };
             if !verified || !checked {
                 return SummaryDceOutcome {
                     rewritten: None,

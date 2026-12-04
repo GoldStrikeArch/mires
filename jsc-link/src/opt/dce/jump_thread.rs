@@ -88,6 +88,10 @@ pub(super) fn thread_one_merge(
                 let Some(&(ty, variant)) = built.get(arg) else {
                     continue;
                 };
+                if table.transparent_field(ty).is_some() {
+                    threadable.push((pred.id, edge, 0));
+                    continue;
+                }
                 let variants = table.variants(table.peeled(ty));
                 let Some(discr) = variants.get(variant as usize).map(|v| v.logical_discr) else {
                     continue;
@@ -524,6 +528,9 @@ fn plan_payload_merge_edges(
             return None;
         }
         let arg_ty = func.values[arg].ty;
+        if table.transparent_field(arg_ty).is_some() {
+            return None;
+        }
         let variants = table.variants(table.peeled(arg_ty));
         let discr = variants.get(variant as usize)?.logical_discr;
         let width = table

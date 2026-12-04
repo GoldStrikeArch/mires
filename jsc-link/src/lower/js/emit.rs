@@ -20,7 +20,9 @@ use std::collections::BTreeMap;
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::repr::{CellId, Op, OpKind, RAssertMessage, RBlockId, RTerm, Root, ValueId};
+use rcgjs_object::jir::repr::{
+    CellId, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
+};
 use rcgjs_object::jir::semantic::{BinaryOp, CoroutineDesugaring, CoroutineKind, TypeId};
 use rcgjs_object::jir::types::{EnumRepr, FieldKey, IntRepr, NominalForm, PointerForm, TypeKind};
 use rcgjs_object::jsast::{self, BinOp, Expr, Loc, Stmt};
@@ -41,6 +43,37 @@ pub fn label_name(label: Label) -> String {
 /// The name of a structurizer temporary (`emit.rs::tmp_name`).
 pub fn tmp_name(tmp: TmpId) -> String {
     format!("$s{}", tmp.0)
+}
+
+/// Whether every JIR projection in `path` keeps the reference on the root cell itself (matching
+/// `ssa/mod.rs::names_the_local`): only `Downcast` and transparent/ZST `Field` steps qualify.
+fn path_stays_on_root(
+    table: &rcgjs_object::jir::types::TypeTable,
+    start_ty: TypeId,
+    path: &[Proj],
+) -> bool {
+    let mut ty = start_ty;
+    let mut variant: Option<u32> = None;
+    for step in path {
+        match *step {
+            Proj::Downcast { variant: v } => variant = Some(v),
+            Proj::Field {
+                field,
+                ty: field_ty,
+            } => {
+                let transparent = table
+                    .field(ty, variant, field)
+                    .is_some_and(|f| f.key == FieldKey::Transparent);
+                if !transparent && table.transparent_field(ty).is_none() && !table.is_zst(ty) {
+                    return false;
+                }
+                ty = field_ty;
+                variant = None;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The name spill register `index` would prefer, one-based: `$r1`, `$r2`, ...
@@ -2738,7 +2771,7 @@ impl<'a> JsCx<'a> {
         let expr = match &op.kind {
             OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Variant { variant, .. })
                 if self.ty_of(result).ok().is_some_and(|ty| {
-                    super::byte_view_analysis::null_niche_byte_payload(self.table, ty)
+                    super::byte_view_analysis::direct_null_niche_byte_payload(self.table, ty)
                         .is_some_and(|(none_v, _, _, _, _)| *variant == none_v)
                 }) =>
             {
@@ -2752,7 +2785,7 @@ impl<'a> JsCx<'a> {
                 ..
             } => {
                 if let Some((none_v, some_v, fidx, _, _)) =
-                    super::byte_view_analysis::null_niche_byte_payload(self.table, *ty)
+                    super::byte_view_analysis::direct_null_niche_byte_payload(self.table, *ty)
                 {
                     if *variant == none_v {
                         jsast::null()
@@ -2800,9 +2833,10 @@ impl<'a> JsCx<'a> {
                 variant,
                 field,
             } if self.ty_of(*base).ok().is_some_and(|bty| {
-                super::byte_view_analysis::null_niche_byte_payload(self.table, bty).is_some_and(
-                    |(_, some_v, fidx, _, _)| *variant == Some(some_v) && *field == fidx,
-                )
+                super::byte_view_analysis::direct_null_niche_byte_payload(self.table, bty)
+                    .is_some_and(|(_, some_v, fidx, _, _)| {
+                        *variant == Some(some_v) && *field == fidx
+                    })
             }) =>
             {
                 self.byte_view_cast_or_alias(*base, res_bv, result)?
@@ -3804,11 +3838,34 @@ impl<'a> JsCx<'a> {
                         vec![jsast::expr_stmt(val)]
                     });
                 }
-                let value = self.expr_of(*v)?;
                 if table.is_zst(descriptor.ty) {
                     // Nothing to store; the value is a JS value with no effect to keep.
+                    let _ = self.expr_of(*v)?;
                     return Ok(Vec::new());
                 }
+                if matches!(descriptor.key, FieldKey::Transparent)
+                    && self.is_i64_value(*base)
+                    && self.is_i64_ty(descriptor.ty)
+                {
+                    let Some(name) = self.name_of(*base) else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "a write to a place whose expression is not assignable (an inlined value used as storage)",
+                        ));
+                    };
+                    let (dst_lo, dst_hi) = super::i64_pair::pair_names(name);
+                    let (src_lo, src_hi) = self.pair_of(*v)?;
+                    let mut stmts = Vec::new();
+                    super::i64_pair::emit_assign_pair(
+                        self,
+                        &mut stmts,
+                        &dst_lo,
+                        &dst_hi,
+                        (src_lo, src_hi),
+                    );
+                    return Ok(stmts);
+                }
+                let value = self.expr_of(*v)?;
                 let value = if variant.is_none()
                     && self.is_smi_u32_field(base_ty, *field)
                     && !self.is_strict_i32_u32(*v)
@@ -4915,9 +4972,10 @@ impl<'a> JsCx<'a> {
         false
     }
 
-    /// Whether an unboxed indirect cell holds a struct/tuple/array that is both borrowed and
+    /// Whether an unboxed indirect cell holds a struct/tuple/array that is both bare-borrowed and
     /// overwritten multiple times, so subsequent stores must overwrite the existing JS object in
-    /// place to keep synthetic addresses stable.
+    /// place to keep synthetic addresses stable. Must match `ssa/mod.rs::identity_preserved_locals`
+    /// (which only clones moves of bare-borrowed locals, never field-only-borrowed locals).
     fn cell_preserves_identity(&self, cell: CellId, cell_ty: TypeId) -> bool {
         if !self.table.is_indirect(cell_ty)
             || self.table.is_zst(cell_ty)
@@ -4936,56 +4994,28 @@ impl<'a> JsCx<'a> {
             return false;
         }
         let mut stores = 0usize;
-        let mut loaded = std::collections::BTreeSet::new();
+        let mut bare_borrowed = false;
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 match &op.kind {
                     OpKind::CellStore { cell: c, .. } if *c == cell => stores += 1,
-                    OpKind::CellLoad(c) if *c == cell => {
-                        if let Some(res) = op.result {
-                            loaded.insert(res);
-                        }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path,
+                        ..
+                    } if *c == cell && path_stays_on_root(self.table, cell_ty, path) => {
+                        bare_borrowed = true;
                     }
                     _ => {}
                 }
             }
         }
-        if stores <= 1 {
-            return false;
-        }
-        // Include direct Move/Copy/Field chains off loaded values so `&cell.field` also counts.
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for block in &self.func.blocks {
-                for op in block.all_ops() {
-                    let Some(res) = op.result else { continue };
-                    if loaded.contains(&res) {
-                        continue;
-                    }
-                    if matches!(
-                        op.kind,
-                        OpKind::Move(src) | OpKind::Copy(src) if loaded.contains(&src)
-                    ) {
-                        loaded.insert(res);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        for block in &self.func.blocks {
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } => match root {
-                        Root::Cell(c) if *c == cell => return true,
-                        Root::Value(v) if loaded.contains(v) => return true,
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
-        }
-        false
+        stores > 1 && bare_borrowed
     }
 
     fn value_has_set_field(&self, v: ValueId) -> bool {

@@ -1359,47 +1359,20 @@ fn check_aligned_prefix(
     op: BinaryOp,
     result: bool,
 ) -> Result<(), WitnessError> {
-    fn copy_root(cx: &WitnessCheckCx<'_>, mut value: ValueId) -> ValueId {
-        for _ in 0..8 {
-            match cx.def_kind(value) {
-                Some(OpKind::Copy(source) | OpKind::Move(source)) => value = *source,
-                _ => break,
-            }
-        }
-        value
-    }
-    fn same_term(cx: &WitnessCheckCx<'_>, left: ValueId, right: ValueId) -> bool {
-        let (left, right) = (copy_root(cx, left), copy_root(cx, right));
-        left == right
-            || matches!(
-                (cx.def_kind(left), cx.def_kind(right)),
-                (
-                    Some(OpKind::Unary {
-                        op: UnaryOp::PtrMetadata,
-                        v: left,
-                        ..
-                    }),
-                    Some(OpKind::Unary {
-                        op: UnaryOp::PtrMetadata,
-                        v: right,
-                        ..
-                    })
-                ) if copy_root(cx, *left) == copy_root(cx, *right)
-            )
-    }
-    fn zero(cx: &WitnessCheckCx<'_>, value: ValueId) -> bool {
+    let intervals = cx.intervals();
+    let zero = |value: ValueId| -> bool {
         matches!(
-            cx.def_kind(copy_root(cx, value)),
+            cx.def_kind(intervals.canon(value)),
             Some(OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
         )
-    }
-    fn prefix_base(cx: &WitnessCheckCx<'_>, table: &TypeTable, value: ValueId) -> Option<ValueId> {
+    };
+    let prefix_base = |value: ValueId| -> Option<ValueId> {
         let OpKind::Binary {
             op: BinaryOp::Sub | BinaryOp::SubUnchecked,
             l: base,
             r: remainder,
             ty,
-        } = cx.def_kind(copy_root(cx, value))?
+        } = cx.def_kind(intervals.canon(value))?
         else {
             return None;
         };
@@ -1411,29 +1384,29 @@ fn check_aligned_prefix(
             l: dividend,
             r: divisor,
             ty: remainder_ty,
-        } = cx.def_kind(copy_root(cx, *remainder))?
+        } = cx.def_kind(intervals.canon(*remainder))?
         else {
             return None;
         };
-        if remainder_ty != ty || !same_term(cx, *base, *dividend) {
+        if remainder_ty != ty || !intervals.same_term(*base, *dividend) {
             return None;
         }
-        match cx.def_kind(copy_root(cx, *divisor)) {
+        match cx.def_kind(intervals.canon(*divisor)) {
             Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) if mask(*bits, *bytes) != 0 => {
-                Some(*base)
+                Some(intervals.canon(*base))
             }
             _ => None,
         }
-    }
+    };
 
-    let expected = if let Some(base) = prefix_base(cx, table, left) {
-        if same_term(cx, right, base) {
+    let expected = if let Some(base) = prefix_base(left) {
+        if intervals.same_term(right, base) {
             match op {
                 BinaryOp::Le => Some(true),
                 BinaryOp::Gt => Some(false),
                 _ => None,
             }
-        } else if zero(cx, right) {
+        } else if zero(right) {
             match op {
                 BinaryOp::Lt => Some(false),
                 BinaryOp::Ge => Some(true),
@@ -1442,14 +1415,14 @@ fn check_aligned_prefix(
         } else {
             None
         }
-    } else if let Some(base) = prefix_base(cx, table, right) {
-        if same_term(cx, left, base) {
+    } else if let Some(base) = prefix_base(right) {
+        if intervals.same_term(left, base) {
             match op {
                 BinaryOp::Ge => Some(true),
                 BinaryOp::Lt => Some(false),
                 _ => None,
             }
-        } else if zero(cx, left) {
+        } else if zero(left) {
             match op {
                 BinaryOp::Gt => Some(false),
                 BinaryOp::Le => Some(true),

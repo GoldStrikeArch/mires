@@ -1421,6 +1421,9 @@ impl Analysis {
                 true
             }
             OpKind::Const(tree) => {
+                if table.transparent_field(ty).is_some() {
+                    return false;
+                }
                 let (variant, arity) = match tree {
                     ConstTree::Aggregate(trees) => (0, trees.len()),
                     ConstTree::Variant { variant, fields } => (*variant, fields.len()),

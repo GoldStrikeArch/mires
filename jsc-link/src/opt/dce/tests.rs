@@ -4202,3 +4202,430 @@ fn aligned_ptr_bitand_folds_only_below_alignment() {
         }
     ));
 }
+
+/// A transparent single-field wrapper struct (`struct S(Result<i32, ()>)`) stores its `ConstTree`
+/// directly at the inner enum's type. Projecting field 0 through `&S(Err(()))` must preserve
+/// `ConstTree::Variant { variant: 1, .. }` (not index into the enum's fields and yield `Unit`),
+/// while `Discriminant(S)` itself must still fold to `0` (a struct has one variant).
+#[test]
+fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
+    use crate::jir::types::{
+        EnumRepr, FieldDescriptor, FieldKey, NominalDiscriminant, NominalForm, PointerForm,
+        TransparentField, VariantDescriptor,
+    };
+
+    const UNIT: TypeId = TypeId(20);
+    const RESULT: TypeId = TypeId(21);
+    const WRAPPER: TypeId = TypeId(22);
+    const REF_WRAPPER: TypeId = TypeId(23);
+    const REF_RESULT: TypeId = TypeId(24);
+    const U8: TypeId = TypeId(25);
+
+    let mut types = table();
+    let base_js = |peeled| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        is_primitive_enum: false,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    types.insert(TypeDescriptor {
+        id: UNIT,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts {
+            size: Some(0),
+            align: Some(1),
+            sized: true,
+            zst: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: base_js(UNIT),
+    });
+    types.insert(TypeDescriptor {
+        id: U8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            bits: 8,
+        },
+        layout: LayoutFacts {
+            size: Some(1),
+            align: Some(1),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                bits: 8,
+                repr: IntRepr::Number,
+            }),
+            ..base_js(U8)
+        },
+    });
+    types.insert(TypeDescriptor {
+        id: RESULT,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 21,
+            },
+            args: Vec::new(),
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: I32,
+                        offset: 0,
+                    }],
+                    logical_discr: 5,
+                    physical_tag: Some(NominalDiscriminant { bits: 5, bytes: 1 }),
+                    result_ok: true,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: UNIT,
+                        offset: 0,
+                    }],
+                    logical_discr: 9,
+                    physical_tag: Some(NominalDiscriminant { bits: 9, bytes: 1 }),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            enum_repr: Some(EnumRepr::Tag { fieldless: false }),
+            ..base_js(RESULT)
+        },
+    });
+    types.insert(TypeDescriptor {
+        id: WRAPPER,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 22,
+            },
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: StrId(0),
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: RESULT,
+                    offset: 0,
+                }],
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: 0,
+                ty: RESULT,
+            }),
+            peeled: RESULT,
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: RESULT,
+                offset: 0,
+            }],
+            ..base_js(RESULT)
+        },
+    });
+    for (ref_id, pointee) in [(REF_WRAPPER, WRAPPER), (REF_RESULT, RESULT)] {
+        types.insert(TypeDescriptor {
+            id: ref_id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                pointer_form: Some(PointerForm::Thin),
+                ..base_js(ref_id)
+            },
+        });
+    }
+
+    let err_tree = ConstTree::Variant {
+        variant: 1,
+        fields: vec![ConstTree::Unit],
+    };
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let ref_s = b.op(
+        entry,
+        OpKind::Const(ConstTree::Reference(Box::new(err_tree))),
+        REF_WRAPPER,
+        NO_ORIGIN,
+    );
+    let ref_inner = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(ref_s),
+            path: vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: RESULT,
+                },
+            ],
+            mutable: false,
+        },
+        REF_RESULT,
+        NO_ORIGIN,
+    );
+    let inner_val = b.op(entry, OpKind::Deref(ref_inner), RESULT, NO_ORIGIN);
+    let inner_discr = b.op(entry, OpKind::Discriminant(inner_val), U8, NO_ORIGIN);
+    let wrapper_val = b.op(entry, OpKind::Deref(ref_s), WRAPPER, NO_ORIGIN);
+    let wrapper_discr = b.op(entry, OpKind::Discriminant(wrapper_val), U8, NO_ORIGIN);
+    let sum = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: inner_discr,
+            r: wrapper_discr,
+            ty: U8,
+        },
+        U8,
+        NO_ORIGIN,
+    );
+    b.terminate(entry, RTerm::Return(Some(sum)));
+    let mut func = b.finish();
+    func.sig.result = U8;
+    func.verify(&types).expect("fixture verifies");
+
+    assert!(const_fold::fold_const_ref_derefs(&mut func, &types));
+    assert!(const_fold::fold_constant_discriminants(&mut func, &types));
+    func.verify(&types).expect("folded IR verifies");
+
+    let inner_discr_op = func.blocks[entry]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(inner_discr))
+        .expect("inner_discr op");
+    assert!(
+        matches!(
+            inner_discr_op.kind,
+            OpKind::Const(ConstTree::Scalar { bits: 9, bytes: 1 })
+        ),
+        "projected Result::Err discriminant must fold to 9, got {:?}",
+        inner_discr_op.kind
+    );
+    let wrapper_discr_op = func.blocks[entry]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(wrapper_discr))
+        .expect("wrapper_discr op");
+    assert!(
+        matches!(
+            wrapper_discr_op.kind,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 })
+        ),
+        "transparent struct wrapper discriminant must fold to 0 (not inner enum's 5 or 9), got {:?}",
+        wrapper_discr_op.kind
+    );
+}
+
+/// Regression for `num-bigint` (`release-speed`): `remove_trivial_params` must never rematerialize
+/// a fresh `OpKind::Const` for an indirect aggregate constant that was mutated via `BorrowView`
+/// (neither via single-edge `moved` fallthrough nor via two-edge constant merging).
+#[test]
+fn mutated_indirect_const_param_is_never_rematerialized() {
+    use crate::jir::types::PointerForm;
+
+    const MUT_REF_OPTION: TypeId = TypeId(30);
+    let mut types = option_table();
+    types.insert(TypeDescriptor {
+        id: MUT_REF_OPTION,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: OPTION,
+            mutable: true,
+        },
+        layout: LayoutFacts {
+            size: Some(4),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: MUT_REF_OPTION,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: Some(PointerForm::Thin),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let zero_tree = ConstTree::Variant {
+        variant: 0,
+        fields: Vec::new(),
+    };
+    let mutate_callee = Callee::Direct {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        },
+        link_name: StrId(0),
+    };
+
+    // Case 1: single-edge indirect `Const` mutated in place, flowing into a moved block param.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let join = b.block();
+        let param = b.block_param(join, OPTION, NO_ORIGIN);
+        let init = b.op(entry, OpKind::Const(zero_tree.clone()), OPTION, NO_ORIGIN);
+        let mut_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(init),
+                path: Vec::new(),
+                mutable: true,
+            },
+            MUT_REF_OPTION,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: mutate_callee.clone(),
+                function: None,
+                args: vec![mut_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Goto(join, vec![init]));
+        let moved = b.op(join, OpKind::Move(param), OPTION, NO_ORIGIN);
+        b.terminate(join, RTerm::Return(Some(moved)));
+        let mut func = b.finish();
+        func.sig.result = OPTION;
+        func.verify(&types).expect("case 1 verifies");
+
+        run(&mut func, &types);
+        func.verify(&types).expect("case 1 verifies after DCE");
+        assert!(
+            !func.blocks[RBlockId(1)]
+                .all_ops()
+                .any(|op| matches!(op.kind, OpKind::Const(_))),
+            "single-edge mutated indirect const must not rematerialize in join block: {:?}",
+            func.blocks[RBlockId(1)].plain_ops
+        );
+        assert_eq!(func.blocks[RBlockId(1)].params.len(), 1);
+    }
+
+    // Case 2: two-edge merge of two distinct mutated indirect `Const` ops with identical trees.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let cond = b.param(I32, NO_ORIGIN);
+        let lhs = b.block();
+        let rhs = b.block();
+        let join = b.block();
+        let param = b.block_param(join, OPTION, NO_ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: I32,
+                cases: vec![(0, lhs, Vec::new())],
+                default: (rhs, Vec::new()),
+            },
+        );
+        for bb in [lhs, rhs] {
+            let init = b.op(bb, OpKind::Const(zero_tree.clone()), OPTION, NO_ORIGIN);
+            let mut_ref = b.op(
+                bb,
+                OpKind::BorrowView {
+                    root: Root::Value(init),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_REF_OPTION,
+                NO_ORIGIN,
+            );
+            b.effect(
+                bb,
+                OpKind::Call {
+                    callee: mutate_callee.clone(),
+                    function: None,
+                    args: vec![mut_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(bb, RTerm::Goto(join, vec![init]));
+        }
+        b.terminate(join, RTerm::Return(Some(param)));
+        let mut func = finished(b);
+        func.sig.result = OPTION;
+        func.verify(&types).expect("case 2 verifies");
+
+        run(&mut func, &types);
+        func.verify(&types).expect("case 2 verifies after DCE");
+        let join_block = func.blocks.last().expect("join block");
+        assert!(
+            !join_block
+                .all_ops()
+                .any(|op| matches!(op.kind, OpKind::Const(_))),
+            "two-edge mutated indirect const merge must not fold to a fresh Const: {:?}",
+            join_block.plain_ops
+        );
+        assert_eq!(join_block.params.len(), 1);
+    }
+}

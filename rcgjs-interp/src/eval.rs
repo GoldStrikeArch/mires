@@ -721,13 +721,13 @@ fn unsize_or_identity(
 
 /// The logical discriminant of an aggregate, as an integer of `result_ty`.
 pub fn discriminant(v: &Value, result_ty: TypeId, table: &TypeTable) -> Result<Value, Trap> {
-    let Value::Aggregate { ty, variant, .. } = v else {
-        return Err(Trap::Unsupported("discriminant of a non-aggregate"));
+    let discr = match v {
+        Value::Aggregate { ty, variant, .. } => table
+            .variants(*ty)
+            .get(*variant as usize)
+            .map_or(0, |descriptor| descriptor.logical_discr),
+        _ => 0,
     };
-    let discr = table
-        .variants(*ty)
-        .get(*variant as usize)
-        .map_or(0, |descriptor| descriptor.logical_discr);
     let (signed, bits) = table
         .int_info(result_ty)
         .ok_or(Trap::Unsupported("discriminant at a non-integer type"))?;

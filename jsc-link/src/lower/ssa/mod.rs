@@ -520,7 +520,7 @@ impl Analysis {
                 let Some(decl) = locals.get(*local) else {
                     return false;
                 };
-                uses[local.0 as usize].defs > 1
+                uses[local.0 as usize].defs + u32::from(decl.role == LocalRole::Argument) > 1
                     && !table.is_zst(decl.ty)
                     && matches!(
                         table.get(table.peeled(decl.ty)).map(|d| &d.kind),

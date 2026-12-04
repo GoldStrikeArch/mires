@@ -1252,6 +1252,61 @@ impl Write for Vec<u8> {
     }
 }
 
+/// Trait to determine if a descriptor/handle refers to a terminal/tty.
+pub trait IsTerminal {
+    /// Returns `true` if the descriptor/handle refers to a terminal/tty.
+    fn is_terminal(&self) -> bool;
+}
+
+impl IsTerminal for Stdin {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl IsTerminal for StdinLock<'_> {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl IsTerminal for Stdout {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl IsTerminal for StdoutLock<'_> {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl IsTerminal for Stderr {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl IsTerminal for StderrLock<'_> {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl IsTerminal for crate::fs::File {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
 /// The I/O prelude (`Read`, `Write`, `BufRead`, `Seek`).
 pub mod prelude {
     pub use super::{BufRead, Read, Seek, Write};

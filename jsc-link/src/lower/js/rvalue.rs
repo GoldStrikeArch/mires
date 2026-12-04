@@ -3176,6 +3176,11 @@ impl<'a> JsCx<'a> {
         as_tag: bool,
     ) -> Res<Expr> {
         let table = self.table;
+        if table.transparent_field(ty).is_some() {
+            // A transparent single-field wrapper struct/single-variant enum has one variant (0),
+            // never its wrapped field's discriminant.
+            return Ok(jsast::num(0));
+        }
         let peeled = table.peeled(ty);
         let Some(repr) = table.enum_repr(peeled) else {
             // Everything else has exactly one variant, whose discriminant is zero.

@@ -27,6 +27,7 @@ pub(super) struct ZeroOffsetContext<'a> {
     pub ineligible: &'a BTreeSet<ItemId>,
     pub pinned_by_tracked_caller: &'a BTreeSet<ItemId>,
     pub chunked: bool,
+    pub native_vec_enabled: bool,
 }
 
 /// Identifies one slice position eligible for whole-program zero-offset (`off === 0`)
@@ -49,6 +50,7 @@ enum RetZeroMode {
 struct OffZeroBody<'a> {
     item: ItemId,
     trust_own_params: bool,
+    native_vec_enabled: bool,
     func: &'a Func,
     types: &'a TypeTable,
     calls: Vec<(ItemId, Vec<ValueId>)>,
@@ -206,7 +208,16 @@ fn collect_bodies<'a>(
                      ret_mode: RetZeroMode,
                      func: &'a Func,
                      types: &'a TypeTable| {
-        let body = build_off_zero_body(name, item, trust_own_params, ret_mode, func, types, plan);
+        let body = build_off_zero_body(
+            name,
+            item,
+            trust_own_params,
+            ctx.native_vec_enabled,
+            ret_mode,
+            func,
+            types,
+            plan,
+        );
         for &(callee, _) in &body.calls {
             collected.callee_has_sites.insert(callee);
         }
@@ -273,7 +284,11 @@ fn collect_bodies<'a>(
                     StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice
                 ))
             ) {
-                RetZeroMode::AlwaysZero
+                if first_param_is_native_global_vec(ctx.native_vec_enabled, func, types) {
+                    RetZeroMode::AlwaysZero
+                } else {
+                    RetZeroMode::CheckBody
+                }
             } else if matches!(
                 semantic,
                 Some(
@@ -344,7 +359,11 @@ fn collect_bodies<'a>(
                 StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice
             ))
         ) {
-            RetZeroMode::AlwaysZero
+            if first_param_is_native_global_vec(ctx.native_vec_enabled, func, types) {
+                RetZeroMode::AlwaysZero
+            } else {
+                RetZeroMode::CheckBody
+            }
         } else if matches!(
             source_semantic,
             Some(
@@ -629,10 +648,42 @@ fn ptr_pointee_ty(types: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
     }
 }
 
+fn first_param_is_native_global_vec(
+    native_vec_enabled: bool,
+    func: &Func,
+    types: &TypeTable,
+) -> bool {
+    native_vec_enabled
+        && func.params.first().is_some_and(|&p| {
+            func.ty(p)
+                .and_then(|t| ptr_pointee_ty(types, t))
+                .is_some_and(|(vt, _)| {
+                    crate::analysis::heap::global_vec_elem_ty(types, vt).is_some()
+                })
+        })
+}
+
+fn receiver_is_native_global_vec(body: &OffZeroBody<'_>, args: &[ValueId]) -> bool {
+    body.native_vec_enabled
+        && args.first().is_some_and(|&a| {
+            body.func
+                .ty(a)
+                .and_then(|t| ptr_pointee_ty(body.types, t))
+                .is_some_and(|(vt, _)| {
+                    crate::analysis::heap::global_vec_elem_ty(body.types, vt).is_some()
+                })
+        })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-offset body builder"
+)]
 fn build_off_zero_body<'a>(
     name: &JsName,
     item: ItemId,
     trust_own_params: bool,
+    native_vec_enabled: bool,
     ret_mode: RetZeroMode,
     func: &'a Func,
     types: &'a TypeTable,
@@ -766,6 +817,7 @@ fn build_off_zero_body<'a>(
     OffZeroBody {
         item,
         trust_own_params,
+        native_vec_enabled,
         func,
         types,
         calls,
@@ -1001,12 +1053,15 @@ fn value_is_zero_offset_slice(
         } => match semantic {
             CallSemantic::Standard(
                 StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice,
-            ) => true,
+            ) => receiver_is_native_global_vec(body, args),
             CallSemantic::Standard(
                 StandardOperation::VecAsSlice | StandardOperation::VecAsMutSlice,
-            ) => args
-                .first()
-                .is_some_and(|a| !borrowed_vec_is_slice_view(body, *a)),
+            ) => {
+                receiver_is_native_global_vec(body, args)
+                    && args
+                        .first()
+                        .is_some_and(|a| !borrowed_vec_is_slice_view(body, *a))
+            }
             CallSemantic::Ordinary => match callee {
                 Callee::Direct { item, .. } => ret_zero.contains(item),
                 _ => false,
@@ -1047,13 +1102,14 @@ fn value_is_zero_offset_ptr(
             offset: 0,
         }) => true,
         OpKind::Call {
+            args,
             semantic:
                 CallSemantic::Standard(
                     StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr,
                 ),
             host: None,
             ..
-        } => true,
+        } => receiver_is_native_global_vec(body, args),
         OpKind::Cast {
             kind,
             v: src,

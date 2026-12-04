@@ -394,8 +394,11 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
         if (ur !== undefined) {
           if (len > 0) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
-                "-byte elements, so it cannot be cast back to one",
+              ur.origScale !== undefined
+                ? "rustc_codegen_js: this pointer is a byte view of " + ur.origScale +
+                    "-byte elements, not of " + ur.size + "-byte ones"
+                : "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
+                    "-byte elements, so it cannot be cast back to one",
             ));
           }
           return { $b: b, $o: p.$o, $l: 0 };
@@ -448,8 +451,11 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
     if (ur !== undefined) {
       if (len > 0) {
         throw __rt.abort_error(new Error(
-          "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
-            "-byte elements, so it cannot be cast back to one",
+          ur.origScale !== undefined
+            ? "rustc_codegen_js: this pointer is a byte view of " + ur.origScale +
+                "-byte elements, not of " + ur.size + "-byte ones"
+            : "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
+                "-byte elements, so it cannot be cast back to one",
         ));
       }
       return { $b: p.$b, $o: p.$o, $l: 0 };
@@ -823,7 +829,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
         if (ur !== undefined) {
           off = ur.off + (inBytes ? off : off * ur.size);
           inBytes = true;
-          es = 1;
+          es = ur.origScale !== undefined && !ur.isBv ? ur.origScale : 1;
           buf = ur.buf;
           continue;
         }
@@ -1532,13 +1538,14 @@ globalThis.__rt.ptr_eq = (a, b) => {
     while (p.$pr !== undefined) p = p.$pr;
     let pb = p.$b, po = typeof p.$o === "number" ? p.$o : 0;
     let ps = p.$s !== undefined ? 1 : p.$es !== undefined ? p.$es : 1;
+    let inBytes = p.$s !== undefined;
     if (globalThis.__rt._unscale_refuse_of !== null && typeof pb === "object" && pb !== null) {
       const ur = globalThis.__rt._unscale_refuse_of.get(pb);
-      if (ur !== undefined) { po = ur.off + po * ur.size; ps = 1; pb = ur.buf; }
+      if (ur !== undefined) { po = ur.off + po * ur.size; ps = 1; inBytes = true; pb = ur.buf; }
     }
     if (globalThis.__rt._scalar_view_of !== null && typeof pb === "object" && pb !== null) {
       const psv = globalThis.__rt._scalar_view_of.get(pb);
-      if (psv !== undefined) { po = po * psv.size + psv.phase; ps = 1; pb = psv.buf; }
+      if (psv !== undefined) { po = po * psv.size + psv.phase; ps = 1; inBytes = true; pb = psv.buf; }
     }
     if (_has_boxed && typeof pb === "object" && pb !== null && globalThis.__rt._boxed.has(pb)) {
       const held = pb[0];
@@ -1549,7 +1556,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
       base = globalThis.__rt._addrs.get(pb);
       if (base !== undefined) {
         const blk = globalThis.__rt._blk_get(pb);
-        if (blk !== undefined && p.$s === undefined && p.$es === undefined) ps = blk.es;
+        if (blk !== undefined && !inBytes && p.$es === undefined) ps = blk.es;
       }
     }
     if (base === undefined) return false;
@@ -1729,7 +1736,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
       if (ur !== undefined) {
         lo = ur.off + (lInB ? lo : lo * ur.size);
         lInB = true;
-        lEs = 1;
+        lEs = ur.origScale !== undefined && !ur.isBv ? ur.origScale : 1;
         lb = ur.buf;
         continue;
       }
@@ -1844,7 +1851,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
       if (ur !== undefined) {
         ro = ur.off + (rInB ? ro : ro * ur.size);
         rInB = true;
-        rEs = 1;
+        rEs = ur.origScale !== undefined && !ur.isBv ? ur.origScale : 1;
         rb = ur.buf;
         continue;
       }
@@ -3753,7 +3760,9 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
   if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
     const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
     if (ur !== undefined) {
-      return { $b: ur.buf, $o: ur.off + p.$o * size };
+      return ur.origScale !== undefined && !ur.isBv
+        ? { $b: ur.buf, $o: ur.off + p.$o * size, $s: ur.origScale }
+        : { $b: ur.buf, $o: ur.off + p.$o * size };
     }
   }
   if (globalThis.__rt._split_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
@@ -4156,7 +4165,7 @@ globalThis.__rt._unwrap_view = (p) => {
       if (ur !== undefined) {
         off = ur.off + (inBytes ? off : off * ur.size);
         inBytes = true;
-        es = 1;
+        es = ur.origScale !== undefined && !ur.isBv ? ur.origScale : 1;
         buf = ur.buf;
         continue;
       }
@@ -4810,7 +4819,7 @@ globalThis.__rt._bv_enable = (() => {
       }
       return undefined;
     },
-    thin(p, size, signed) {
+    thin(p, size, signed, refuseView) {
       const bv = _has_byte_views ? globalThis.__rt._byte_view_of.get(p.$b) : undefined;
       if (bv !== undefined) {
         if (size === 1) {
@@ -4841,6 +4850,9 @@ globalThis.__rt._bv_enable = (() => {
               }
               return { $b: fb, $o: p.$o / size };
             }
+          }
+          if (refuseView !== undefined && typeof p.$o === "number") {
+            return { $b: refuseView(p.$b, p.$o, size, bv.size, true), $o: 0 };
           }
           throw __rt.abort_error(new Error(
             "rustc_codegen_js: this pointer is a byte view of " + bv.size +
@@ -7026,7 +7038,7 @@ globalThis.__rt.uninit_cast = (p, fromSize, toSize, fallback) => {
 // factory for one (`alloc_support::zero_factory`), or `null` when it cannot
 // spell one.
 globalThis.__rt._unscale_refuse_of = null;
-globalThis.__rt._unscale_refuse_view = (buf, off, size) => {
+globalThis.__rt._unscale_refuse_view = (buf, off, size, origScale, isBv) => {
   if (globalThis.__rt._unscale_refuse_of === null) {
     globalThis.__rt._unscale_refuse_of = new WeakMap();
   }
@@ -7034,8 +7046,11 @@ globalThis.__rt._unscale_refuse_view = (buf, off, size) => {
   _has_views = true;
   const refuse = () => {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this pointer is not a byte view of " + size +
-        "-byte elements, so it cannot be cast back to one",
+      origScale !== undefined
+        ? "rustc_codegen_js: this pointer is a byte view of " + origScale +
+            "-byte elements, not of " + size + "-byte ones"
+        : "rustc_codegen_js: this pointer is not a byte view of " + size +
+            "-byte elements, so it cannot be cast back to one",
     ));
   };
   const view = new Proxy({}, {
@@ -7055,7 +7070,7 @@ globalThis.__rt._unscale_refuse_view = (buf, off, size) => {
       return Reflect.set(_t, prop, value, receiver);
     },
   });
-  globalThis.__rt._unscale_refuse_of.set(view, { buf, off, size });
+  globalThis.__rt._unscale_refuse_of.set(view, { buf, off, size, origScale, isBv });
   return view;
 };
 
@@ -7095,6 +7110,10 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
       if (globalThis.__rt._fm_of !== null) {
         const fmHit = globalThis.__rt._resolve_fm(p, size);
         if (fmHit !== undefined) return fmHit;
+      }
+      if (p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+        const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
+        return { $b: globalThis.__rt._unscale_refuse_view(buf, p.$o, size, p.$s), $o: 0 };
       }
       throw __rt.abort_error(new Error(
         "rustc_codegen_js: this pointer is a byte view of " + p.$s +
@@ -7245,7 +7264,7 @@ globalThis.__rt.thin = (p, size, signed) => {
   // here and there is nothing to fill.
   if (p.$s !== undefined) return size === 1 ? p : globalThis.__rt.unscale(p, size, null);
   if (globalThis.__rt._bv !== null) {
-    const hit = globalThis.__rt._bv.thin(p, size, !!signed);
+    const hit = globalThis.__rt._bv.thin(p, size, !!signed, globalThis.__rt._unscale_refuse_view);
     if (hit !== undefined) return hit;
   }
   // Already a slot -- including the provenance-less record `_named` reports on,

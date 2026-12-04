@@ -3101,14 +3101,27 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
     let vec_desc = TypeDescriptor {
         id: VEC_U32,
         name: None,
-        kind: TypeKind::Opaque,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 0x5ec0_u64,
+            },
+            args: vec![U32],
+            form: NominalForm::Struct,
+            variants: Vec::new(),
+            niche: None,
+        },
         layout: LayoutFacts {
             size: Some(12),
             align: Some(4),
             sized: true,
             ..LayoutFacts::default()
         },
-        meta: TypeMeta::default(),
+        meta: TypeMeta {
+            candidate: rcgjs_object::jir::types::RepresentationCandidate::Vec,
+            allocator: rcgjs_object::jir::types::AllocatorIdentity::Global,
+            ..TypeMeta::default()
+        },
         js: js_facts(VEC_U32, None, true, false, None),
     };
     let ref_vec_desc = TypeDescriptor {
@@ -3762,7 +3775,44 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
         flat_abi: true,
         ..Opts::default()
     };
-    let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
+    let native_vec_heap = crate::analysis::heap::HeapPlan {
+        native_vec_enabled: true,
+        ..crate::analysis::heap::HeapPlan::default()
+    };
+    let plan = plan_excluding_with_fat_str(
+        &table,
+        &funcs,
+        &speed_opts,
+        &BTreeSet::new(),
+        false,
+        Some(&native_vec_heap),
+        None,
+    );
+
+    // Custom `#[global_allocator]` (`native_vec_enabled: false` / `heap: None`) must NOT assume
+    // `NativeVecAsSlice` returns `$o === 0` (regression for `bytes::test_bytes_odd_alloc`),
+    // while static-backed slices (`static_ok`) still specialize cleanly.
+    let custom_alloc_plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
+    let mid_custom = custom_alloc_plan
+        .call_signature(mid_id)
+        .expect("mid flattened")
+        .params[0]
+        .as_ref()
+        .expect("mid slice param");
+    assert!(
+        !mid_custom.is_off_zero_slice(),
+        "mid MUST NOT be off_zero when native_vec_enabled is false: {mid_custom:?}"
+    );
+    assert!(
+        custom_alloc_plan
+            .call_signature(static_ok_id)
+            .expect("static_ok flattened")
+            .params[0]
+            .as_ref()
+            .expect("static_ok slice param")
+            .is_off_zero_slice(),
+        "static_ok remains off_zero even without native_vec_enabled"
+    );
 
     // Positive cases: `mid`, `rec`, `leaf`, `static_ok` -> 2-arg zero-offset slices.
     for (label, id) in [
@@ -3818,7 +3868,15 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
         flat_abi: true,
         ..Opts::default()
     };
-    let size_plan = plan_excluding(&table, &funcs, &size_opts, &BTreeSet::new());
+    let size_plan = plan_excluding_with_fat_str(
+        &table,
+        &funcs,
+        &size_opts,
+        &BTreeSet::new(),
+        false,
+        Some(&native_vec_heap),
+        None,
+    );
     assert!(size_plan.has_off_zero_slice());
     assert_eq!(
         size_plan.call_signature(leaf_id).expect("leaf").params[0]

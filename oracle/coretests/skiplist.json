@@ -151,7 +151,6 @@
     "mem::offset_of_addr": "Asserts linear raw byte address delta between struct fields (JS objects do not have linear field addresses)",
     "mem::size_of_32": "32-bit-only test (#[cfg(target_pointer_width = \"32\")]); omitted on 64-bit native host",
     "mem::size_of_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",
-    "mem::uninit_write_iter_empty": "Casts empty i32 slice pointer through byte view in MaybeUninit::write_iter",
     "ptr::align_offset_various_strides": "Synthetic JS heap addresses use 16B granules rather than arbitrary linear memory alignments",
     "ptr::from_raw_parts": "Asserts round-trip raw address equality across reconstructed fat pointer metadata",
     "ptr::nonnull_tagged_pointer_with_provenance": "Tags low address bits on a 4-byte aligned pointer (byte offset 1 is not a multiple of 4)",
@@ -166,22 +165,5 @@
     "slice::split_off_mut_oob_max_range_to_inclusive": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
     "slice::split_off_oob_max_range_to_inclusive": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)"
   },
-  "release_skipped_tests": {
-    "mem::uninit_write_copy_of_slice_panic_gt": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "mem::uninit_write_copy_of_slice_panic_lt": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::slice_index::boundpair_neg_width::index_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::slice_index::boundpair_neg_width::index_mut_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::slice_index::range_neg_width::index_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::slice_index::range_neg_width::index_mut_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::slice_index::rangeinclusive_neg_width::index_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::slice_index::rangeinclusive_neg_width::index_mut_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::swap_panics::index_a_equals_len": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::swap_panics::index_a_greater_than_len": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::swap_panics::index_b_equals_len": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::swap_panics::index_b_greater_than_len": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::test_copy_within_panics_src_inverted": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::test_copy_within_panics_src_too_long": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::test_flatten_mut_size_overflow": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
-    "slice::test_flatten_size_overflow": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)"
-  }
+  "release_skipped_tests": {}
 }

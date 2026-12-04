@@ -121,14 +121,32 @@ fn const_unsigned_int(cx: &WitnessCheckCx<'_>, table: &TypeTable, v: ValueId) ->
     Some(mask_bits(mask(*bits, *bytes), width))
 }
 
+fn const_index_offset(func: &Func, intervals: &WitnessIntervals, v: ValueId) -> Option<u64> {
+    let canon = intervals.canon(v);
+    for blk in &func.blocks {
+        for op in blk.all_ops() {
+            if op.result == Some(canon) {
+                return match &op.kind {
+                    OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                        u64::try_from(mask(*bits, *bytes)).ok()
+                    }
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
 /// Estimates the operation index inside `site.block` where the deleted bounds check stood.
 ///
 /// Prefers the earliest `Lt(site.index, site.length)` op's successor or the first indexing use
-/// (`BorrowView`/`RawView` with `Proj::Index`, or `VecIndex`/`VecIndexMut`) in `site.block` so
-/// surviving asserts *after* the deleted check cannot retroactively justify it, and effectful ops
-/// *after* the deleted check do not trigger false-positive intervening-effect failures.
+/// (`BorrowView`/`RawView` with `Proj::Index` or `Proj::ConstantIndex`, or `VecIndex`/`VecIndexMut`)
+/// in `site.block` so surviving asserts *after* the deleted check cannot retroactively justify it,
+/// and effectful ops *after* the deleted check do not trigger false-positive intervening-effect failures.
 fn estimate_site_pos(func: &Func, intervals: &WitnessIntervals, site: BoundsSite) -> Option<usize> {
     let blk = func.blocks.get(site.block)?;
+    let const_idx = const_index_offset(func, intervals, site.index);
 
     let mut surviving_bounds_conds: BTreeSet<ValueId> = BTreeSet::new();
     for op in blk.all_ops() {
@@ -184,9 +202,17 @@ fn estimate_site_pos(func: &Func, intervals: &WitnessIntervals, site: BoundsSite
         }
         if index_use_at.is_none() {
             let is_idx_use = match &op.kind {
-                OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => path
-                    .iter()
-                    .any(|p| matches!(p, Proj::Index(v) if intervals.same_term(*v, site.index))),
+                OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
+                    path.iter().any(|p| match p {
+                        Proj::Index(v) => intervals.same_term(*v, site.index),
+                        Proj::ConstantIndex {
+                            offset,
+                            from_end: false,
+                            ..
+                        } => const_idx == Some(*offset),
+                        _ => false,
+                    })
+                }
                 OpKind::Call {
                     semantic:
                         CallSemantic::Standard(
@@ -228,6 +254,7 @@ fn same_block_shared_cond_site_pos(
     assert_pos: usize,
 ) -> Option<usize> {
     let blk = func.blocks.get(site.block)?;
+    let const_idx = const_index_offset(func, intervals, site.index);
     let mut surviving_bounds_conds: BTreeSet<ValueId> = BTreeSet::new();
     for op in blk.all_ops() {
         if let OpKind::Assert {
@@ -274,9 +301,17 @@ fn same_block_shared_cond_site_pos(
             }
         }
         let is_idx_use = match &op.kind {
-            OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => path
-                .iter()
-                .any(|p| matches!(p, Proj::Index(v) if intervals.same_term(*v, site.index))),
+            OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
+                path.iter().any(|p| match p {
+                    Proj::Index(v) => intervals.same_term(*v, site.index),
+                    Proj::ConstantIndex {
+                        offset,
+                        from_end: false,
+                        ..
+                    } => const_idx == Some(*offset),
+                    _ => false,
+                })
+            }
             OpKind::Call {
                 semantic:
                     CallSemantic::Standard(StandardOperation::VecIndex | StandardOperation::VecIndexMut),

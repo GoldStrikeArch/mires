@@ -1776,25 +1776,10 @@ impl<'a> Verifier<'a> {
     ) -> Result<(), VerifyError> {
         let base_ty = self.value_def(base)?.ty;
         let base_peeled = self.table.peeled(base_ty);
-        let base_desc = self.table.require(base_peeled, "discriminant base")?;
-        // In Rust MIR, `Discriminant` is well-typed on enums, coroutines, and (rarely, returning 0)
-        // single-variant ADTs/structs/unions; disallow bare non-aggregate primitives/pointers unless opaque.
-        let base_ok = matches!(
-            &base_desc.kind,
-            TypeKind::Adt { .. }
-                | TypeKind::Coroutine { .. }
-                | TypeKind::Tuple(_)
-                | TypeKind::Array { .. }
-                | TypeKind::Closure { .. }
-                | TypeKind::CoroutineClosure { .. }
-                | TypeKind::Opaque
-        );
-        if !base_ok {
-            return Err(Self::err(format!(
-                "discriminant base v{} has non-enum/non-aggregate type {:032x}",
-                base.0, base_ty.0
-            )));
-        }
+        // In Rust MIR, `Rvalue::Discriminant(place)` is well-typed for ANY type `T: ?Sized`
+        // (e.g., `core::mem::discriminant(&1u32)` in `dev` builds evaluates to `0`), so only
+        // verify that the base type is present in the type table.
+        let _ = self.table.require(base_peeled, "discriminant base")?;
         if let Some(result) = result {
             let res_ty = self.value_def(result)?.ty;
             let res_peeled = self.table.peeled(res_ty);
@@ -2240,7 +2225,14 @@ impl<'a> Verifier<'a> {
         value: Option<ValueId>,
         what: &str,
     ) -> Result<(), VerifyError> {
-        let base_ty = self.value_def(base)?.ty;
+        let base_def = self.value_def(base)?;
+        if base_def.carrier == Carrier::HostString {
+            return Err(Self::err(format!(
+                "{what} base v{} has HostString carrier and cannot be field-projected",
+                base.0
+            )));
+        }
+        let base_ty = base_def.ty;
         if let Some(descriptor) = self.table.field(base_ty, variant, field) {
             if let Some(v) = value {
                 self.expect_type(v, descriptor.ty, what)?;
@@ -3863,14 +3855,27 @@ mod tests {
             assert!(b.finish().verify(&interns.types).is_err());
         }
 
-        // 3. Discriminant on bare scalar and SetDiscriminant out-of-range variant rejected.
+        // 3. Discriminant on bare scalar is valid in Rust MIR (`core::mem::discriminant(&1i32)`),
+        //    non-integer Discriminant result is rejected, and SetDiscriminant out-of-range is rejected.
         {
             let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+            let p0 = b.param(I32, OriginId(0));
+            let ok = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Discriminant(p0),
+                I32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ok)));
+            assert!(b.finish().verify(&interns.types).is_ok());
+        }
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![I32], REF_I32));
             let p0 = b.param(I32, OriginId(0));
             let bad = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Discriminant(p0),
-                I32,
+                REF_I32,
                 OriginId(0),
             );
             b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bad)));

@@ -10,7 +10,8 @@ use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::{BoundaryDecline, Decline, LowerDecline, OpClass};
 use crate::jir::repr::{Carrier, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BodySemantic, Callee, CastKind, DropGlue, ItemId, StandardOperation, TypeId, UnaryOp,
+    BodySemantic, CallSemantic, Callee, CastKind, DropGlue, ItemId, StandardOperation, TypeId,
+    UnaryOp,
 };
 use crate::jir::summary::{self, ItemClass};
 use crate::jir::types::TypeTable;
@@ -1096,7 +1097,8 @@ pub fn plan_excluding_with_fat_str(
         opaque_types,
         &mut plan,
     );
-    let call_scan = scan_program_refs_and_callers(table, funcs, excluded, &mut plan);
+    let mut effective_excluded = excluded.clone();
+    let call_scan = scan_program_refs_and_callers(table, funcs, &mut effective_excluded, &mut plan);
     let potential_params = build_potential_params(table, funcs, opaque_types);
     let effects = compute_program_effects(table, funcs);
 
@@ -1105,7 +1107,7 @@ pub fn plan_excluding_with_fat_str(
             table,
             funcs,
             opts,
-            excluded,
+            excluded: &effective_excluded,
             allow_sentinel,
             fat_str,
             heap,
@@ -1138,7 +1140,7 @@ pub fn plan_excluding_with_fat_str(
             table,
             funcs,
             opts,
-            excluded,
+            excluded: &effective_excluded,
             ineligible: &call_scan.ineligible,
             pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
             fat_str,
@@ -1153,11 +1155,12 @@ pub fn plan_excluding_with_fat_str(
             ZeroOffsetContext {
                 table,
                 funcs,
-                excluded,
+                excluded: &effective_excluded,
                 non_call_named: &call_scan.scan.named,
                 ineligible: &call_scan.ineligible,
                 pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
                 chunked,
+                native_vec_enabled: heap.is_some_and(|h| h.native_vec_enabled),
             },
             &mut plan,
         );
@@ -1260,7 +1263,7 @@ fn record_physical_summaries(
 fn scan_program_refs_and_callers(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
-    excluded: &BTreeSet<ItemId>,
+    excluded: &mut BTreeSet<ItemId>,
     plan: &mut AbiPlan,
 ) -> ProgramCallScan {
     let lowered: BTreeMap<ItemId, &JsName> = funcs
@@ -1288,10 +1291,25 @@ fn scan_program_refs_and_callers(
                 refs::scan_op(func, op, types, &mut scan);
                 if let OpKind::Call {
                     callee: Callee::Direct { item, .. },
+                    args,
+                    semantic,
                     host: None,
                     ..
                 } = &op.kind
                 {
+                    let is_fmt_site = matches!(
+                        semantic,
+                        CallSemantic::Standard(op)
+                            if crate::lower::semantic_ops::fmt_kernel::is_format_machinery(*op)
+                    );
+                    let has_non_baseline_arg = args.iter().any(|&arg| {
+                        func.values
+                            .get(arg)
+                            .is_some_and(|def| def.carrier != Carrier::Baseline)
+                    });
+                    if is_fmt_site || has_non_baseline_arg {
+                        excluded.insert(*item);
+                    }
                     callers.entry(*item).or_default().insert(name.clone());
                     if op.result.is_some() {
                         result_used.insert(*item);

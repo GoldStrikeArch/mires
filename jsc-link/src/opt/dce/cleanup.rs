@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, RTerm, Root, ValueId};
+use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, Proj, RTerm, Root, ValueId};
 use crate::jir::semantic::{CallSemantic, Callee, ConstTree, DropGlue, TypeId};
+use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
 use super::super::cfg::Cfg;
@@ -146,18 +147,24 @@ enum Replacement {
 /// value everywhere else is trivial — that is the loop-invariant case rule 5 exists for. Edges
 /// that pass equal constant *values* through different `Const` ops (same tree, same type) are
 /// one value too: the merge folds to a fresh constant at the block's head.
-pub(super) fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bool {
+pub(super) fn remove_trivial_params(
+    func: &mut Func,
+    table: &TypeTable,
+    constant_merge: bool,
+) -> bool {
     let (dead_params, candidates) = {
         // Incoming edge arguments per block, in (predecessor, edge) order. Only the values matter.
         let incoming = Cfg::incoming_args(func);
 
         // How many places name each value, and whether a value is a parameter or a constant. Both
         // decide whether the replacement below is worth making; see `stays_named`. `constants` is
-        // what lets two different `Const` ops count as one incoming value.
+        // what lets two different `Const` ops count as one incoming value — restricted to direct,
+        // non-cloned (or ZST) constants so mutable indirect aggregates are never rematerialized.
         let mut uses = vec![0usize; func.values.len()];
         let mut leaf = vec![false; func.values.len()];
         let mut is_view = vec![false; func.values.len()];
         let mut moved = vec![false; func.values.len()];
+        let mut mutated = vec![false; func.values.len()];
         let mut constants: BTreeMap<ValueId, &ConstTree> = BTreeMap::new();
         for block in &func.blocks {
             for param in &block.params {
@@ -167,11 +174,41 @@ pub(super) fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bo
                 if let Some(m) = op.kind.moved() {
                     moved[m.0 as usize] = true;
                 }
+                match &op.kind {
+                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                        mutated[base.0 as usize] = true;
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        path,
+                        ..
+                    } if !matches!(path.first(), Some(Proj::Deref)) => {
+                        mutated[v.0 as usize] = true;
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(v),
+                        glue,
+                        ..
+                    } if !matches!(glue, DropGlue::None) => {
+                        mutated[v.0 as usize] = true;
+                    }
+                    _ => {}
+                }
                 if let Some(result) = op.result {
                     match &op.kind {
                         OpKind::Const(tree) => {
                             leaf[result.0 as usize] = true;
-                            constants.insert(result, tree);
+                            let ty = func.values[result].ty;
+                            if table.is_zst(ty)
+                                || (!table.is_indirect(ty) && !table.needs_clone(ty))
+                            {
+                                constants.insert(result, tree);
+                            }
                         }
                         OpKind::BorrowView { .. } | OpKind::RawView { .. } => {
                             is_view[result.0 as usize] = true;
@@ -257,36 +294,45 @@ pub(super) fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bo
                 // The incoming values other than the parameter itself, one per edge.
                 let mut passed = Vec::with_capacity(incoming[index].len());
                 let mut complete = true;
+                let mut has_self_edge = false;
                 for args in &incoming[index] {
                     match args.get(position) {
                         None => {
                             complete = false;
                             break;
                         }
-                        Some(arg) if arg == param => {}
+                        Some(arg) if arg == param => {
+                            has_self_edge = true;
+                        }
                         Some(arg) => passed.push(*arg),
                     }
                 }
                 let (true, Some(&first)) = (complete, passed.first()) else {
                     continue;
                 };
-                if passed.iter().all(|arg| *arg == first)
-                    && !moved[first.0 as usize]
-                    && !moved[param.0 as usize]
-                {
-                    if stays_named(&uses, &leaf, first, passed.len())
-                        || (passed.len() == 1
-                            && uses[first.0 as usize] == 1
-                            && is_view[first.0 as usize])
+                if passed.iter().all(|arg| *arg == first) {
+                    if !moved[first.0 as usize]
+                        && !moved[param.0 as usize]
+                        && (stays_named(&uses, &leaf, first, passed.len())
+                            || (passed.len() == 1
+                                && uses[first.0 as usize] == 1
+                                && is_view[first.0 as usize]))
                     {
                         candidates.push((index, position, *param, Replacement::Value(first)));
                     }
                 } else if let (true, Some(&tree)) = (constant_merge, constants.get(&first)) {
                     let ty = func.values[first].ty;
-                    let equal_constants = passed.iter().all(|arg| {
-                        func.values[*arg].ty == ty
-                            && constants.get(arg).is_some_and(|other| *other == tree)
-                    });
+                    let allocates_identity = matches!(
+                        tree,
+                        ConstTree::Reference(_) | ConstTree::Slice(_) | ConstTree::Dyn { .. }
+                    );
+                    let equal_constants = !mutated[param.0 as usize]
+                        && !(has_self_edge && allocates_identity)
+                        && passed.iter().all(|arg| {
+                            func.values[*arg].ty == ty
+                                && !mutated[arg.0 as usize]
+                                && constants.get(arg).is_some_and(|other| *other == tree)
+                        });
                     if equal_constants
                         && func.values[*param].ty == ty
                         && func.values[*param].carrier == Carrier::Baseline
