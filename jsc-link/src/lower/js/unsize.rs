@@ -1357,7 +1357,7 @@ fn pair_word_aggregate(
 ) -> Option<PairWordAggregate> {
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
-    if desc.meta.candidate != RepresentationCandidate::None {
+    if desc.meta.candidate.is_special_repr() {
         return None;
     }
     let word_bytes = u64::from(POINTER_BITS / 8);

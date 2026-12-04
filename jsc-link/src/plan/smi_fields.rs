@@ -14,8 +14,8 @@ use rcgjs_object::jir::semantic::{
     Projection, TypeId,
 };
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, RepresentationCandidate,
-    TypeDescriptor, TypeKind, TypeTable,
+    EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, TypeDescriptor, TypeKind,
+    TypeTable,
 };
 
 use super::enum_repr::{lookup_desc, peel_global, walk_type_id};
@@ -382,7 +382,7 @@ impl SmiScanState {
                 || self.bad_structs.contains(&id)
                 || desc.meta.abi == NominalAbi::C
                 || desc.meta.boundary != PinnedBoundary::None
-                || desc.meta.candidate != RepresentationCandidate::None
+                || desc.meta.candidate.is_special_repr()
                 || desc.js.transparent.is_some()
                 || desc.js.crosses_transparent_union
                 || desc.js.unsized_tail.is_some()

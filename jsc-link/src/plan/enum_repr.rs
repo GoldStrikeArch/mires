@@ -43,8 +43,7 @@ use rcgjs_object::jir::semantic::{
 };
 use rcgjs_object::jir::types::{
     BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IteratorIdentity, NominalAbi, NominalForm,
-    PinnedBoundary, PointerForm, RepresentationCandidate, TransparentField, TypeDescriptor,
-    TypeKind, TypeTable,
+    PinnedBoundary, PointerForm, TransparentField, TypeDescriptor, TypeKind, TypeTable,
 };
 use rcgjs_object::object::ItemKind;
 
@@ -508,7 +507,7 @@ impl<'a> EnumBoundaryScanner<'a> {
         // lowering never opens by hardcoded struct field names.
         let mut newtype_excluded = BTreeSet::new();
         for desc in global_types.values() {
-            if desc.meta.candidate != RepresentationCandidate::None
+            if desc.meta.candidate.is_special_repr()
                 || desc.meta.boundary_kind != BoundaryKind::None
                 || desc.meta.iterator != IteratorIdentity::None
             {
@@ -1671,7 +1670,7 @@ fn select_newtype_erasures(
             || desc.meta.abi != NominalAbi::Rust
             || desc.meta.boundary != PinnedBoundary::None
             || desc.meta.boundary_kind != BoundaryKind::None
-            || desc.meta.candidate != RepresentationCandidate::None
+            || desc.meta.candidate.is_special_repr()
             || desc.meta.iterator != IteratorIdentity::None
             || desc.meta.tag_key.is_some()
             || !desc.layout.sized

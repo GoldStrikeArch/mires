@@ -4508,7 +4508,7 @@ pub fn peeled_typed_array_kind(
         let desc = table.get(cur)?;
         if desc.meta.boundary != PinnedBoundary::None
             || desc.meta.boundary_kind != BoundaryKind::None
-            || desc.meta.candidate != RepresentationCandidate::None
+            || desc.meta.candidate.is_special_repr()
             || desc.js.crosses_transparent_union
             || desc.layout.zst
             || !desc.layout.sized

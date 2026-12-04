@@ -342,7 +342,7 @@ impl<'a> JsCx<'a> {
         else {
             return Err(Box::new((base, key, value)));
         };
-        if desc.meta.candidate != RepresentationCandidate::None {
+        if desc.meta.candidate.is_special_repr() {
             return Err(Box::new((base, key, value)));
         }
         let [variant] = variants.as_slice() else {
@@ -5357,7 +5357,7 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         let peeled = table.peeled(ty);
         let desc = table.get(peeled)?;
-        if desc.meta.candidate != RepresentationCandidate::None {
+        if desc.meta.candidate.is_special_repr() {
             return None;
         }
         let parent_size = size_of(table, peeled).unwrap_or(0);
@@ -5558,7 +5558,7 @@ impl<'a> JsCx<'a> {
         let mut items = vec![jsast::num(outer_size as f64)];
         for _ in 0..CAST_DEPTH {
             let desc = table.get(current)?;
-            if desc.meta.candidate != RepresentationCandidate::None {
+            if desc.meta.candidate.is_special_repr() {
                 break;
             }
             let fields = match &desc.kind {
@@ -6309,7 +6309,7 @@ fn single_field_struct_chain_for(
         if !desc.layout.sized
             || desc.layout.zst
             || !table.is_indirect(current)
-            || desc.meta.candidate != RepresentationCandidate::None
+            || desc.meta.candidate.is_special_repr()
             || desc.layout.size != Some(target_size)
         {
             return None;

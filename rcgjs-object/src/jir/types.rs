@@ -478,6 +478,15 @@ pub enum RepresentationCandidate {
     StructuralEqEnum,
 }
 
+impl RepresentationCandidate {
+    /// Whether this tag marks a container/wrapper whose JS carrier may be replaced by a
+    /// non-canonical native representation. Pure semantic property tags like `StructuralEqEnum`
+    /// preserve ordinary Rust enum layout and return `false`.
+    pub const fn is_special_repr(self) -> bool {
+        !matches!(self, Self::None | Self::StructuralEqEnum)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum NominalAbi {
     /// Append-only: postcard serializes this enum by index.

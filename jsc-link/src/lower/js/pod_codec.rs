@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldDescriptor, FieldKey, IntRepr, Niche, NominalForm, RepresentationCandidate,
-    TypeId, TypeKind, TypeTable, VariantDescriptor,
+    EnumRepr, FieldDescriptor, FieldKey, IntRepr, Niche, NominalForm, TypeId, TypeKind, TypeTable,
+    VariantDescriptor,
 };
 use rcgjs_object::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 
@@ -285,7 +285,7 @@ fn classify_pod_at(
     let total_size = desc.layout.size?;
 
     // Never reinterpret a type whose JS shape may be replaced by a native host/typed carrier.
-    if desc.meta.candidate != RepresentationCandidate::None {
+    if desc.meta.candidate.is_special_repr() {
         return None;
     }
 
@@ -1638,7 +1638,7 @@ impl<'a> PodByteDagBuilder<'a> {
         if !desc.layout.sized || desc.layout.zst {
             return None;
         }
-        if desc.meta.candidate != RepresentationCandidate::None {
+        if desc.meta.candidate.is_special_repr() {
             return None;
         }
         let total_size = desc.layout.size?;
@@ -1783,7 +1783,7 @@ pub(crate) fn classify_pod_byte_dag(
     if !desc.layout.sized || desc.layout.zst || !table.is_indirect(peeled) {
         return None;
     }
-    if desc.meta.candidate != RepresentationCandidate::None {
+    if desc.meta.candidate.is_special_repr() {
         return None;
     }
     if !matches!(
@@ -1891,7 +1891,7 @@ impl<'a> PodElemDagBuilder<'a> {
         if !desc.layout.sized || desc.layout.zst {
             return None;
         }
-        if desc.meta.candidate != RepresentationCandidate::None {
+        if desc.meta.candidate.is_special_repr() {
             return None;
         }
         let total_size = desc.layout.size?;
@@ -2057,7 +2057,7 @@ pub(crate) fn classify_pod_elem_dag(
     if !desc.layout.sized || desc.layout.zst || !table.is_indirect(agg) {
         return None;
     }
-    if desc.meta.candidate != RepresentationCandidate::None {
+    if desc.meta.candidate.is_special_repr() {
         return None;
     }
     if !matches!(
@@ -2096,7 +2096,7 @@ pub(crate) fn classify_pod_elem_dag_auto(
         if !desc.layout.sized || desc.layout.zst {
             return None;
         }
-        if desc.meta.candidate != RepresentationCandidate::None {
+        if desc.meta.candidate.is_special_repr() {
             return None;
         }
         if !table.is_indirect(cur) {

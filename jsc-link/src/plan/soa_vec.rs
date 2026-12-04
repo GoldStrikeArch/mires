@@ -831,7 +831,7 @@ fn extract_aggregate(
         || desc.js.unsized_tail.is_some()
         || desc.js.transparent.is_some()
         || desc.js.crosses_transparent_union
-        || desc.meta.candidate != RepresentationCandidate::None
+        || desc.meta.candidate.is_special_repr()
         || desc.meta.iterator != IteratorIdentity::None
         || desc.meta.boundary != PinnedBoundary::None
         || desc.meta.boundary_kind != BoundaryKind::None
@@ -975,7 +975,7 @@ fn classify_raw_scalar(
             || desc.js.crosses_transparent_union
             || desc.meta.boundary != PinnedBoundary::None
             || desc.meta.boundary_kind != BoundaryKind::None
-            || desc.meta.candidate != RepresentationCandidate::None
+            || desc.meta.candidate.is_special_repr()
             || matches!(
                 desc.kind,
                 TypeKind::Adt {
