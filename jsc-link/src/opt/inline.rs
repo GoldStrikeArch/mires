@@ -3082,7 +3082,7 @@ impl SiteCollector<'_> {
                     && !(speed
                         && *std_op == crate::jir::semantic::StandardOperation::VecResize
                         && args.first().is_some_and(|&recv| {
-                            is_ta_vec_resize_receiver(&caller_interns.types, func.values[recv].ty)
+                            is_ta_vec_resize_receiver(caller_interns, func.values[recv].ty)
                         }))
             }
             _ => false,
@@ -3178,7 +3178,7 @@ impl SiteCollector<'_> {
                         || (speed
                             && op == crate::jir::semantic::StandardOperation::VecResize
                             && callee_func.sig.arguments.first().is_some_and(|&arg_ty| {
-                                is_ta_vec_resize_receiver(&callee_interns.types, arg_ty)
+                                is_ta_vec_resize_receiver(callee_interns, arg_ty)
                             }))
                 })
     }
@@ -4026,14 +4026,15 @@ fn strip_unused_last_param(callee: &mut Func) {
 
 /// Whether `recv_ty` (`&mut Vec<T, Global>`) has a `Copy` primitive element whose `Vec::resize`
 /// is intercepted directly by `call/native_vec.rs` (`grow-once + .fill()`).
-fn is_ta_vec_resize_receiver(table: &TypeTable, recv_ty: TypeId) -> bool {
+fn is_ta_vec_resize_receiver(interns: &Interns, recv_ty: TypeId) -> bool {
+    let table = &interns.types;
     let Some(vec_ty) = table.pointee(recv_ty) else {
         return false;
     };
     let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, vec_ty) else {
         return false;
     };
-    if crate::analysis::heap::native_vec_ta_kind(table, elem_ty).is_some() {
+    if crate::analysis::heap::native_vec_ta_kind(table, interns, elem_ty).is_some() {
         return true;
     }
     let Some(desc) = table.get(elem_ty) else {

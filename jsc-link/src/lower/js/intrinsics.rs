@@ -2708,10 +2708,7 @@ impl Intrinsic<'_, '_> {
         {
             return false;
         }
-        if table
-            .get(pointee)
-            .and_then(crate::lower::semantic_ops::typed_array_kind)
-            .is_none()
+        if crate::analysis::heap::peeled_typed_array_kind(table, self.cx.interns, pointee).is_none()
         {
             return false;
         }

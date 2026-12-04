@@ -73,7 +73,7 @@ impl NativeVecInfo {
         let ta_kind = if is_zst {
             None
         } else {
-            crate::analysis::heap::native_vec_ta_kind(table, elem_ty)
+            crate::analysis::heap::native_vec_ta_kind(table, cx.interns, elem_ty)
         };
         let packed_arr = !is_zst && ta_kind.is_none() && heap.is_packed_arr_vec(table, vec_ty);
         let min_cap: u64 = if elem_size == 1 {
@@ -329,9 +329,12 @@ impl JsCx<'_> {
     ) -> Res<Option<Lowered>> {
         match operation {
             StandardOperation::NativeVecNew => {
-                let Some(empty) =
-                    value::empty_native_vec_expr_for_heap(self.table, info.vec_ty, self.heap())
-                else {
+                let Some(empty) = value::empty_native_vec_expr_for_heap(
+                    self.table,
+                    self.interns,
+                    info.vec_ty,
+                    self.heap(),
+                ) else {
                     return Ok(None);
                 };
                 Ok(Some(Lowered::value(empty)))
@@ -371,9 +374,12 @@ impl JsCx<'_> {
         }
         if let Some(c) = self.const_scalar_u128(*cap_v) {
             if c == 0 {
-                let Some(empty) =
-                    value::empty_native_vec_expr_for_heap(self.table, info.vec_ty, self.heap())
-                else {
+                let Some(empty) = value::empty_native_vec_expr_for_heap(
+                    self.table,
+                    self.interns,
+                    info.vec_ty,
+                    self.heap(),
+                ) else {
                     return Ok(None);
                 };
                 return Ok(Some(Lowered::value(empty)));
@@ -454,30 +460,96 @@ impl JsCx<'_> {
             ]))));
         }
         if let Some(k) = info.ta_kind {
+            if crate::analysis::heap::ta_zero_is_numeric_zero(
+                self.table,
+                self.interns,
+                info.elem_ty,
+            ) {
+                if let Some(c) = self.const_scalar_u128(*n_v) {
+                    if c == 0 {
+                        let Some(empty) = value::empty_native_vec_expr_for_heap(
+                            self.table,
+                            self.interns,
+                            info.vec_ty,
+                            self.heap(),
+                        ) else {
+                            return Ok(None);
+                        };
+                        return Ok(Some(Lowered::value(empty)));
+                    }
+                    if c <= u128::from(info.max_elems) {
+                        return Ok(Some(Lowered::value(jsast::object_of(vec![
+                            (
+                                "buf",
+                                jsast::new(
+                                    jsast::id(TA_CTORS[k as usize]),
+                                    vec![jsast::num(c as f64)],
+                                ),
+                            ),
+                            ("len", jsast::num(c as f64)),
+                        ]))));
+                    }
+                }
+                let n = self.expr_of(*n_v)?;
+                return Ok(Some(Lowered::value(jsast::rt_call(
+                    format!("nv_zeroed_{}", TA_SUFFIXES[k as usize]),
+                    vec![n, jsast::num(info.max_elems as f64)],
+                ))));
+            }
+            // Non-zero numeric JS representation for all-zero bytes (e.g. a fieldless `IntTag`
+            // enum whose zero-byte variant has index != 0): allocate TypedArray and `.fill(zero)`.
+            let Some(zero) = value::zero_value_for_heap_plan(
+                self.table,
+                self.interns,
+                info.elem_ty,
+                self.heap(),
+            ) else {
+                return Ok(None);
+            };
             if let Some(c) = self.const_scalar_u128(*n_v) {
                 if c == 0 {
-                    let Some(empty) =
-                        value::empty_native_vec_expr_for_heap(self.table, info.vec_ty, self.heap())
-                    else {
+                    let Some(empty) = value::empty_native_vec_expr_for_heap(
+                        self.table,
+                        self.interns,
+                        info.vec_ty,
+                        self.heap(),
+                    ) else {
                         return Ok(None);
                     };
                     return Ok(Some(Lowered::value(empty)));
                 }
                 if c <= u128::from(info.max_elems) {
-                    return Ok(Some(Lowered::value(jsast::object_of(vec![
-                        (
-                            "buf",
-                            jsast::new(jsast::id(TA_CTORS[k as usize]), vec![jsast::num(c as f64)]),
-                        ),
-                        ("len", jsast::num(c as f64)),
-                    ]))));
+                    let (bind_b, b) = self.temp(jsast::new(
+                        jsast::id(TA_CTORS[k as usize]),
+                        vec![jsast::num(c as f64)],
+                    ));
+                    let setup = vec![
+                        bind_b,
+                        jsast::expr_stmt(jsast::method_call(b.clone(), "fill", vec![zero])),
+                    ];
+                    return Ok(Some(Lowered::Value(
+                        setup,
+                        jsast::object_of(vec![("buf", b), ("len", jsast::num(c as f64))]),
+                    )));
                 }
             }
             let n = self.expr_of(*n_v)?;
-            return Ok(Some(Lowered::value(jsast::rt_call(
+            let mut setup = Vec::new();
+            let n_atom = self.bind_atom(n, &mut setup);
+            let (bind_v, v) = self.temp(jsast::rt_call(
                 format!("nv_zeroed_{}", TA_SUFFIXES[k as usize]),
-                vec![n, jsast::num(info.max_elems as f64)],
-            ))));
+                vec![n_atom.clone(), jsast::num(info.max_elems as f64)],
+            ));
+            setup.push(bind_v);
+            setup.push(jsast::if_(
+                jsast::binary(jsast::BinOp::Gt, n_atom, jsast::num(0)),
+                vec![jsast::expr_stmt(jsast::method_call(
+                    jsast::member(v.clone(), "buf"),
+                    "fill",
+                    vec![zero],
+                ))],
+            ));
+            return Ok(Some(Lowered::Value(setup, v)));
         }
         let Some(zero) =
             value::zero_value_for_heap_plan(self.table, self.interns, info.elem_ty, self.heap())
@@ -569,9 +641,12 @@ impl JsCx<'_> {
             if !jsast::is_droppable(&arr_e) {
                 setup.push(jsast::expr_stmt(arr_e));
             }
-            let Some(empty) =
-                value::empty_native_vec_expr_for_heap(table, info.vec_ty, self.heap())
-            else {
+            let Some(empty) = value::empty_native_vec_expr_for_heap(
+                table,
+                self.interns,
+                info.vec_ty,
+                self.heap(),
+            ) else {
                 return Ok(None);
             };
             return Ok(Some(Lowered::Value(setup, empty)));

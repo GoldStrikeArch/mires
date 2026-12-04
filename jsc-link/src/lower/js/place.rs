@@ -77,12 +77,14 @@ pub enum JsPlace {
     /// One byte element indexed out of a raw `*const [u8]` / `*mut [u8]` / `*const [i8]` /
     /// `*mut [i8]` slice when whole-program analysis sees potential wide-to-byte aliasing.
     ByteAt { buf: Expr, off: Expr, signed: bool },
-    /// An element of a Structure-of-Arrays (SoA) `Vec<T>` / `&[T]` / `&T`: `buf` is the
-    /// `{ f0: TA0, f1: TA1, ... }` columns object and `off` is the element index.
+    /// An element (or nested flattened sub-aggregate at `sub_path`) of a Structure-of-Arrays
+    /// (SoA) `Vec<T>` / `&[T]` / `&T`: `buf` is the `{ f0: TA0, f1: TA1, ... }` columns object
+    /// and `off` is the element index.
     SoaElem {
         buf: Expr,
         off: Expr,
         elem_ty: TypeId,
+        sub_path: Vec<u32>,
     },
     /// A `bool` field stored as `0`/`1` inside an SoA `Uint8Array` column.
     SoaBool { buf: Expr, col: String, off: Expr },
@@ -158,9 +160,47 @@ impl<'a> JsCx<'a> {
         if let Some(walk) = self.try_walk_byte_view_place(root, path)? {
             return Ok(walk);
         }
-        let (current, ty) = self.root_place(root)?;
-        // An SSA value has no storage of its own: an aggregate one is held as the object.
-        let object = matches!(root, Root::Value(_)) && is_object(self.table, ty);
+        let (current, ty, object, start_step) = match (root, path.first()) {
+            (Root::Value(v), Some(Proj::Deref)) if self.state.soa_sub_refs.contains_key(v) => {
+                let (buf, off, elem_ty, sub_path) = self.state.soa_sub_refs[v].clone();
+                let pointee = value::pointee_of(self.table, self.ty_of(*v)?).ok_or_else(|| {
+                    decline(OpClass::Place, "SoA sub-aggregate view without pointee")
+                })?;
+                (
+                    JsPlace::SoaElem {
+                        buf,
+                        off,
+                        elem_ty,
+                        sub_path,
+                    },
+                    pointee,
+                    false,
+                    1usize,
+                )
+            }
+            (Root::Value(v), Some(Proj::Deref)) if self.state.soa_refs.contains_key(v) => {
+                let (buf, off) = self.state.soa_refs[v].clone();
+                let pointee = value::pointee_of(self.table, self.ty_of(*v)?)
+                    .ok_or_else(|| decline(OpClass::Place, "SoA element view without pointee"))?;
+                (
+                    JsPlace::SoaElem {
+                        buf,
+                        off,
+                        elem_ty: pointee,
+                        sub_path: Vec::new(),
+                    },
+                    pointee,
+                    false,
+                    1usize,
+                )
+            }
+            _ => {
+                let (current, ty) = self.root_place(root)?;
+                // An SSA value has no storage of its own: an aggregate one is held as the object.
+                let object = matches!(root, Root::Value(_)) && is_object(self.table, ty);
+                (current, ty, object, 0usize)
+            }
+        };
         let mut state = WalkState {
             current,
             ty,
@@ -173,7 +213,7 @@ impl<'a> JsCx<'a> {
             field_parent_slot: None,
         };
 
-        for (step, proj) in path.iter().enumerate() {
+        for (step, proj) in path.iter().enumerate().skip(start_step) {
             let prev_identity = state.identity.take();
             state.smi_u32 = false;
             let carried = std::mem::replace(&mut state.carry, DerefCarry::None);
@@ -375,6 +415,7 @@ impl<'a> JsCx<'a> {
                 buf,
                 off,
                 elem_ty: pointee,
+                sub_path: Vec::new(),
             };
             state.object = false;
             state.ty = pointee;
@@ -512,8 +553,15 @@ impl<'a> JsCx<'a> {
         };
         state.object &= matches!(key, FieldKey::Transparent);
         state.smi_u32 = state.variant.is_none() && self.is_smi_u32_field(state.ty, field);
-        if let JsPlace::SoaElem { buf, off, elem_ty } = &state.current {
-            let (buf, off, elem_ty) = (buf.clone(), off.clone(), *elem_ty);
+        if let JsPlace::SoaElem {
+            buf,
+            off,
+            elem_ty,
+            sub_path,
+        } = &state.current
+        {
+            let (buf, off, elem_ty, sub_path) =
+                (buf.clone(), off.clone(), *elem_ty, sub_path.clone());
             if table.is_zst(field_ty) {
                 let preserve_zst_addr = self
                     .heap
@@ -522,27 +570,59 @@ impl<'a> JsCx<'a> {
                     .get(table.peeled(elem_ty))
                     .and_then(|d| d.layout.size)
                     .unwrap_or(0);
+                let mut total_offset = field_offset;
+                let mut cur_t = elem_ty;
+                for &fi in &sub_path {
+                    if let Some(fd) = table.field(cur_t, None, fi) {
+                        total_offset = total_offset.saturating_add(fd.offset);
+                        cur_t = fd.ty;
+                    }
+                }
                 let addr = if preserve_zst_addr && parent_size > 0 {
-                    self.zst_field_addr(ptr::slot(buf, off), parent_size, field_offset)
+                    self.zst_field_addr(ptr::slot(buf, off), parent_size, total_offset)
                 } else {
                     jsast::undefined()
                 };
                 state.current = JsPlace::Unit(addr);
-            } else if let Some(col) = self.soa_layout(elem_ty).and_then(|l| l.field(field)) {
-                if col.scalar.is_bool() {
-                    state.current = JsPlace::SoaBool {
-                        buf,
-                        col: col.col_name.clone(),
-                        off,
-                    };
-                } else {
-                    state.current =
-                        JsPlace::Var(jsast::index(jsast::member(buf, col.col_name.clone()), off));
+            } else if let Some(layout) = self.soa_layout(elem_ty) {
+                let Some(child) = layout.aggregate_at(&sub_path).and_then(|a| a.child(field))
+                else {
+                    return Err(decline(
+                        OpClass::Place,
+                        format!("SoA field {field} missing from layout"),
+                    ));
+                };
+                match child.kind {
+                    crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
+                        let col = &layout.fields[col_idx];
+                        if col.scalar.is_bool() {
+                            state.current = JsPlace::SoaBool {
+                                buf,
+                                col: col.col_name.clone(),
+                                off,
+                            };
+                        } else {
+                            state.current = JsPlace::Var(jsast::index(
+                                jsast::member(buf, col.col_name.clone()),
+                                off,
+                            ));
+                        }
+                    }
+                    crate::plan::soa_vec::SoaChildKind::Nested(_) => {
+                        let mut next_path = sub_path;
+                        next_path.push(field);
+                        state.current = JsPlace::SoaElem {
+                            buf,
+                            off,
+                            elem_ty,
+                            sub_path: next_path,
+                        };
+                    }
                 }
             } else {
                 return Err(decline(
                     OpClass::Place,
-                    format!("SoA field {field} missing from layout"),
+                    format!("SoA layout missing for field {field}"),
                 ));
             }
             state.ty = field_ty;
@@ -763,6 +843,7 @@ impl<'a> JsCx<'a> {
                             buf,
                             off: total_off,
                             elem_ty: element,
+                            sub_path: Vec::new(),
                         }
                     } else {
                         JsPlace::Var(self.element_expr(state.ty, base, index))
@@ -824,6 +905,7 @@ impl<'a> JsCx<'a> {
                             buf,
                             off: total_off,
                             elem_ty: element,
+                            sub_path: Vec::new(),
                         }
                     } else {
                         let index =
@@ -1390,9 +1472,17 @@ impl<'a> JsCx<'a> {
                 }
                 jsast::rt_call("read_byte_at", args)
             }
-            JsPlace::SoaElem { buf, off, elem_ty } => {
-                if let Some(layout) = self.soa_layout(*elem_ty) {
-                    self.soa_read_elem(layout, buf.clone(), off.clone())
+            JsPlace::SoaElem {
+                buf,
+                off,
+                elem_ty,
+                sub_path,
+            } => {
+                if let Some((layout, agg)) = self
+                    .soa_layout(*elem_ty)
+                    .and_then(|l| l.aggregate_at(sub_path).map(|a| (l, a)))
+                {
+                    self.soa_read_agg(layout, agg, buf.clone(), off.clone())
                 } else {
                     jsast::undefined()
                 }
@@ -1503,11 +1593,19 @@ impl<'a> JsCx<'a> {
                 "write_byte_at",
                 vec![buf, off, value],
             ))]),
-            JsPlace::SoaElem { buf, off, elem_ty } => {
-                let Some(layout) = self.soa_layout(elem_ty) else {
+            JsPlace::SoaElem {
+                buf,
+                off,
+                elem_ty,
+                sub_path,
+            } => {
+                let Some((layout, agg)) = self
+                    .soa_layout(elem_ty)
+                    .and_then(|l| l.aggregate_at(&sub_path).map(|a| (l, a)))
+                else {
                     return Err(decline(OpClass::Place, "SoA layout missing on write"));
                 };
-                self.soa_write_elem(layout, buf, off, value)
+                self.soa_write_agg(layout, agg, buf, off, value)
             }
             JsPlace::SoaBool { buf, col, off } => Ok(vec![jsast::assign_stmt(
                 jsast::index(jsast::member(buf, col), off),
@@ -1613,8 +1711,17 @@ impl<'a> JsCx<'a> {
         if let JsPlace::Unit(address) = walk.place {
             return Ok(address);
         }
-        if let JsPlace::SoaElem { buf, off, .. } = walk.place {
-            return Ok(ptr::slot(buf, off));
+        if let JsPlace::SoaElem {
+            buf, off, sub_path, ..
+        } = walk.place
+        {
+            if sub_path.is_empty() {
+                return Ok(ptr::slot(buf, off));
+            }
+            return Err(decline(
+                OpClass::Place,
+                "escaping borrow of SoA nested sub-aggregate",
+            ));
         }
         if matches!(walk.place, JsPlace::SoaBool { .. }) {
             return Err(decline(OpClass::Place, "escaping borrow of SoA bool field"));
@@ -1661,8 +1768,17 @@ impl<'a> JsCx<'a> {
         if let JsPlace::Unit(address) = walk.place {
             return Ok(address);
         }
-        if let JsPlace::SoaElem { buf, off, .. } = walk.place {
-            return Ok(ptr::slot(buf, off));
+        if let JsPlace::SoaElem {
+            buf, off, sub_path, ..
+        } = walk.place
+        {
+            if sub_path.is_empty() {
+                return Ok(ptr::slot(buf, off));
+            }
+            return Err(decline(
+                OpClass::Place,
+                "escaping raw pointer to SoA nested sub-aggregate",
+            ));
         }
         if matches!(walk.place, JsPlace::SoaBool { .. }) {
             return Err(decline(
@@ -1741,7 +1857,18 @@ impl<'a> JsCx<'a> {
             JsPlace::Var(Expr::Member(base, name)) => Ok(ptr::slot(*base, jsast::string(name))),
             JsPlace::Slot { pointer, .. } | JsPlace::Array(pointer, _) => Ok(pointer),
             JsPlace::ByteAt { buf, off, .. } => Ok(ptr::slot(buf, off)),
-            JsPlace::SoaElem { buf, off, .. } => Ok(ptr::slot(buf, off)),
+            JsPlace::SoaElem {
+                buf, off, sub_path, ..
+            } => {
+                if sub_path.is_empty() {
+                    Ok(ptr::slot(buf, off))
+                } else {
+                    Err(decline(
+                        OpClass::Place,
+                        "escaping slot pointer to SoA nested sub-aggregate",
+                    ))
+                }
+            }
             JsPlace::SoaBool { .. } => Err(decline(
                 OpClass::Place,
                 "escaping slot pointer to SoA bool field",

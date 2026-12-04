@@ -874,7 +874,11 @@ fn collect_lowering_facts(
                                 crate::analysis::heap::global_vec_elem_ty(table, *pointee)
                             {
                                 if matches!(
-                                    crate::analysis::heap::native_vec_ta_kind(table, elem),
+                                    crate::analysis::heap::native_vec_ta_kind(
+                                        table,
+                                        input.interns,
+                                        elem
+                                    ),
                                     Some(4 | 5)
                                 ) {
                                     facts.ta_i32_u32_vec_params.insert(name.to_owned());
@@ -890,7 +894,9 @@ fn collect_lowering_facts(
                     && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
                 {
                     if let Some(elem) = crate::analysis::heap::global_vec_elem_ty(table, ty) {
-                        if let Some(kind) = crate::analysis::heap::native_vec_ta_kind(table, elem) {
+                        if let Some(kind) =
+                            crate::analysis::heap::native_vec_ta_kind(table, input.interns, elem)
+                        {
                             facts.owned_ta_native_vec_params.insert(
                                 name.to_owned(),
                                 super::ast_util::TA_SUFFIXES[kind as usize],

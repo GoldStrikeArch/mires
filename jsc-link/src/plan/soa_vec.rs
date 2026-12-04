@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use crate::analysis::heap::{
-    filter_live_for_repr, global_vec_elem_ty, is_direct_global_vec_ty, HeapPlan,
+    filter_live_for_repr, global_vec_elem_ty, is_direct_global_vec_ty, is_unsafe_cell_descriptor,
+    HeapPlan,
 };
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
@@ -29,17 +30,19 @@ use crate::jir::semantic::{
     StatementKind, Terminator,
 };
 use crate::jir::types::{
-    AllocatorIdentity, FieldKey, IteratorIdentity, NominalAbi, NominalForm, PinnedBoundary,
-    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IteratorIdentity, NominalAbi, NominalForm,
+    PinnedBoundary, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 use crate::lower::js::value;
 use crate::opts::Opts;
 use crate::plan::names::NamePool;
 
-/// Minimum number of non-ZST scalar fields for an element type to benefit from SoA.
+/// Minimum number of non-ZST scalar columns for an element type to benefit from SoA.
 const MIN_SOA_FIELDS: usize = 2;
-/// Maximum number of non-ZST scalar fields for an element type to use SoA.
+/// Maximum number of non-ZST scalar columns for an element type to use SoA.
 const MAX_SOA_FIELDS: usize = 12;
+/// Maximum aggregate nesting depth flattened inline into SoA columns (root = 0, sub = 1, sub-sub = 2).
+const MAX_SOA_DEPTH: usize = 3;
 
 fn soa_debug() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
@@ -85,31 +88,98 @@ impl SoaScalar {
     }
 }
 
-/// One non-ZST scalar column of an SoA element type.
+/// One non-ZST leaf scalar column of an SoA element type (either a direct field or a flattened
+/// nested flat struct/tuple field).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SoaField {
-    /// Declaration field index in the Rust struct or tuple.
-    pub field_idx: u32,
+    /// Declaration field path from the root SoA element down to this leaf column
+    /// (length `1` for direct top-level fields, `2..=3` for nested flattened fields).
+    pub field_path: Vec<u32>,
     /// Property name on the SoA columns object (`"f0"`, `"f1"`, ...).
     pub col_name: String,
-    /// Canonical JS property key used when materializing/destructuring by-value `T`.
-    pub js_key: FieldKey,
-    /// Resolved string key name for struct fields (`FieldKey::Name` or `FieldKey::Index`).
-    pub js_key_name: Option<String>,
-    /// Rust field type.
+    /// Rust leaf field type.
     pub ty: TypeId,
     /// Column storage representation.
     pub scalar: SoaScalar,
+    /// Non-zero numeric JS fill value required by `NativeVecFromElemZeroed` if all-zero bytes
+    /// for this column maps to a non-zero number (e.g. a fieldless `IntTag` enum whose zero-byte
+    /// variant has index `!= 0`); `None` when numeric `0` is exact.
+    pub non_zero_zeroed: Option<i64>,
+}
+
+/// Recursive structural shape of an SoA element type (or a flattened nested flat struct/tuple
+/// inside it), mapping Rust declaration field indices to either leaf TypedArray columns or
+/// nested flattened sub-aggregates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SoaAggregate {
+    pub ty: TypeId,
+    pub is_tuple: bool,
+    pub total_fields: usize,
+    pub children: Vec<SoaChild>,
+    pub field_to_child: BTreeMap<u32, usize>,
+}
+
+impl SoaAggregate {
+    /// Looks up the child entry for Rust declaration field `field_idx`.
+    pub fn child(&self, field_idx: u32) -> Option<&SoaChild> {
+        let &idx = self.field_to_child.get(&field_idx)?;
+        self.children.get(idx)
+    }
+
+    /// Walks a `sub_path` of nested aggregate field indices from this aggregate.
+    pub fn aggregate_at(&self, sub_path: &[u32]) -> Option<&SoaAggregate> {
+        let mut cur = self;
+        for &fi in sub_path {
+            match &cur.child(fi)?.kind {
+                SoaChildKind::Nested(sub) => cur = sub,
+                SoaChildKind::Leaf { .. } => return None,
+            }
+        }
+        Some(cur)
+    }
+
+    /// Collects the `TypeId` of every nested flattened sub-aggregate inside this aggregate
+    /// (excluding `self` itself).
+    pub fn collect_nested_types(&self, out: &mut BTreeSet<TypeId>) {
+        for child in &self.children {
+            if let SoaChildKind::Nested(sub) = &child.kind {
+                out.insert(sub.ty);
+                sub.collect_nested_types(out);
+            }
+        }
+    }
+}
+
+/// One non-ZST field entry inside an [`SoaAggregate`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SoaChild {
+    /// Declaration field index in the enclosing struct or tuple.
+    pub field_idx: u32,
+    /// Resolved string key name for struct fields (`FieldKey::Name` or `FieldKey::Index`);
+    /// `None` for tuple elements. Stored as a resolved `String` rather than a crate-local
+    /// `FieldKey(StrId)` so cross-crate shape equality compares canonical JS property names.
+    pub js_key_name: Option<String>,
+    /// Rust field type.
+    pub ty: TypeId,
+    /// Leaf column index or nested flattened sub-aggregate.
+    pub kind: SoaChildKind,
+}
+
+/// Target of one non-ZST child inside an [`SoaAggregate`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SoaChildKind {
+    /// Leaf scalar column stored at `layout.fields[col_idx]`.
+    Leaf { col_idx: usize },
+    /// Nested flat struct/tuple flattened inline into `layout.fields`.
+    Nested(Box<SoaAggregate>),
 }
 
 /// Selected SoA column layout and linker helper names for one element type `T`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SoaLayout {
     pub elem_ty: TypeId,
-    pub is_tuple: bool,
-    pub total_fields: usize,
+    pub root: SoaAggregate,
     pub fields: Vec<SoaField>,
-    pub field_to_col: BTreeMap<u32, usize>,
     pub elem_size: u64,
     pub min_cap: u64,
     pub max_elems: u64,
@@ -125,10 +195,9 @@ pub struct SoaLayout {
 }
 
 impl SoaLayout {
-    /// Looks up the SoA column for Rust declaration field `field_idx`.
-    pub fn field(&self, field_idx: u32) -> Option<&SoaField> {
-        let &col = self.field_to_col.get(&field_idx)?;
-        self.fields.get(col)
+    /// Looks up the aggregate shape reached by `sub_path` (`&[]` returns `&self.root`).
+    pub fn aggregate_at(&self, sub_path: &[u32]) -> Option<&SoaAggregate> {
+        self.root.aggregate_at(sub_path)
     }
 
     /// All linker-synthesized helper names owned by this layout.
@@ -150,6 +219,8 @@ impl SoaLayout {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SoaPlan {
     pub layouts: BTreeMap<TypeId, SoaLayout>,
+    /// Peeled `TypeId`s of every nested flat struct/tuple flattened inside any selected layout.
+    pub sub_agg_types: BTreeSet<TypeId>,
 }
 
 impl SoaPlan {
@@ -162,6 +233,12 @@ impl SoaPlan {
             return None;
         }
         self.layouts.get(&table.peeled(ty))
+    }
+
+    /// Whether `ty` (after peeling) appears as a flattened nested sub-aggregate inside any
+    /// selected SoA layout.
+    pub fn contains_sub_agg(&self, table: &TypeTable, ty: TypeId) -> bool {
+        !self.sub_agg_types.is_empty() && self.sub_agg_types.contains(&table.peeled(ty))
     }
 
     pub fn all_helper_names(&self) -> Vec<JsName> {
@@ -211,8 +288,7 @@ impl SoaPlan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CandidateShape {
     elem_ty: TypeId,
-    is_tuple: bool,
-    total_fields: usize,
+    root: SoaAggregate,
     fields: Vec<SoaField>,
     elem_size: u64,
 }
@@ -396,16 +472,16 @@ fn discover_candidates<V>(
                             let fields_dbg: Vec<String> = shape
                                 .fields
                                 .iter()
-                                .map(|f| {
-                                    format!(
-                                        "{}:{:?}",
-                                        f.js_key_name.as_deref().unwrap_or(&f.col_name),
-                                        f.scalar
-                                    )
-                                })
+                                .map(|f| format!("{}:{:?}", f.col_name, f.scalar))
                                 .collect();
+                            let ty_name = types
+                                .get(elem_ty)
+                                .and_then(|d| d.name)
+                                .and_then(|s| interns.str(s))
+                                .unwrap_or("<anon>");
                             eprintln!(
-                                "[soa] candidate {:?} from {} ({} fields: [{}])",
+                                "[soa] candidate {} ({:?}) from {} ({} cols: [{}])",
+                                ty_name,
                                 elem_ty,
                                 name,
                                 shape.fields.len(),
@@ -454,20 +530,65 @@ fn audit_live_items<V>(
                 }
                 continue;
             }
-            ItemKind::Static | ItemKind::Vtable => {
+            ItemKind::Vtable => {
                 if let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) {
-                    let reason = if item.kind == ItemKind::Static {
-                        "static"
-                    } else {
-                        "vtable"
-                    };
-                    state.disqualify_body_mentions(name, body, &interns.types, reason);
+                    state.disqualify_body_mentions(name, body, &interns.types, "vtable");
                 } else if !is_known_synthesized_static(name.as_str(), item) {
                     if debug {
-                        eprintln!(
-                            "[soa] CLEAR ALL: {:?} item {} has no JIR body",
-                            item.kind, name
+                        eprintln!("[soa] CLEAR ALL: Vtable item {} has no JIR body", name);
+                    }
+                    state.candidates.clear();
+                    break;
+                }
+                continue;
+            }
+            ItemKind::Static => {
+                if let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) {
+                    let is_boundary_static = item.linkage.exported
+                        || item.dts.is_some()
+                        || opts.roots.iter().any(|r| r == name.as_str());
+                    if is_boundary_static {
+                        state.disqualify_body_mentions(
+                            name,
+                            body,
+                            &interns.types,
+                            "exported_static",
                         );
+                    } else if let BodyKind::Static { init, .. } = &body.kind {
+                        let types = &interns.types;
+                        let mut to_disqualify = BTreeSet::new();
+                        let res_ty = body.signature.result;
+                        if let Some(t) = is_soa_elem(types, res_ty, &state.candidates)
+                            .or_else(|| is_soa_slice(types, res_ty, &state.candidates))
+                            .or_else(|| is_soa_vec(types, res_ty, &state.candidates))
+                            .or_else(|| is_soa_elem_ptr(types, res_ty, &state.candidates))
+                            .or_else(|| is_soa_slice_ptr(types, res_ty, &state.candidates))
+                        {
+                            to_disqualify.insert(t);
+                        } else {
+                            audit_const_tree_with(
+                                table,
+                                types,
+                                interns,
+                                &state.candidates,
+                                init,
+                                res_ty,
+                                1,
+                                &mut to_disqualify,
+                            );
+                        }
+                        for t in to_disqualify {
+                            if debug {
+                                eprintln!("[soa] disqualify {:?} (static init in {})", t, name);
+                            }
+                            state.disqualify(t);
+                        }
+                    } else {
+                        state.disqualify_body_mentions(name, body, &interns.types, "static");
+                    }
+                } else if !is_known_synthesized_static(name.as_str(), item) {
+                    if debug {
+                        eprintln!("[soa] CLEAR ALL: Static item {} has no JIR body", name);
                     }
                     state.candidates.clear();
                     break;
@@ -565,6 +686,7 @@ fn audit_live_items<V>(
             table,
             funcs,
             repr_bodies,
+            typed_heap_enabled: heap.typed_heap_enabled,
             state,
         }
         .audit();
@@ -581,13 +703,7 @@ fn assign_soa_layouts(
             let fields_dbg: Vec<String> = shape
                 .fields
                 .iter()
-                .map(|f| {
-                    format!(
-                        "{}:{:?}",
-                        f.js_key_name.as_deref().unwrap_or(&f.col_name),
-                        f.scalar
-                    )
-                })
+                .map(|f| format!("{}:{:?}", f.col_name, f.scalar))
                 .collect();
             eprintln!("[soa] SELECTED {:?}: [{}]", ty, fields_dbg.join(", "));
         }
@@ -595,6 +711,7 @@ fn assign_soa_layouts(
 
     let prefix = NamePool::from_table(table).alloc_unused_prefix("$__mires_soa_");
     let mut layouts = BTreeMap::new();
+    let mut sub_agg_types = BTreeSet::new();
     for (idx, (elem_ty, shape)) in candidates.into_iter().enumerate() {
         let id = idx as u32;
         let min_cap: u64 = if shape.elem_size == 1 {
@@ -607,16 +724,11 @@ fn assign_soa_layouts(
         let max_elems: u64 = 2_147_483_647u64
             .checked_div(shape.elem_size.max(1))
             .unwrap_or(4_294_967_295);
-        let mut field_to_col = BTreeMap::new();
-        for (col_idx, field) in shape.fields.iter().enumerate() {
-            field_to_col.insert(field.field_idx, col_idx);
-        }
+        shape.root.collect_nested_types(&mut sub_agg_types);
         let layout = SoaLayout {
             elem_ty,
-            is_tuple: shape.is_tuple,
-            total_fields: shape.total_fields,
+            root: shape.root,
             fields: shape.fields,
-            field_to_col,
             elem_size: shape.elem_size,
             min_cap,
             max_elems,
@@ -633,7 +745,10 @@ fn assign_soa_layouts(
         layouts.insert(elem_ty, layout);
     }
 
-    SoaPlan { layouts }
+    SoaPlan {
+        layouts,
+        sub_agg_types,
+    }
 }
 
 fn is_known_synthesized_fn(name: &str) -> bool {
@@ -659,6 +774,55 @@ fn extract_candidate_shape(
     heap: &HeapPlan,
 ) -> Option<CandidateShape> {
     let desc = types.get(elem_ty)?;
+    let elem_size = desc.layout.size?;
+    if elem_size == 0 {
+        return None;
+    }
+
+    let mut fields = Vec::new();
+    let mut path = Vec::new();
+    let mut visiting = BTreeSet::new();
+    let root = extract_aggregate(
+        types,
+        interns,
+        elem_ty,
+        0,
+        heap,
+        &mut fields,
+        &mut path,
+        &mut visiting,
+    )?;
+
+    if !(MIN_SOA_FIELDS..=MAX_SOA_FIELDS).contains(&fields.len()) {
+        return None;
+    }
+
+    Some(CandidateShape {
+        elem_ty,
+        root,
+        fields,
+        elem_size,
+    })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "recursive aggregate flattener threads path, columns, and cycle guard"
+)]
+fn extract_aggregate(
+    types: &TypeTable,
+    interns: &Interns,
+    agg_ty: TypeId,
+    depth: usize,
+    heap: &HeapPlan,
+    cols: &mut Vec<SoaField>,
+    path: &mut Vec<u32>,
+    visiting: &mut BTreeSet<TypeId>,
+) -> Option<SoaAggregate> {
+    if depth >= MAX_SOA_DEPTH || !visiting.insert(agg_ty) {
+        return None;
+    }
+    let desc = types.get(agg_ty)?;
     if !desc.layout.sized
         || desc.layout.zst
         || desc.layout.needs_drop
@@ -670,12 +834,11 @@ fn extract_candidate_shape(
         || desc.meta.candidate != RepresentationCandidate::None
         || desc.meta.iterator != IteratorIdentity::None
         || desc.meta.boundary != PinnedBoundary::None
+        || desc.meta.boundary_kind != BoundaryKind::None
         || desc.meta.abi != NominalAbi::Rust
+        || is_unsafe_cell_descriptor(desc, interns)
     {
-        return None;
-    }
-    let elem_size = desc.layout.size?;
-    if elem_size == 0 {
+        visiting.remove(&agg_ty);
         return None;
     }
 
@@ -686,110 +849,243 @@ fn extract_candidate_shape(
             ..
         } => {
             let [variant] = variants.as_slice() else {
+                visiting.remove(&agg_ty);
                 return None;
             };
             (false, variant.fields.as_slice(), variant.fields.len())
         }
         TypeKind::Tuple(elems) => (true, desc.js.fields.as_slice(), elems.len()),
-        _ => return None,
+        _ => {
+            visiting.remove(&agg_ty);
+            return None;
+        }
     };
 
     if is_tuple && raw_fields.len() != total_fields {
+        visiting.remove(&agg_ty);
         return None;
     }
 
-    let mut fields = Vec::new();
+    let mut children = Vec::new();
+    let mut field_to_child = BTreeMap::new();
     for (fi, field) in raw_fields.iter().enumerate() {
         if types.is_zst(field.ty) {
             continue;
         }
-        let f_desc = types.get(field.ty)?;
-        let scalar = classify_raw_scalar(f_desc, elem_ty, fi as u32, heap)?;
         let js_key_name = if is_tuple {
             None
         } else {
             let key_name = match field.key {
                 FieldKey::Name(id) => interns.str(id)?.to_owned(),
                 FieldKey::Index(i) => format!("_{i}"),
-                FieldKey::Transparent => return None,
+                FieldKey::Transparent => {
+                    visiting.remove(&agg_ty);
+                    return None;
+                }
             };
             Some(key_name)
         };
-        let col_idx = fields.len();
-        fields.push(SoaField {
+        path.push(fi as u32);
+        let child_kind = if let Some(scalar) =
+            classify_raw_scalar(types, interns, field.ty, agg_ty, fi as u32, heap)
+        {
+            if cols.len() >= MAX_SOA_FIELDS {
+                path.pop();
+                visiting.remove(&agg_ty);
+                return None;
+            }
+            let col_idx = cols.len();
+            let non_zero_zeroed =
+                match value::zero_value_for_heap(types, interns, field.ty, false, false) {
+                    Some(rcgjs_object::jsast::Expr::Num(n)) if n != 0.0 && n.is_finite() => {
+                        Some(n as i64)
+                    }
+                    _ => None,
+                };
+            cols.push(SoaField {
+                field_path: path.clone(),
+                col_name: format!("f{col_idx}"),
+                ty: field.ty,
+                scalar,
+                non_zero_zeroed,
+            });
+            SoaChildKind::Leaf { col_idx }
+        } else if depth + 1 < MAX_SOA_DEPTH {
+            let Some(sub) = extract_aggregate(
+                types,
+                interns,
+                field.ty,
+                depth + 1,
+                heap,
+                cols,
+                path,
+                visiting,
+            ) else {
+                path.pop();
+                visiting.remove(&agg_ty);
+                return None;
+            };
+            SoaChildKind::Nested(Box::new(sub))
+        } else {
+            path.pop();
+            visiting.remove(&agg_ty);
+            return None;
+        };
+        path.pop();
+        let child_idx = children.len();
+        field_to_child.insert(fi as u32, child_idx);
+        children.push(SoaChild {
             field_idx: fi as u32,
-            col_name: format!("f{col_idx}"),
-            js_key: field.key,
             js_key_name,
             ty: field.ty,
-            scalar,
+            kind: child_kind,
         });
     }
 
-    if !(MIN_SOA_FIELDS..=MAX_SOA_FIELDS).contains(&fields.len()) {
+    visiting.remove(&agg_ty);
+    if children.is_empty() {
         return None;
     }
 
-    Some(CandidateShape {
-        elem_ty,
+    Some(SoaAggregate {
+        ty: agg_ty,
         is_tuple,
         total_fields,
-        fields,
-        elem_size,
+        children,
+        field_to_child,
     })
 }
 
 fn classify_raw_scalar(
-    desc: &TypeDescriptor,
-    owner_elem_ty: TypeId,
+    types: &TypeTable,
+    interns: &Interns,
+    field_ty: TypeId,
+    owner_struct_ty: TypeId,
     field_idx: u32,
     heap: &HeapPlan,
 ) -> Option<SoaScalar> {
-    if !desc.layout.sized
-        || desc.layout.zst
-        || desc.layout.needs_drop
-        || desc.layout.has_own_drop
-        || desc.js.transparent.is_some()
-        || desc.js.crosses_transparent_union
-        || desc.meta.boundary != PinnedBoundary::None
-        || desc.meta.candidate != RepresentationCandidate::None
-    {
-        return None;
+    let mut cur = field_ty;
+    let mut leaf = None;
+    for _ in 0..16 {
+        let desc = types.get(cur)?;
+        if !desc.layout.sized
+            || desc.layout.zst
+            || desc.layout.needs_drop
+            || desc.layout.has_own_drop
+            || desc.js.crosses_transparent_union
+            || desc.meta.boundary != PinnedBoundary::None
+            || desc.meta.boundary_kind != BoundaryKind::None
+            || desc.meta.candidate != RepresentationCandidate::None
+            || matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    form: NominalForm::Union,
+                    ..
+                }
+            )
+            || is_unsafe_cell_descriptor(desc, interns)
+        {
+            return None;
+        }
+        if let Some(inner) = desc.js.transparent {
+            if inner.ty == cur {
+                return None;
+            }
+            cur = inner.ty;
+            continue;
+        }
+        if let TypeKind::Pattern(base) = desc.kind {
+            if base == cur {
+                return None;
+            }
+            cur = base;
+            continue;
+        }
+        leaf = Some(desc);
+        break;
     }
-    match desc.kind {
-        TypeKind::Float { bits: 64 } => Some(SoaScalar::F64),
-        TypeKind::Float { bits: 32 } => Some(SoaScalar::F32),
-        TypeKind::Integer {
-            signed: true,
-            bits: 32,
-        } => Some(SoaScalar::I32),
-        TypeKind::Integer {
-            signed: false,
-            bits: 32,
-        } => {
-            if heap.smi_u32_fields.contains(&(owner_elem_ty, field_idx)) {
+    let desc = leaf?;
+    match (&desc.kind, desc.js.enum_repr) {
+        (TypeKind::Float { bits: 64 }, _) => Some(SoaScalar::F64),
+        (TypeKind::Float { bits: 32 }, _) => Some(SoaScalar::F32),
+        (
+            TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            _,
+        ) => Some(SoaScalar::I32),
+        (
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            _,
+        ) => {
+            if heap.smi_u32_fields.contains(&(owner_struct_ty, field_idx)) {
                 Some(SoaScalar::SmiU32)
             } else {
                 Some(SoaScalar::U32)
             }
         }
-        TypeKind::Integer {
-            signed: true,
-            bits: 16,
-        } => Some(SoaScalar::I16),
-        TypeKind::Integer {
-            signed: false,
-            bits: 16,
-        } => Some(SoaScalar::U16),
-        TypeKind::Integer {
-            signed: true,
-            bits: 8,
-        } => Some(SoaScalar::I8),
-        TypeKind::Integer {
-            signed: false,
-            bits: 8,
-        } => Some(SoaScalar::U8),
-        TypeKind::Bool => Some(SoaScalar::Bool),
+        (
+            TypeKind::Integer {
+                signed: true,
+                bits: 16,
+            },
+            _,
+        ) => Some(SoaScalar::I16),
+        (
+            TypeKind::Integer {
+                signed: false,
+                bits: 16,
+            },
+            _,
+        ) => Some(SoaScalar::U16),
+        (
+            TypeKind::Integer {
+                signed: true,
+                bits: 8,
+            },
+            _,
+        ) => Some(SoaScalar::I8),
+        (
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            _,
+        ) => Some(SoaScalar::U8),
+        (TypeKind::Bool, _) => Some(SoaScalar::Bool),
+        (TypeKind::Char, _) => Some(SoaScalar::U32),
+        (
+            TypeKind::Adt {
+                form: NominalForm::Enum,
+                ..
+            },
+            Some(EnumRepr::Number { bits, signed }),
+        ) => match (bits, signed) {
+            (8, false) => Some(SoaScalar::U8),
+            (8, true) => Some(SoaScalar::I8),
+            (16, false) => Some(SoaScalar::U16),
+            (16, true) => Some(SoaScalar::I16),
+            (32, false) => Some(SoaScalar::U32),
+            (32, true) => Some(SoaScalar::I32),
+            _ => None,
+        },
+        (
+            TypeKind::Adt {
+                form: NominalForm::Enum,
+                variants,
+                ..
+            },
+            Some(EnumRepr::IntTag { fieldless: true }),
+        ) => match desc.layout.size {
+            Some(1) if variants.len() <= u8::MAX as usize + 1 => Some(SoaScalar::U8),
+            Some(2) if variants.len() <= u16::MAX as usize + 1 => Some(SoaScalar::U16),
+            Some(4) if variants.len() <= u32::MAX as usize => Some(SoaScalar::U32),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1151,6 +1447,7 @@ struct SoaFuncAuditor<'a, V> {
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
     repr_bodies: &'a BTreeMap<JsName, V>,
+    typed_heap_enabled: bool,
     state: &'a mut CandidateSet,
 }
 
@@ -1194,7 +1491,11 @@ impl<V> SoaFuncAuditor<'_, V> {
             }
         }
 
-        // 3. Audit every op in every block (fail-closed).
+        // 3a. Discover every local BorrowView/RawView landing on a nested flattened SoA
+        //     sub-aggregate (e.g. `&tokens[i].span`), closing over chained projections.
+        let sub_views = self.discover_sub_views();
+
+        // 3b. Audit every op in every block (fail-closed).
         let mut bool_views: Vec<(TypeId, Option<ValueId>)> = Vec::new();
         let mut to_disqualify: BTreeSet<TypeId> = BTreeSet::new();
         let debug = soa_debug();
@@ -1211,6 +1512,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                             *root,
                             path,
                             op.result,
+                            &sub_views,
                             &mut to_disqualify,
                             &mut bool_views,
                         );
@@ -1340,16 +1642,65 @@ impl<V> SoaFuncAuditor<'_, V> {
                     _ => {}
                 }
                 if debug && to_disqualify.len() > before_len {
+                    let extra = match &op.kind {
+                        OpKind::Cast { from, to, .. } => format!(
+                            " [from={:?}({:?}) -> to={:?}({:?})]",
+                            self.types
+                                .get(*from)
+                                .and_then(|d| d.name)
+                                .and_then(|s| self.interns.str(s)),
+                            self.types.get(self.types.peeled(*from)).map(|d| &d.kind),
+                            self.types
+                                .get(*to)
+                                .and_then(|d| d.name)
+                                .and_then(|s| self.interns.str(s)),
+                            self.types.get(self.types.peeled(*to)).map(|d| &d.kind),
+                        ),
+                        OpKind::Intrinsic { name, .. } => {
+                            format!(" [intrinsic={:?}]", self.interns.str(*name))
+                        }
+                        _ => String::new(),
+                    };
                     eprintln!(
-                        "[soa] op in {} flagged {:?}: {:?}",
-                        self.fn_name, to_disqualify, op.kind
+                        "[soa] op in {} flagged {:?}: {:?}{}",
+                        self.fn_name, to_disqualify, op.kind, extra
                     );
                 }
             }
         }
 
-        // 4. Validate every SoA `bool` field borrow.
-        for (elem_ty, view_opt) in bool_views {
+        // 4a. Validate every SoA `bool` field borrow.
+        self.validate_bool_views(
+            &bool_views,
+            &value_uses,
+            &term_uses,
+            debug,
+            &mut to_disqualify,
+        );
+
+        // 4b. Validate every nested flattened SoA sub-aggregate borrow (`&elem.sub` / `&mut elem.sub`).
+        self.validate_sub_views(
+            &sub_views,
+            &value_uses,
+            &term_uses,
+            debug,
+            &mut to_disqualify,
+        );
+
+        for t in to_disqualify {
+            self.state.disqualify(t);
+        }
+    }
+
+    fn validate_bool_views(
+        &self,
+        bool_views: &[(TypeId, Option<ValueId>)],
+        value_uses: &[Vec<(RBlockId, usize)>],
+        term_uses: &[bool],
+        debug: bool,
+        to_disqualify: &mut BTreeSet<TypeId>,
+    ) {
+        for &(elem_ty, view_opt) in bool_views {
             if to_disqualify.contains(&elem_ty) {
                 continue;
             }
@@ -1388,9 +1739,66 @@ impl<V> SoaFuncAuditor<'_, V> {
                 to_disqualify.insert(elem_ty);
             }
         }
+    }
 
-        for t in to_disqualify {
-            self.state.disqualify(t);
+    fn validate_sub_views(
+        &self,
+        sub_views: &BTreeMap<ValueId, (TypeId, Vec<u32>)>,
+        value_uses: &[Vec<(RBlockId, usize)>],
+        term_uses: &[bool],
+        debug: bool,
+        to_disqualify: &mut BTreeSet<TypeId>,
+    ) {
+        for (&view_v, (elem_ty, _)) in sub_views {
+            if to_disqualify.contains(elem_ty) {
+                continue;
+            }
+            if term_uses.get(view_v.0 as usize).copied().unwrap_or(false) {
+                to_disqualify.insert(*elem_ty);
+                continue;
+            }
+            let Some(uses) = value_uses.get(view_v.0 as usize) else {
+                continue;
+            };
+            let all_direct = uses.iter().all(|&(bi, oi)| {
+                let Some(use_op) = self.func.blocks[bi].op(oi) else {
+                    return false;
+                };
+                match &use_op.kind {
+                    OpKind::Deref(p) if *p == view_v => true,
+                    OpKind::StoreThrough { ptr, v } if *ptr == view_v && *v != view_v => true,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => true,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    } => {
+                        *r == view_v
+                            && matches!(path.first(), Some(Proj::Deref))
+                            && !path
+                                .iter()
+                                .any(|p| matches!(p, Proj::Index(i) if *i == view_v))
+                    }
+                    _ => false,
+                }
+            });
+            if !all_direct {
+                if debug {
+                    eprintln!(
+                        "[soa] nested sub-aggregate view escaped in {} for {:?}",
+                        self.fn_name, elem_ty
+                    );
+                }
+                to_disqualify.insert(*elem_ty);
+            }
         }
     }
 
@@ -1462,28 +1870,157 @@ impl<V> SoaFuncAuditor<'_, V> {
         }
     }
 
+    /// Computes every `BorrowView` / `RawView` result in `self.func` that lands on a flattened
+    /// nested sub-aggregate of an SoA candidate (fixpoint over chained projections).
+    fn discover_sub_views(&self) -> BTreeMap<ValueId, (TypeId, Vec<u32>)> {
+        let mut sub_views: BTreeMap<ValueId, (TypeId, Vec<u32>)> = BTreeMap::new();
+        let has_any_nested = self.state.candidates.values().any(|s| {
+            s.root
+                .children
+                .iter()
+                .any(|c| matches!(c.kind, SoaChildKind::Nested(_)))
+        });
+        if !has_any_nested {
+            return sub_views;
+        }
+        for _ in 0..8 {
+            let before = sub_views.len();
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    let (OpKind::BorrowView { root, path, .. }
+                    | OpKind::RawView { root, path, .. }) = &op.kind
+                    else {
+                        continue;
+                    };
+                    let Some(res) = op.result else {
+                        continue;
+                    };
+                    if sub_views.contains_key(&res) {
+                        continue;
+                    }
+                    if let Some((elem_t, sub_path)) =
+                        self.walk_view_sub_path(*root, path, &sub_views)
+                    {
+                        if !sub_path.is_empty() {
+                            sub_views.insert(res, (elem_t, sub_path));
+                        }
+                    }
+                }
+            }
+            if sub_views.len() == before {
+                break;
+            }
+        }
+        sub_views
+    }
+
+    fn walk_view_sub_path(
+        &self,
+        root: Root,
+        path: &[Proj],
+        sub_views: &BTreeMap<ValueId, (TypeId, Vec<u32>)>,
+    ) -> Option<(TypeId, Vec<u32>)> {
+        let mut cur_ty = self.func.root_ty(root)?;
+        let mut from_soa_elem: Option<(TypeId, Vec<u32>)> = None;
+        let mut step_iter = path.iter();
+        if let Root::Value(r) = root {
+            if let Some((elem_t, base_path)) = sub_views.get(&r) {
+                if matches!(path.first(), Some(Proj::Deref)) {
+                    cur_ty = value::pointee_of(self.types, cur_ty)?;
+                    from_soa_elem = Some((*elem_t, base_path.clone()));
+                    let _ = step_iter.next();
+                }
+            }
+        }
+        for step in step_iter {
+            match step {
+                Proj::Deref => {
+                    let pointee = value::pointee_of(self.types, cur_ty)?;
+                    if let Some(t) = is_soa_elem(self.types, pointee, &self.state.candidates) {
+                        from_soa_elem = Some((t, Vec::new()));
+                    } else {
+                        from_soa_elem = None;
+                    }
+                    cur_ty = pointee;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    if let Some(t) = is_soa_slice(self.types, cur_ty, &self.state.candidates) {
+                        from_soa_elem = Some((t, Vec::new()));
+                        cur_ty = t;
+                    } else {
+                        from_soa_elem = None;
+                        cur_ty = match value::kind(self.types, self.types.peeled(cur_ty)) {
+                            Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                                *element
+                            }
+                            _ => return None,
+                        };
+                    }
+                }
+                Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+                Proj::Field {
+                    field,
+                    ty: field_ty,
+                } => {
+                    if let Some((elem_t, mut sub_path)) = from_soa_elem.take() {
+                        if !self.types.is_zst(*field_ty) {
+                            if let Some(shape) = self.state.candidates.get(&elem_t) {
+                                if let Some(child) = shape
+                                    .root
+                                    .aggregate_at(&sub_path)
+                                    .and_then(|a| a.child(*field))
+                                {
+                                    if matches!(child.kind, SoaChildKind::Nested(_)) {
+                                        sub_path.push(*field);
+                                        from_soa_elem = Some((elem_t, sub_path));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cur_ty = *field_ty;
+                }
+            }
+        }
+        from_soa_elem
+    }
+
     fn audit_place_view(
         &self,
         root: Root,
         path: &[Proj],
         result: Option<ValueId>,
+        sub_views: &BTreeMap<ValueId, (TypeId, Vec<u32>)>,
         to_disqualify: &mut BTreeSet<TypeId>,
         bool_views: &mut Vec<(TypeId, Option<ValueId>)>,
     ) {
         let Some(mut cur_ty) = self.func.root_ty(root) else {
             return;
         };
-        let mut from_soa_elem: Option<TypeId> = None;
+        let mut from_soa_elem: Option<(TypeId, Vec<u32>)> = None;
         let mut from_soa_slice: Option<TypeId> = None;
+        let mut step_iter = path.iter();
+        if let Root::Value(r) = root {
+            if let Some((elem_t, base_path)) = sub_views.get(&r) {
+                if matches!(path.first(), Some(Proj::Deref)) {
+                    let Some(pointee) = value::pointee_of(self.types, cur_ty) else {
+                        return;
+                    };
+                    cur_ty = pointee;
+                    from_soa_elem = Some((*elem_t, base_path.clone()));
+                    let _ = step_iter.next();
+                }
+            }
+        }
 
-        for step in path {
+        for step in step_iter {
             match step {
                 Proj::Deref => {
                     let Some(pointee) = value::pointee_of(self.types, cur_ty) else {
                         return;
                     };
                     if let Some(t) = is_soa_elem(self.types, pointee, &self.state.candidates) {
-                        from_soa_elem = Some(t);
+                        from_soa_elem = Some((t, Vec::new()));
                         from_soa_slice = None;
                     } else if let Some(t) =
                         is_soa_slice(self.types, pointee, &self.state.candidates)
@@ -1498,7 +2035,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                 }
                 Proj::Index(_) | Proj::ConstantIndex { .. } => {
                     if let Some(t) = is_soa_slice(self.types, cur_ty, &self.state.candidates) {
-                        from_soa_elem = Some(t);
+                        from_soa_elem = Some((t, Vec::new()));
                         from_soa_slice = None;
                         cur_ty = t;
                     } else {
@@ -1522,18 +2059,32 @@ impl<V> SoaFuncAuditor<'_, V> {
                             to_disqualify.insert(t);
                         }
                     }
-                    if let Some(elem_t) = from_soa_elem {
-                        if let Some(shape) = self.state.candidates.get(&elem_t) {
-                            if shape
-                                .fields
-                                .iter()
-                                .any(|f| f.field_idx == *field && f.scalar.is_bool())
-                            {
-                                bool_views.push((elem_t, result));
+                    if let Some((elem_t, mut sub_path)) = from_soa_elem.take() {
+                        if !self.types.is_zst(*field_ty) {
+                            if let Some(shape) = self.state.candidates.get(&elem_t) {
+                                match shape
+                                    .root
+                                    .aggregate_at(&sub_path)
+                                    .and_then(|a| a.child(*field))
+                                {
+                                    Some(child) => match child.kind {
+                                        SoaChildKind::Leaf { col_idx } => {
+                                            if shape.fields[col_idx].scalar.is_bool() {
+                                                bool_views.push((elem_t, result));
+                                            }
+                                        }
+                                        SoaChildKind::Nested(_) => {
+                                            sub_path.push(*field);
+                                            from_soa_elem = Some((elem_t, sub_path));
+                                        }
+                                    },
+                                    None => {
+                                        to_disqualify.insert(elem_t);
+                                    }
+                                }
                             }
                         }
                     }
-                    from_soa_elem = None;
                     from_soa_slice = None;
                     cur_ty = *field_ty;
                 }
@@ -1541,13 +2092,19 @@ impl<V> SoaFuncAuditor<'_, V> {
         }
 
         if let Some(t) = is_soa_elem(self.types, cur_ty, &self.state.candidates) {
-            if from_soa_elem != Some(t) {
+            let exact_root = matches!(&from_soa_elem, Some((et, p)) if *et == t && p.is_empty());
+            if !exact_root {
                 to_disqualify.insert(t);
             }
         }
         if let Some(t) = is_soa_slice(self.types, cur_ty, &self.state.candidates) {
             if from_soa_slice != Some(t) {
                 to_disqualify.insert(t);
+            }
+        }
+        if let Some((elem_t, sub_path)) = from_soa_elem {
+            if !sub_path.is_empty() && result.is_none() {
+                to_disqualify.insert(elem_t);
             }
         }
     }
@@ -1559,150 +2116,16 @@ impl<V> SoaFuncAuditor<'_, V> {
         depth: u32,
         to_disqualify: &mut BTreeSet<TypeId>,
     ) {
-        if depth > 64 {
-            return;
-        }
-        let peeled = self.types.peeled(ty);
-
-        if let Some(t) = is_soa_vec(self.types, peeled, &self.state.candidates) {
-            if depth > 0 {
-                to_disqualify.insert(t);
-            }
-            return;
-        }
-
-        if let Some(t) = is_soa_slice_ptr(self.types, peeled, &self.state.candidates) {
-            let is_top_empty = depth == 0
-                && match tree {
-                    ConstTree::Slice(elems) => elems.is_empty(),
-                    ConstTree::SliceAddress { length, .. } => *length == 0,
-                    _ => false,
-                };
-            if !is_top_empty {
-                to_disqualify.insert(t);
-            }
-            return;
-        }
-
-        if let Some(t) = is_soa_elem_ptr(self.types, peeled, &self.state.candidates) {
-            let is_dangling_raw = value::is_raw(self.types, ty)
-                && matches!(tree, ConstTree::Address(_) | ConstTree::Scalar { .. });
-            if !is_dangling_raw {
-                to_disqualify.insert(t);
-            }
-            return;
-        }
-
-        let Some(desc) = self.types.get(peeled) else {
-            return;
-        };
-
-        match tree {
-            ConstTree::Aggregate(fields) => match &desc.kind {
-                TypeKind::Adt {
-                    form: NominalForm::Struct,
-                    variants,
-                    ..
-                } => {
-                    if let Some(variant) = variants.first() {
-                        for (field, sub) in variant.fields.iter().zip(fields) {
-                            self.audit_const_tree(sub, field.ty, depth + 1, to_disqualify);
-                        }
-                    }
-                }
-                TypeKind::Tuple(elems) => {
-                    for (&elem, sub) in elems.iter().zip(fields) {
-                        self.audit_const_tree(sub, elem, depth + 1, to_disqualify);
-                    }
-                }
-                TypeKind::Array { element, .. } => {
-                    for sub in fields {
-                        self.audit_const_tree(sub, *element, depth + 1, to_disqualify);
-                    }
-                }
-                TypeKind::Closure { upvars, .. } => {
-                    for (&upvar, sub) in upvars.iter().zip(fields) {
-                        self.audit_const_tree(sub, upvar, depth + 1, to_disqualify);
-                    }
-                }
-                _ => {
-                    collect_soa_container_or_ptr_mentions(
-                        self.types,
-                        ty,
-                        &self.state.candidates,
-                        to_disqualify,
-                    );
-                }
-            },
-            ConstTree::Variant { variant, fields } => {
-                if let Some(vdesc) = self.types.variants(peeled).get(*variant as usize) {
-                    for (field, sub) in vdesc.fields.iter().zip(fields) {
-                        self.audit_const_tree(sub, field.ty, depth + 1, to_disqualify);
-                    }
-                }
-            }
-            ConstTree::Reference(inner) => {
-                if let Some(pointee) = value::pointee_of(self.types, peeled) {
-                    self.audit_const_tree(inner, pointee, depth + 1, to_disqualify);
-                }
-            }
-            ConstTree::Slice(elems) => {
-                if let Some(pointee) = value::pointee_of(self.types, peeled) {
-                    if let Some(TypeKind::Slice(elem)) =
-                        value::kind(self.types, self.types.peeled(pointee))
-                    {
-                        for sub in elems {
-                            self.audit_const_tree(sub, *elem, depth + 1, to_disqualify);
-                        }
-                    }
-                }
-            }
-            ConstTree::Global { target, .. } => {
-                if let GlobalReference::Function { link_name, .. } = target {
-                    if let Some(s) = self.interns.str(*link_name) {
-                        if let Some(ti) = self.table.get(s) {
-                            if is_intercepted_native_vec_body(ti) {
-                                if let (Some(ti_body), Some(ti_interns)) =
-                                    (&ti.jir.body, ti.jir.interns())
-                                {
-                                    for mty in body_mentioned_types(ti_body) {
-                                        collect_any_soa_mentions(
-                                            &ti_interns.types,
-                                            mty,
-                                            &self.state.candidates,
-                                            to_disqualify,
-                                        );
-                                    }
-                                } else {
-                                    to_disqualify.extend(self.state.candidates.keys().copied());
-                                }
-                            }
-                        }
-                    }
-                }
-                collect_soa_container_or_ptr_mentions(
-                    self.types,
-                    ty,
-                    &self.state.candidates,
-                    to_disqualify,
-                );
-            }
-            ConstTree::StaticField { .. }
-            | ConstTree::StaticSlice { .. }
-            | ConstTree::Dyn { .. } => {
-                collect_soa_container_or_ptr_mentions(
-                    self.types,
-                    ty,
-                    &self.state.candidates,
-                    to_disqualify,
-                );
-            }
-            ConstTree::Unit
-            | ConstTree::Scalar { .. }
-            | ConstTree::Str(_)
-            | ConstTree::Address(_)
-            | ConstTree::SliceAddress { .. } => {}
-        }
+        audit_const_tree_with(
+            self.table,
+            self.types,
+            self.interns,
+            &self.state.candidates,
+            tree,
+            ty,
+            depth,
+            to_disqualify,
+        );
     }
 
     fn audit_cast(
@@ -1727,68 +2150,82 @@ impl<V> SoaFuncAuditor<'_, V> {
             return;
         }
 
+        let same_peeled_pointee = matches!(
+            (
+                value::pointee_of(self.types, from),
+                value::pointee_of(self.types, to),
+            ),
+            (Some(p1), Some(p2)) if self.types.peeled(p1) == self.types.peeled(p2)
+        );
         match kind {
             CastKind::PointerCoercion => {
-                if let (Some(t1), Some(t2)) = (
-                    is_soa_elem_ptr(self.types, from, &self.state.candidates),
-                    is_soa_elem_ptr(self.types, to, &self.state.candidates),
-                ) {
-                    if t1 == t2 {
-                        return;
-                    }
+                if same_peeled_pointee {
+                    return;
                 }
-                if let (Some(t1), Some(t2)) = (
-                    is_soa_slice_ptr(self.types, from, &self.state.candidates),
-                    is_soa_slice_ptr(self.types, to, &self.state.candidates),
+                // `&[T; 0] -> &[T]` zero-length array unsizing to an empty SoA slice (e.g.
+                // `alloc::vec::Drain::drop`'s `[].iter()`), lowered directly to
+                // `soa::empty_slice_expr(layout)` in `rvalue.rs::fatten`.
+                if let (
+                    Some(TypeKind::Reference {
+                        pointee: src_pt,
+                        mutable: false,
+                    }),
+                    Some(TypeKind::Reference {
+                        pointee: dst_pt,
+                        mutable: false,
+                    }),
+                ) = (
+                    value::kind(self.types, self.types.peeled(from)),
+                    value::kind(self.types, self.types.peeled(to)),
                 ) {
-                    if t1 == t2 {
-                        return;
+                    if let (
+                        Some(TypeKind::Array {
+                            element: src_el,
+                            length: 0,
+                        }),
+                        Some(TypeKind::Slice(dst_el)),
+                    ) = (
+                        value::kind(self.types, self.types.peeled(*src_pt)),
+                        value::kind(self.types, self.types.peeled(*dst_pt)),
+                    ) {
+                        if self.types.peeled(*src_el) == self.types.peeled(*dst_el)
+                            && is_soa_elem(self.types, *src_el, &self.state.candidates).is_some()
+                        {
+                            return;
+                        }
                     }
                 }
                 to_disqualify.extend(from_m);
                 to_disqualify.extend(to_m);
             }
             CastKind::PtrToPtr => {
-                let from_soa = is_soa_elem_ptr(self.types, from, &self.state.candidates)
-                    .map(|t| (t, false))
-                    .or_else(|| {
-                        is_soa_slice_ptr(self.types, from, &self.state.candidates)
-                            .map(|t| (t, true))
-                    });
-                let to_soa = is_soa_elem_ptr(self.types, to, &self.state.candidates)
-                    .map(|t| (t, false))
-                    .or_else(|| {
-                        is_soa_slice_ptr(self.types, to, &self.state.candidates).map(|t| (t, true))
-                    });
-                let allowed = match (from_soa, to_soa) {
-                    (Some((t1, false)), Some((t2, false))) => t1 == t2,
-                    (Some((t1, true)), Some((t2, true))) => t1 == t2,
-                    (Some((t1, true)), Some((t2, false))) => t1 == t2,
-                    _ => false,
-                };
-                if !allowed {
-                    to_disqualify.extend(from_m);
-                    to_disqualify.extend(to_m);
+                if same_peeled_pointee {
+                    return;
                 }
+                // `*const/mut [E] -> *const/mut E` drops `.len` from a slice pointer without
+                // inspecting `E` (covers both SoA slices `[T] -> T` and outer container slices
+                // `[Outer] -> Outer` such as `Vec<Outer>::append_elements`).
+                if let (Some(p1), Some(p2)) = (
+                    value::pointee_of(self.types, from),
+                    value::pointee_of(self.types, to),
+                ) {
+                    if let Some(TypeKind::Slice(elem)) =
+                        value::kind(self.types, self.types.peeled(p1))
+                    {
+                        if self.types.peeled(*elem) == self.types.peeled(p2) {
+                            return;
+                        }
+                    }
+                }
+                to_disqualify.extend(from_m);
+                to_disqualify.extend(to_m);
             }
             CastKind::Transmute => {
-                let allowed = match (
-                    is_soa_elem_ptr(self.types, from, &self.state.candidates),
-                    is_soa_elem_ptr(self.types, to, &self.state.candidates),
-                ) {
-                    (Some(t1), Some(t2)) if t1 == t2 => true,
-                    _ => matches!(
-                        (
-                            is_soa_slice_ptr(self.types, from, &self.state.candidates),
-                            is_soa_slice_ptr(self.types, to, &self.state.candidates),
-                        ),
-                        (Some(t1), Some(t2)) if t1 == t2
-                    ),
-                };
-                if !allowed {
-                    to_disqualify.extend(from_m);
-                    to_disqualify.extend(to_m);
+                if same_peeled_pointee {
+                    return;
                 }
+                to_disqualify.extend(from_m);
+                to_disqualify.extend(to_m);
             }
             CastKind::PointerWithExposedProvenance => {
                 if from_m.is_empty()
@@ -1886,6 +2323,51 @@ impl<V> SoaFuncAuditor<'_, V> {
                         }
                     }
                 }
+                StandardOperation::BoxNew => {
+                    // `Box::new(val)` for an outer struct `Outer` that merely contains `Vec<T>`
+                    // fields lowers inline via `typed_heap.rs` (`[val]` / `t_box_new_blk(val, ..)`)
+                    // without touching `T`'s SoA layout. Only `Box<T>` / `Box<[T]>` (or any
+                    // fallback when `typed_heap_enabled` is off / unsized) conflicts with SoA.
+                    let direct_target_bad = args.len() != 1
+                        || !self.typed_heap_enabled
+                        || op
+                            .result
+                            .and_then(|r| self.func.values.get(r))
+                            .and_then(|d| value::pointee_of(self.types, d.ty))
+                            .is_none_or(|pt| {
+                                let peeled = self.types.peeled(pt);
+                                !self
+                                    .types
+                                    .get(peeled)
+                                    .is_some_and(|d| d.layout.size.is_some())
+                                    || is_soa_elem(self.types, pt, &self.state.candidates).is_some()
+                                    || is_soa_slice(self.types, pt, &self.state.candidates)
+                                        .is_some()
+                            });
+                    if direct_target_bad {
+                        for &arg in args {
+                            if let Some(d) = self.func.values.get(arg) {
+                                collect_any_soa_mentions(
+                                    self.types,
+                                    d.ty,
+                                    &self.state.candidates,
+                                    to_disqualify,
+                                );
+                            }
+                        }
+                        if let Some(res) = op.result {
+                            if let Some(d) = self.func.values.get(res) {
+                                collect_any_soa_mentions(
+                                    self.types,
+                                    d.ty,
+                                    &self.state.candidates,
+                                    to_disqualify,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
                 StandardOperation::NativeVecFromRawParts
                 | StandardOperation::NativeVecIntoBoxedSlice
                 | StandardOperation::SliceSort
@@ -1894,7 +2376,6 @@ impl<V> SoaFuncAuditor<'_, V> {
                 | StandardOperation::TypedRealloc
                 | StandardOperation::TypedDealloc
                 | StandardOperation::TypedDeallocRaw
-                | StandardOperation::BoxNew
                 | StandardOperation::BoxDrop
                 | StandardOperation::RcAllocSlice
                 | StandardOperation::ArcAllocSlice => {
@@ -2077,6 +2558,22 @@ impl<V> SoaFuncAuditor<'_, V> {
             | "likely"
             | "unlikely"
             | "const_eval_select" => {}
+            "size_of_val" | "align_of_val" => {
+                // Sized types evaluate to a constant; `[T]` evaluates to `len * stride` / `align`,
+                // which works identically on SoA `{ buf: SoaCols, off, len }` slices. Fail closed
+                // on `dyn Trait` or unknown unsized tails.
+                let ok = inst_tys.first().is_some_and(|&ty| {
+                    let peeled = self.types.peeled(ty);
+                    self.types.get(ty).is_some_and(|d| d.layout.sized)
+                        || matches!(
+                            value::kind(self.types, peeled),
+                            Some(TypeKind::Slice(_) | TypeKind::Str)
+                        )
+                });
+                if !ok {
+                    to_disqualify.extend(touched);
+                }
+            }
             "aggregate_raw_ptr" => {
                 if let Some(res) = op.result {
                     if let Some(res_def) = self.func.values.get(res) {
@@ -2137,6 +2634,230 @@ impl<V> SoaFuncAuditor<'_, V> {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "standalone recursive ConstTree auditor shared by Static items and function bodies"
+)]
+fn audit_const_tree_with(
+    table: &BTreeMap<JsName, LinkItem>,
+    types: &TypeTable,
+    interns: &Interns,
+    candidates: &BTreeMap<TypeId, CandidateShape>,
+    tree: &ConstTree,
+    ty: TypeId,
+    depth: u32,
+    to_disqualify: &mut BTreeSet<TypeId>,
+) {
+    if depth > 64 {
+        return;
+    }
+    if matches!(tree, ConstTree::Unit) && types.crosses_transparent_union(ty) {
+        return;
+    }
+    let peeled = types.peeled(ty);
+
+    if let Some(t) = is_soa_vec(types, peeled, candidates) {
+        if depth > 0 {
+            to_disqualify.insert(t);
+        }
+        return;
+    }
+
+    if let Some(t) = is_soa_slice_ptr(types, peeled, candidates) {
+        let is_top_empty = depth == 0
+            && match tree {
+                ConstTree::Slice(elems) => elems.is_empty(),
+                ConstTree::SliceAddress { length, .. } => *length == 0,
+                _ => false,
+            };
+        if !is_top_empty {
+            to_disqualify.insert(t);
+        }
+        return;
+    }
+
+    if let Some(t) = is_soa_elem_ptr(types, peeled, candidates) {
+        let is_dangling_raw = value::is_raw(types, ty)
+            && matches!(tree, ConstTree::Address(_) | ConstTree::Scalar { .. });
+        if !is_dangling_raw {
+            to_disqualify.insert(t);
+        }
+        return;
+    }
+
+    let Some(desc) = types.get(peeled) else {
+        return;
+    };
+
+    match tree {
+        ConstTree::Aggregate(fields) => match &desc.kind {
+            TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            } => {
+                if let Some(variant) = variants.first() {
+                    for (field, sub) in variant.fields.iter().zip(fields) {
+                        audit_const_tree_with(
+                            table,
+                            types,
+                            interns,
+                            candidates,
+                            sub,
+                            field.ty,
+                            depth + 1,
+                            to_disqualify,
+                        );
+                    }
+                }
+            }
+            TypeKind::Adt {
+                form: NominalForm::Union,
+                ..
+            } if fields.is_empty() => {}
+            TypeKind::Tuple(elems) => {
+                for (&elem, sub) in elems.iter().zip(fields) {
+                    audit_const_tree_with(
+                        table,
+                        types,
+                        interns,
+                        candidates,
+                        sub,
+                        elem,
+                        depth + 1,
+                        to_disqualify,
+                    );
+                }
+            }
+            TypeKind::Array { element, .. } => {
+                for sub in fields {
+                    audit_const_tree_with(
+                        table,
+                        types,
+                        interns,
+                        candidates,
+                        sub,
+                        *element,
+                        depth + 1,
+                        to_disqualify,
+                    );
+                }
+            }
+            TypeKind::Closure { upvars, .. } => {
+                for (&upvar, sub) in upvars.iter().zip(fields) {
+                    audit_const_tree_with(
+                        table,
+                        types,
+                        interns,
+                        candidates,
+                        sub,
+                        upvar,
+                        depth + 1,
+                        to_disqualify,
+                    );
+                }
+            }
+            _ => {
+                collect_soa_container_or_ptr_mentions(types, ty, candidates, to_disqualify);
+            }
+        },
+        ConstTree::Variant { variant, fields } => {
+            if let Some(pointee) = value::pointee_of(types, peeled) {
+                for sub in fields {
+                    audit_const_tree_with(
+                        table,
+                        types,
+                        interns,
+                        candidates,
+                        sub,
+                        pointee,
+                        depth + 1,
+                        to_disqualify,
+                    );
+                }
+            } else if let Some(vdesc) = types.variants(peeled).get(*variant as usize) {
+                for (field, sub) in vdesc.fields.iter().zip(fields) {
+                    audit_const_tree_with(
+                        table,
+                        types,
+                        interns,
+                        candidates,
+                        sub,
+                        field.ty,
+                        depth + 1,
+                        to_disqualify,
+                    );
+                }
+            }
+        }
+        ConstTree::Reference(inner) => {
+            if let Some(pointee) = value::pointee_of(types, peeled) {
+                audit_const_tree_with(
+                    table,
+                    types,
+                    interns,
+                    candidates,
+                    inner,
+                    pointee,
+                    depth + 1,
+                    to_disqualify,
+                );
+            }
+        }
+        ConstTree::Slice(elems) => {
+            if let Some(pointee) = value::pointee_of(types, peeled) {
+                if let Some(TypeKind::Slice(elem)) = value::kind(types, types.peeled(pointee)) {
+                    for sub in elems {
+                        audit_const_tree_with(
+                            table,
+                            types,
+                            interns,
+                            candidates,
+                            sub,
+                            *elem,
+                            depth + 1,
+                            to_disqualify,
+                        );
+                    }
+                }
+            }
+        }
+        ConstTree::Global { target, .. } => {
+            if let GlobalReference::Function { link_name, .. } = target {
+                if let Some(s) = interns.str(*link_name) {
+                    if let Some(ti) = table.get(s) {
+                        if is_intercepted_native_vec_body(ti) {
+                            if let (Some(ti_body), Some(ti_interns)) =
+                                (&ti.jir.body, ti.jir.interns())
+                            {
+                                for mty in body_mentioned_types(ti_body) {
+                                    collect_any_soa_mentions(
+                                        &ti_interns.types,
+                                        mty,
+                                        candidates,
+                                        to_disqualify,
+                                    );
+                                }
+                            } else {
+                                to_disqualify.extend(candidates.keys().copied());
+                            }
+                        }
+                    }
+                }
+            }
+            collect_soa_container_or_ptr_mentions(types, ty, candidates, to_disqualify);
+        }
+        ConstTree::StaticField { .. } | ConstTree::StaticSlice { .. } | ConstTree::Dyn { .. } => {
+            collect_soa_container_or_ptr_mentions(types, ty, candidates, to_disqualify);
+        }
+        ConstTree::Unit
+        | ConstTree::Scalar { .. }
+        | ConstTree::Str(_)
+        | ConstTree::Address(_)
+        | ConstTree::SliceAddress { .. } => {}
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::too_many_lines,
@@ -2151,7 +2872,7 @@ mod tests {
     use crate::jir::summary::ItemSummary;
     use crate::jir::types::{
         EnumRepr, FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalDiscriminant,
-        PointerForm, TransparentField, TypeMeta, VariantDescriptor,
+        PointerForm, TransparentField, TypeDescriptor, TypeMeta, VariantDescriptor,
     };
     use crate::opts::{OptimizerMode, Profile};
 
@@ -3967,6 +4688,1859 @@ mod tests {
         assert!(
             !p_bad.layouts.contains_key(&f.t_node),
             "static holding Node must disqualify SoA"
+        );
+    }
+
+    #[test]
+    fn oncelock_like_static_does_not_poison_soa_while_exported_or_nonempty_static_does() {
+        let mut f = build_node_fixture();
+        // `Holder { v: Vec<Node> }`, `MaybeUninit<Holder>` (`crosses_transparent_union`),
+        // `OnceLock<Holder> { state: u32, value: MaybeUninit<Holder> }`.
+        let s_holder = f.interns.intern_str("Holder");
+        let s_v = f.interns.intern_str("v");
+        let s_mu = f.interns.intern_str("MaybeUninit");
+        let s_oncelock = f.interns.intern_str("OnceLock");
+        let s_state = f.interns.intern_str("state");
+        let s_value = f.interns.intern_str("value");
+
+        let t_holder = TypeId(700);
+        let t_mu_holder = TypeId(701);
+        let t_oncelock = TypeId(702);
+
+        let holder_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(s_v),
+            ty: f.t_vec,
+            offset: 0,
+        }];
+        let mut holder_d = TypeDescriptor {
+            id: t_holder,
+            name: Some(s_holder),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 700,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_holder,
+                    fields: holder_fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_holder),
+        };
+        holder_d.js.is_indirect = true;
+        holder_d.js.needs_clone = true;
+        holder_d.js.fields = holder_fields;
+        f.interns.types.insert(holder_d);
+
+        let mut mu_d = TypeDescriptor {
+            id: t_mu_holder,
+            name: Some(s_mu),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 701,
+                },
+                args: vec![t_holder],
+                form: NominalForm::Union,
+                variants: vec![VariantDescriptor {
+                    name: s_mu,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_holder,
+                        offset: 0,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_mu_holder),
+        };
+        mu_d.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: t_holder,
+        });
+        mu_d.js.peeled = t_holder;
+        mu_d.js.crosses_transparent_union = true;
+        f.interns.types.insert(mu_d);
+
+        let ol_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_state),
+                ty: f.t_u32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_value),
+                ty: t_mu_holder,
+                offset: 4,
+            },
+        ];
+        let mut ol_d = TypeDescriptor {
+            id: t_oncelock,
+            name: Some(s_oncelock),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 702,
+                },
+                args: vec![t_holder],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_oncelock,
+                    fields: ol_fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(16),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_oncelock),
+        };
+        ol_d.js.is_indirect = true;
+        ol_d.js.fields = ol_fields;
+        f.interns.types.insert(ol_d);
+
+        let main_func = build_clean_func(&mut f);
+        let mk_static_item = |name: &str, init: ConstTree, res: TypeId, exported: bool| {
+            let mut item = make_link_item(name, f.interns.clone(), exported);
+            item.kind = ItemKind::Static;
+            item.jir.body = Some(Body {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 88,
+                    },
+                    instantiation: 1,
+                },
+                kind: BodyKind::Static {
+                    init,
+                    mutable: false,
+                },
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![],
+                    result: res,
+                    abi: AbiSignature::default(),
+                },
+            });
+            item
+        };
+
+        let opts = speed_opts();
+        let heap = enabled_heap(Some(f.t_node));
+        let main_name = JsName::new("main".to_owned());
+        let ol_name = JsName::new("PATS".to_owned());
+
+        // 1. Non-exported `static PATS: OnceLock<Holder> = OnceLock::new()` (`{ state: 0, value: uninit }`)
+        //    MUST NOT poison `Vec<Node>` SoA!
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        table.insert(
+            main_name.clone(),
+            make_link_item("main", f.interns.clone(), false),
+        );
+        funcs.insert(main_name.clone(), Ok(main_func));
+        live.insert(main_name);
+        table.insert(
+            ol_name.clone(),
+            mk_static_item(
+                "PATS",
+                ConstTree::Aggregate(vec![
+                    ConstTree::Scalar { bits: 0, bytes: 4 },
+                    ConstTree::Unit,
+                ]),
+                t_oncelock,
+                false,
+            ),
+        );
+        live.insert(ol_name.clone());
+        let p_ok = plan(
+            &table,
+            &funcs,
+            &BTreeMap::<JsName, ()>::new(),
+            &live,
+            &opts,
+            &heap,
+        );
+        assert!(
+            p_ok.layouts.contains_key(&f.t_node),
+            "non-exported OnceLock<Holder> with uninit MaybeUninit must NOT poison Vec<Node> SoA"
+        );
+
+        // 2. Exported `OnceLock<Holder>` static MUST disqualify!
+        table.insert(
+            ol_name.clone(),
+            mk_static_item(
+                "PATS",
+                ConstTree::Aggregate(vec![
+                    ConstTree::Scalar { bits: 0, bytes: 4 },
+                    ConstTree::Unit,
+                ]),
+                t_oncelock,
+                true,
+            ),
+        );
+        let p_exp = plan(
+            &table,
+            &funcs,
+            &BTreeMap::<JsName, ()>::new(),
+            &live,
+            &opts,
+            &heap,
+        );
+        assert!(
+            !p_exp.layouts.contains_key(&f.t_node),
+            "exported static mentioning Vec<Node> must disqualify SoA"
+        );
+
+        // 3. Non-exported static directly initializing a `Holder { v: Vec<Node> }` with a
+        //    non-empty/unknown Vec ConstTree MUST disqualify!
+        table.insert(
+            ol_name,
+            mk_static_item(
+                "PATS",
+                ConstTree::Aggregate(vec![ConstTree::Aggregate(vec![
+                    ConstTree::Scalar { bits: 1, bytes: 4 },
+                    ConstTree::Scalar { bits: 1, bytes: 4 },
+                ])]),
+                t_holder,
+                false,
+            ),
+        );
+        let p_nonempty = plan(
+            &table,
+            &funcs,
+            &BTreeMap::<JsName, ()>::new(),
+            &live,
+            &opts,
+            &heap,
+        );
+        assert!(
+            !p_nonempty.layouts.contains_key(&f.t_node),
+            "static holding non-empty Vec<Node> init must disqualify SoA"
+        );
+    }
+
+    #[test]
+    fn broadened_columns_transparent_pattern_char_enums_and_cross_crate_strid_equality() {
+        let mut interns_a = Interns::new();
+        // Deliberately intern extra padding strings in `interns_b` so every StrId differs!
+        let mut interns_b = Interns::new();
+        let _ = interns_b.intern_str("pad_0");
+        let _ = interns_b.intern_str("pad_1");
+        let _ = interns_b.intern_str("pad_2");
+
+        let build_interns = |interns: &mut Interns| {
+            let s_state_id = interns.intern_str("StateID");
+            let s_f0 = interns.intern_str("_0");
+            let s_a = interns.intern_str("A");
+            let s_b = interns.intern_str("B");
+            let s_el = interns.intern_str("BroadEl");
+            let s_sid = interns.intern_str("sid");
+            let s_pat = interns.intern_str("pat");
+            let s_ch = interns.intern_str("ch");
+            let s_num = interns.intern_str("num_e");
+            let s_tag = interns.intern_str("tag_e");
+            let s_vec = interns.intern_str("Vec");
+            let s_buf = interns.intern_str("buf");
+            let s_len = interns.intern_str("len");
+
+            let t_u32 = TypeId(1);
+            let t_char = TypeId(2);
+            let t_pattern = TypeId(3);
+            let t_state_id = TypeId(4);
+            let t_num_enum = TypeId(5);
+            let t_inttag_nonzero = TypeId(6);
+            let t_el = TypeId(7);
+            let t_vec_el = TypeId(8);
+            let t_unit = TypeId(9);
+
+            interns.types.insert(TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts {
+                    size: Some(0),
+                    align: Some(1),
+                    sized: true,
+                    zst: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(t_unit),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_u32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    bits: 32,
+                },
+                layout: LayoutFacts {
+                    size: Some(4),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(t_u32),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_char,
+                name: None,
+                kind: TypeKind::Char,
+                layout: LayoutFacts {
+                    size: Some(4),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(t_char),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_pattern,
+                name: None,
+                kind: TypeKind::Pattern(t_u32),
+                layout: LayoutFacts {
+                    size: Some(4),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(t_pattern),
+            });
+            let mut sid_d = TypeDescriptor {
+                id: t_state_id,
+                name: Some(s_state_id),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 4,
+                        local_hash: 400,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: s_state_id,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Transparent,
+                            ty: t_u32,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(4),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(t_state_id),
+            };
+            sid_d.js.transparent = Some(TransparentField {
+                field: 0,
+                ty: t_u32,
+            });
+            sid_d.js.peeled = t_u32;
+            interns.types.insert(sid_d);
+
+            let mut num_d = TypeDescriptor {
+                id: t_num_enum,
+                name: Some(s_a),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 4,
+                        local_hash: 401,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Enum,
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_a,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                            physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_b,
+                            fields: Vec::new(),
+                            logical_discr: 32,
+                            physical_tag: Some(NominalDiscriminant { bits: 32, bytes: 1 }),
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        },
+                    ],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(1),
+                    align: Some(1),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(t_num_enum),
+            };
+            num_d.js.enum_repr = Some(EnumRepr::Number {
+                bits: 8,
+                signed: false,
+            });
+            interns.types.insert(num_d);
+
+            // Fieldless IntTag whose zero-byte variant is index 1 -> requires `.fill(1)` on zeroed!
+            let mut tag_d = TypeDescriptor {
+                id: t_inttag_nonzero,
+                name: Some(s_b),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 4,
+                        local_hash: 402,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Enum,
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_a,
+                            fields: Vec::new(),
+                            logical_discr: 1,
+                            physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 1 }),
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_b,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                            physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        },
+                    ],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(1),
+                    align: Some(1),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(t_inttag_nonzero),
+            };
+            tag_d.js.enum_repr = Some(EnumRepr::IntTag { fieldless: true });
+            interns.types.insert(tag_d);
+
+            let el_fields = vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_sid),
+                    ty: t_state_id,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_pat),
+                    ty: t_pattern,
+                    offset: 4,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_ch),
+                    ty: t_char,
+                    offset: 8,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_num),
+                    ty: t_num_enum,
+                    offset: 12,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_tag),
+                    ty: t_inttag_nonzero,
+                    offset: 13,
+                },
+            ];
+            let mut el_d = TypeDescriptor {
+                id: t_el,
+                name: Some(s_el),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 4,
+                        local_hash: 403,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: s_el,
+                        fields: el_fields.clone(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(16),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(t_el),
+            };
+            el_d.js.is_indirect = true;
+            el_d.js.needs_clone = true;
+            el_d.js.fields = el_fields;
+            interns.types.insert(el_d);
+
+            let vec_fields = vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_buf),
+                    ty: t_u32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_len),
+                    ty: t_u32,
+                    offset: 4,
+                },
+            ];
+            let mut vec_d = TypeDescriptor {
+                id: t_vec_el,
+                name: Some(s_vec),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 4,
+                        local_hash: 404,
+                    },
+                    args: vec![t_el],
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: s_vec,
+                        fields: vec_fields.clone(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(12),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta {
+                    candidate: RepresentationCandidate::Vec,
+                    allocator: AllocatorIdentity::Global,
+                    ..TypeMeta::default()
+                },
+                js: base_facts(t_vec_el),
+            };
+            vec_d.js.is_indirect = true;
+            vec_d.js.needs_clone = true;
+            vec_d.js.fields = vec_fields;
+            let _ = s_f0;
+            interns.types.insert(vec_d);
+            (t_el, t_vec_el, t_unit)
+        };
+
+        let (t_el, t_vec_el, _t_unit) = build_interns(&mut interns_a);
+        let _ = build_interns(&mut interns_b);
+
+        let mk_vec_fn = |hash: u64, interns: &mut Interns| {
+            let s_new = interns.intern_str("vec_new");
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 1,
+                },
+                Signature {
+                    arguments: Vec::new(),
+                    result: t_vec_el,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = RBlockId(0);
+            let v = b.op(
+                e,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 1,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: s_new,
+                    },
+                    function: None,
+                    args: Vec::new(),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                    host: None,
+                },
+                t_vec_el,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(v)));
+            b.finish()
+        };
+
+        let fn_a = mk_vec_fn(1, &mut interns_a);
+        let fn_b = mk_vec_fn(2, &mut interns_b);
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for (nm, ins, func) in [("crate_a", interns_a, fn_a), ("crate_b", interns_b, fn_b)] {
+            let jn = JsName::new(nm.to_owned());
+            table.insert(jn.clone(), make_link_item(nm, ins, false));
+            funcs.insert(jn.clone(), Ok(func));
+            live.insert(jn);
+        }
+
+        let opts = speed_opts();
+        let heap = enabled_heap(None);
+        let p = plan(
+            &table,
+            &funcs,
+            &BTreeMap::<JsName, ()>::new(),
+            &live,
+            &opts,
+            &heap,
+        );
+        let layout = p.layouts.get(&t_el).expect(
+            "BroadEl with transparent/pattern/char/Number/IntTag columns must survive across crates with distinct StrIds",
+        );
+        let scalars: Vec<SoaScalar> = layout.fields.iter().map(|f| f.scalar).collect();
+        assert_eq!(
+            scalars,
+            vec![
+                SoaScalar::U32,
+                SoaScalar::U32,
+                SoaScalar::U32,
+                SoaScalar::U8,
+                SoaScalar::U8,
+            ]
+        );
+        assert_eq!(layout.fields[4].non_zero_zeroed, Some(1));
+
+        // Verify the synthesized zeroed helper fills column f4 with 1!
+        let refs: BTreeSet<JsName> = p.all_helper_names().into_iter().collect();
+        let helpers = crate::lower::js::soa::needed_helper_items(&p, &refs, &BTreeSet::new());
+        let zeroed_js = helpers
+            .iter()
+            .find(|h| h.name == layout.zeroed_name)
+            .expect("zeroed helper")
+            .js
+            .clone();
+        assert!(
+            zeroed_js.contains("f4.fill(1)"),
+            "zeroed SoA helper must fill non-zero-zeroed IntTag column with 1:\n{zeroed_js}"
+        );
+    }
+
+    #[test]
+    fn nested_flat_struct_flattening_lowers_and_executes_zero_alloc_in_node() {
+        let mut interns = Interns::new();
+        let s_tok = interns.intern_str("Token");
+        let s_kind = interns.intern_str("kind");
+        let s_span = interns.intern_str("span");
+        let s_span_ty = interns.intern_str("Span");
+        let s_start = interns.intern_str("start");
+        let s_end = interns.intern_str("end");
+        let s_vec = interns.intern_str("Vec");
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_new = interns.intern_str("vec_new");
+        let s_push = interns.intern_str("vec_push");
+        let s_as_mut_slice = interns.intern_str("vec_as_mut_slice");
+
+        let t_unit = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_u32 = TypeId(3);
+        let t_span = TypeId(4);
+        let t_tok = TypeId(5);
+        let t_vec_tok = TypeId(6);
+        let t_mut_vec_tok = TypeId(7);
+        let t_slice_tok = TypeId(8);
+        let t_ref_slice_tok = TypeId(9);
+        let t_mut_slice_tok = TypeId(10);
+        let t_ref_tok = TypeId(11);
+        let t_mut_span = TypeId(12);
+        let t_arr0_tok = TypeId(13);
+        let t_ref_arr0_tok = TypeId(14);
+        let t_ref_u32 = TypeId(15);
+
+        let mk_prim = |id: TypeId, kind: TypeKind, size: u64| {
+            let mut js = base_facts(id);
+            if let TypeKind::Integer { signed, bits } = kind {
+                js.int = Some(rcgjs_object::jir::types::IntFacts {
+                    signed,
+                    bits,
+                    repr: rcgjs_object::jir::types::IntRepr::Number,
+                });
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts {
+                    size: Some(size),
+                    align: Some(size.max(1)),
+                    sized: true,
+                    zst: size == 0,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js,
+            }
+        };
+        interns
+            .types
+            .insert(mk_prim(t_unit, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_prim(
+            t_u8,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+        ));
+        interns.types.insert(mk_prim(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+        ));
+
+        let span_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_start),
+                ty: t_u32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_end),
+                ty: t_u32,
+                offset: 4,
+            },
+        ];
+        let mut span_d = TypeDescriptor {
+            id: t_span,
+            name: Some(s_span_ty),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 5,
+                    local_hash: 500,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_span_ty,
+                    fields: span_fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_span),
+        };
+        span_d.js.is_indirect = true;
+        span_d.js.needs_clone = true;
+        span_d.js.fields = span_fields;
+        interns.types.insert(span_d);
+
+        let tok_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_kind),
+                ty: t_u8,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_span),
+                ty: t_span,
+                offset: 4,
+            },
+        ];
+        let mut tok_d = TypeDescriptor {
+            id: t_tok,
+            name: Some(s_tok),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 5,
+                    local_hash: 501,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_tok,
+                    fields: tok_fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_tok),
+        };
+        tok_d.js.is_indirect = true;
+        tok_d.js.needs_clone = true;
+        tok_d.js.fields = tok_fields;
+        interns.types.insert(tok_d);
+
+        let vec_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_buf),
+                ty: t_u32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_len),
+                ty: t_u32,
+                offset: 4,
+            },
+        ];
+        let mut vec_d = TypeDescriptor {
+            id: t_vec_tok,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 5,
+                    local_hash: 502,
+                },
+                args: vec![t_tok],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_vec,
+                    fields: vec_fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                ..TypeMeta::default()
+            },
+            js: base_facts(t_vec_tok),
+        };
+        vec_d.js.is_indirect = true;
+        vec_d.js.needs_clone = true;
+        vec_d.js.fields = vec_fields;
+        interns.types.insert(vec_d);
+
+        let mk_ref = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm, size: u64| {
+            let mut d = TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts {
+                    size: Some(size),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(id),
+            };
+            d.js.pointer_form = Some(form);
+            d
+        };
+        interns
+            .types
+            .insert(mk_ref(t_mut_vec_tok, t_vec_tok, true, PointerForm::Thin, 4));
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_tok,
+            name: None,
+            kind: TypeKind::Slice(t_tok),
+            layout: LayoutFacts {
+                size: None,
+                align: Some(4),
+                sized: false,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_slice_tok),
+        });
+        interns.types.insert(mk_ref(
+            t_ref_slice_tok,
+            t_slice_tok,
+            false,
+            PointerForm::FatSlice,
+            8,
+        ));
+        interns.types.insert(mk_ref(
+            t_mut_slice_tok,
+            t_slice_tok,
+            true,
+            PointerForm::FatSlice,
+            8,
+        ));
+        interns
+            .types
+            .insert(mk_ref(t_ref_tok, t_tok, false, PointerForm::Thin, 4));
+        interns
+            .types
+            .insert(mk_ref(t_mut_span, t_span, true, PointerForm::Thin, 4));
+        interns.types.insert(TypeDescriptor {
+            id: t_arr0_tok,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_tok,
+                length: 0,
+            },
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(4),
+                sized: true,
+                zst: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_arr0_tok),
+        });
+        interns.types.insert(mk_ref(
+            t_ref_arr0_tok,
+            t_arr0_tok,
+            false,
+            PointerForm::Thin,
+            4,
+        ));
+        interns
+            .types
+            .insert(mk_ref(t_ref_u32, t_u32, false, PointerForm::Slot, 4));
+
+        // Build function:
+        //   let mut v = Vec::new();
+        //   v.push(Token { kind: 32, span: Span { start: 10, end: 25 } });
+        //   let sp: &mut Span = &mut v.as_mut_slice()[0].span;
+        //   *sp = Span { start: 12, end: 99 };
+        //   let tok_ref: &Token = &v.as_mut_slice()[0];
+        //   let k = (*tok_ref).kind as u32;        // inlined Deref + Field(0) -> direct f0 read!
+        //   let st = (*tok_ref).span.start;        // inlined Deref + Field(1) + Field(0) -> direct f1 read!
+        //   let whole_span: Span = (*tok_ref).span; // materializes ONLY { start, end }!
+        //   let _empty: &[Token] = &[Token; 0] as &[Token]; // Drain::drop empty slice coercion!
+        //   return k + st + whole_span.end;        // 32 + 12 + 99 = 143
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 5,
+                    local_hash: 600,
+                },
+                instantiation: 1,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_u32,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = RBlockId(0);
+        let cell_v = b.cell(t_vec_tok, false, OriginId(0));
+        b.effect(e, OpKind::CellAlloc(cell_v), OriginId(0));
+        let v_new = b.op(
+            e,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 1,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: s_new,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                host: None,
+            },
+            t_vec_tok,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: cell_v,
+                v: v_new,
+            },
+            OriginId(0),
+        );
+        let c_32 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 1 }),
+            t_u8,
+            OriginId(0),
+        );
+        let c_10 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+            t_u32,
+            OriginId(0),
+        );
+        let c_25 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 25, bytes: 4 }),
+            t_u32,
+            OriginId(0),
+        );
+        let span_lit = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_span,
+                variant: 0,
+                active_field: None,
+                fields: vec![c_10, c_25],
+            },
+            t_span,
+            OriginId(0),
+        );
+        let tok_lit = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_tok,
+                variant: 0,
+                active_field: None,
+                fields: vec![c_32, span_lit],
+            },
+            t_tok,
+            OriginId(0),
+        );
+        let v_ref1 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell_v),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_vec_tok,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 2,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: s_push,
+                },
+                function: None,
+                args: vec![v_ref1, tok_lit],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                host: None,
+            },
+            OriginId(0),
+        );
+        let v_ref2 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell_v),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_vec_tok,
+            OriginId(0),
+        );
+        let slice_m = b.op(
+            e,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 3,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: s_as_mut_slice,
+                },
+                function: None,
+                args: vec![v_ref2],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+                host: None,
+            },
+            t_mut_slice_tok,
+            OriginId(0),
+        );
+        let c_0 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            t_u32,
+            OriginId(0),
+        );
+        // Local scalarized `&mut slice[0].span`, overwritten via whole sub-struct write.
+        let sp_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(slice_m),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(c_0),
+                    Proj::Field {
+                        field: 1,
+                        ty: t_span,
+                    },
+                ],
+                mutable: true,
+            },
+            t_mut_span,
+            OriginId(0),
+        );
+        let c_12 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 12, bytes: 4 }),
+            t_u32,
+            OriginId(0),
+        );
+        let c_99 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+            t_u32,
+            OriginId(0),
+        );
+        let span_new = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_span,
+                variant: 0,
+                active_field: None,
+                fields: vec![c_12, c_99],
+            },
+            t_span,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::StoreThrough {
+                ptr: sp_ref,
+                v: span_new,
+            },
+            OriginId(0),
+        );
+
+        // Borrow `&slice[0]` and read via inlined Deref + Field chains!
+        let tok_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(slice_m),
+                path: vec![Proj::Deref, Proj::Index(c_0)],
+                mutable: false,
+            },
+            t_ref_tok,
+            OriginId(0),
+        );
+        let d1 = b.op(e, OpKind::Deref(tok_ref), t_tok, OriginId(0));
+        let k_u8 = b.op(
+            e,
+            OpKind::Field {
+                base: d1,
+                variant: None,
+                field: 0,
+            },
+            t_u8,
+            OriginId(0),
+        );
+        let k_u32 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: k_u8,
+                from: t_u8,
+                to: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let d2 = b.op(e, OpKind::Deref(tok_ref), t_tok, OriginId(0));
+        let sp_inlined = b.op(
+            e,
+            OpKind::Field {
+                base: d2,
+                variant: None,
+                field: 1,
+            },
+            t_span,
+            OriginId(0),
+        );
+        let st_u32 = b.op(
+            e,
+            OpKind::Field {
+                base: sp_inlined,
+                variant: None,
+                field: 0,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let d3 = b.op(e, OpKind::Deref(tok_ref), t_tok, OriginId(0));
+        let whole_span = b.op(
+            e,
+            OpKind::Field {
+                base: d3,
+                variant: None,
+                field: 1,
+            },
+            t_span,
+            OriginId(0),
+        );
+        let end_u32 = b.op(
+            e,
+            OpKind::Field {
+                base: whole_span,
+                variant: None,
+                field: 1,
+            },
+            t_u32,
+            OriginId(0),
+        );
+
+        // Also test `&[Token; 0] -> &[Token]` empty slice coercion (`Drain::drop` pattern).
+        let arr0_ref = b.op(
+            e,
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(
+                Vec::new(),
+            )))),
+            t_ref_arr0_tok,
+            OriginId(0),
+        );
+        let _empty_slice = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: arr0_ref,
+                from: t_ref_arr0_tok,
+                to: t_ref_slice_tok,
+            },
+            t_ref_slice_tok,
+            OriginId(0),
+        );
+
+        let sum1 = b.op(
+            e,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Add,
+                l: k_u32,
+                r: st_u32,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let sum2 = b.op(
+            e,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Add,
+                l: sum1,
+                r: end_u32,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(sum2)));
+        let func = b.finish();
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        let main_name = JsName::new("run_nested_soa".to_owned());
+        table.insert(
+            main_name.clone(),
+            make_link_item("run_nested_soa", interns.clone(), false),
+        );
+        funcs.insert(main_name.clone(), Ok(func.clone()));
+        live.insert(main_name);
+
+        let opts = speed_opts();
+        let heap = enabled_heap(None);
+        let soa = plan(
+            &table,
+            &funcs,
+            &BTreeMap::<JsName, ()>::new(),
+            &live,
+            &opts,
+            &heap,
+        );
+        let layout = soa
+            .layouts
+            .get(&t_tok)
+            .expect("Token with nested flat Span must select 3-column SoA");
+        assert_eq!(layout.fields.len(), 3);
+        assert_eq!(layout.fields[0].field_path, vec![0]);
+        assert_eq!(layout.fields[1].field_path, vec![1, 0]);
+        assert_eq!(layout.fields[2].field_path, vec![1, 1]);
+        assert!(soa.sub_agg_types.contains(&t_span));
+
+        // Lower to JS and execute in Node!
+        let plan_fn = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let structured = crate::lower::structure::structure(&func, &plan_fn, &interns.types, false)
+            .expect("structure");
+        let summary = rcgjs_object::jir::summary::ItemSummary {
+            key: rcgjs_object::jir::summary::SemanticKey {
+                link_name: "run_nested_soa".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: rcgjs_object::jir::summary::Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: rcgjs_object::object::BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: rcgjs_object::jir::summary::ItemClass::default(),
+        };
+        let mut cx = crate::lower::js::JsCx::new(
+            &func,
+            &plan_fn,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        )
+        .with_heap(Some(&heap))
+        .with_soa(Some(&soa));
+        let (body, _tmps) = crate::lower::js::emit::emit(&mut cx, structured.region).expect("emit");
+        let mut prelude = Vec::new();
+        for v in &plan_fn.declared_order {
+            if let Some(n) = plan_fn.names.get(v) {
+                prelude.push(rcgjs_object::jsast::Stmt::Let(n.clone(), None));
+            }
+        }
+        for n in plan_fn.cell_names.values() {
+            prelude.push(rcgjs_object::jsast::Stmt::Let(n.clone(), None));
+        }
+        for n in cx.temps() {
+            prelude.push(rcgjs_object::jsast::Stmt::Let(n, None));
+        }
+        prelude.extend(body);
+        let decl = rcgjs_object::jsast::function("run_nested_soa".to_owned(), Vec::new(), prelude);
+        let js_fn = rcgjs_object::jsast::stmt_to_string(&decl);
+
+        assert!(
+            !js_fn.contains("kind:"),
+            "nested SoA push & field reads must NEVER materialize a full Token object:\n{js_fn}"
+        );
+        assert!(
+            !js_fn.contains("start:"),
+            "nested SoA push, direct span.start read, and inlined span.end read must allocate ZERO Span objects:\n{js_fn}"
+        );
+
+        let refs: BTreeSet<JsName> = soa.all_helper_names().into_iter().collect();
+        let helpers = crate::lower::js::soa::needed_helper_items(&soa, &refs, &BTreeSet::new());
+        let mut program = String::from("const __rt = { js_abort(m) { throw new Error(m); } };\n");
+        for h in &helpers {
+            program.push_str(&h.js);
+        }
+        program.push_str(&js_fn);
+        program.push_str(
+            "\nconst got = run_nested_soa();\n\
+             if (got !== 143) { throw new Error(`expected 143, got ${got}`); }\n\
+             console.log('NESTED_SOA_OK:' + got);\n",
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&program)
+            .output()
+            .expect("run node");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("NESTED_SOA_OK:143"),
+            "node execution failed:\nstdout: {}\nstderr: {}\nprogram:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            program
+        );
+    }
+
+    #[test]
+    fn nested_flat_struct_fails_closed_on_escaping_sub_borrow_depth_and_column_limit() {
+        // 1. Escaping `&mut tokens[0].span` passed to a function call must disqualify `Token`!
+        let mut interns = Interns::new();
+        let s_tok = interns.intern_str("Token");
+        let s_kind = interns.intern_str("kind");
+        let s_span = interns.intern_str("span");
+        let s_span_ty = interns.intern_str("Span");
+        let s_start = interns.intern_str("start");
+        let s_end = interns.intern_str("end");
+        let s_vec = interns.intern_str("Vec");
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_sink = interns.intern_str("sink_span");
+
+        let t_unit = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_u32 = TypeId(3);
+        let t_span = TypeId(4);
+        let t_tok = TypeId(5);
+        let t_vec_tok = TypeId(6);
+        let t_slice_tok = TypeId(7);
+        let t_mut_slice_tok = TypeId(8);
+        let t_mut_span = TypeId(9);
+
+        for (id, kind, size) in [
+            (t_unit, TypeKind::Tuple(Vec::new()), 0u64),
+            (
+                t_u8,
+                TypeKind::Integer {
+                    signed: false,
+                    bits: 8,
+                },
+                1,
+            ),
+            (
+                t_u32,
+                TypeKind::Integer {
+                    signed: false,
+                    bits: 32,
+                },
+                4,
+            ),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts {
+                    size: Some(size),
+                    align: Some(size.max(1)),
+                    sized: true,
+                    zst: size == 0,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(id),
+            });
+        }
+        let mk_struct =
+            |id: TypeId, hash: u64, name: StrId, fields: Vec<FieldDescriptor>, size: u64| {
+                let mut d = TypeDescriptor {
+                    id,
+                    name: Some(name),
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 6,
+                            local_hash: hash,
+                        },
+                        args: Vec::new(),
+                        form: NominalForm::Struct,
+                        variants: vec![VariantDescriptor {
+                            name,
+                            fields: fields.clone(),
+                            logical_discr: 0,
+                            physical_tag: None,
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        }],
+                        niche: None,
+                    },
+                    layout: LayoutFacts {
+                        size: Some(size),
+                        align: Some(4),
+                        sized: true,
+                        ..Default::default()
+                    },
+                    meta: TypeMeta::default(),
+                    js: base_facts(id),
+                };
+                d.js.is_indirect = true;
+                d.js.needs_clone = true;
+                d.js.fields = fields;
+                d
+            };
+        interns.types.insert(mk_struct(
+            t_span,
+            601,
+            s_span_ty,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_start),
+                    ty: t_u32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_end),
+                    ty: t_u32,
+                    offset: 4,
+                },
+            ],
+            8,
+        ));
+        interns.types.insert(mk_struct(
+            t_tok,
+            602,
+            s_tok,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_kind),
+                    ty: t_u8,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_span),
+                    ty: t_span,
+                    offset: 4,
+                },
+            ],
+            12,
+        ));
+        let mut vec_d = mk_struct(
+            t_vec_tok,
+            603,
+            s_vec,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_buf),
+                    ty: t_u32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_len),
+                    ty: t_u32,
+                    offset: 4,
+                },
+            ],
+            12,
+        );
+        if let TypeKind::Adt { args, .. } = &mut vec_d.kind {
+            *args = vec![t_tok];
+        }
+        vec_d.meta.candidate = RepresentationCandidate::Vec;
+        vec_d.meta.allocator = AllocatorIdentity::Global;
+        interns.types.insert(vec_d);
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_tok,
+            name: None,
+            kind: TypeKind::Slice(t_tok),
+            layout: LayoutFacts {
+                size: None,
+                align: Some(4),
+                sized: false,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_slice_tok),
+        });
+        let mut ms_d = TypeDescriptor {
+            id: t_mut_slice_tok,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_slice_tok,
+                mutable: true,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_mut_slice_tok),
+        };
+        ms_d.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(ms_d);
+        let mut msp_d = TypeDescriptor {
+            id: t_mut_span,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_span,
+                mutable: true,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_mut_span),
+        };
+        msp_d.js.pointer_form = Some(PointerForm::Thin);
+        interns.types.insert(msp_d);
+
+        // `escape_fn(s: &mut [Token], _v: Vec<Token>) { sink_span(&mut s[0].span); }`
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 6,
+                    local_hash: 610,
+                },
+                instantiation: 1,
+            },
+            Signature {
+                arguments: vec![t_mut_slice_tok, t_vec_tok],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = RBlockId(0);
+        let p_slice = b.param(t_mut_slice_tok, OriginId(0));
+        let _p_vec = b.param(t_vec_tok, OriginId(0));
+        let c_0 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            t_u32,
+            OriginId(0),
+        );
+        let sub_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_slice),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(c_0),
+                    Proj::Field {
+                        field: 1,
+                        ty: t_span,
+                    },
+                ],
+                mutable: true,
+            },
+            t_mut_span,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 6,
+                            local_hash: 611,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: s_sink,
+                },
+                function: None,
+                args: vec![sub_ref],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(None));
+        let escape_fn = b.finish();
+
+        // `sink_span(_: &mut Span) {}`
+        let mut sb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 6,
+                    local_hash: 611,
+                },
+                instantiation: 1,
+            },
+            Signature {
+                arguments: vec![t_mut_span],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let _sp = sb.param(t_mut_span, OriginId(0));
+        sb.terminate(RBlockId(0), RTerm::Return(None));
+        let sink_fn = sb.finish();
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for (nm, func) in [("escape_fn", escape_fn), ("sink_span", sink_fn)] {
+            let jn = JsName::new(nm.to_owned());
+            table.insert(jn.clone(), make_link_item(nm, interns.clone(), false));
+            funcs.insert(jn.clone(), Ok(func));
+            live.insert(jn);
+        }
+        let opts = speed_opts();
+        let heap = enabled_heap(None);
+        let p = plan(
+            &table,
+            &funcs,
+            &BTreeMap::<JsName, ()>::new(),
+            &live,
+            &opts,
+            &heap,
+        );
+        assert!(
+            !p.layouts.contains_key(&t_tok),
+            "escaping &mut tokens[0].span to a call must disqualify Token SoA"
+        );
+
+        // 2. Depth > MAX_SOA_DEPTH (depth 3 nesting: L0 -> L1 -> L2 -> L3) must be rejected.
+        let s_l = interns.intern_str("L");
+        let t_l3 = TypeId(70);
+        let t_l2 = TypeId(71);
+        let t_l1 = TypeId(72);
+        let t_l0 = TypeId(73);
+        interns.types.insert(mk_struct(
+            t_l3,
+            703,
+            s_l,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_start),
+                    ty: t_u32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_end),
+                    ty: t_u32,
+                    offset: 4,
+                },
+            ],
+            8,
+        ));
+        interns.types.insert(mk_struct(
+            t_l2,
+            702,
+            s_l,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_span),
+                ty: t_l3,
+                offset: 0,
+            }],
+            8,
+        ));
+        interns.types.insert(mk_struct(
+            t_l1,
+            701,
+            s_l,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_span),
+                ty: t_l2,
+                offset: 0,
+            }],
+            8,
+        ));
+        interns.types.insert(mk_struct(
+            t_l0,
+            700,
+            s_l,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_span),
+                ty: t_l1,
+                offset: 0,
+            }],
+            8,
+        ));
+        assert!(
+            extract_candidate_shape(&interns.types, &interns, t_l0, &heap).is_none(),
+            "nesting depth exceeding MAX_SOA_DEPTH must be rejected"
+        );
+
+        // 3. Total flattened columns > MAX_SOA_FIELDS (7 * Span = 14 cols > 12) must be rejected.
+        let t_wide = TypeId(74);
+        let wide_fields: Vec<FieldDescriptor> = (0..7)
+            .map(|i| {
+                let nm = interns.intern_str(&format!("s{i}"));
+                FieldDescriptor {
+                    key: FieldKey::Name(nm),
+                    ty: t_span,
+                    offset: i * 8,
+                }
+            })
+            .collect();
+        interns
+            .types
+            .insert(mk_struct(t_wide, 704, s_l, wide_fields, 56));
+        assert!(
+            extract_candidate_shape(&interns.types, &interns, t_wide, &heap).is_none(),
+            "flattened column count > MAX_SOA_FIELDS must be rejected"
         );
     }
 }

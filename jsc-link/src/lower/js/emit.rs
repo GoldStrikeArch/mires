@@ -3218,6 +3218,9 @@ impl<'a> JsCx<'a> {
             ));
         };
         if variant.is_none() && !table.is_zst(result_ty) {
+            if let Some(soa_expr) = self.try_emit_soa_field_proj(base, field, result, result_ty)? {
+                return Ok(soa_expr);
+            }
             if let Some(punned) =
                 self.try_emit_union_field_pun(base, base_ty, field, descriptor.key, result_ty)?
             {
@@ -3233,6 +3236,146 @@ impl<'a> JsCx<'a> {
             Ok(jsast::u32_wrap(expr))
         } else {
             Ok(expr)
+        }
+    }
+
+    /// Directly reads a single SoA column or flattened sub-aggregate when `OpKind::Field`
+    /// projects through an inlined `OpKind::Deref` (and optional inlined `Field`/`Copy`/`Move`
+    /// chain) of an SoA pointer, avoiding full element materialization (`({ kind, span }).kind`).
+    fn try_emit_soa_field_proj(
+        &mut self,
+        base: ValueId,
+        field: u32,
+        result: ValueId,
+        result_ty: TypeId,
+    ) -> Res<Option<Expr>> {
+        if self.soa.is_none() || self.table.is_zst(result_ty) {
+            return Ok(None);
+        }
+        let mut fields_rev = vec![field];
+        let mut cur = base;
+        let mut deref_ptr = None;
+        for _ in 0..8 {
+            if !self.is_inline(cur) {
+                return Ok(None);
+            }
+            let Some(def) = self.def_of(cur) else {
+                return Ok(None);
+            };
+            match &def.kind {
+                OpKind::Move(prev) | OpKind::Copy(prev) => cur = *prev,
+                OpKind::Field {
+                    base: prev,
+                    variant: None,
+                    field: prev_field,
+                } => {
+                    fields_rev.push(*prev_field);
+                    cur = *prev;
+                }
+                OpKind::Deref(ptr) => {
+                    deref_ptr = Some(*ptr);
+                    break;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(ptr) = deref_ptr else {
+            return Ok(None);
+        };
+        if self.unboxed_map_key_cell(ptr).is_some() {
+            return Ok(None);
+        }
+        let (elem_ty, base_sub_path) =
+            if let Some((_, _, et, sp)) = self.state.soa_sub_refs.get(&ptr) {
+                (*et, sp.clone())
+            } else if let Ok(ptr_ty) = self.ty_of(ptr) {
+                let Some(pt) = value::pointee_of(self.table, ptr_ty) else {
+                    return Ok(None);
+                };
+                if self.soa_layout(pt).is_none() {
+                    return Ok(None);
+                }
+                (pt, Vec::new())
+            } else {
+                return Ok(None);
+            };
+        let Some(layout) = self.soa_layout(elem_ty) else {
+            return Ok(None);
+        };
+        let Some(mut cur_agg) = layout.aggregate_at(&base_sub_path) else {
+            return Ok(None);
+        };
+
+        // Pre-validate the entire projection chain before lowering `pointee_place(ptr)`.
+        enum Target {
+            Leaf(usize),
+            Nested(Vec<u32>),
+        }
+        let mut full_sub_path = base_sub_path.clone();
+        let mut landed_leaf: Option<(usize, TypeId)> = None;
+        for &fi in fields_rev.iter().rev() {
+            if let Some((_, ref mut leaf_ty)) = landed_leaf {
+                let Some(fdesc) = self.table.field(*leaf_ty, None, fi) else {
+                    return Ok(None);
+                };
+                if !matches!(fdesc.key, FieldKey::Transparent) || self.table.is_zst(fdesc.ty) {
+                    return Ok(None);
+                }
+                *leaf_ty = fdesc.ty;
+                continue;
+            }
+            let Some(child) = cur_agg.child(fi) else {
+                return Ok(None);
+            };
+            match &child.kind {
+                crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
+                    landed_leaf = Some((*col_idx, child.ty));
+                }
+                crate::plan::soa_vec::SoaChildKind::Nested(sub) => {
+                    full_sub_path.push(fi);
+                    cur_agg = sub;
+                }
+            }
+        }
+        let target = match landed_leaf {
+            Some((col_idx, _)) => Target::Leaf(col_idx),
+            None => Target::Nested(full_sub_path),
+        };
+
+        let walk = self.pointee_place(ptr)?;
+        let super::place::JsPlace::SoaElem {
+            buf,
+            off,
+            elem_ty: walk_elem,
+            sub_path: walk_sub,
+        } = walk.place
+        else {
+            return Ok(None);
+        };
+        if walk_elem != elem_ty || walk_sub != base_sub_path {
+            return Ok(None);
+        }
+
+        match target {
+            Target::Leaf(col_idx) => {
+                let col = &layout.fields[col_idx];
+                let raw = jsast::index(jsast::member(buf, col.col_name.clone()), off);
+                if col.scalar.is_bool() {
+                    Ok(Some(super::soa::decode_bool(raw)))
+                } else if col.scalar == crate::plan::soa_vec::SoaScalar::SmiU32
+                    && !self.is_strict_i32_u32(result)
+                {
+                    Ok(Some(jsast::u32_wrap(raw)))
+                } else {
+                    Ok(Some(raw))
+                }
+            }
+            Target::Nested(sub_path) => {
+                let Some(sub_agg) = layout.aggregate_at(&sub_path) else {
+                    return Ok(None);
+                };
+                Ok(Some(self.soa_read_agg(layout, sub_agg, buf, off)))
+            }
         }
     }
 
@@ -4881,11 +5024,36 @@ impl<'a> JsCx<'a> {
                 field_parent_slot: None,
             });
         }
+        if let Some((buf, off, elem_ty, sub_path)) = self.state.soa_sub_refs.get(&pointer).cloned()
+        {
+            let ty = value::pointee_of(self.table, self.ty_of(pointer)?)
+                .ok_or_else(|| decline(OpClass::Place, "SoA sub-aggregate view without pointee"))?;
+            return Ok(super::place::Walk {
+                place: super::place::JsPlace::SoaElem {
+                    buf,
+                    off,
+                    elem_ty,
+                    sub_path,
+                },
+                ty,
+                identity: None,
+                object: false,
+                str_kind: super::place::StrPlaceKind::None,
+                smi_u32: false,
+                field_slot: false,
+                field_parent_slot: None,
+            });
+        }
         if let Some((buf, off)) = self.state.soa_refs.get(&pointer).cloned() {
             let elem_ty = value::pointee_of(self.table, self.ty_of(pointer)?)
                 .ok_or_else(|| decline(OpClass::Place, "SoA element view without pointee"))?;
             return Ok(super::place::Walk {
-                place: super::place::JsPlace::SoaElem { buf, off, elem_ty },
+                place: super::place::JsPlace::SoaElem {
+                    buf,
+                    off,
+                    elem_ty,
+                    sub_path: Vec::new(),
+                },
                 ty: elem_ty,
                 identity: None,
                 object: false,

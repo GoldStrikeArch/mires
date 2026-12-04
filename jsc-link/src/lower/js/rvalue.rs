@@ -2156,6 +2156,13 @@ impl<'a> JsCx<'a> {
             (Some(TypeKind::Array { element, length }), Some(TypeKind::Slice(_))) => {
                 let len = *length;
                 if len == 0 && !raw {
+                    if let Some(layout) = self.soa_layout(*element) {
+                        let pre = (!jsast::is_droppable(&value)).then_some(value);
+                        return Ok(super::ptr::sequenced(
+                            pre,
+                            super::soa::empty_slice_expr(layout),
+                        ));
+                    }
                     if !table.is_zst(*element) {
                         if matches!(&value, Expr::Array(items) if items.is_empty())
                             || matches!(value, Expr::Undefined)

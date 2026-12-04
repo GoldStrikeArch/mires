@@ -252,7 +252,7 @@ impl MarshalEmitter<'_, '_> {
         let ta_kind = if is_zst {
             None
         } else {
-            crate::analysis::heap::native_vec_ta_kind(self.cx.table, elem_ty)
+            crate::analysis::heap::native_vec_ta_kind(self.cx.table, self.cx.interns, elem_ty)
         };
 
         let v_name = self.fresh("v");

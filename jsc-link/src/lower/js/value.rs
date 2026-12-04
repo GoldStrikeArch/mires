@@ -1153,6 +1153,11 @@ fn is_fresh_shallow_value_at(
     if depth >= 4 {
         return false;
     }
+    if let Expr::Seq(items) = expr {
+        return items
+            .last()
+            .is_some_and(|last| is_fresh_shallow_value_at(table, interns, ty, last, depth + 1));
+    }
     let peeled = table.peeled(ty);
     if peeled != ty {
         if !table.needs_clone(peeled) {
@@ -2159,7 +2164,7 @@ pub fn zero_value(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<Ex
 }
 
 /// Empty universal flat `Vec<T, Global>` literal matching `NativeVecNew` (`{ buf, len }`).
-pub fn empty_native_vec_expr(table: &TypeTable, vec_ty: TypeId) -> Option<Expr> {
+pub fn empty_native_vec_expr(table: &TypeTable, interns: &Interns, vec_ty: TypeId) -> Option<Expr> {
     let elem = crate::analysis::heap::global_vec_elem_ty(table, vec_ty)?;
     let elem_desc = table.get(elem)?;
     if elem_desc.layout.zst {
@@ -2168,7 +2173,7 @@ pub fn empty_native_vec_expr(table: &TypeTable, vec_ty: TypeId) -> Option<Expr> 
             ("len", jsast::num(0)),
         ]));
     }
-    if let Some(k) = crate::analysis::heap::native_vec_ta_kind(table, elem) {
+    if let Some(k) = crate::analysis::heap::native_vec_ta_kind(table, interns, elem) {
         return Some(jsast::object_of(vec![
             (
                 "buf",
@@ -2192,6 +2197,7 @@ pub fn empty_native_vec_expr(table: &TypeTable, vec_ty: TypeId) -> Option<Expr> 
 /// instead of the shared frozen `_nv_ea` sentinel.
 pub fn empty_native_vec_expr_for_heap(
     table: &TypeTable,
+    interns: &Interns,
     vec_ty: TypeId,
     heap: &crate::analysis::heap::HeapPlan,
 ) -> Option<Expr> {
@@ -2201,7 +2207,7 @@ pub fn empty_native_vec_expr_for_heap(
             ("len", jsast::num(0)),
         ]));
     }
-    empty_native_vec_expr(table, vec_ty)
+    empty_native_vec_expr(table, interns, vec_ty)
 }
 
 pub fn zero_value_for_heap(
@@ -2258,8 +2264,8 @@ fn zero_value_at(
     }
     if native_vec && crate::analysis::heap::is_direct_global_vec_ty(table, ty) {
         let empty = match heap {
-            Some(h) => empty_native_vec_expr_for_heap(table, ty, h),
-            None => empty_native_vec_expr(table, ty),
+            Some(h) => empty_native_vec_expr_for_heap(table, interns, ty, h),
+            None => empty_native_vec_expr(table, interns, ty),
         };
         if let Some(empty) = empty {
             return Some(empty);

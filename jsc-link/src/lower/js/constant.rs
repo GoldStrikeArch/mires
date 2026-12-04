@@ -95,9 +95,26 @@ impl<'a> JsCx<'a> {
     /// Lowers a 64-bit integer [`ConstTree`] directly to a signed-`Int32` `(lo, hi)` pair.
     pub fn const_i64_pair(&self, tree: &ConstTree, ty: TypeId) -> Option<(Expr, Expr)> {
         let mut cur_ty = ty;
+        let mut cur_tree = tree;
         for _ in 0..16 {
             let descriptor = self.table.get(cur_ty)?;
             if let Some(inner) = descriptor.js.transparent {
+                if let ConstTree::Aggregate(fields) = cur_tree {
+                    if let TypeKind::Adt {
+                        form: NominalForm::Struct,
+                        variants,
+                        ..
+                    } = &descriptor.kind
+                    {
+                        if let [variant] = variants.as_slice() {
+                            if fields.len() == variant.fields.len() {
+                                if let Some(sub) = fields.get(inner.field as usize) {
+                                    cur_tree = sub;
+                                }
+                            }
+                        }
+                    }
+                }
                 cur_ty = inner.ty;
                 continue;
             }
@@ -110,7 +127,7 @@ impl<'a> JsCx<'a> {
         if !super::i64_pair::is_i64(self.table, cur_ty) {
             return None;
         }
-        match tree {
+        match cur_tree {
             ConstTree::Scalar { bits, .. } => Some(super::i64_pair::literal_pair(*bits)),
             _ => None,
         }
@@ -131,9 +148,41 @@ impl<'a> JsCx<'a> {
                 format!("constant at type {:032x} missing from the type table", ty.0),
             ));
         };
-        // A transparent wrapper *is* its field, and the encoder decoded the tree at the field's
-        // type (`encode.rs::const_tree`).
+        // A transparent wrapper *is* its field: backend-transparent wrappers were already decoded
+        // at the field's type (`encode.rs::const_tree`), while link-time erased single-field
+        // newtypes may carry a `ConstTree::Aggregate` matching the struct's variant fields when
+        // the peeled inner type cannot itself be a `ConstTree::Aggregate`.
         if let Some(inner) = descriptor.js.transparent {
+            if let ConstTree::Aggregate(fields) = tree {
+                let inner_is_aggregate = table.get(table.peeled(inner.ty)).is_some_and(|d| {
+                    matches!(
+                        d.kind,
+                        TypeKind::Adt {
+                            form: NominalForm::Struct | NominalForm::Union,
+                            ..
+                        } | TypeKind::Tuple(_)
+                            | TypeKind::Array { .. }
+                            | TypeKind::Closure { .. }
+                            | TypeKind::CoroutineClosure { .. }
+                    )
+                });
+                if !inner_is_aggregate {
+                    if let TypeKind::Adt {
+                        form: NominalForm::Struct,
+                        variants,
+                        ..
+                    } = &descriptor.kind
+                    {
+                        if let [variant] = variants.as_slice() {
+                            if fields.len() == variant.fields.len() {
+                                if let Some(sub) = fields.get(inner.field as usize) {
+                                    return self.const_expr_at(sub, inner.ty, depth + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return self.const_expr_at(tree, inner.ty, depth + 1);
         }
         if let TypeKind::Pattern(base) = descriptor.kind {
@@ -545,7 +594,7 @@ impl<'a> JsCx<'a> {
         if self.heap().native_vec_enabled
             && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
         {
-            if let Some(empty) = value::empty_native_vec_expr(table, ty) {
+            if let Some(empty) = value::empty_native_vec_expr(table, self.interns, ty) {
                 return Ok(empty);
             }
         }

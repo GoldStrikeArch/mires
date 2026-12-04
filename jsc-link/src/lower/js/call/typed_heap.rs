@@ -221,23 +221,26 @@ impl JsCx<'_> {
         let table = self.table;
         let heap = self.heap();
         let peeled = table.peeled(elem);
-        if let Some(k) = table
-            .get(elem)
-            .and_then(crate::lower::semantic_ops::typed_array_kind)
+        if let Some((k, _)) =
+            crate::analysis::heap::peeled_typed_array_kind(table, self.interns, elem)
         {
-            let cap = self.expr_of(*cap_v)?;
-            if heap.non_rc_raw_alloc_reachable {
-                let mut call_args = vec![cap, jsast::num(f64::from(k))];
-                if k >= 2 {
-                    call_args.push(jsast::string(TA_SUFFIXES[k as usize]));
+            if self.const_scalar_u128(*zeroed_v) == Some(0)
+                || crate::analysis::heap::ta_zero_is_numeric_zero(table, self.interns, elem)
+            {
+                let cap = self.expr_of(*cap_v)?;
+                if heap.non_rc_raw_alloc_reachable {
+                    let mut call_args = vec![cap, jsast::num(f64::from(k))];
+                    if k >= 2 {
+                        call_args.push(jsast::string(TA_SUFFIXES[k as usize]));
+                    }
+                    return Ok(Some(Lowered::value(jsast::rt_call(
+                        "t_alloc_ta_blk",
+                        call_args,
+                    ))));
                 }
-                return Ok(Some(Lowered::value(jsast::rt_call(
-                    "t_alloc_ta_blk",
-                    call_args,
-                ))));
+                let buf = jsast::new(jsast::id(TA_CTORS[k as usize]), vec![cap]);
+                return Ok(Some(Lowered::value(ptr::slot(buf, jsast::num(0)))));
             }
-            let buf = jsast::new(jsast::id(TA_CTORS[k as usize]), vec![cap]);
-            return Ok(Some(Lowered::value(ptr::slot(buf, jsast::num(0)))));
         }
         let tracked = heap.needs_box_tracking(table, elem) && value::is_slot_pointee(table, peeled);
         let needs_shell = table.is_indirect(peeled)
@@ -393,9 +396,8 @@ impl JsCx<'_> {
         let old_cap = self.expr_of(*old_cap_v)?;
         let new_cap = self.expr_of(*new_cap_v)?;
         let checked = heap.non_rc_raw_alloc_reachable;
-        if let Some(k) = table
-            .get(elem)
-            .and_then(crate::lower::semantic_ops::typed_array_kind)
+        if let Some((k, _)) =
+            crate::analysis::heap::peeled_typed_array_kind(table, self.interns, elem)
         {
             let helper = if checked {
                 "t_realloc_ta_checked"
@@ -461,9 +463,8 @@ impl JsCx<'_> {
                 .unwrap_or(1)
                 .max(1);
             jsast::num(align as f64)
-        } else if let Some(k) = table
-            .get(*elem_ty)
-            .and_then(crate::lower::semantic_ops::typed_array_kind)
+        } else if let Some((k, _)) =
+            crate::analysis::heap::peeled_typed_array_kind(table, self.interns, *elem_ty)
         {
             jsast::new(jsast::id(TA_CTORS[k as usize]), vec![len_ref.clone()])
         } else {
@@ -607,16 +608,15 @@ fn uninit_shell(
                 }
             }
         }
-        if let Some(empty) = value::empty_native_vec_expr_for_heap(table, peeled, heap) {
+        if let Some(empty) = value::empty_native_vec_expr_for_heap(table, interns, peeled, heap) {
             return Some(empty);
         }
     }
     match &desc.kind {
         TypeKind::Array { element, length } => {
             if depth == 0 {
-                if let Some(k) = table
-                    .get(*element)
-                    .and_then(crate::lower::semantic_ops::typed_array_kind)
+                if let Some((k, _)) =
+                    crate::analysis::heap::peeled_typed_array_kind(table, interns, *element)
                 {
                     return Some(jsast::new(
                         jsast::id(TA_CTORS[k as usize]),

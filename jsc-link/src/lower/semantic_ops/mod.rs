@@ -617,40 +617,6 @@ pub fn call_effects_entry(
     is_trivial_clone_primitive(elem_desc).then_some(effects)
 }
 
-/// ES2018 TypedArray constructor kind tag (`__rt._tv_ctors[k]`) for built-in primitive numeric
-/// elements (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`, `f64`).
-pub(crate) fn typed_array_kind(element: &TypeDescriptor) -> Option<u8> {
-    match element.kind {
-        TypeKind::Integer {
-            signed: false,
-            bits: 8,
-        } => Some(0),
-        TypeKind::Integer {
-            signed: true,
-            bits: 8,
-        } => Some(1),
-        TypeKind::Integer {
-            signed: false,
-            bits: 16,
-        } => Some(2),
-        TypeKind::Integer {
-            signed: true,
-            bits: 16,
-        } => Some(3),
-        TypeKind::Integer {
-            signed: false,
-            bits: 32,
-        } => Some(4),
-        TypeKind::Integer {
-            signed: true,
-            bits: 32,
-        } => Some(5),
-        TypeKind::Float { bits: 32 } => Some(6),
-        TypeKind::Float { bits: 64 } => Some(7),
-        _ => None,
-    }
-}
-
 /// Built-in primitive types whose `Clone` impl is guaranteed pure, non-panicking, and drop-free.
 pub(crate) fn is_trivial_clone_primitive(element: &TypeDescriptor) -> bool {
     matches!(

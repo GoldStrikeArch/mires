@@ -386,6 +386,9 @@ pub struct LowerEnv<'a> {
 pub(super) struct EmitState {
     /// Scalarized local SoA element references (`&T` / `&mut T`): maps SSA value to `(buf, off)`.
     pub(super) soa_refs: BTreeMap<ValueId, (Expr, Expr)>,
+    /// Scalarized local SoA nested sub-aggregate references (`&Sub` / `&mut Sub`): maps SSA value
+    /// to `(buf, off, elem_ty, sub_path)`.
+    pub(super) soa_sub_refs: BTreeMap<ValueId, (Expr, Expr, TypeId, Vec<u32>)>,
     /// Scalarized local SoA `bool` field references (`&bool` / `&mut bool`): `(buf, col, off)`.
     pub(super) soa_bool_refs: BTreeMap<ValueId, (Expr, String, Expr)>,
     /// The inline expression of every value the plan inlined, once its op has been lowered.

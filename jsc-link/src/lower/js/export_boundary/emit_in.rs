@@ -456,7 +456,7 @@ impl MarshalEmitter<'_, '_> {
         let ta_kind = if is_zst {
             None
         } else {
-            crate::analysis::heap::native_vec_ta_kind(self.cx.table, elem_ty)
+            crate::analysis::heap::native_vec_ta_kind(self.cx.table, self.cx.interns, elem_ty)
         };
         let peeled_elem = self.cx.table.peeled(elem_ty);
         let tracked = !is_zst
@@ -1016,7 +1016,7 @@ impl MarshalEmitter<'_, '_> {
         let ta_kind = if is_zst {
             None
         } else {
-            crate::analysis::heap::native_vec_ta_kind(self.cx.table, elem_ty)
+            crate::analysis::heap::native_vec_ta_kind(self.cx.table, self.cx.interns, elem_ty)
         };
         let peeled_elem = self.cx.table.peeled(elem_ty);
         let tracked = !is_zst

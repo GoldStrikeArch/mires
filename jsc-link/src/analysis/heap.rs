@@ -39,7 +39,8 @@ use rcgjs_object::jir::semantic::{
     GlobalReference, StandardOperation,
 };
 use rcgjs_object::jir::types::{
-    AllocatorIdentity, FieldKey, NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, NominalForm, PinnedBoundary,
+    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
 use rcgjs_object::object::ItemKind;
 
@@ -1522,6 +1523,7 @@ impl<'a> HeapReachState<'a> {
                     {
                         collect_embedded_arr_vecs(
                             &interns.types,
+                            interns,
                             body.signature.result,
                             &mut self.packed_arr_disqualified,
                         );
@@ -1792,6 +1794,7 @@ fn run_reachability(
                     scan_func_for_packed_arr_vecs(
                         func,
                         &interns.types,
+                        interns,
                         &mut local.packed_arr_candidates,
                         &mut local.packed_arr_disqualified,
                     );
@@ -4456,13 +4459,190 @@ pub fn global_vec_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
     }
 }
 
+/// Whether `desc` is an `UnsafeCell` / `SyncUnsafeCell` interior-mutability wrapper (or a
+/// synthetic/malformed transparent struct descriptor lacking variant metadata).
+pub fn is_unsafe_cell_descriptor(desc: &TypeDescriptor, interns: &Interns) -> bool {
+    if desc
+        .name
+        .and_then(|s| interns.str(s))
+        .is_some_and(|n| n.contains("UnsafeCell"))
+    {
+        return true;
+    }
+    if let TypeKind::Adt {
+        form: NominalForm::Struct,
+        variants,
+        ..
+    } = &desc.kind
+    {
+        if variants.is_empty() {
+            return true;
+        }
+        if variants
+            .iter()
+            .any(|v| matches!(interns.str(v.name), Some("UnsafeCell" | "SyncUnsafeCell")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// ES2018 TypedArray kind tag (`0..8`) and element byte size `(kind, bytes)` for an element type
+/// `ty` after safely peeling transparent newtypes and `TypeKind::Pattern` wrappers.
+///
+/// Enforces fail-closed invariants at every peeling step (rejecting host/boundary/candidate types,
+/// transparent unions such as `MaybeUninit`, `UnsafeCell`, ZSTs, unsized types, and drop types)
+/// and requires `outer.layout.size == Some(bytes) && outer.layout.align == Some(bytes)` so linear
+/// TypedArray storage stays byte-exact for `copy_nonoverlapping`, `from_raw_parts`, `as_ptr`,
+/// `TypedRealloc`, and zero-Proxy byte views.
+pub fn peeled_typed_array_kind(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<(u8, u64)> {
+    let outer = table.get(ty)?;
+    let mut cur = ty;
+    let mut leaf = None;
+    for _ in 0..16 {
+        let desc = table.get(cur)?;
+        if desc.meta.boundary != PinnedBoundary::None
+            || desc.meta.boundary_kind != BoundaryKind::None
+            || desc.meta.candidate != RepresentationCandidate::None
+            || desc.js.crosses_transparent_union
+            || desc.layout.zst
+            || !desc.layout.sized
+            || desc.layout.needs_drop
+            || desc.layout.has_own_drop
+            || matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    form: NominalForm::Union,
+                    ..
+                }
+            )
+            || is_unsafe_cell_descriptor(desc, interns)
+        {
+            return None;
+        }
+        if let Some(inner) = desc.js.transparent {
+            if inner.ty == cur {
+                return None;
+            }
+            cur = inner.ty;
+            continue;
+        }
+        if let TypeKind::Pattern(base) = desc.kind {
+            if base == cur {
+                return None;
+            }
+            cur = base;
+            continue;
+        }
+        leaf = Some(desc);
+        break;
+    }
+    let desc = leaf?;
+    let (kind, bytes) = match (&desc.kind, desc.js.enum_repr) {
+        (
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            _,
+        ) => (0u8, 1u64),
+        (
+            TypeKind::Integer {
+                signed: true,
+                bits: 8,
+            },
+            _,
+        ) => (1u8, 1u64),
+        (
+            TypeKind::Integer {
+                signed: false,
+                bits: 16,
+            },
+            _,
+        ) => (2u8, 2u64),
+        (
+            TypeKind::Integer {
+                signed: true,
+                bits: 16,
+            },
+            _,
+        ) => (3u8, 2u64),
+        (
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            _,
+        ) => (4u8, 4u64),
+        (
+            TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            _,
+        ) => (5u8, 4u64),
+        (TypeKind::Float { bits: 32 }, _) => (6u8, 4u64),
+        (TypeKind::Float { bits: 64 }, _) => (7u8, 8u64),
+        (TypeKind::Char, _) => (4u8, 4u64),
+        (
+            TypeKind::Adt {
+                form: NominalForm::Enum,
+                ..
+            },
+            Some(EnumRepr::Number { bits, signed }),
+        ) => match (bits, signed) {
+            (8, false) => (0u8, 1u64),
+            (8, true) => (1u8, 1u64),
+            (16, false) => (2u8, 2u64),
+            (16, true) => (3u8, 2u64),
+            (32, false) => (4u8, 4u64),
+            (32, true) => (5u8, 4u64),
+            _ => return None,
+        },
+        (
+            TypeKind::Adt {
+                form: NominalForm::Enum,
+                variants,
+                ..
+            },
+            Some(EnumRepr::IntTag { fieldless: true }),
+        ) => match desc.layout.size {
+            Some(1) if variants.len() <= u8::MAX as usize + 1 => (0u8, 1u64),
+            Some(2) if variants.len() <= u16::MAX as usize + 1 => (2u8, 2u64),
+            Some(4) if variants.len() <= u32::MAX as usize => (4u8, 4u64),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if outer.layout.size == Some(bytes) && outer.layout.align == Some(bytes) {
+        Some((kind, bytes))
+    } else {
+        None
+    }
+}
+
+/// Whether all-zero bytes for TypedArray-eligible `elem` lowers to JavaScript numeric `+0`
+/// (always true for ints/floats/`char`; for `EnumRepr::Number`/`IntTag`, true only when the
+/// all-zero variant's JS value is numeric `0`).
+pub fn ta_zero_is_numeric_zero(table: &TypeTable, interns: &Interns, elem: TypeId) -> bool {
+    match value::zero_value_for_heap(table, interns, elem, false, false) {
+        Some(rcgjs_object::jsast::Expr::Num(n)) => n == 0.0 && n.is_sign_positive(),
+        Some(rcgjs_object::jsast::Expr::RawNum(s)) => s == "0",
+        _ => false,
+    }
+}
+
 /// ES2018 TypedArray kind tag (`0..8`) for a universal flat `Vec<T, Global>` element `T`.
-/// Checks unpeeled `elem` (matching `TypedAlloc`) so `#[repr(transparent)]` host-handle
-/// wrappers around `usize`/`u32` (such as `mires_js::collections::Map`) stay plain JS `Array`s.
-pub fn native_vec_ta_kind(table: &TypeTable, elem: TypeId) -> Option<u8> {
-    table
-        .get(elem)
-        .and_then(crate::lower::semantic_ops::typed_array_kind)
+/// Safely peels transparent newtypes, `TypeKind::Pattern`, `char`, `EnumRepr::Number`, and
+/// fieldless `EnumRepr::IntTag` while keeping host-handle wrappers, `MaybeUninit`, `UnsafeCell`,
+/// drop types, and misaligned wrappers on plain JS `Array`s.
+pub fn native_vec_ta_kind(table: &TypeTable, interns: &Interns, elem: TypeId) -> Option<u8> {
+    peeled_typed_array_kind(table, interns, elem).map(|(k, _)| k)
 }
 
 /// Conservative check whether dropping `ty` can execute any observable drop effect when
@@ -4627,22 +4807,27 @@ fn func_uses_vec_internals(func: &Func, table: &TypeTable, interns: &Interns) ->
     )
 }
 
-fn arr_global_vec_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+fn arr_global_vec_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<TypeId> {
     let peeled = table.peeled(ty);
     let elem = global_vec_elem_ty(table, peeled)?;
     let elem_desc = table.get(elem)?;
-    if elem_desc.layout.zst || native_vec_ta_kind(table, elem).is_some() {
+    if elem_desc.layout.zst || native_vec_ta_kind(table, interns, elem).is_some() {
         return None;
     }
     Some(peeled)
 }
 
-fn collect_embedded_arr_vecs(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
+fn collect_embedded_arr_vecs(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    out: &mut BTreeSet<TypeId>,
+) {
     table.visit_types(
         ty,
         rcgjs_object::jir::types::TypeWalk::ThroughPointers,
         &mut |cur| {
-            if let Some(vec_ty) = arr_global_vec_ty(table, cur) {
+            if let Some(vec_ty) = arr_global_vec_ty(table, interns, cur) {
                 out.insert(vec_ty);
             }
         },
@@ -4674,13 +4859,14 @@ fn native_vec_call_vec_ty(
 fn record_place_arr_vec_field_crossings(
     func: &Func,
     table: &TypeTable,
+    interns: &Interns,
     root: &Root,
     path: &[Proj],
     disqualified: &mut BTreeSet<TypeId>,
 ) {
     walk_place_fields(func, table, root, path, |cur, _| {
         if is_direct_global_vec_ty(table, cur) {
-            if let Some(vec_ty) = arr_global_vec_ty(table, cur) {
+            if let Some(vec_ty) = arr_global_vec_ty(table, interns, cur) {
                 disqualified.insert(vec_ty);
             }
         }
@@ -4691,6 +4877,7 @@ fn record_place_arr_vec_field_crossings(
 fn scan_func_for_packed_arr_vecs(
     func: &Func,
     table: &TypeTable,
+    interns: &Interns,
     candidates: &mut BTreeSet<TypeId>,
     disqualified: &mut BTreeSet<TypeId>,
 ) {
@@ -4713,7 +4900,8 @@ fn scan_func_for_packed_arr_vecs(
                             if let Some(vec_ty) =
                                 native_vec_call_vec_ty(func, table, op.result, *std_op, args)
                             {
-                                if let Some(peeled_vec) = arr_global_vec_ty(table, vec_ty) {
+                                if let Some(peeled_vec) = arr_global_vec_ty(table, interns, vec_ty)
+                                {
                                     candidates.insert(peeled_vec);
                                     if matches!(
                                         std_op,
@@ -4735,12 +4923,12 @@ fn scan_func_for_packed_arr_vecs(
                     ) {
                         for &arg in args {
                             if let Some(ty) = func.ty(arg) {
-                                collect_embedded_arr_vecs(table, ty, disqualified);
+                                collect_embedded_arr_vecs(table, interns, ty, disqualified);
                             }
                         }
                         if let Some(res) = op.result {
                             if let Some(ty) = func.ty(res) {
-                                collect_embedded_arr_vecs(table, ty, disqualified);
+                                collect_embedded_arr_vecs(table, interns, ty, disqualified);
                             }
                         }
                     }
@@ -4748,7 +4936,7 @@ fn scan_func_for_packed_arr_vecs(
                 OpKind::SetField { base, .. } => {
                     if let Some(ty) = func.ty(*base) {
                         if is_direct_global_vec_ty(table, ty) {
-                            if let Some(vec_ty) = arr_global_vec_ty(table, ty) {
+                            if let Some(vec_ty) = arr_global_vec_ty(table, interns, ty) {
                                 disqualified.insert(vec_ty);
                             }
                         }
@@ -4760,12 +4948,19 @@ fn scan_func_for_packed_arr_vecs(
                     mutable: true,
                 }
                 | OpKind::RawView { root, path, .. } => {
-                    record_place_arr_vec_field_crossings(func, table, root, path, disqualified);
+                    record_place_arr_vec_field_crossings(
+                        func,
+                        table,
+                        interns,
+                        root,
+                        path,
+                        disqualified,
+                    );
                 }
                 OpKind::Const(_) => {
                     if let Some(res) = op.result {
                         if let Some(ty) = func.ty(res) {
-                            collect_embedded_arr_vecs(table, ty, disqualified);
+                            collect_embedded_arr_vecs(table, interns, ty, disqualified);
                         }
                     }
                 }
@@ -4775,7 +4970,7 @@ fn scan_func_for_packed_arr_vecs(
     }
 }
 
-fn vec_resize_is_ta(func: &Func, table: &TypeTable, args: &[ValueId]) -> bool {
+fn vec_resize_is_ta(func: &Func, table: &TypeTable, interns: &Interns, args: &[ValueId]) -> bool {
     let Some(&v0) = args.first() else {
         return false;
     };
@@ -4789,7 +4984,7 @@ fn vec_resize_is_ta(func: &Func, table: &TypeTable, args: &[ValueId]) -> bool {
         return false;
     };
     table.get(elem_ty).is_some_and(|d| !d.layout.zst)
-        && native_vec_ta_kind(table, elem_ty).is_some()
+        && native_vec_ta_kind(table, interns, elem_ty).is_some()
 }
 
 fn jir_callees<'a>(func: &Func, interns: &'a Interns, mode: ReachMode) -> Vec<&'a str> {
@@ -4830,7 +5025,7 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, mode: ReachMode) -> Vec<&'
                                 if op.is_native_vec()
                                     || (*op
                                         == rcgjs_object::jir::semantic::StandardOperation::VecResize
-                                        && vec_resize_is_ta(func, &interns.types, args))
+                                        && vec_resize_is_ta(func, &interns.types, interns, args))
                         )
                     {
                         continue;
@@ -10160,5 +10355,463 @@ mod tests {
             observed.plan.zst_field_needs_addr(&types_o, zst_ty_o),
             "observed ZstMarker must preserve container address in place.rs::step_field"
         );
+    }
+
+    #[test]
+    fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
+        use rcgjs_object::jir::interns::StrId;
+        use rcgjs_object::jir::types::{
+            BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts,
+            LayoutFacts, NominalDiscriminant, NominalForm, PinnedBoundary, RepresentationCandidate,
+            TransparentField, TypeMeta, VariantDescriptor,
+        };
+
+        let base_js = |peeled: TypeId| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            pointer_form: None,
+            byte_element: false,
+            enum_repr: None,
+            unsized_tail: None,
+            fields: Vec::new(),
+            is_primitive_enum: false,
+        };
+
+        let mut interns = Interns::new();
+        let s_f0 = interns.intern_str("_0");
+        let s_a = interns.intern_str("A");
+        let s_b = interns.intern_str("B");
+        let s_unsafe_cell = interns.intern_str("UnsafeCell");
+        let s_sync_unsafe = interns.intern_str("SyncUnsafeCell");
+        let s_opaque_cell = interns.intern_str("std::cell::UnsafeCell<u32>");
+
+        let mk_prim = |id: u32, kind: TypeKind, size: u64| {
+            let mut js = base_js(TypeId(id as u128));
+            if let TypeKind::Integer { signed, bits } = kind {
+                js.int = Some(IntFacts {
+                    signed,
+                    bits,
+                    repr: if bits > 32 {
+                        IntRepr::BigInt
+                    } else {
+                        IntRepr::Number
+                    },
+                });
+            }
+            TypeDescriptor {
+                id: TypeId(id as u128),
+                name: None,
+                kind,
+                layout: LayoutFacts {
+                    size: Some(size),
+                    align: Some(size),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js,
+            }
+        };
+
+        let t_u8 = TypeId(1);
+        let t_u16 = TypeId(2);
+        let t_u32 = TypeId(3);
+        let t_i32 = TypeId(4);
+        let t_f32 = TypeId(5);
+        let t_f64 = TypeId(6);
+        let t_u64 = TypeId(7);
+        let t_char = TypeId(8);
+        let t_pattern = TypeId(9);
+        let t_small_idx = TypeId(10);
+        let t_state_id = TypeId(11);
+        let t_nonmax = TypeId(12);
+        let t_num_i16 = TypeId(13);
+        let t_num_u64 = TypeId(14);
+        let t_inttag_u8 = TypeId(15);
+        let t_inttag_nonzero = TypeId(16);
+        let t_inttag_payload = TypeId(17);
+        let t_null_niche = TypeId(18);
+        let t_host = TypeId(19);
+        let t_boundary_kind = TypeId(20);
+        let t_candidate = TypeId(21);
+        let t_maybe_uninit = TypeId(22);
+        let t_unsafe_cell = TypeId(23);
+        let t_sync_unsafe_cell = TypeId(24);
+        let t_empty_variants_cell = TypeId(25);
+        let t_needs_drop = TypeId(26);
+        let t_own_drop = TypeId(27);
+        let t_misaligned = TypeId(28);
+        let t_wrong_size = TypeId(29);
+        let t_wrap_unsafe_cell = TypeId(30);
+
+        interns.types.insert(mk_prim(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+        ));
+        interns.types.insert(mk_prim(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 16,
+            },
+            2,
+        ));
+        interns.types.insert(mk_prim(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+        ));
+        interns.types.insert(mk_prim(
+            4,
+            TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            4,
+        ));
+        interns
+            .types
+            .insert(mk_prim(5, TypeKind::Float { bits: 32 }, 4));
+        interns
+            .types
+            .insert(mk_prim(6, TypeKind::Float { bits: 64 }, 8));
+        interns.types.insert(mk_prim(
+            7,
+            TypeKind::Integer {
+                signed: false,
+                bits: 64,
+            },
+            8,
+        ));
+        interns.types.insert(mk_prim(8, TypeKind::Char, 4));
+        interns
+            .types
+            .insert(mk_prim(9, TypeKind::Pattern(t_u32), 4));
+
+        let mk_wrap =
+            |id: TypeId, inner: TypeId, peeled: TypeId, vname: StrId, size: u64, align: u64| {
+                TypeDescriptor {
+                    id,
+                    name: Some(vname),
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 1,
+                            local_hash: id.0 as u64,
+                        },
+                        args: Vec::new(),
+                        form: NominalForm::Struct,
+                        variants: vec![VariantDescriptor {
+                            name: vname,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Transparent,
+                                ty: inner,
+                                offset: 0,
+                            }],
+                            logical_discr: 0,
+                            physical_tag: None,
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        }],
+                        niche: None,
+                    },
+                    layout: LayoutFacts {
+                        size: Some(size),
+                        align: Some(align),
+                        sized: true,
+                        ..Default::default()
+                    },
+                    meta: TypeMeta::default(),
+                    js: {
+                        let mut js = base_js(peeled);
+                        js.transparent = Some(TransparentField {
+                            field: 0,
+                            ty: inner,
+                        });
+                        js
+                    },
+                }
+            };
+
+        interns
+            .types
+            .insert(mk_wrap(t_small_idx, t_u32, t_u32, s_a, 4, 4));
+        interns
+            .types
+            .insert(mk_wrap(t_state_id, t_small_idx, t_u32, s_a, 4, 4));
+        interns
+            .types
+            .insert(mk_wrap(t_nonmax, t_pattern, t_u32, s_a, 4, 4));
+
+        let mk_enum =
+            |id: TypeId, size: u64, repr: EnumRepr, tags: &[(i128, u128)], payload: bool| {
+                let variants = tags
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(logical, phys))| VariantDescriptor {
+                        name: if i == 0 { s_a } else { s_b },
+                        fields: if payload && i == 1 {
+                            vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 4,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        logical_discr: logical,
+                        physical_tag: Some(NominalDiscriminant {
+                            bits: phys,
+                            bytes: size as u8,
+                        }),
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    })
+                    .collect();
+                TypeDescriptor {
+                    id,
+                    name: Some(s_a),
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 2,
+                            local_hash: id.0 as u64,
+                        },
+                        args: Vec::new(),
+                        form: NominalForm::Enum,
+                        variants,
+                        niche: None,
+                    },
+                    layout: LayoutFacts {
+                        size: Some(size),
+                        align: Some(size),
+                        sized: true,
+                        ..Default::default()
+                    },
+                    meta: TypeMeta::default(),
+                    js: {
+                        let mut js = base_js(id);
+                        js.enum_repr = Some(repr);
+                        js
+                    },
+                }
+            };
+
+        interns.types.insert(mk_enum(
+            t_num_i16,
+            2,
+            EnumRepr::Number {
+                bits: 16,
+                signed: true,
+            },
+            &[(0, 0), (1, 1)],
+            false,
+        ));
+        interns.types.insert(mk_enum(
+            t_num_u64,
+            8,
+            EnumRepr::Number {
+                bits: 64,
+                signed: false,
+            },
+            &[(0, 0), (1, 1)],
+            false,
+        ));
+        interns.types.insert(mk_enum(
+            t_inttag_u8,
+            1,
+            EnumRepr::IntTag { fieldless: true },
+            &[(0, 0), (1, 1)],
+            false,
+        ));
+        // Variant 0 has physical tag 1, variant 1 has physical tag 0 -> zeroed bytes map to variant 1!
+        interns.types.insert(mk_enum(
+            t_inttag_nonzero,
+            1,
+            EnumRepr::IntTag { fieldless: true },
+            &[(1, 1), (0, 0)],
+            false,
+        ));
+        interns.types.insert(mk_enum(
+            t_inttag_payload,
+            8,
+            EnumRepr::IntTag { fieldless: false },
+            &[(0, 0), (1, 1)],
+            true,
+        ));
+        interns.types.insert(mk_enum(
+            t_null_niche,
+            4,
+            EnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            },
+            &[(0, 0), (1, 1)],
+            true,
+        ));
+
+        let mut d_host = mk_wrap(t_host, t_u32, t_u32, s_a, 4, 4);
+        d_host.meta.boundary = PinnedBoundary::Host;
+        interns.types.insert(d_host);
+
+        let mut d_bk = mk_wrap(t_boundary_kind, t_u32, t_u32, s_a, 4, 4);
+        d_bk.meta.boundary_kind = BoundaryKind::Option;
+        interns.types.insert(d_bk);
+
+        let mut d_cand = mk_wrap(t_candidate, t_u32, t_u32, s_a, 4, 4);
+        d_cand.meta.candidate = RepresentationCandidate::Vec;
+        interns.types.insert(d_cand);
+
+        let mut d_mu = mk_wrap(t_maybe_uninit, t_u32, t_u32, s_a, 4, 4);
+        d_mu.js.crosses_transparent_union = true;
+        interns.types.insert(d_mu);
+
+        interns
+            .types
+            .insert(mk_wrap(t_unsafe_cell, t_u32, t_u32, s_unsafe_cell, 4, 4));
+        interns.types.insert(mk_wrap(
+            t_sync_unsafe_cell,
+            t_u32,
+            t_u32,
+            s_sync_unsafe,
+            4,
+            4,
+        ));
+        let mut d_empty_cell = mk_wrap(t_empty_variants_cell, t_u32, t_u32, s_opaque_cell, 4, 4);
+        if let TypeKind::Adt { variants, .. } = &mut d_empty_cell.kind {
+            variants.clear();
+        }
+        interns.types.insert(d_empty_cell);
+        interns
+            .types
+            .insert(mk_wrap(t_wrap_unsafe_cell, t_unsafe_cell, t_u32, s_a, 4, 4));
+
+        let mut d_nd = mk_wrap(t_needs_drop, t_u32, t_u32, s_a, 4, 4);
+        d_nd.layout.needs_drop = true;
+        interns.types.insert(d_nd);
+
+        let mut d_od = mk_wrap(t_own_drop, t_u32, t_u32, s_a, 4, 4);
+        d_od.layout.has_own_drop = true;
+        interns.types.insert(d_od);
+
+        // Over-aligned `#[repr(align(16))] struct Aligned(u32)` -> size=16, align=16 != 4.
+        interns
+            .types
+            .insert(mk_wrap(t_misaligned, t_u32, t_u32, s_a, 4, 16));
+        interns
+            .types
+            .insert(mk_wrap(t_wrong_size, t_u32, t_u32, s_a, 8, 4));
+
+        // Positive cases:
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_u8),
+            Some((0, 1))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_u16),
+            Some((2, 2))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_u32),
+            Some((4, 4))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_i32),
+            Some((5, 4))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_f32),
+            Some((6, 4))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_f64),
+            Some((7, 8))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_char),
+            Some((4, 4))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_pattern),
+            Some((4, 4))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_small_idx),
+            Some((4, 4))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_state_id),
+            Some((4, 4))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_nonmax),
+            Some((4, 4))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_num_i16),
+            Some((3, 2))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_inttag_u8),
+            Some((0, 1))
+        );
+        assert_eq!(
+            peeled_typed_array_kind(&interns.types, &interns, t_inttag_nonzero),
+            Some((0, 1))
+        );
+
+        // Zeroed soundness checks:
+        assert!(ta_zero_is_numeric_zero(&interns.types, &interns, t_u32));
+        assert!(ta_zero_is_numeric_zero(&interns.types, &interns, t_char));
+        assert!(ta_zero_is_numeric_zero(
+            &interns.types,
+            &interns,
+            t_state_id
+        ));
+        assert!(ta_zero_is_numeric_zero(&interns.types, &interns, t_num_i16));
+        assert!(ta_zero_is_numeric_zero(
+            &interns.types,
+            &interns,
+            t_inttag_u8
+        ));
+        assert!(
+            !ta_zero_is_numeric_zero(&interns.types, &interns, t_inttag_nonzero),
+            "fieldless IntTag whose zero-byte variant is index 1 must NOT use bare zeroed TypedArray"
+        );
+
+        // Negative / fail-closed cases:
+        for (label, ty) in [
+            ("u64", t_u64),
+            ("64-bit EnumRepr::Number", t_num_u64),
+            ("payload IntTag", t_inttag_payload),
+            ("NullNiche", t_null_niche),
+            ("PinnedBoundary::Host", t_host),
+            ("BoundaryKind != None", t_boundary_kind),
+            ("RepresentationCandidate != None", t_candidate),
+            ("MaybeUninit / crosses_transparent_union", t_maybe_uninit),
+            ("UnsafeCell", t_unsafe_cell),
+            ("SyncUnsafeCell", t_sync_unsafe_cell),
+            ("empty-variants UnsafeCell", t_empty_variants_cell),
+            ("wrapper around UnsafeCell", t_wrap_unsafe_cell),
+            ("needs_drop", t_needs_drop),
+            ("has_own_drop", t_own_drop),
+            ("misaligned align != bytes", t_misaligned),
+            ("mismatched size != bytes", t_wrong_size),
+        ] {
+            assert_eq!(
+                peeled_typed_array_kind(&interns.types, &interns, ty),
+                None,
+                "{label} must be rejected by peeled_typed_array_kind"
+            );
+        }
     }
 }
