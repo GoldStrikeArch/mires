@@ -773,12 +773,12 @@ fn build_function_decl(
     }
     let facts = collect_lowering_facts(cx, input, func, plan, &formal_param_names);
     let allocation_origins = if input.final_lowering && input.opts.needs_lane_telemetry() {
-        cx.take_allocation_origins()
-            .into_iter()
-            .map(|(value, expression)| {
-                crate::analysis::js_alloc::Origin::of(expression, value, func, input.interns, plan)
-            })
-            .collect()
+        crate::analysis::js_alloc::Origin::many(
+            cx.take_allocation_origins(),
+            func,
+            input.interns,
+            plan,
+        )
     } else {
         Vec::new()
     };

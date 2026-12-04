@@ -1719,12 +1719,58 @@ fn identifiers(body: &[Stmt]) -> BTreeSet<String> {
 /// Locals whose entire lifetime is strictly before, strictly after, read-only across, or strictly
 /// inside one non-looping `try` body are left unflagged and remain eligible for scalarization and
 /// alias forwarding.
+/// Monotone borrowed-identifier set with an O(|delta|) undo trail for `walk_try_catch_block`.
+///
+/// Replaces repeated `BTreeSet<String>::clone()` at every `if`/`else`/`switch`/`loop`/`try`
+/// branch (which was O(depth * locals) on deep `if / else if` chains in large parser functions).
+struct AfterSet<'a> {
+    set: std::collections::HashSet<&'a str>,
+    trail: Vec<&'a str>,
+}
+
+impl<'a> AfterSet<'a> {
+    fn new() -> Self {
+        Self {
+            set: std::collections::HashSet::new(),
+            trail: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, name: &'a str) {
+        if self.set.insert(name) {
+            self.trail.push(name);
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.set.contains(name)
+    }
+
+    fn mark(&self) -> usize {
+        self.trail.len()
+    }
+
+    fn rollback(&mut self, mark: usize) -> Vec<&'a str> {
+        let added = self.trail.split_off(mark);
+        for &name in &added {
+            self.set.remove(name);
+        }
+        added
+    }
+
+    fn reapply(&mut self, names: Vec<&'a str>) {
+        for name in names {
+            self.insert(name);
+        }
+    }
+}
+
 fn collect_try_catch_opaque(stmts: &[Stmt]) -> BTreeSet<String> {
     if !stmts_contain_try_catch(stmts) {
         return BTreeSet::new();
     }
     let mut opaque = BTreeSet::new();
-    let mut after = BTreeSet::new();
+    let mut after = AfterSet::new();
     walk_try_catch_block(stmts, &mut after, &mut opaque);
     opaque
 }
@@ -1754,68 +1800,138 @@ fn stmts_contain_try_catch(stmts: &[Stmt]) -> bool {
     finder.0
 }
 
-fn collect_expr_reads(expr: &Expr, out: &mut BTreeSet<String>) {
-    struct Reader<'a>(&'a mut BTreeSet<String>);
-    impl Visit for Reader<'_> {
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Ident(name) => {
-                    self.0.insert(name.clone());
-                }
-                Expr::Assign(target, value) => {
-                    if !matches!(target.as_ref(), Expr::Ident(_)) {
-                        self.visit_expr(target);
-                    }
-                    self.visit_expr(value);
-                }
-                _ => walk_expr(self, expr),
+fn collect_expr_reads<'a>(expr: &'a Expr, out: &mut AfterSet<'a>) {
+    match expr {
+        Expr::Ident(name) => out.insert(name.as_str()),
+        Expr::Member(obj, _) | Expr::Unary(_, obj) | Expr::Spread(obj) => {
+            collect_expr_reads(obj, out);
+        }
+        Expr::Index(obj, idx) | Expr::Binary(_, obj, idx) => {
+            collect_expr_reads(obj, out);
+            collect_expr_reads(idx, out);
+        }
+        Expr::Cond(c, t, e) => {
+            collect_expr_reads(c, out);
+            collect_expr_reads(t, out);
+            collect_expr_reads(e, out);
+        }
+        Expr::Assign(target, value) => {
+            if !matches!(target.as_ref(), Expr::Ident(_)) {
+                collect_expr_reads(target, out);
+            }
+            collect_expr_reads(value, out);
+        }
+        Expr::CompoundAssign(_, target, value) => {
+            collect_expr_reads(target, out);
+            collect_expr_reads(value, out);
+        }
+        Expr::Object(fields) => {
+            for (_, v) in fields {
+                collect_expr_reads(v, out);
             }
         }
+        Expr::Array(items) | Expr::Seq(items) => {
+            for item in items {
+                collect_expr_reads(item, out);
+            }
+        }
+        Expr::Call(callee, args) | Expr::New(callee, args) => {
+            collect_expr_reads(callee, out);
+            for arg in args {
+                collect_expr_reads(arg, out);
+            }
+        }
+        Expr::Arrow(_, body) => match body {
+            ArrowBody::Expr(inner) => collect_expr_reads(inner, out),
+            ArrowBody::Block(stmts) => collect_stmts_reads(stmts, out),
+        },
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Raw(_) => {}
     }
-    Reader(out).visit_expr(expr);
 }
 
-fn collect_stmt_reads(stmt: &Stmt, out: &mut BTreeSet<String>) {
-    struct Reader<'a>(&'a mut BTreeSet<String>);
-    impl Visit for Reader<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match stmt {
-                Stmt::TryCatch {
-                    body,
-                    binding,
-                    handler,
-                } => {
-                    self.visit_stmts(body);
-                    let mut handler_reads = BTreeSet::new();
-                    Reader(&mut handler_reads).visit_stmts(handler);
-                    handler_reads.remove(binding);
-                    self.0.extend(handler_reads);
+fn collect_stmt_reads<'a>(stmt: &'a Stmt, out: &mut AfterSet<'a>) {
+    match stmt {
+        Stmt::TryCatch {
+            body,
+            binding,
+            handler,
+        } => {
+            collect_stmts_reads(body, out);
+            collect_stmts_reads_excluding(handler, binding.as_str(), out);
+        }
+        Stmt::Let(_, Some(init))
+        | Stmt::Const(_, init)
+        | Stmt::ExprStmt(init)
+        | Stmt::Throw(init)
+        | Stmt::Return(Some(init)) => collect_expr_reads(init, out),
+        Stmt::Lets(decls) => {
+            for (_, init) in decls {
+                if let Some(init) = init {
+                    collect_expr_reads(init, out);
                 }
-                _ => walk_stmt(self, stmt),
             }
         }
-
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Ident(name) => {
-                    self.0.insert(name.clone());
-                }
-                Expr::Assign(target, value) => {
-                    if !matches!(target.as_ref(), Expr::Ident(_)) {
-                        self.visit_expr(target);
-                    }
-                    self.visit_expr(value);
-                }
-                _ => walk_expr(self, expr),
+        Stmt::If(test, then_branch, else_branch) => {
+            collect_expr_reads(test, out);
+            collect_stmts_reads(then_branch, out);
+            if let Some(else_branch) = else_branch {
+                collect_stmts_reads(else_branch, out);
             }
         }
+        Stmt::Switch(disc, cases) => {
+            collect_expr_reads(disc, out);
+            for case in cases {
+                for test in &case.tests {
+                    collect_expr_reads(test, out);
+                }
+                collect_stmts_reads(&case.body, out);
+            }
+        }
+        Stmt::While(test, body) => {
+            collect_expr_reads(test, out);
+            collect_stmts_reads(body, out);
+        }
+        Stmt::LoopForever(_, body) | Stmt::Block(body) | Stmt::FunctionDecl { body, .. } => {
+            collect_stmts_reads(body, out);
+        }
+        Stmt::Labeled(_, inner) => collect_stmt_reads(inner, out),
+        Stmt::Let(_, None)
+        | Stmt::Return(None)
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Import { .. }
+        | Stmt::Comment(_)
+        | Stmt::Raw(_)
+        | Stmt::Loc(_) => {}
     }
-    Reader(out).visit_stmt(stmt);
 }
 
-fn collect_stmts_reads(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+fn collect_stmts_reads<'a>(stmts: &'a [Stmt], out: &mut AfterSet<'a>) {
     for stmt in stmts {
         collect_stmt_reads(stmt, out);
+    }
+}
+
+/// Inserts all identifier reads in `stmts` into `out`, excluding `excluded` (a `catch` binding)
+/// without removing `excluded` if it was already present in `out`.
+fn collect_stmts_reads_excluding<'a>(stmts: &'a [Stmt], excluded: &str, out: &mut AfterSet<'a>) {
+    let was_present = out.contains(excluded);
+    let mark = out.mark();
+    collect_stmts_reads(stmts, out);
+    if !was_present && out.contains(excluded) {
+        let added = out.rollback(mark);
+        for name in added {
+            if name != excluded {
+                out.insert(name);
+            }
+        }
     }
 }
 
@@ -1829,25 +1945,38 @@ fn target_root_ident(mut target: &Expr) -> Option<&str> {
     }
 }
 
-fn collect_writes_in_stmts(stmts: &[Stmt]) -> BTreeSet<String> {
-    struct Writer(BTreeSet<String>);
-    impl Visit for Writer {
+fn mark_writes_read_after_opaque(
+    stmts: &[Stmt],
+    after: &AfterSet<'_>,
+    opaque: &mut BTreeSet<String>,
+) {
+    struct Writer<'a, 'b> {
+        after: &'a AfterSet<'b>,
+        opaque: &'a mut BTreeSet<String>,
+    }
+    impl Visit for Writer<'_, '_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
                 Stmt::Let(name, Some(init)) => {
-                    self.0.insert(name.clone());
+                    if self.after.contains(name) {
+                        self.opaque.insert(name.clone());
+                    }
                     self.visit_expr(init);
                 }
                 Stmt::Lets(decls) => {
                     for (name, init) in decls {
                         if let Some(init) = init {
-                            self.0.insert(name.clone());
+                            if self.after.contains(name) {
+                                self.opaque.insert(name.clone());
+                            }
                             self.visit_expr(init);
                         }
                     }
                 }
                 Stmt::Const(name, init) => {
-                    self.0.insert(name.clone());
+                    if self.after.contains(name) {
+                        self.opaque.insert(name.clone());
+                    }
                     self.visit_expr(init);
                 }
                 _ => walk_stmt(self, stmt),
@@ -1858,7 +1987,9 @@ fn collect_writes_in_stmts(stmts: &[Stmt]) -> BTreeSet<String> {
             match expr {
                 Expr::Assign(target, _) | Expr::CompoundAssign(_, target, _) => {
                     if let Some(root) = target_root_ident(target) {
-                        self.0.insert(root.to_owned());
+                        if self.after.contains(root) {
+                            self.opaque.insert(root.to_owned());
+                        }
                     }
                     walk_expr(self, expr);
                 }
@@ -1866,9 +1997,8 @@ fn collect_writes_in_stmts(stmts: &[Stmt]) -> BTreeSet<String> {
             }
         }
     }
-    let mut writer = Writer(BTreeSet::new());
+    let mut writer = Writer { after, opaque };
     writer.visit_stmts(stmts);
-    writer.0
 }
 
 fn collect_all_idents_and_bindings(stmts: &[Stmt], out: &mut BTreeSet<String>) {
@@ -1882,28 +2012,65 @@ fn collect_all_idents_and_bindings(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     }
 }
 
-fn walk_try_catch_expr(expr: &Expr, after: &BTreeSet<String>, opaque: &mut BTreeSet<String>) {
-    struct ArrowWalker<'a> {
-        after: &'a BTreeSet<String>,
-        opaque: &'a mut BTreeSet<String>,
-    }
-    impl Visit for ArrowWalker<'_> {
-        fn visit_expr(&mut self, expr: &Expr) {
-            if let Expr::Arrow(_, ArrowBody::Block(body)) = expr {
-                let mut arrow_after = self.after.clone();
-                collect_stmts_reads(body, &mut arrow_after);
-                walk_try_catch_block(body, &mut arrow_after, self.opaque);
-                return;
-            }
-            walk_expr(self, expr);
+fn walk_try_catch_expr<'a>(
+    expr: &'a Expr,
+    after: &mut AfterSet<'a>,
+    opaque: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Arrow(_, ArrowBody::Block(body)) => {
+            let mark = after.mark();
+            collect_stmts_reads(body, after);
+            walk_try_catch_block(body, after, opaque);
+            let _ = after.rollback(mark);
         }
+        Expr::Arrow(_, ArrowBody::Expr(inner))
+        | Expr::Member(inner, _)
+        | Expr::Unary(_, inner)
+        | Expr::Spread(inner) => walk_try_catch_expr(inner, after, opaque),
+        Expr::Index(a, b)
+        | Expr::Binary(_, a, b)
+        | Expr::Assign(a, b)
+        | Expr::CompoundAssign(_, a, b) => {
+            walk_try_catch_expr(a, after, opaque);
+            walk_try_catch_expr(b, after, opaque);
+        }
+        Expr::Cond(c, t, e) => {
+            walk_try_catch_expr(c, after, opaque);
+            walk_try_catch_expr(t, after, opaque);
+            walk_try_catch_expr(e, after, opaque);
+        }
+        Expr::Object(fields) => {
+            for (_, v) in fields {
+                walk_try_catch_expr(v, after, opaque);
+            }
+        }
+        Expr::Array(items) | Expr::Seq(items) => {
+            for item in items {
+                walk_try_catch_expr(item, after, opaque);
+            }
+        }
+        Expr::Call(callee, args) | Expr::New(callee, args) => {
+            walk_try_catch_expr(callee, after, opaque);
+            for arg in args {
+                walk_try_catch_expr(arg, after, opaque);
+            }
+        }
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Ident(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Raw(_) => {}
     }
-    ArrowWalker { after, opaque }.visit_expr(expr);
 }
 
-fn walk_try_catch_block(
-    stmts: &[Stmt],
-    after: &mut BTreeSet<String>,
+fn walk_try_catch_block<'a>(
+    stmts: &'a [Stmt],
+    after: &mut AfterSet<'a>,
     opaque: &mut BTreeSet<String>,
 ) {
     for stmt in stmts.iter().rev() {
@@ -1920,61 +2087,55 @@ fn walk_try_catch_block(
                         opaque.insert(b.to_owned());
                     });
                 }
-                let written_in_try = collect_writes_in_stmts(body);
-                for name in &written_in_try {
-                    if after.contains(name) {
-                        opaque.insert(name.clone());
-                    }
-                }
-                let mut handler_after = after.clone();
-                walk_try_catch_block(handler, &mut handler_after, opaque);
-                let mut body_after = after.clone();
-                let mut handler_reads = BTreeSet::new();
-                collect_stmts_reads(handler, &mut handler_reads);
-                handler_reads.remove(binding);
-                body_after.extend(handler_reads.iter().cloned());
-                walk_try_catch_block(body, &mut body_after, opaque);
-                after.extend(body_after);
-                after.extend(handler_reads);
+                mark_writes_read_after_opaque(body, after, opaque);
+                let handler_mark = after.mark();
+                walk_try_catch_block(handler, after, opaque);
+                let _ = after.rollback(handler_mark);
+                collect_stmts_reads_excluding(handler, binding.as_str(), after);
+                walk_try_catch_block(body, after, opaque);
             }
             Stmt::If(test, then_branch, else_branch) => {
-                let mut then_after = after.clone();
-                walk_try_catch_block(then_branch, &mut then_after, opaque);
-                let mut else_after = after.clone();
-                if let Some(else_branch) = else_branch {
-                    walk_try_catch_block(else_branch, &mut else_after, opaque);
-                }
                 walk_try_catch_expr(test, after, opaque);
-                after.extend(then_after);
-                after.extend(else_after);
+                if let Some(else_branch) = else_branch {
+                    // Roll back the non-chaining arm so deep `if / else if` chains walk their
+                    // deep spine in-place with O(1) rollback work per level.
+                    let rollback_else = matches!(then_branch.as_slice(), [Stmt::If(..)])
+                        && !matches!(else_branch.as_slice(), [Stmt::If(..)]);
+                    let (rolled, in_place) = if rollback_else {
+                        (else_branch.as_slice(), then_branch.as_slice())
+                    } else {
+                        (then_branch.as_slice(), else_branch.as_slice())
+                    };
+                    let mark = after.mark();
+                    walk_try_catch_block(rolled, after, opaque);
+                    let rolled_added = after.rollback(mark);
+                    walk_try_catch_block(in_place, after, opaque);
+                    after.reapply(rolled_added);
+                } else {
+                    walk_try_catch_block(then_branch, after, opaque);
+                }
                 collect_expr_reads(test, after);
             }
             Stmt::Switch(disc, cases) => {
-                let mut case_after = after.clone();
                 for case in cases.iter().rev() {
-                    walk_try_catch_block(&case.body, &mut case_after, opaque);
+                    walk_try_catch_block(&case.body, after, opaque);
                     for test in &case.tests {
-                        walk_try_catch_expr(test, &case_after, opaque);
-                        collect_expr_reads(test, &mut case_after);
+                        walk_try_catch_expr(test, after, opaque);
+                        collect_expr_reads(test, after);
                     }
                 }
-                walk_try_catch_expr(disc, &case_after, opaque);
-                collect_expr_reads(disc, &mut case_after);
-                *after = case_after;
+                walk_try_catch_expr(disc, after, opaque);
+                collect_expr_reads(disc, after);
             }
             Stmt::LoopForever(_, body) => {
-                let mut loop_after = after.clone();
-                collect_stmts_reads(body, &mut loop_after);
-                walk_try_catch_block(body, &mut loop_after, opaque);
-                *after = loop_after;
+                collect_stmts_reads(body, after);
+                walk_try_catch_block(body, after, opaque);
             }
             Stmt::While(test, body) => {
-                let mut loop_after = after.clone();
-                collect_expr_reads(test, &mut loop_after);
-                collect_stmts_reads(body, &mut loop_after);
-                walk_try_catch_block(body, &mut loop_after, opaque);
-                walk_try_catch_expr(test, &loop_after, opaque);
-                *after = loop_after;
+                collect_expr_reads(test, after);
+                collect_stmts_reads(body, after);
+                walk_try_catch_block(body, after, opaque);
+                walk_try_catch_expr(test, after, opaque);
             }
             Stmt::Labeled(_, inner) => {
                 walk_try_catch_block(std::slice::from_ref(inner.as_ref()), after, opaque);
@@ -1983,9 +2144,10 @@ fn walk_try_catch_block(
                 walk_try_catch_block(inner, after, opaque);
             }
             Stmt::FunctionDecl { body, .. } => {
-                let mut fn_after = after.clone();
-                collect_stmts_reads(body, &mut fn_after);
-                walk_try_catch_block(body, &mut fn_after, opaque);
+                let mark = after.mark();
+                collect_stmts_reads(body, after);
+                walk_try_catch_block(body, after, opaque);
+                let _ = after.rollback(mark);
                 collect_stmt_reads(stmt, after);
             }
             Stmt::ExprStmt(expr) | Stmt::Throw(expr) | Stmt::Const(_, expr) => {

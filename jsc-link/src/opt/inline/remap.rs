@@ -1,7 +1,7 @@
 //! Imports a callee's metadata without changing the provider or caller on failure.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::jir::interns::{BytesId, Interns, SigId, StrId};
 use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId};
@@ -105,19 +105,212 @@ pub(crate) struct PreImportedCallee {
     pub origins: Option<OriginTable>,
 }
 
+/// Pre-indexed per-universe type reachability / validity cache for [`validate_same_universe`].
+///
+/// Keyed by `(interns_ptr, descriptor_count)` so any cross-universe growth automatically
+/// invalidates stale entries. For universes with `<= 4096` types (where `TypeBudget` is
+/// impossible for valid types), same-universe validation reduces from a full O(|TypeGraph|)
+/// traversal per callee to an O(|body|) direct-type check; for larger universes, it traverses a
+/// dense `u32` adjacency list with a reusable stamp array instead of allocating a `BTreeSet`.
+enum SameUnivIndex {
+    UnderBudget {
+        present: HashSet<TypeId>,
+        bad: HashSet<TypeId>,
+    },
+    Dense {
+        id_to_idx: HashMap<TypeId, u32>,
+        adj: Vec<Vec<u32>>,
+        is_bad: Vec<bool>,
+        seen_stamp: Vec<u32>,
+        stamp: u32,
+        pending: Vec<u32>,
+    },
+}
+
+impl SameUnivIndex {
+    fn build(interns: &Interns) -> Self {
+        let descs = interns.types.descriptors();
+        let n = descs.len();
+        let mut id_to_idx: HashMap<TypeId, u32> = HashMap::with_capacity(n);
+        for (i, desc) in descs.iter().enumerate() {
+            id_to_idx.insert(desc.id, i as u32);
+        }
+        if n <= 4096 {
+            let mut direct_bad = vec![false; n];
+            let mut any_bad = false;
+            for (i, desc) in descs.iter().enumerate() {
+                let mut missing = false;
+                if for_each_type_child(interns, desc, |child| {
+                    if !id_to_idx.contains_key(&child) {
+                        missing = true;
+                    }
+                })
+                .is_err()
+                    || missing
+                {
+                    direct_bad[i] = true;
+                    any_bad = true;
+                }
+            }
+            let mut bad = HashSet::new();
+            if any_bad {
+                let mut rev: Vec<Vec<u32>> = vec![Vec::new(); n];
+                for (i, desc) in descs.iter().enumerate() {
+                    let _ = for_each_type_child(interns, desc, |child| {
+                        if let Some(&c_idx) = id_to_idx.get(&child) {
+                            rev[c_idx as usize].push(i as u32);
+                        }
+                    });
+                }
+                let mut work: Vec<u32> = direct_bad
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &b)| b.then_some(i as u32))
+                    .collect();
+                while let Some(u) = work.pop() {
+                    for &parent in &rev[u as usize] {
+                        if !direct_bad[parent as usize] {
+                            direct_bad[parent as usize] = true;
+                            work.push(parent);
+                        }
+                    }
+                }
+                for (i, &b) in direct_bad.iter().enumerate() {
+                    if b {
+                        bad.insert(descs[i].id);
+                    }
+                }
+            }
+            let present: HashSet<TypeId> = id_to_idx.into_keys().collect();
+            return Self::UnderBudget { present, bad };
+        }
+
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut is_bad: Vec<bool> = vec![false; n];
+        for (i, desc) in descs.iter().enumerate() {
+            let mut edges = Vec::new();
+            let mut missing = false;
+            let res = for_each_type_child(interns, desc, |child| {
+                if let Some(&c_idx) = id_to_idx.get(&child) {
+                    edges.push(c_idx);
+                } else {
+                    missing = true;
+                }
+            });
+            if res.is_err() || missing {
+                is_bad[i] = true;
+            }
+            adj[i] = edges;
+        }
+        Self::Dense {
+            id_to_idx,
+            adj,
+            is_bad,
+            seen_stamp: vec![0; n],
+            stamp: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    fn validate(&mut self, interns: &Interns, body: &Func) -> Res<()> {
+        match self {
+            Self::UnderBudget { present, bad } => {
+                let mut need_slow = false;
+                visit_body_types(body, |id| {
+                    if !present.contains(&id) || bad.contains(&id) {
+                        need_slow = true;
+                    }
+                })?;
+                if need_slow {
+                    validate_same_universe(interns, body)
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Dense {
+                id_to_idx,
+                adj,
+                is_bad,
+                seen_stamp,
+                stamp,
+                pending,
+            } => {
+                *stamp = stamp.wrapping_add(1);
+                if *stamp == 0 {
+                    seen_stamp.fill(0);
+                    *stamp = 1;
+                }
+                let cur = *stamp;
+                pending.clear();
+                let mut visited = 0usize;
+                let mut need_slow = false;
+                visit_body_types(body, |id| {
+                    if need_slow {
+                        return;
+                    }
+                    let Some(&idx) = id_to_idx.get(&id) else {
+                        need_slow = true;
+                        return;
+                    };
+                    if seen_stamp[idx as usize] != cur {
+                        seen_stamp[idx as usize] = cur;
+                        visited += 1;
+                        pending.push(idx);
+                    }
+                })?;
+                if need_slow {
+                    return validate_same_universe(interns, body);
+                }
+                while let Some(u) = pending.pop() {
+                    if visited > 4096 {
+                        return Err(InlineDecline::TypeBudget);
+                    }
+                    if is_bad[u as usize] {
+                        return validate_same_universe(interns, body);
+                    }
+                    for &v in &adj[u as usize] {
+                        if seen_stamp[v as usize] != cur {
+                            seen_stamp[v as usize] = cur;
+                            visited += 1;
+                            pending.push(v);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Per-universe pool of indexed mutable `Interns` tables shared across callers of one inliner run.
 ///
 /// Same-universe imports skip cloning and remapping `Interns` completely; cross-universe imports
 /// clone and index each caller universe at most once per inliner run instead of once per site.
 pub(crate) struct InternsPool {
     universes: BTreeMap<usize, IndexedInterns>,
+    same_univ_cache: BTreeMap<(usize, usize), SameUnivIndex>,
+    cross_univ_verified: BTreeMap<(usize, usize, usize), HashSet<TypeId>>,
 }
 
 impl InternsPool {
     pub(crate) fn new() -> Self {
         Self {
             universes: BTreeMap::new(),
+            same_univ_cache: BTreeMap::new(),
+            cross_univ_verified: BTreeMap::new(),
         }
+    }
+
+    fn interns_from<'a>(
+        universes: &'a BTreeMap<usize, IndexedInterns>,
+        meta: &'a Metadata<'_>,
+    ) -> &'a Interns {
+        if matches!(meta.interns, Cow::Borrowed(_)) {
+            if let Some(indexed) = universes.get(&Self::universe_key(meta)) {
+                return &indexed.interns;
+            }
+        }
+        meta.interns.as_ref()
     }
 
     pub(crate) fn universe_key(meta: &Metadata<'_>) -> usize {
@@ -127,12 +320,7 @@ impl InternsPool {
     /// Returns the active `Interns` for `meta` (its pooled mutable universe if promoted, else its
     /// own borrowed/owned table).
     pub(crate) fn interns_of<'a>(&'a self, meta: &'a Metadata<'_>) -> &'a Interns {
-        if matches!(meta.interns, Cow::Borrowed(_)) {
-            if let Some(indexed) = self.universes.get(&Self::universe_key(meta)) {
-                return &indexed.interns;
-            }
-        }
-        meta.interns.as_ref()
+        Self::interns_from(&self.universes, meta)
     }
 
     /// Removes and returns a finalized committed universe table (its indices are kept synced).
@@ -155,9 +343,18 @@ impl InternsPool {
         if !caller.compatible(provider) {
             return Err(InlineDecline::ObjectIncompatible);
         }
-        let same_interns = std::ptr::eq(self.interns_of(caller), self.interns_of(provider));
-        if same_interns {
-            validate_same_universe(self.interns_of(caller), body)?;
+        let caller_interns = Self::interns_from(&self.universes, caller);
+        let provider_interns = Self::interns_from(&self.universes, provider);
+        if std::ptr::eq(caller_interns, provider_interns) {
+            let key = (
+                std::ptr::from_ref(caller_interns) as usize,
+                caller_interns.types.descriptors().len(),
+            );
+            let idx = self
+                .same_univ_cache
+                .entry(key)
+                .or_insert_with(|| SameUnivIndex::build(caller_interns));
+            idx.validate(caller_interns, body)?;
             return Ok(None);
         }
 
@@ -168,13 +365,23 @@ impl InternsPool {
             IndexedInterns::from_base(caller.interns.as_ref())
         };
         let mark = target.checkpoint();
+        let source_ptr = std::ptr::from_ref(Self::interns_from(&self.universes, provider)) as usize;
+        let source_len = Self::interns_from(&self.universes, provider)
+            .types
+            .descriptors()
+            .len();
+        let cross_key = (caller_uk, source_ptr, source_len);
+        let skip_verified = source_len <= 4096;
         let result = {
-            let source = self.interns_of(provider);
+            let source = Self::interns_from(&self.universes, provider);
+            let already_verified = self.cross_univ_verified.get(&cross_key);
             let mut remap = Remap {
                 source,
                 target: &mut target,
                 pending: Vec::new(),
-                seen: BTreeSet::new(),
+                seen: HashSet::new(),
+                already_verified,
+                skip_verified,
                 new_types: Vec::new(),
                 new_export_schemas: Vec::new(),
             };
@@ -184,11 +391,12 @@ impl InternsPool {
                 let origins = pre_remap_origins(provider.origins.as_deref(), &mut remap)?;
                 let new_types = std::mem::take(&mut remap.new_types);
                 let new_export_schemas = std::mem::take(&mut remap.new_export_schemas);
-                Ok((body, origins, new_types, new_export_schemas))
+                let verified_ids = std::mem::take(&mut remap.seen);
+                Ok((body, origins, new_types, new_export_schemas, verified_ids))
             })
         };
         match result {
-            Ok((func, origins, new_types, new_export_schemas)) => {
+            Ok((func, origins, new_types, new_export_schemas, verified_ids)) => {
                 for ty in new_types {
                     target.interns.intern_type(ty);
                 }
@@ -196,6 +404,10 @@ impl InternsPool {
                     target.interns.intern_export_schema(id, schema);
                 }
                 self.universes.insert(caller_uk, target);
+                self.cross_univ_verified
+                    .entry(cross_key)
+                    .or_default()
+                    .extend(verified_ids);
                 Ok(Some(PreImportedCallee { func, origins }))
             }
             Err(err) => {
@@ -289,10 +501,18 @@ impl InternsPool {
             return Err(InlineDecline::ObjectIncompatible);
         }
         let caller_uk = Self::universe_key(caller);
-        let same_interns = std::ptr::eq(self.interns_of(caller), self.interns_of(provider));
-        if same_interns {
-            let interns = self.interns_of(caller);
-            validate_same_universe(interns, body)?;
+        let caller_interns = Self::interns_from(&self.universes, caller);
+        let provider_interns = Self::interns_from(&self.universes, provider);
+        if std::ptr::eq(caller_interns, provider_interns) {
+            let key = (
+                std::ptr::from_ref(caller_interns) as usize,
+                caller_interns.types.descriptors().len(),
+            );
+            let idx = self
+                .same_univ_cache
+                .entry(key)
+                .or_insert_with(|| SameUnivIndex::build(caller_interns));
+            idx.validate(caller_interns, body)?;
             let mut body = body.clone();
             let origins = remap_origins_same_universe(
                 caller.origins.as_deref(),
@@ -310,13 +530,23 @@ impl InternsPool {
             IndexedInterns::from_base(caller.interns.as_ref())
         };
         let mark = target.checkpoint();
+        let source_ptr = std::ptr::from_ref(Self::interns_from(&self.universes, provider)) as usize;
+        let source_len = Self::interns_from(&self.universes, provider)
+            .types
+            .descriptors()
+            .len();
+        let cross_key = (caller_uk, source_ptr, source_len);
+        let skip_verified = source_len <= 4096;
         let result = {
-            let source = self.interns_of(provider);
+            let source = Self::interns_from(&self.universes, provider);
+            let already_verified = self.cross_univ_verified.get(&cross_key);
             let mut remap = Remap {
                 source,
                 target: &mut target,
                 pending: Vec::new(),
-                seen: BTreeSet::new(),
+                seen: HashSet::new(),
+                already_verified,
+                skip_verified,
                 new_types: Vec::new(),
                 new_export_schemas: Vec::new(),
             };
@@ -332,11 +562,12 @@ impl InternsPool {
                 )?;
                 let new_types = std::mem::take(&mut remap.new_types);
                 let new_export_schemas = std::mem::take(&mut remap.new_export_schemas);
-                Ok((body, origins, new_types, new_export_schemas))
+                let verified_ids = std::mem::take(&mut remap.seen);
+                Ok((body, origins, new_types, new_export_schemas, verified_ids))
             })
         };
         match result {
-            Ok((body, origins, new_types, new_export_schemas)) => {
+            Ok((body, origins, new_types, new_export_schemas, verified_ids)) => {
                 for ty in new_types {
                     target.interns.intern_type(ty);
                 }
@@ -344,6 +575,10 @@ impl InternsPool {
                     target.interns.intern_export_schema(id, schema);
                 }
                 self.universes.insert(caller_uk, target);
+                self.cross_univ_verified
+                    .entry(cross_key)
+                    .or_default()
+                    .extend(verified_ids);
                 let imported = Metadata {
                     universe: caller.universe,
                     interns: Cow::Borrowed(caller.universe),
@@ -379,63 +614,57 @@ fn same_universe_metadata<'m>(
     }
 }
 
-/// Validates a same-universe callee body without cloning or re-interning any table entry.
-fn validate_same_universe(interns: &Interns, body: &Func) -> Res<()> {
-    let mut pending: Vec<TypeId> = Vec::new();
-    let mut seen: BTreeSet<TypeId> = BTreeSet::new();
-    fn push(pending: &mut Vec<TypeId>, seen: &mut BTreeSet<TypeId>, id: TypeId) {
-        if seen.insert(id) {
-            pending.push(id);
-        }
-    }
+/// Scans `body` for disallowed ops (`Zombie`, `Convert`/`SpillRead`/`SpillWrite`) and emits every
+/// direct [`TypeId`] referenced by `body`.
+fn visit_body_types(body: &Func, mut push: impl FnMut(TypeId)) -> Res<()> {
     for &ty in &body.sig.arguments {
-        push(&mut pending, &mut seen, ty);
+        push(ty);
     }
-    push(&mut pending, &mut seen, body.sig.result);
+    push(body.sig.result);
     for value in &body.values {
-        push(&mut pending, &mut seen, value.ty);
+        push(value.ty);
     }
     for cell in &body.cells {
-        push(&mut pending, &mut seen, cell.ty);
+        push(cell.ty);
     }
     for block in &body.blocks {
         if let RTerm::Switch { scrut_ty, .. } = block.term {
-            push(&mut pending, &mut seen, scrut_ty);
+            push(scrut_ty);
         }
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Const(value) => {
-                    collect_const_types(value, &mut |ty| push(&mut pending, &mut seen, ty));
+                    collect_const_types(value, &mut push);
                 }
                 OpKind::Aggregate { ty, .. }
                 | OpKind::Binary { ty, .. }
-                | OpKind::Unary { ty, .. } => push(&mut pending, &mut seen, *ty),
+                | OpKind::Unary { ty, .. } => push(*ty),
                 OpKind::Cast { from, to, .. } => {
-                    push(&mut pending, &mut seen, *from);
-                    push(&mut pending, &mut seen, *to);
+                    push(*from);
+                    push(*to);
                 }
                 OpKind::BorrowView { path, .. }
                 | OpKind::RawView { path, .. }
                 | OpKind::Drop { path, .. } => {
                     for step in path {
                         if let Proj::Field { ty, .. } = step {
-                            push(&mut pending, &mut seen, *ty);
+                            push(*ty);
                         }
                     }
                 }
                 OpKind::Call { callee, .. } => match callee {
-                    Callee::Indirect { signature } => push(&mut pending, &mut seen, *signature),
-                    Callee::Virtual { receiver, .. } => push(&mut pending, &mut seen, *receiver),
+                    Callee::Indirect { signature } => push(*signature),
+                    Callee::Virtual { receiver, .. } => push(*receiver),
                     Callee::Intrinsic { types, .. } => {
                         for &ty in types {
-                            push(&mut pending, &mut seen, ty);
+                            push(ty);
                         }
                     }
                     _ => {}
                 },
                 OpKind::Intrinsic { types, .. } => {
                     for &ty in types {
-                        push(&mut pending, &mut seen, ty);
+                        push(ty);
                     }
                 }
                 OpKind::Zombie(_) => return Err(InlineDecline::Zombie),
@@ -446,86 +675,113 @@ fn validate_same_universe(interns: &Interns, body: &Func) -> Res<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Emits every direct child [`TypeId`] referenced by `ty`, checking for `TypeKind::Opaque` and
+/// invalid `SigId` references.
+fn for_each_type_child(
+    interns: &Interns,
+    ty: &TypeDescriptor,
+    mut push: impl FnMut(TypeId),
+) -> Res<()> {
+    match &ty.kind {
+        TypeKind::Tuple(fields) | TypeKind::CoroutineClosure { upvars: fields, .. } => {
+            for &f in fields {
+                push(f);
+            }
+        }
+        TypeKind::Array { element, .. }
+        | TypeKind::Slice(element)
+        | TypeKind::Pattern(element)
+        | TypeKind::Reference {
+            pointee: element, ..
+        }
+        | TypeKind::RawPointer {
+            pointee: element, ..
+        } => push(*element),
+        TypeKind::Adt { args, variants, .. } => {
+            for &a in args {
+                push(a);
+            }
+            for v in variants {
+                for f in &v.fields {
+                    push(f.ty);
+                }
+            }
+        }
+        TypeKind::FnDef { sig, .. } | TypeKind::FnPtr { sig } => {
+            let s = interns.sig(*sig).ok_or(InlineDecline::SignatureInvalid)?;
+            for &input in &s.inputs {
+                push(input);
+            }
+            push(s.output);
+        }
+        TypeKind::Closure { upvars, .. } => {
+            for &u in upvars {
+                push(u);
+            }
+        }
+        TypeKind::Coroutine {
+            upvars,
+            saved_locals,
+            variants,
+            ..
+        } => {
+            for &u in upvars {
+                push(u);
+            }
+            for &(_, t) in saved_locals {
+                push(t);
+            }
+            for v in variants {
+                for f in &v.fields {
+                    push(f.ty);
+                }
+            }
+        }
+        TypeKind::Opaque => return Err(InlineDecline::TypeOpaque),
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float { .. }
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Foreign(_) => {}
+    }
+    push(ty.js.peeled);
+    for field in [ty.js.transparent, ty.js.unsized_tail]
+        .into_iter()
+        .flatten()
+    {
+        push(field.ty);
+    }
+    for field in &ty.js.fields {
+        push(field.ty);
+    }
+    Ok(())
+}
+
+/// Validates a same-universe callee body without cloning or re-interning any table entry.
+fn validate_same_universe(interns: &Interns, body: &Func) -> Res<()> {
+    let mut pending: Vec<TypeId> = Vec::new();
+    let mut seen: HashSet<TypeId> = HashSet::new();
+    visit_body_types(body, |id| {
+        if seen.insert(id) {
+            pending.push(id);
+        }
+    })?;
     while let Some(id) = pending.pop() {
         if seen.len() > 4096 {
             return Err(InlineDecline::TypeBudget);
         }
         let ty = interns.ty(id).ok_or(InlineDecline::TypeUnavailable)?;
-        match &ty.kind {
-            TypeKind::Tuple(fields) | TypeKind::CoroutineClosure { upvars: fields, .. } => {
-                for &f in fields {
-                    push(&mut pending, &mut seen, f);
-                }
+        for_each_type_child(interns, ty, |child| {
+            if seen.insert(child) {
+                pending.push(child);
             }
-            TypeKind::Array { element, .. }
-            | TypeKind::Slice(element)
-            | TypeKind::Pattern(element)
-            | TypeKind::Reference {
-                pointee: element, ..
-            }
-            | TypeKind::RawPointer {
-                pointee: element, ..
-            } => push(&mut pending, &mut seen, *element),
-            TypeKind::Adt { args, variants, .. } => {
-                for &a in args {
-                    push(&mut pending, &mut seen, a);
-                }
-                for v in variants {
-                    for f in &v.fields {
-                        push(&mut pending, &mut seen, f.ty);
-                    }
-                }
-            }
-            TypeKind::FnDef { sig, .. } | TypeKind::FnPtr { sig } => {
-                let s = interns.sig(*sig).ok_or(InlineDecline::SignatureInvalid)?;
-                for &input in &s.inputs {
-                    push(&mut pending, &mut seen, input);
-                }
-                push(&mut pending, &mut seen, s.output);
-            }
-            TypeKind::Closure { upvars, .. } => {
-                for &u in upvars {
-                    push(&mut pending, &mut seen, u);
-                }
-            }
-            TypeKind::Coroutine {
-                upvars,
-                saved_locals,
-                variants,
-                ..
-            } => {
-                for &u in upvars {
-                    push(&mut pending, &mut seen, u);
-                }
-                for &(_, t) in saved_locals {
-                    push(&mut pending, &mut seen, t);
-                }
-                for v in variants {
-                    for f in &v.fields {
-                        push(&mut pending, &mut seen, f.ty);
-                    }
-                }
-            }
-            TypeKind::Opaque => return Err(InlineDecline::TypeOpaque),
-            TypeKind::Bool
-            | TypeKind::Char
-            | TypeKind::Integer { .. }
-            | TypeKind::Float { .. }
-            | TypeKind::Str
-            | TypeKind::Never
-            | TypeKind::Dynamic { .. }
-            | TypeKind::Foreign(_) => {}
-        }
-        push(&mut pending, &mut seen, ty.js.peeled);
-        for field in [ty.js.transparent, ty.js.unsized_tail]
-            .into_iter()
-            .flatten()
-        {
-            push(&mut pending, &mut seen, field.ty);
-        }
-        for field in &ty.js.fields {
-            push(&mut pending, &mut seen, field.ty);
-        }
+        })?;
     }
     Ok(())
 }
@@ -735,7 +991,9 @@ struct Remap<'a> {
     source: &'a Interns,
     target: &'a mut IndexedInterns,
     pending: Vec<TypeId>,
-    seen: BTreeSet<TypeId>,
+    seen: HashSet<TypeId>,
+    already_verified: Option<&'a HashSet<TypeId>>,
+    skip_verified: bool,
     new_types: Vec<TypeDescriptor>,
     new_export_schemas: Vec<(TypeId, ExportSchema)>,
 }
@@ -757,6 +1015,9 @@ impl Remap<'_> {
     }
 
     fn need(&mut self, id: TypeId) {
+        if self.skip_verified && self.already_verified.is_some_and(|set| set.contains(&id)) {
+            return;
+        }
         if self.seen.insert(id) {
             self.pending.push(id);
         }
@@ -1041,6 +1302,18 @@ impl Remap<'_> {
         while let Some(id) = self.pending.pop() {
             if self.seen.len() > 4096 {
                 return Err(InlineDecline::TypeBudget);
+            }
+            if !self.skip_verified && self.already_verified.is_some_and(|set| set.contains(&id)) {
+                if let Some(ty) = self.source.ty(id) {
+                    let pending = &mut self.pending;
+                    let seen = &mut self.seen;
+                    for_each_type_child(self.source, ty, |child| {
+                        if seen.insert(child) {
+                            pending.push(child);
+                        }
+                    })?;
+                    continue;
+                }
             }
             let mut ty = self
                 .source

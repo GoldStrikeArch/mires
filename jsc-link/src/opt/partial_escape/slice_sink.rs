@@ -141,6 +141,26 @@ fn peel_trivial_alias(func: &Func, du: &DefUse, mut v: ValueId) -> ValueId {
 /// Leaves the now-unused `Field` and `Aggregate` ops in place so `Func::verify` stays valid until
 /// `dce` sweeps them.
 fn fold_immutable_aggregate_fields(func: &mut Func, table: &TypeTable) -> bool {
+    let mut has_field = false;
+    let mut has_agg = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match op.kind {
+                OpKind::Field { .. } => has_field = true,
+                OpKind::Aggregate { .. } => has_agg = true,
+                _ => {}
+            }
+            if has_field && has_agg {
+                break;
+            }
+        }
+        if has_field && has_agg {
+            break;
+        }
+    }
+    if !has_field || !has_agg {
+        return false;
+    }
     let cfg = Cfg::of(func);
     let mut changed_any = false;
     for _ in 0..4 {
@@ -737,6 +757,13 @@ fn trace_mut_u8_ptr(
     reason = "plans and splices little-endian byte decompositions for integer and small array pointer stores"
 )]
 fn decompose_byte_ptr_stores(func: &mut Func, table: &TypeTable) -> bool {
+    if !func.blocks.iter().any(|b| {
+        b.plain_ops
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::StoreThrough { .. }))
+    }) {
+        return false;
+    }
     let cfg = Cfg::of(func);
     let du = DefUse::of(func);
 
@@ -1493,6 +1520,17 @@ fn shrink_prefix_cast_arrays(func: &mut Func, table: &TypeTable) -> bool {
     use crate::jir::repr::CellId;
     use crate::jir::semantic::DropGlue;
 
+    let has_candidate = func
+        .cells
+        .iter()
+        .any(|c| peel_byte_array_wrapper(table, c.ty).is_some())
+        || func.values.iter().any(|v| {
+            v.carrier == Carrier::Baseline && peel_byte_array_wrapper(table, v.ty).is_some()
+        });
+    if !has_candidate {
+        return false;
+    }
+
     let du = DefUse::of(func);
     let mut op_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); func.values.len()];
     let mut term_used: Vec<bool> = vec![false; func.values.len()];
@@ -1908,6 +1946,28 @@ fn find_ref_ty(table: &TypeTable, pointee: TypeId, mutable: bool) -> Option<Type
 fn upgrade_local_raw_ptrs(func: &mut Func, table: &TypeTable) -> bool {
     use crate::jir::semantic::DropGlue;
 
+    let has_indirect_raw = func.blocks.iter().any(|b| {
+        b.plain_ops.iter().any(|op| {
+            let Some(res) = op.result else {
+                return false;
+            };
+            if func.values[res].carrier != Carrier::Baseline {
+                return false;
+            }
+            let Some(res_desc) = table.get(func.values[res].ty) else {
+                return false;
+            };
+            res_desc.js.transparent.is_none()
+                && matches!(
+                    res_desc.kind,
+                    TypeKind::RawPointer { pointee, .. } if table.is_indirect(pointee)
+                )
+        })
+    });
+    if !has_indirect_raw {
+        return false;
+    }
+
     let mut op_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); func.values.len()];
     let mut term_used: Vec<bool> = vec![false; func.values.len()];
     for (bb, block) in func.blocks.iter_enumerated() {
@@ -2165,6 +2225,12 @@ pub(super) fn forward_slice_views(func: &mut Func, table: &TypeTable, fold_field
         false
     };
     let pre_changed = pre_changed || folded_fields;
+    if !func.blocks.iter().any(|b| {
+        b.all_ops()
+            .any(|op| matches!(op.kind, OpKind::SliceView { .. }))
+    }) {
+        return pre_changed;
+    }
     let cfg = Cfg::of(func);
     let du = DefUse::of(func);
     let views = collect_slice_views(func, table, &cfg, &du);

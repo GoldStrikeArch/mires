@@ -24,7 +24,7 @@
 //!    - Every indirect type NOT in this set lowers writes through direct stores (zero
 //!      `_blk_get`, zero `_boxes` WeakMap lookup/insert).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
@@ -868,9 +868,12 @@ fn check_identity_free_param(
     ret_ok_map: &BTreeMap<JsName, u64>,
     allow_return: bool,
 ) -> bool {
+    if f.val_uses[seed.0 as usize].is_empty() {
+        return true;
+    }
     let ty_table = &f.interns.types;
-    let mut seen_vals = BTreeSet::new();
-    let mut seen_cells = BTreeSet::new();
+    let mut seen_vals: HashSet<ValueId> = HashSet::new();
+    let mut seen_cells: HashSet<CellId> = HashSet::new();
     let mut queue = vec![seed];
     while let Some(v) = queue.pop() {
         if !seen_vals.insert(v) {
@@ -1038,27 +1041,27 @@ fn compute_identity_free_array_params(
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     reachable_jir: &BTreeSet<JsName>,
 ) -> BTreeMap<JsName, u64> {
-    let mut fns: BTreeMap<JsName, IdFreeFnUses<'_>> = BTreeMap::new();
-    let mut id_free: BTreeMap<JsName, u64> = BTreeMap::new();
-    let mut ret_ok: BTreeMap<JsName, u64> = BTreeMap::new();
+    let candidates: Vec<&JsName> = reachable_jir
+        .iter()
+        .filter(|name| {
+            table
+                .get(*name)
+                .is_some_and(|item| item.kind == ItemKind::Fn && item.jir.interns().is_some())
+                && funcs
+                    .get(*name)
+                    .and_then(|r| r.as_ref().ok())
+                    .is_some_and(|f| !f.params.is_empty())
+        })
+        .collect();
+    if candidates.is_empty() {
+        return BTreeMap::new();
+    }
 
-    for name in reachable_jir {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if item.kind != ItemKind::Fn {
-            continue;
-        }
-        let Some(Ok(func)) = funcs.get(name) else {
-            continue;
-        };
-        let Some(interns) = item.jir.interns() else {
-            continue;
-        };
+    let built: Vec<(JsName, u64, IdFreeFnUses<'_>)> = crate::par::map(&candidates, |&name| {
+        let item = &table[name];
+        let func = funcs[name].as_ref().expect("filtered Ok func");
+        let interns = item.jir.interns().expect("filtered interns");
         let n_params = func.params.len().min(64);
-        if n_params == 0 {
-            continue;
-        }
         let mut val_uses: Vec<Vec<IdFreeUse<'_>>> = vec![Vec::new(); func.values.len()];
         let mut cell_uses: Vec<Vec<&rcgjs_object::jir::repr::Op>> =
             vec![Vec::new(); func.cells.len()];
@@ -1071,9 +1074,9 @@ fn compute_identity_free_array_params(
             };
         for block in &func.blocks {
             for op in block.all_ops() {
-                for v in op.kind.uses() {
+                op.kind.for_each_use(|v| {
                     val_uses[v.0 as usize].push(IdFreeUse::Op(op));
-                }
+                });
                 match &op.kind {
                     OpKind::CellLoad(c)
                     | OpKind::BorrowView {
@@ -1122,56 +1125,92 @@ fn compute_identity_free_array_params(
         } else {
             (1u64 << n_params) - 1
         };
-        id_free.insert(name.clone(), init_mask);
-        ret_ok.insert(name.clone(), init_mask);
-        fns.insert(
+        (
             name.clone(),
+            init_mask,
             IdFreeFnUses {
                 func,
                 interns,
                 val_uses,
                 cell_uses,
             },
-        );
+        )
+    });
+
+    let mut id_free: BTreeMap<JsName, u64> = BTreeMap::new();
+    let mut ret_ok: BTreeMap<JsName, u64> = BTreeMap::new();
+    let mut fns: Vec<(JsName, IdFreeFnUses<'_>)> = Vec::with_capacity(built.len());
+    for (name, init_mask, uses) in built {
+        id_free.insert(name.clone(), init_mask);
+        ret_ok.insert(name.clone(), init_mask);
+        fns.push((name, uses));
     }
 
     loop {
-        let mut changed = false;
-        let names: Vec<JsName> = fns.keys().cloned().collect();
-        for name in names {
-            let cur_id = id_free.get(&name).copied().unwrap_or(0);
-            let cur_ret = ret_ok.get(&name).copied().unwrap_or(0);
-            if cur_id == 0 && cur_ret == 0 {
-                continue;
-            }
-            let f = &fns[&name];
-            let mut next_id = cur_id;
-            let mut next_ret = cur_ret;
-            let n_params = f.func.params.len().min(64);
-            for i in 0..n_params {
-                let bit = 1u64 << i;
-                if (cur_ret & bit) != 0
-                    && !check_identity_free_param(f, f.func.params[i], &id_free, &ret_ok, true)
-                {
-                    next_ret &= !bit;
-                    next_id &= !bit;
-                    changed = true;
-                } else if (cur_id & bit) != 0
-                    && !check_identity_free_param(f, f.func.params[i], &id_free, &ret_ok, false)
-                {
-                    next_id &= !bit;
-                    changed = true;
+        let updates: Vec<(usize, u64, u64)> = {
+            let id_ref = &id_free;
+            let ret_ref = &ret_ok;
+            let n_chunks = (crate::par::num_threads() * 4).clamp(1, fns.len().max(1));
+            let chunk_size = fns.len().div_ceil(n_chunks);
+            let chunks: Vec<std::ops::Range<usize>> = (0..fns.len())
+                .step_by(chunk_size)
+                .map(|start| start..(start + chunk_size).min(fns.len()))
+                .collect();
+            let fns_ref = &fns;
+            crate::par::map(&chunks, |range| {
+                let mut local = Vec::new();
+                for idx in range.clone() {
+                    let (name, f) = &fns_ref[idx];
+                    let cur_id = id_ref.get(name).copied().unwrap_or(0);
+                    let cur_ret = ret_ref.get(name).copied().unwrap_or(0);
+                    if cur_id == 0 && cur_ret == 0 {
+                        continue;
+                    }
+                    let mut next_id = cur_id;
+                    let mut next_ret = cur_ret;
+                    let n_params = f.func.params.len().min(64);
+                    for i in 0..n_params {
+                        let bit = 1u64 << i;
+                        if (cur_ret & bit) != 0
+                            && !check_identity_free_param(
+                                f,
+                                f.func.params[i],
+                                id_ref,
+                                ret_ref,
+                                true,
+                            )
+                        {
+                            next_ret &= !bit;
+                            next_id &= !bit;
+                        } else if (cur_id & bit) != 0
+                            && !check_identity_free_param(
+                                f,
+                                f.func.params[i],
+                                id_ref,
+                                ret_ref,
+                                false,
+                            )
+                        {
+                            next_id &= !bit;
+                        }
+                    }
+                    if next_id != cur_id || next_ret != cur_ret {
+                        local.push((idx, next_id, next_ret));
+                    }
                 }
-            }
-            if next_id != cur_id {
-                id_free.insert(name.clone(), next_id);
-            }
-            if next_ret != cur_ret {
-                ret_ok.insert(name, next_ret);
-            }
-        }
-        if !changed {
+                local
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        };
+        if updates.is_empty() {
             break;
+        }
+        for (idx, next_id, next_ret) in updates {
+            let name = &fns[idx].0;
+            id_free.insert(name.clone(), next_id);
+            ret_ok.insert(name.clone(), next_ret);
         }
     }
 
@@ -1212,45 +1251,6 @@ impl<'a> HeapReachState<'a> {
         self.reachable_jir.insert(name.clone());
         if next_non_rc {
             self.reachable_non_rc_jir.insert(name.clone());
-        }
-        if self.scanned_funcs.insert(name.clone()) {
-            let is_drop_glue = matches!(
-                item.jir.body.as_ref().map(|b| &b.semantic),
-                Some(BodySemantic::DropGlue(_))
-            );
-            scan_func_for_boxes(
-                func,
-                &interns.types,
-                interns,
-                is_drop_glue,
-                &mut self.box_acc,
-            );
-            scan_func_for_conversion_hooks_and_addr_taken(
-                func,
-                interns,
-                self.table,
-                &mut self.native_vec_from_raw_parts_reachable,
-                &mut self.native_str_into_bytes_reachable,
-                &mut self.native_str_from_vec_reachable,
-                &mut self.addr_taken_items,
-            );
-            if self.skip_native_string && func_uses_string_internals(func, &interns.types, interns)
-            {
-                self.string_internally_accessed = true;
-            }
-            if self.skip_native_vec {
-                if !is_global_vec_drop_glue(Some(item))
-                    && func_uses_vec_internals(func, &interns.types, interns)
-                {
-                    self.vec_internally_accessed = true;
-                }
-                scan_func_for_packed_arr_vecs(
-                    func,
-                    &interns.types,
-                    &mut self.packed_arr_candidates,
-                    &mut self.packed_arr_disqualified,
-                );
-            }
         }
         // Traverse callees from JIR so we skip dead fallback bodies of intercepted
         // `StandardOperation::is_typed_heap()` / `is_native_string()` / `is_native_vec()` calls when enabled.
@@ -1622,6 +1622,121 @@ fn run_reachability(
             );
         } else {
             state.visit_fallback_item(&name, item, next_non_rc);
+        }
+    }
+
+    // Per-function box / conversion-hook / internal-access / packed-array scans are completely
+    // independent of BFS reachability; run them in parallel chunks over `reachable_jir` with a
+    // per-`TypeTable` unsized-tail pointer index built once per unique `TypeTable`.
+    if !state.reachable_jir.is_empty() {
+        let jir_items: Vec<(&JsName, &LinkItem, &Func, &Interns)> = state
+            .reachable_jir
+            .iter()
+            .filter_map(|name| {
+                let item = table.get(name)?;
+                let func = funcs.get(name)?.as_ref().ok()?;
+                let interns = item.jir.interns()?;
+                Some((name, item, func, interns))
+            })
+            .collect();
+        let mut tail_ptr_maps: HashMap<usize, HashMap<TypeId, TypeId>> = HashMap::new();
+        for &(_, _, _, interns) in &jir_items {
+            let key = std::ptr::from_ref(&interns.types) as usize;
+            tail_ptr_maps.entry(key).or_insert_with(|| {
+                let ty_table = &interns.types;
+                let mut map = HashMap::new();
+                for desc in ty_table.descriptors() {
+                    if let Some(pt) = value::pointee_of(ty_table, desc.id) {
+                        if ty_table.unsized_tail(pt).is_some() {
+                            map.insert(desc.id, pt);
+                        }
+                    }
+                }
+                map
+            });
+        }
+        #[derive(Default)]
+        struct JirScanChunk {
+            box_acc: BoxScanAcc,
+            string_internally_accessed: bool,
+            vec_internally_accessed: bool,
+            native_vec_from_raw_parts_reachable: bool,
+            native_str_into_bytes_reachable: bool,
+            native_str_from_vec_reachable: bool,
+            addr_taken_items: BTreeSet<JsName>,
+            packed_arr_candidates: BTreeSet<TypeId>,
+            packed_arr_disqualified: BTreeSet<TypeId>,
+        }
+        let skip_native_string = state.skip_native_string;
+        let skip_native_vec = state.skip_native_vec;
+        let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len().max(1));
+        let chunk_size = jir_items.len().div_ceil(n_chunks);
+        let chunks: Vec<std::ops::Range<usize>> = (0..jir_items.len())
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(jir_items.len()))
+            .collect();
+        let jir_ref = &jir_items;
+        let tail_ref = &tail_ptr_maps;
+        let partials: Vec<JirScanChunk> = crate::par::map(&chunks, |range| {
+            let mut local = JirScanChunk::default();
+            for &(_, item, func, interns) in &jir_ref[range.clone()] {
+                let is_drop_glue = matches!(
+                    item.jir.body.as_ref().map(|b| &b.semantic),
+                    Some(BodySemantic::DropGlue(_))
+                );
+                let tail_key = std::ptr::from_ref(&interns.types) as usize;
+                let tail_map = tail_ref.get(&tail_key);
+                scan_func_for_boxes_with_tails(
+                    func,
+                    &interns.types,
+                    interns,
+                    is_drop_glue,
+                    tail_map,
+                    &mut local.box_acc,
+                );
+                scan_func_for_conversion_hooks_and_addr_taken(
+                    func,
+                    interns,
+                    table,
+                    &mut local.native_vec_from_raw_parts_reachable,
+                    &mut local.native_str_into_bytes_reachable,
+                    &mut local.native_str_from_vec_reachable,
+                    &mut local.addr_taken_items,
+                );
+                if skip_native_string && func_uses_string_internals(func, &interns.types, interns) {
+                    local.string_internally_accessed = true;
+                }
+                if skip_native_vec {
+                    if !is_global_vec_drop_glue(Some(item))
+                        && func_uses_vec_internals(func, &interns.types, interns)
+                    {
+                        local.vec_internally_accessed = true;
+                    }
+                    scan_func_for_packed_arr_vecs(
+                        func,
+                        &interns.types,
+                        &mut local.packed_arr_candidates,
+                        &mut local.packed_arr_disqualified,
+                    );
+                }
+            }
+            local
+        });
+        for partial in partials {
+            state.box_acc.merge(partial.box_acc);
+            state.string_internally_accessed |= partial.string_internally_accessed;
+            state.vec_internally_accessed |= partial.vec_internally_accessed;
+            state.native_vec_from_raw_parts_reachable |=
+                partial.native_vec_from_raw_parts_reachable;
+            state.native_str_into_bytes_reachable |= partial.native_str_into_bytes_reachable;
+            state.native_str_from_vec_reachable |= partial.native_str_from_vec_reachable;
+            state.addr_taken_items.extend(partial.addr_taken_items);
+            state
+                .packed_arr_candidates
+                .extend(partial.packed_arr_candidates);
+            state
+                .packed_arr_disqualified
+                .extend(partial.packed_arr_disqualified);
         }
     }
 
@@ -3657,60 +3772,83 @@ pub fn filter_smi_u32_fields_post_ssa(
     if candidates.is_empty() {
         return BTreeSet::new();
     }
-    let mut surviving = candidates.clone();
-    for (name, res) in funcs {
-        let Ok(func) = res else { continue };
-        let Some(interns) = table.get(name).and_then(|i| i.jir.interns()) else {
-            continue;
-        };
-        let types = &interns.types;
-        let mut field_views: Vec<Option<(TypeId, u32)>> = vec![None; func.values.len()];
-        let mut any_views = false;
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                let (
-                    Some(res_v),
-                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
-                ) = (op.result, &op.kind)
-                else {
-                    continue;
-                };
-                if let Some(pair) = view_final_struct_field(func, types, root, path) {
-                    if surviving.contains(&pair) {
-                        field_views[res_v.0 as usize] = Some(pair);
-                        any_views = true;
-                    }
-                }
-            }
-        }
-        if !any_views {
-            continue;
-        }
-        for block in &func.blocks {
-            for u in block.term.uses() {
-                if let Some(pair) = field_views[u.0 as usize] {
-                    surviving.remove(&pair);
-                }
-            }
-            for op in block.all_ops() {
-                for u in op.kind.uses() {
-                    let Some(pair) = field_views[u.0 as usize] else {
+    let work: Vec<(&Func, &TypeTable)> = funcs
+        .iter()
+        .filter_map(|(name, res)| {
+            let func = res.as_ref().ok()?;
+            let interns = table.get(name)?.jir.interns()?;
+            Some((func, &interns.types))
+        })
+        .collect();
+    if work.is_empty() {
+        return candidates.clone();
+    }
+    let n_chunks = (crate::par::num_threads() * 4).clamp(1, work.len().max(1));
+    let chunk_size = work.len().div_ceil(n_chunks);
+    let chunks: Vec<std::ops::Range<usize>> = (0..work.len())
+        .step_by(chunk_size)
+        .map(|start| start..(start + chunk_size).min(work.len()))
+        .collect();
+    let work_ref = &work;
+    let disqualified: Vec<Vec<(TypeId, u32)>> = crate::par::map(&chunks, |range| {
+        let mut dropped = Vec::new();
+        for &(func, types) in &work_ref[range.clone()] {
+            let mut field_views: Vec<Option<(TypeId, u32)>> = Vec::new();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    let (
+                        Some(res_v),
+                        OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
+                    ) = (op.result, &op.kind)
+                    else {
                         continue;
                     };
-                    let ok = match &op.kind {
-                        OpKind::Deref(ptr) => *ptr == u,
-                        OpKind::StoreThrough { ptr, v } => *ptr == u && *v != u,
-                        OpKind::Drop {
-                            glue: DropGlue::None,
-                            ..
-                        } => true,
-                        _ => false,
-                    };
-                    if !ok {
-                        surviving.remove(&pair);
+                    if let Some(pair) = view_final_struct_field(func, types, root, path) {
+                        if candidates.contains(&pair) {
+                            if field_views.is_empty() {
+                                field_views.resize(func.values.len(), None);
+                            }
+                            field_views[res_v.0 as usize] = Some(pair);
+                        }
                     }
                 }
             }
+            if field_views.is_empty() {
+                continue;
+            }
+            for block in &func.blocks {
+                block.term.for_each_use(|u| {
+                    if let Some(pair) = field_views[u.0 as usize] {
+                        dropped.push(pair);
+                    }
+                });
+                for op in block.all_ops() {
+                    op.kind.for_each_use(|u| {
+                        let Some(pair) = field_views[u.0 as usize] else {
+                            return;
+                        };
+                        let ok = match &op.kind {
+                            OpKind::Deref(ptr) => *ptr == u,
+                            OpKind::StoreThrough { ptr, v } => *ptr == u && *v != u,
+                            OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            } => true,
+                            _ => false,
+                        };
+                        if !ok {
+                            dropped.push(pair);
+                        }
+                    });
+                }
+            }
+        }
+        dropped
+    });
+    let mut surviving = candidates.clone();
+    for list in disqualified {
+        for pair in list {
+            surviving.remove(&pair);
         }
     }
     surviving
@@ -4721,6 +4859,26 @@ pub fn direct_ref_copy_one_casts(
     table: &TypeTable,
     interns: &Interns,
 ) -> BTreeSet<ValueId> {
+    let has_candidate = func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            op.result.is_some()
+                && match &op.kind {
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                        ..
+                    } => true,
+                    OpKind::RawView {
+                        root: Root::Value(_),
+                        path,
+                        ..
+                    } => matches!(path.as_slice(), [Proj::Deref]),
+                    _ => false,
+                }
+        })
+    });
+    if !has_candidate {
+        return BTreeSet::new();
+    }
     let n = func.values.len();
     let mut defs: Vec<Option<&OpKind>> = vec![None; n];
     let mut bad_uses: Vec<bool> = vec![false; n];
@@ -4773,21 +4931,21 @@ pub fn direct_ref_copy_one_casts(
                         }
                     }
                     _ => {
-                        for u in op.kind.uses() {
+                        op.kind.for_each_use(|u| {
                             bad_uses[u.0 as usize] = true;
-                        }
+                        });
                     }
                 },
                 _ => {
-                    for u in op.kind.uses() {
+                    op.kind.for_each_use(|u| {
                         bad_uses[u.0 as usize] = true;
-                    }
+                    });
                 }
             }
         }
-        for u in block.term.uses() {
+        block.term.for_each_use(|u| {
             bad_uses[u.0 as usize] = true;
-        }
+        });
     }
 
     let mut out = BTreeSet::new();
@@ -5210,6 +5368,23 @@ struct BoxScanAcc {
     raw_field_projected: BoxedSet,
 }
 
+impl BoxScanAcc {
+    fn merge(&mut self, other: BoxScanAcc) {
+        self.boxed.merge(other.boxed);
+        self.copy_one_boxed.merge(other.copy_one_boxed);
+        self.tail_adts.merge(other.tail_adts);
+        self.dyn_unsized.merge(other.dyn_unsized);
+        self.any_dyn_unref |= other.any_dyn_unref;
+        for (key, set) in other.zst_erased_refs {
+            self.zst_erased_refs.entry(key).or_default().merge(set);
+        }
+        self.zst_ptr_edges.extend(other.zst_ptr_edges);
+        self.observed_zst_ptrs.extend(other.observed_zst_ptrs);
+        self.needs_weakmap_box.extend(other.needs_weakmap_box);
+        self.raw_field_projected.merge(other.raw_field_projected);
+    }
+}
+
 #[derive(Default)]
 struct DirectRefZstErasure {
     /// `&T -> *const/mut T` casts/RawViews whose single use feeds a `*const/mut ZST` erasure,
@@ -5223,34 +5398,6 @@ struct DirectRefZstErasure {
 /// `NonNull::from(&x).cast::<Opaque>()` in `core::fmt::rt::Argument::new_display`) where the
 /// intermediate raw pointer has a single use consumed exclusively by ZST type-erasure.
 fn direct_ref_zst_erasure_casts(func: &Func, table: &TypeTable) -> DirectRefZstErasure {
-    let n = func.values.len();
-    let mut use_counts = vec![0u32; n];
-    let mut single_consumer: Vec<Option<(usize, usize)>> = vec![None; n];
-    let mut term_used = vec![false; n];
-    for (bi, block) in func.blocks.iter().enumerate() {
-        for (oi, op) in block.all_ops().enumerate() {
-            for u in op.kind.uses() {
-                let idx = u.0 as usize;
-                if idx < n {
-                    use_counts[idx] = use_counts[idx].saturating_add(1);
-                    single_consumer[idx] = if use_counts[idx] == 1 {
-                        Some((bi, oi))
-                    } else {
-                        None
-                    };
-                }
-            }
-        }
-        for u in block.term.uses() {
-            let idx = u.0 as usize;
-            if idx < n {
-                use_counts[idx] = use_counts[idx].saturating_add(1);
-                term_used[idx] = true;
-                single_consumer[idx] = None;
-            }
-        }
-    }
-
     let is_ref_to_same_raw = |op: &rcgjs_object::jir::repr::Op| -> Option<(ValueId, TypeId)> {
         let res = op.result?;
         let (from_ty, to_ty) = match &op.kind {
@@ -5283,87 +5430,122 @@ fn direct_ref_zst_erasure_casts(func: &Func, table: &TypeTable) -> DirectRefZstE
         Some((res, peeled))
     };
 
-    let mut out = DirectRefZstErasure::default();
+    let mut starts: Vec<(ValueId, TypeId)> = Vec::new();
     for block in &func.blocks {
         for op in block.all_ops() {
-            let Some((start, peeled)) = is_ref_to_same_raw(op) else {
-                continue;
-            };
-            let mut cur = start;
-            for _ in 0..6 {
-                let idx = cur.0 as usize;
-                if use_counts[idx] != 1 || term_used[idx] {
-                    break;
+            if let Some(pair) = is_ref_to_same_raw(op) {
+                starts.push(pair);
+            }
+        }
+    }
+    if starts.is_empty() {
+        return DirectRefZstErasure::default();
+    }
+
+    let n = func.values.len();
+    let mut use_counts = vec![0u32; n];
+    let mut single_consumer: Vec<Option<(usize, usize)>> = vec![None; n];
+    let mut term_used = vec![false; n];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (oi, op) in block.all_ops().enumerate() {
+            op.kind.for_each_use(|u| {
+                let idx = u.0 as usize;
+                if idx < n {
+                    use_counts[idx] = use_counts[idx].saturating_add(1);
+                    single_consumer[idx] = if use_counts[idx] == 1 {
+                        Some((bi, oi))
+                    } else {
+                        None
+                    };
                 }
-                let Some((bi, oi)) = single_consumer[idx] else {
-                    break;
-                };
-                let Some(consumer) = func.blocks[RBlockId(bi as u32)].all_ops().nth(oi) else {
-                    break;
-                };
-                match &consumer.kind {
-                    OpKind::Cast {
-                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
-                        v,
-                        from,
-                        to,
-                    } if *v == cur => {
-                        let Some(to_pt) = value::pointee_of(table, *to) else {
-                            break;
-                        };
-                        if value::is_raw(table, *to) && table.is_zst(to_pt) {
-                            out.ref_casts.insert(start, zst_key_of(table, to_pt));
-                            out.erased_inputs.insert(cur);
-                            break;
-                        }
-                        if value::is_raw(table, *from)
-                            && value::is_raw(table, *to)
-                            && value::pointee_of(table, *from)
-                                .is_some_and(|fp| table.peeled(fp) == peeled)
-                            && table.peeled(to_pt) == peeled
-                        {
-                            if let Some(next) = consumer.result {
-                                cur = next;
-                                continue;
-                            }
-                        }
+            });
+        }
+        block.term.for_each_use(|u| {
+            let idx = u.0 as usize;
+            if idx < n {
+                use_counts[idx] = use_counts[idx].saturating_add(1);
+                term_used[idx] = true;
+                single_consumer[idx] = None;
+            }
+        });
+    }
+
+    let mut out = DirectRefZstErasure::default();
+    for (start, peeled) in starts {
+        let mut cur = start;
+        for _ in 0..6 {
+            let idx = cur.0 as usize;
+            if use_counts[idx] != 1 || term_used[idx] {
+                break;
+            }
+            let Some((bi, oi)) = single_consumer[idx] else {
+                break;
+            };
+            let Some(consumer) = func.blocks[RBlockId(bi as u32)].all_ops().nth(oi) else {
+                break;
+            };
+            match &consumer.kind {
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                    v,
+                    from,
+                    to,
+                } if *v == cur => {
+                    let Some(to_pt) = value::pointee_of(table, *to) else {
+                        break;
+                    };
+                    if value::is_raw(table, *to) && table.is_zst(to_pt) {
+                        out.ref_casts.insert(start, zst_key_of(table, to_pt));
+                        out.erased_inputs.insert(cur);
                         break;
                     }
-                    OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
+                    if value::is_raw(table, *from)
+                        && value::is_raw(table, *to)
+                        && value::pointee_of(table, *from)
+                            .is_some_and(|fp| table.peeled(fp) == peeled)
+                        && table.peeled(to_pt) == peeled
+                    {
                         if let Some(next) = consumer.result {
                             cur = next;
                             continue;
                         }
-                        break;
                     }
-                    OpKind::Aggregate { fields, .. } if fields.as_slice() == [cur] => {
-                        if let Some(next) = consumer.result {
-                            if func
-                                .ty(next)
-                                .and_then(|t| value::pointee_of(table, t))
-                                .is_some_and(|pt| table.peeled(pt) == peeled)
-                            {
-                                cur = next;
-                                continue;
-                            }
-                        }
-                        break;
-                    }
-                    OpKind::Field { base, field: 0, .. } if *base == cur => {
-                        if let Some(next) = consumer.result {
-                            if func
-                                .ty(next)
-                                .and_then(|t| value::pointee_of(table, t))
-                                .is_some_and(|pt| table.peeled(pt) == peeled)
-                            {
-                                cur = next;
-                                continue;
-                            }
-                        }
-                        break;
-                    }
-                    _ => break,
+                    break;
                 }
+                OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
+                    if let Some(next) = consumer.result {
+                        cur = next;
+                        continue;
+                    }
+                    break;
+                }
+                OpKind::Aggregate { fields, .. } if fields.as_slice() == [cur] => {
+                    if let Some(next) = consumer.result {
+                        if func
+                            .ty(next)
+                            .and_then(|t| value::pointee_of(table, t))
+                            .is_some_and(|pt| table.peeled(pt) == peeled)
+                        {
+                            cur = next;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                OpKind::Field { base, field: 0, .. } if *base == cur => {
+                    if let Some(next) = consumer.result {
+                        if func
+                            .ty(next)
+                            .and_then(|t| value::pointee_of(table, t))
+                            .is_some_and(|pt| table.peeled(pt) == peeled)
+                        {
+                            cur = next;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                _ => break,
             }
         }
     }
@@ -5459,15 +5641,27 @@ fn local_non_zst_ptr_origin(
     None
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "single-pass scan tracking boxed sets, ZST erasures, and WeakMap observers"
-)]
+#[cfg(test)]
 fn scan_func_for_boxes(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
     is_drop_glue: bool,
+    acc: &mut BoxScanAcc,
+) {
+    scan_func_for_boxes_with_tails(func, table, interns, is_drop_glue, None, acc);
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass scan tracking boxed sets, ZST erasures, and WeakMap observers"
+)]
+fn scan_func_for_boxes_with_tails(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    is_drop_glue: bool,
+    tail_ptrs: Option<&HashMap<TypeId, TypeId>>,
     acc: &mut BoxScanAcc,
 ) {
     let direct_copy_casts = direct_ref_copy_one_casts(func, table, interns);
@@ -5498,11 +5692,22 @@ fn scan_func_for_boxes(
     // Unsized-tail ADTs (e.g. `RcInner<[T]>`, custom slice-tail DST) only need `_boxes` when
     // `retype_rc` (`raw_alloc_reachable`) may exist in the program; otherwise only actual
     // `&UnsizedTail as *const UnsizedTail` (`tail_raw`) conversions mark them below.
-    for v in &func.values {
-        if let Some(pt) = value::pointee_of(table, v.ty) {
-            if table.unsized_tail(pt).is_some() {
-                acc.tail_adts.record(table, pt);
-                mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+    if let Some(tail_map) = tail_ptrs {
+        if !tail_map.is_empty() {
+            for v in &func.values {
+                if let Some(&pt) = tail_map.get(&v.ty) {
+                    acc.tail_adts.record(table, pt);
+                    mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                }
+            }
+        }
+    } else {
+        for v in &func.values {
+            if let Some(pt) = value::pointee_of(table, v.ty) {
+                if table.unsized_tail(pt).is_some() {
+                    acc.tail_adts.record(table, pt);
+                    mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                }
             }
         }
     }

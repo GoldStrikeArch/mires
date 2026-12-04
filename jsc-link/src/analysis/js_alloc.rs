@@ -6,7 +6,7 @@
 //! it sees record-shaped pointer views and multi-result arrays introduced by lowering itself.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 
@@ -30,23 +30,36 @@ pub struct Origin {
 }
 
 impl Origin {
-    /// Builds provenance for one expression produced while lowering `value`.
-    pub fn of(
-        expression: Expr,
-        value: ValueId,
+    /// Builds provenance for all allocation expressions recorded during lowering of `func` in
+    /// O(|func| + |entries|) time instead of rescanning `func` per expression.
+    pub fn many(
+        entries: Vec<(ValueId, Expr)>,
         func: &Func,
         interns: &Interns,
         plan: &Plan,
-    ) -> Origin {
-        let ty = func.ty(value).unwrap_or(crate::jir::TypeId(0));
-        Origin {
-            expression,
-            value: format!("v{}", value.0),
-            jir_site: definition_site(func, value),
-            rust_type: super::alloc_sites::type_name(interns, ty),
-            physical_shape: physical_shape(func, interns, plan, value),
-            reason: materialization_reason(func, value),
+    ) -> Vec<Origin> {
+        if entries.is_empty() {
+            return Vec::new();
         }
+        let index = FuncOriginIndex::build(func);
+        let mut type_names: HashMap<crate::jir::TypeId, String> = HashMap::new();
+        let mut out = Vec::with_capacity(entries.len());
+        for (value, expression) in entries {
+            let ty = func.ty(value).unwrap_or(crate::jir::TypeId(0));
+            let rust_type = type_names
+                .entry(ty)
+                .or_insert_with(|| super::alloc_sites::type_name(interns, ty))
+                .clone();
+            out.push(Origin {
+                expression,
+                value: format!("v{}", value.0),
+                jir_site: index.definition_site(value),
+                rust_type,
+                physical_shape: physical_shape(func, interns, plan, value),
+                reason: index.materialization_reason(value),
+            });
+        }
+        out
     }
 }
 
@@ -523,17 +536,161 @@ impl Walker<'_> {
     }
 }
 
-/// The defining JIR position of a value.
-fn definition_site(func: &Func, value: ValueId) -> String {
-    for block in &func.blocks {
-        if let Some(position) = block.params.iter().position(|param| *param == value) {
-            return format!("b{}:param{position}", block.id.0);
+/// One indexed use edge for [`FuncOriginIndex::materialization_reason`], stored in exact
+/// `(block, op/terminator)` program order.
+#[derive(Clone, Copy)]
+enum MatUse {
+    Alias(ValueId),
+    Reason(&'static str),
+}
+
+/// Precomputed per-function definition-site and use-order index for [`Origin::many`].
+struct FuncOriginIndex {
+    def_sites: Vec<Option<(u32, bool, u32)>>,
+    uses: Vec<Vec<MatUse>>,
+}
+
+impl FuncOriginIndex {
+    fn build(func: &Func) -> Self {
+        let n = func.values.len();
+        let mut def_sites: Vec<Option<(u32, bool, u32)>> = vec![None; n];
+        let mut uses: Vec<Vec<MatUse>> = vec![Vec::new(); n];
+        let push_use = |uses: &mut [Vec<MatUse>], v: ValueId, entry: MatUse| {
+            if let Some(list) = uses.get_mut(v.0 as usize) {
+                list.push(entry);
+            }
+        };
+        for block in &func.blocks {
+            let bid = block.id.0;
+            for (position, param) in block.params.iter().enumerate() {
+                if let Some(slot) = def_sites.get_mut(param.0 as usize) {
+                    if slot.is_none() {
+                        *slot = Some((bid, true, position as u32));
+                    }
+                }
+            }
+            for (position, op) in block.all_ops().enumerate() {
+                if let Some(res) = op.result {
+                    if let Some(slot) = def_sites.get_mut(res.0 as usize) {
+                        if slot.is_none() {
+                            *slot = Some((bid, false, position as u32));
+                        }
+                    }
+                }
+                match &op.kind {
+                    OpKind::Copy(source) | OpKind::Move(source) => {
+                        if let Some(result) = op.result {
+                            push_use(&mut uses, *source, MatUse::Alias(result));
+                        }
+                    }
+                    OpKind::Cast {
+                        kind:
+                            CastKind::Transmute
+                            | CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::Subtype,
+                        v,
+                        ..
+                    } => {
+                        if let Some(result) = op.result {
+                            push_use(&mut uses, *v, MatUse::Alias(result));
+                        }
+                    }
+                    OpKind::StoreThrough { v, .. } | OpKind::SetField { v, .. } => {
+                        push_use(
+                            &mut uses,
+                            *v,
+                            MatUse::Reason("stored-through-addressable-field"),
+                        );
+                    }
+                    OpKind::Call { args, host, .. } => {
+                        let reason = if host.is_some() {
+                            "host-boundary"
+                        } else {
+                            "direct-call-boundary"
+                        };
+                        for &arg in args {
+                            push_use(&mut uses, arg, MatUse::Reason(reason));
+                        }
+                    }
+                    OpKind::Host { .. } => {
+                        op.kind.for_each_use(|u| {
+                            push_use(&mut uses, u, MatUse::Reason("host-boundary"));
+                        });
+                    }
+                    OpKind::Aggregate { fields, .. } => {
+                        for &field in fields {
+                            push_use(&mut uses, field, MatUse::Reason("nested-product-field"));
+                        }
+                    }
+                    OpKind::Materialize(v) => {
+                        push_use(&mut uses, *v, MatUse::Reason("explicit-materialization"));
+                    }
+                    _ => {}
+                }
+            }
+            match &block.term {
+                RTerm::Return(Some(returned)) => {
+                    push_use(&mut uses, *returned, MatUse::Reason("return-boundary"));
+                }
+                RTerm::Throw(Some(thrown)) => {
+                    push_use(&mut uses, *thrown, MatUse::Reason("throw-boundary"));
+                }
+                RTerm::Goto(_, args) => {
+                    for &arg in args {
+                        push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
+                    }
+                }
+                RTerm::Switch { cases, default, .. } => {
+                    for (_, _, args) in cases {
+                        for &arg in args {
+                            push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
+                        }
+                    }
+                    for &arg in &default.1 {
+                        push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
+                    }
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    for &arg in &normal.1 {
+                        push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
+                    }
+                    for &arg in &unwind.1 {
+                        push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
+                    }
+                }
+                RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
+            }
         }
-        if let Some(position) = block.all_ops().position(|op| op.result == Some(value)) {
-            return format!("b{}:{position}", block.id.0);
+        Self { def_sites, uses }
+    }
+
+    fn definition_site(&self, value: ValueId) -> String {
+        match self.def_sites.get(value.0 as usize).copied().flatten() {
+            Some((bid, true, position)) => format!("b{bid}:param{position}"),
+            Some((bid, false, position)) => format!("b{bid}:{position}"),
+            None => "entry-param".to_owned(),
         }
     }
-    "entry-param".to_owned()
+
+    fn materialization_reason(&self, value: ValueId) -> String {
+        let mut work = vec![value];
+        let mut seen = HashSet::new();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(list) = self.uses.get(v.0 as usize) {
+                for &entry in list {
+                    match entry {
+                        MatUse::Alias(next) => work.push(next),
+                        MatUse::Reason(reason) => return reason.to_owned(),
+                    }
+                }
+            }
+        }
+        "record-valued-operation".to_owned()
+    }
 }
 
 /// The JavaScript carrier that lowering selected for a value.
@@ -564,81 +721,6 @@ fn physical_shape(func: &Func, interns: &Interns, plan: &Plan, value: ValueId) -
             _ => "scalar-or-opaque".to_owned(),
         },
     }
-}
-
-/// The first boundary that forces a freshly lowered value to stay materialized.
-fn materialization_reason(func: &Func, value: ValueId) -> String {
-    let mut work = vec![value];
-    let mut seen = BTreeSet::new();
-    while let Some(value) = work.pop() {
-        if !seen.insert(value) {
-            continue;
-        }
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                if !op.kind.uses().contains(&value) {
-                    continue;
-                }
-                match &op.kind {
-                    OpKind::Copy(source) | OpKind::Move(source) if *source == value => {
-                        if let Some(result) = op.result {
-                            work.push(result);
-                        }
-                    }
-                    OpKind::Cast {
-                        kind:
-                            CastKind::Transmute
-                            | CastKind::PtrToPtr
-                            | CastKind::PointerCoercion
-                            | CastKind::Subtype,
-                        v,
-                        ..
-                    } if *v == value => {
-                        if let Some(result) = op.result {
-                            work.push(result);
-                        }
-                    }
-                    OpKind::StoreThrough { v, .. } | OpKind::SetField { v, .. } if *v == value => {
-                        return "stored-through-addressable-field".to_owned();
-                    }
-                    OpKind::Call { args, host, .. } if args.contains(&value) => {
-                        return if host.is_some() {
-                            "host-boundary"
-                        } else {
-                            "direct-call-boundary"
-                        }
-                        .to_owned();
-                    }
-                    OpKind::Host { .. } => return "host-boundary".to_owned(),
-                    OpKind::Aggregate { fields, .. } if fields.contains(&value) => {
-                        return "nested-product-field".to_owned();
-                    }
-                    OpKind::Materialize(v) if *v == value => {
-                        return "explicit-materialization".to_owned();
-                    }
-                    _ => {}
-                }
-            }
-            match &block.term {
-                RTerm::Return(Some(returned)) if *returned == value => {
-                    return "return-boundary".to_owned();
-                }
-                RTerm::Throw(Some(thrown)) if *thrown == value => {
-                    return "throw-boundary".to_owned();
-                }
-                _ if block
-                    .term
-                    .edges()
-                    .into_iter()
-                    .any(|(_, args)| args.contains(&value)) =>
-                {
-                    return "block-argument-boundary".to_owned();
-                }
-                _ => {}
-            }
-        }
-    }
-    "record-valued-operation".to_owned()
 }
 
 #[cfg(test)]

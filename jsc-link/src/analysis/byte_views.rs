@@ -180,6 +180,7 @@ pub fn analyze_reachable(
 /// Collects the unforgeable `DefinitionId::crate_id` values belonging to `core` and `alloc`.
 pub(crate) fn collect_std_crate_ids(table: &BTreeMap<JsName, LinkItem>) -> BTreeSet<u64> {
     let mut ids = BTreeSet::new();
+    let mut seen_interns: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for item in table.values() {
         let Some(body) = item.jir.body.as_ref() else {
             continue;
@@ -202,6 +203,11 @@ pub(crate) fn collect_std_crate_ids(table: &BTreeMap<JsName, LinkItem>) -> BTree
         let Some(interns) = item.jir.interns() else {
             continue;
         };
+        // Items from the same crate/CGU share a single `Arc<Interns>` / `TypeTable`.
+        // Scanning each unique `Interns` once avoids O(items * types) descriptor walks.
+        if !seen_interns.insert(std::ptr::from_ref(interns) as usize) {
+            continue;
+        }
         // Harvest `alloc` and `core` crate_ids from rustc-tagged Vec/Box/String ADTs and their
         // known internal stdlib wrapper fields (`RawVec`, `RawVecInner`, `Unique`, `NonNull`).
         let mut work = Vec::new();

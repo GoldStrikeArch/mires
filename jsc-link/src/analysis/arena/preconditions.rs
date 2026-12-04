@@ -17,10 +17,7 @@ use crate::analysis::heap::{is_direct_global_vec_ty, is_vec_len_field};
 use crate::lower::js::value;
 
 use super::fixpoint::ElemCtorSummary;
-use super::{
-    adt_def_of, func_mentions_def, slice_elem_def, ty_contains_vec_of_def, ty_reaches_def,
-    vec_elem_def, vec_ref_elem_def,
-};
+use super::{adt_def_of, slice_elem_def, vec_elem_def, vec_ref_elem_def, TableReachIndex};
 
 /// Allowed `StandardOperation` calls on `Vec<Elem, Global>` for a monotone arena.
 pub(super) fn is_monotone_arena_vec_op(op: StandardOperation) -> bool {
@@ -115,6 +112,9 @@ pub(super) struct PreconditionChecker<'a> {
     interns: &'a Interns,
     by_item_id: &'a BTreeMap<ItemId, usize>,
     ctor_summaries: &'a BTreeMap<ItemId, ElemCtorSummary>,
+    candidate_defs: &'a [DefinitionId],
+    reach_idx: &'a TableReachIndex,
+    active_mask: Vec<bool>,
     active: Vec<DefinitionId>,
     is_ctor: bool,
     in_loop: LoopInfo,
@@ -128,15 +128,20 @@ impl<'a> PreconditionChecker<'a> {
         interns: &'a Interns,
         by_item_id: &'a BTreeMap<ItemId, usize>,
         ctor_summaries: &'a BTreeMap<ItemId, ElemCtorSummary>,
-        candidate_defs: &[DefinitionId],
+        candidate_defs: &'a [DefinitionId],
+        reach_idx: &'a TableReachIndex,
         disqualified: &'a mut BTreeSet<DefinitionId>,
     ) {
         let types = &interns.types;
-        let active: Vec<DefinitionId> = candidate_defs
-            .iter()
-            .copied()
-            .filter(|&def| !disqualified.contains(&def) && func_mentions_def(func, types, def))
-            .collect();
+        let mut active_mask = reach_idx.func_mentioned_mask(func, candidate_defs.len());
+        let mut active = Vec::new();
+        for (ci, &def) in candidate_defs.iter().enumerate() {
+            if active_mask[ci] && !disqualified.contains(&def) {
+                active.push(def);
+            } else {
+                active_mask[ci] = false;
+            }
+        }
         if active.is_empty() {
             return;
         }
@@ -149,6 +154,9 @@ impl<'a> PreconditionChecker<'a> {
             interns,
             by_item_id,
             ctor_summaries,
+            candidate_defs,
+            reach_idx,
+            active_mask,
             active,
             is_ctor,
             in_loop,
@@ -169,9 +177,9 @@ impl<'a> PreconditionChecker<'a> {
 
     /// Disqualifies every active candidate whose `DefinitionId` is transitively reachable from `ty`.
     fn disqualify_reaching(&mut self, ty: TypeId) {
-        for &def in &self.active {
-            if !self.disqualified.contains(&def) && ty_reaches_def(self.types, ty, def) {
-                self.disqualified.insert(def);
+        for &ci in self.reach_idx.defs_reached_by(ty) {
+            if self.active_mask[ci as usize] {
+                self.disqualified.insert(self.candidate_defs[ci as usize]);
             }
         }
     }
@@ -189,19 +197,17 @@ impl<'a> PreconditionChecker<'a> {
     /// Rejects `[Elem; N]` arrays anywhere in values/cells (a fixed array coerced to `&[Elem]`
     /// would not be backed by a monotone `Vec<Elem>`).
     fn check_fixed_arrays(&mut self) {
-        for &def in &self.active {
-            let has_fixed_arr = self
-                .func
-                .values
-                .iter()
-                .any(|v| ty_has_array_of_def(self.types, v.ty, def))
-                || self
-                    .func
-                    .cells
-                    .iter()
-                    .any(|c| ty_has_array_of_def(self.types, c.ty, def));
-            if has_fixed_arr {
-                self.disqualified.insert(def);
+        for ty in self
+            .func
+            .values
+            .iter()
+            .map(|v| v.ty)
+            .chain(self.func.cells.iter().map(|c| c.ty))
+        {
+            for &ci in self.reach_idx.array_defs_reached_by(ty) {
+                if self.active_mask[ci as usize] {
+                    self.disqualified.insert(self.candidate_defs[ci as usize]);
+                }
             }
         }
     }
@@ -293,35 +299,33 @@ impl<'a> PreconditionChecker<'a> {
             }
             OpKind::SetField { base, field, .. } => {
                 let base_ty = self.func.values[*base].ty;
-                for &def in &self.active {
-                    if self.disqualified.contains(&def) {
-                        continue;
-                    }
-                    // Reject mutating `Vec<Elem>` fields directly or overwriting any field
-                    // containing `Vec<Elem>`.
-                    if vec_elem_def(self.types, base_ty) == Some(def) {
+                // Reject mutating `Vec<Elem>` fields directly or overwriting any field
+                // containing `Vec<Elem>`.
+                if let Some(def) = vec_elem_def(self.types, base_ty) {
+                    if self.active.contains(&def) {
                         self.disqualified.insert(def);
-                        continue;
                     }
-                    if let Some(fd) = self.types.field(base_ty, None, *field) {
-                        if ty_contains_vec_of_def(self.types, fd.ty, def) {
-                            self.disqualified.insert(def);
+                }
+                if let Some(fd) = self.types.field(base_ty, None, *field) {
+                    for &ci in self.reach_idx.vec_defs_by_value(fd.ty) {
+                        if self.active_mask[ci as usize] {
+                            self.disqualified.insert(self.candidate_defs[ci as usize]);
                         }
                     }
                 }
             }
             OpKind::StoreThrough { ptr, .. } => {
                 if let Some(pt) = value::pointee_of(self.types, self.func.values[*ptr].ty) {
-                    for &def in &self.active {
-                        if self.disqualified.contains(&def) {
-                            continue;
+                    // Overwriting a `Vec<Elem>` (or struct containing `Vec<Elem>`) through
+                    // a pointer could shrink/replace the arena!
+                    // Also fail closed for whole-`Elem` overwrite through `&mut Elem`.
+                    for &ci in self.reach_idx.vec_defs_by_value(pt) {
+                        if self.active_mask[ci as usize] {
+                            self.disqualified.insert(self.candidate_defs[ci as usize]);
                         }
-                        // Overwriting a `Vec<Elem>` (or struct containing `Vec<Elem>`) through
-                        // a pointer could shrink/replace the arena!
-                        // Also fail closed for whole-`Elem` overwrite through `&mut Elem`.
-                        if ty_contains_vec_of_def(self.types, pt, def)
-                            || adt_def_of(self.types, pt) == Some(def)
-                        {
+                    }
+                    if let Some(def) = adt_def_of(self.types, pt) {
+                        if self.active.contains(&def) {
                             self.disqualified.insert(def);
                         }
                     }
@@ -329,16 +333,18 @@ impl<'a> PreconditionChecker<'a> {
             }
             OpKind::CellStore { cell, .. } => {
                 let cty = self.func.cells[*cell].ty;
-                for &def in &self.active {
+                for &ci in self.reach_idx.vec_defs_by_value(cty) {
+                    if !self.active_mask[ci as usize] {
+                        continue;
+                    }
+                    let def = self.candidate_defs[ci as usize];
                     if self.disqualified.contains(&def) {
                         continue;
                     }
-                    if ty_contains_vec_of_def(self.types, cty, def) {
-                        let cnt = self.vec_cell_stores.entry((def, *cell)).or_insert(0);
-                        *cnt += 1;
-                        if *cnt > 1 || self.in_loop.is_in_loop(block_id) {
-                            self.disqualified.insert(def);
-                        }
+                    let cnt = self.vec_cell_stores.entry((def, *cell)).or_insert(0);
+                    *cnt += 1;
+                    if *cnt > 1 || self.in_loop.is_in_loop(block_id) {
+                        self.disqualified.insert(def);
                     }
                 }
             }
@@ -430,27 +436,6 @@ impl<'a> PreconditionChecker<'a> {
 
 fn blocks_in_loops(func: &Func, doms: &Dominators) -> LoopInfo {
     graph::natural_loops(func.blocks.len(), doms)
-}
-
-fn ty_has_array_of_def(table: &TypeTable, ty: TypeId, target: DefinitionId) -> bool {
-    let mut found = false;
-    table.visit_types(
-        ty,
-        rcgjs_object::jir::types::TypeWalk::WithAdtArgs,
-        &mut |cur| {
-            if found {
-                return;
-            }
-            if let Some(TypeKind::Array { element, .. }) =
-                table.get(table.peeled(cur)).map(|d| &d.kind)
-            {
-                if ty_reaches_def(table, *element, target) {
-                    found = true;
-                }
-            }
-        },
-    );
-    found
 }
 
 fn root_or_path_mentions_elem_or_vec(

@@ -86,13 +86,45 @@ const SPEED_TRACK_CALLER_SHARED_FOOTPRINT: u64 = 384;
 const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_024;
 const SPEED_INLINE_HINT_FOOTPRINT: u64 = 448;
 const SPEED_INLINE_ALWAYS_FOOTPRINT: u64 = 640;
+/// Hard caller size ceiling in size-first mode (`!speed`): keeps giant generated/parser functions
+/// (e.g. 50+ KB `sqlparser` routines) from admitting hundreds of full-function inline probes while
+/// leaving normal callers (<= 10 KB) with their full 2x headroom.
+const SIZE_CALLER_CAP: u64 = 20_480;
 /// Hard megafunction caller size ceiling under `ReleaseSpeed`: keeps hot callers (e.g. `long`'s
 /// dispatch/arithmetic drivers) under V8 TurboFan's bytecode/register-spilling cliff while giving
 /// hot parsers/scanners (`marked`, `diff`, `pulldown-cmark`) room to inline hot helpers.
 const SPEED_CALLER_CAP: u64 = 20_480;
 /// Modest extra ceiling reserved for hot-loop leaves and tiny leaves before hitting the hard wall.
 const SPEED_HOT_LOOP_CALLER_CAP: u64 = 24_576;
+/// Hard caller ceiling above which `ReleaseSpeed` small sole-caller helpers (`<= 512` B) no
+/// longer bypass `SPEED_HOT_LOOP_CALLER_CAP`, preventing megafunctions from absorbing dozens of
+/// cold helpers one probe at a time.
+const SPEED_SMALL_SOLE_CALLER_CAP: u64 = 32_768;
+/// Additional growth headroom allowed for `speed_tiny_exempt` leaves once a caller is already
+/// past `SPEED_HOT_LOOP_CALLER_CAP`, keeping megafunctions bounded while still inlining tiny
+/// leaves (e.g. `Vec::len`, `Ord::min`) into hot loops.
+const SPEED_EXEMPT_GROWTH_CAP: u64 = 4_096;
 const SPEED_BUDGET_FLOOR: u64 = 24_576;
+
+/// Hard cap on full-function `measure_with_pool` (`lower_for_probe`) calls per medium/large caller.
+/// Returns `None` (unbounded) for small callers (`< 32` blocks and `< 4_096` B) so normal crate
+/// optimization quality is unaffected; batched inlining still admits dozens of sites per probe on
+/// larger callers while preventing quadratic probe cascades on giant parsers/dispatchers.
+fn caller_probe_budget(blocks: usize, bytes: u64) -> Option<u32> {
+    if blocks >= 256 || bytes >= 24_000 {
+        Some(3)
+    } else if blocks >= 128 || bytes >= 14_000 {
+        Some(4)
+    } else if blocks >= 64 || bytes >= 8_192 {
+        Some(5)
+    } else if blocks >= 32 || bytes >= 4_096 {
+        Some(6)
+    } else if blocks >= 16 || bytes >= 2_500 {
+        Some(8)
+    } else {
+        None
+    }
+}
 
 /// Why a candidate call site was not inlined.
 ///
@@ -202,6 +234,12 @@ pub struct InlineStats {
     pub witnesses_failed: u32,
     /// The callers that changed.
     pub items: BTreeSet<JsName>,
+    /// Modified callers that either inlined a non-leaf callee (possibly introducing new direct
+    /// call sites) or shrank (possibly unlocking cap headroom) and should be revisited in a
+    /// follow-up round.
+    pub recheck_next_round: BTreeSet<JsName>,
+    /// Whether any site or caller hit the whole-program growth budget during this run.
+    pub hit_program_budget: bool,
 }
 
 impl InlineStats {
@@ -221,6 +259,8 @@ impl InlineStats {
         self.witnesses_recorded += other.witnesses_recorded;
         self.witnesses_failed += other.witnesses_failed;
         self.items.extend(other.items);
+        self.recheck_next_round.extend(other.recheck_next_round);
+        self.hit_program_budget |= other.hit_program_budget;
     }
 
     pub fn declines_json(&self) -> String {
@@ -257,6 +297,15 @@ struct SameCalleeBatchCx<'a> {
     processed: &'a mut [bool],
     failed_callees: &'a mut BTreeSet<JsName>,
     pre_blocked_blocks: &'a BTreeSet<usize>,
+}
+
+struct SiteCapQuery<'a> {
+    callee_func: &'a Func,
+    callee_bytes: u64,
+    is_sole: bool,
+    in_loop: bool,
+    has_track_caller: bool,
+    trivial_leaf: bool,
 }
 
 /// Whether a callee qualifies for the `ReleaseSpeed` cap- and budget-exempt tiny-leaf fast path.
@@ -313,17 +362,36 @@ pub(crate) fn run_with_config(
     metadata: &mut BTreeMap<JsName, Metadata<'_>>,
     config: InlineConfig<'_>,
 ) -> InlineStats {
-    InlineCx::new(config, false).run(funcs, metadata).0
+    InlineCx::new(config, false, None).run(funcs, metadata).0
 }
 
 /// Runs the inliner over every `Ok` func in place, returning one shared `Arc<Interns>` per
 /// modified caller universe pointer instead of duplicating `Interns` per caller.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "convenience entry point; o_group calls run_with_shared_interns_filtered"
+    )
+)]
 pub(crate) fn run_with_shared_interns(
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
     metadata: &mut BTreeMap<JsName, Metadata<'_>>,
     config: InlineConfig<'_>,
 ) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
-    InlineCx::new(config, true).run(funcs, metadata)
+    InlineCx::new(config, true, None).run(funcs, metadata)
+}
+
+/// Runs the inliner over `Ok` funcs in place, restricting initial caller evaluation to
+/// `eligible_callers` when `Some` (and dynamically propagating eligibility upward to callers of
+/// any function modified during this round).
+pub(crate) fn run_with_shared_interns_filtered(
+    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    metadata: &mut BTreeMap<JsName, Metadata<'_>>,
+    config: InlineConfig<'_>,
+    eligible_callers: Option<BTreeSet<JsName>>,
+) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
+    InlineCx::new(config, true, eligible_callers).run(funcs, metadata)
 }
 
 /// Budget and growth-ledger evaluator for candidate inline sites.
@@ -354,6 +422,7 @@ struct SiteCostInput<'a> {
 struct AcceptedCost {
     charge: i64,
     charge_growth: bool,
+    used_budget_check: bool,
 }
 
 impl CostModel {
@@ -374,7 +443,7 @@ impl CostModel {
         if self.speed {
             entry_bytes.saturating_mul(2).clamp(4_096, SPEED_CALLER_CAP)
         } else {
-            entry_bytes.saturating_mul(2)
+            entry_bytes.saturating_mul(2).min(SIZE_CALLER_CAP)
         }
     }
 
@@ -483,9 +552,11 @@ impl CostModel {
         } else {
             input.callee_bytes
         };
-        let size_limit = if speed_tiny_exempt
-            || (self.speed && input.is_sole && input.callee_bytes <= 512)
-        {
+        let small_sole_exempt = self.speed
+            && input.is_sole
+            && input.callee_bytes <= 512
+            && input.bytes <= SPEED_SMALL_SOLE_CALLER_CAP;
+        let size_limit = if speed_tiny_exempt || small_sole_exempt {
             input
                 .limit
                 .max(SPEED_HOT_LOOP_CALLER_CAP)
@@ -515,6 +586,7 @@ impl CostModel {
         Ok(AcceptedCost {
             charge,
             charge_growth: !bounded_loop_virtualization && !speed_tiny_leaf,
+            used_budget_check: !bounded_loop_virtualization && !speed_budget_free,
         })
     }
 
@@ -550,8 +622,24 @@ struct CallerState<'a, 'm> {
     bytes: u64,
     looping: Vec<bool>,
     applied_here: u32,
+    probes: u32,
     accepted: Option<Func>,
     used_pool_interns: bool,
+    used_budget_check: bool,
+    inlined_non_leaf: bool,
+}
+
+impl CallerState<'_, '_> {
+    fn probe_budget_exhausted(&self) -> bool {
+        caller_probe_budget(self.current.blocks.len(), self.bytes)
+            .is_some_and(|cap| self.probes >= cap)
+    }
+
+    fn speed_exempt_limit(&self) -> u64 {
+        self.entry_bytes
+            .max(SPEED_HOT_LOOP_CALLER_CAP)
+            .saturating_add(SPEED_EXEMPT_GROWTH_CAP)
+    }
 }
 
 /// Verified result of atomically inlining every remaining call site to a sole-caller callee.
@@ -612,12 +700,14 @@ struct AcceptedCaller<'m> {
     bytes: u64,
     used_pool_interns: bool,
     applied_here: u32,
+    inlined_non_leaf: bool,
 }
 
 struct CallerWorkResult<'m> {
     accepted: Option<AcceptedCaller<'m>>,
     entry_bytes: u64,
     net_growth_charged: i64,
+    used_budget_check: bool,
     stats: InlineStats,
     mutual_inlined: Vec<JsName>,
 }
@@ -639,11 +729,22 @@ struct InlineCx<'a> {
     share_interns: bool,
     committed_universes: BTreeSet<usize>,
     pool_updated_callers: Vec<(JsName, usize)>,
+    /// Same-universe `(universe_key, callee)` pairs already verified by `validate_same_universe`,
+    /// invalidated whenever a caller is modified and committed.
+    validated_same_universe: BTreeSet<(usize, JsName)>,
+    /// Optional round-2 caller filter: when `Some`, only callers in this set are evaluated, and
+    /// committing a modified caller dynamically inserts its direct callers from `callers_of`.
+    active_eligible: Option<BTreeSet<JsName>>,
+    callers_of: BTreeMap<JsName, Vec<JsName>>,
     stats: InlineStats,
 }
 
 impl<'a> InlineCx<'a> {
-    fn new(config: InlineConfig<'a>, share_interns: bool) -> Self {
+    fn new(
+        config: InlineConfig<'a>,
+        share_interns: bool,
+        eligible_callers: Option<BTreeSet<JsName>>,
+    ) -> Self {
         // Run aggressive speed-first inlining only in the post-representation O pass (which only
         // runs when `opts.is_optimized()`), so pre-repr carrier analysis
         // (`NativeVec`/`NativeMap`/`HostString`) always sees clean, un-poisoned standard-library
@@ -652,6 +753,17 @@ impl<'a> InlineCx<'a> {
         let speed = config.allow_std_post_repr;
         let sizes = config.sizes.clone();
         let cost = CostModel::new(speed, config.program_bytes);
+        let mut callers_of: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+        if eligible_callers.is_some() {
+            for (caller, callees) in &config.graph.callees {
+                for callee in callees {
+                    callers_of
+                        .entry(callee.clone())
+                        .or_default()
+                        .push(caller.clone());
+                }
+            }
+        }
         Self {
             config,
             sizes,
@@ -661,6 +773,9 @@ impl<'a> InlineCx<'a> {
             share_interns,
             committed_universes: BTreeSet::new(),
             pool_updated_callers: Vec::new(),
+            validated_same_universe: BTreeSet::new(),
+            active_eligible: eligible_callers,
+            callers_of,
             stats: InlineStats::default(),
         }
     }
@@ -704,9 +819,7 @@ impl<'a> InlineCx<'a> {
                 self.run_singleton_wave(&singletons, funcs, metadata);
             }
             for scc_idx in cyclics {
-                for caller in &graph.sccs[scc_idx] {
-                    self.run_caller_sequential(caller, funcs, metadata);
-                }
+                self.run_cyclic_scc(&graph.sccs[scc_idx], funcs, metadata);
             }
         }
         let mut shared_interns = BTreeMap::new();
@@ -730,6 +843,7 @@ impl<'a> InlineCx<'a> {
                 }
             }
         }
+        self.stats.hit_program_budget |= self.cost.growth >= self.cost.budget as i64;
         (self.stats, shared_interns)
     }
 
@@ -739,6 +853,20 @@ impl<'a> InlineCx<'a> {
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) {
+        let filtered: Vec<&JsName>;
+        let singletons: &[&JsName] = if let Some(eligible) = &self.active_eligible {
+            filtered = singletons
+                .iter()
+                .copied()
+                .filter(|caller| eligible.contains(*caller))
+                .collect();
+            if filtered.is_empty() {
+                return;
+            }
+            &filtered
+        } else {
+            singletons
+        };
         if singletons.len() == 1 || crate::par::num_threads() <= 1 {
             for &caller in singletons {
                 self.run_caller_sequential(caller, funcs, metadata);
@@ -780,26 +908,70 @@ impl<'a> InlineCx<'a> {
         }
 
         // 2. Deterministic pre-import pass: pre-validate same-universe callees and pre-remap each
-        //    distinct cross-universe `(caller_uk, callee)` pair once before spawning workers.
+        //    distinct cross-universe `(caller_uk, callee)` pair once before spawning workers,
+        //    skipping callees that cannot possibly pass `qualifies()` for any site in this wave.
+        let max_footprint = if self.cost.speed {
+            SPEED_INLINE_ALWAYS_FOOTPRINT
+        } else {
+            SHARED_CALLEE_FOOTPRINT
+        };
         let mut preimported: PreImportMap = BTreeMap::new();
         for item in &prepared {
             let Some(caller_meta) = metadata.get(&item.caller) else {
                 continue;
             };
+            let Some(Ok(caller_func)) = funcs.get(&item.caller) else {
+                continue;
+            };
             let caller_uk = InternsPool::universe_key(caller_meta);
+            let mut lazy_looping: Option<Vec<bool>> = None;
             for site in &item.sites {
                 let entry = preimported.entry(caller_uk).or_default();
                 if entry.contains_key(&site.callee) {
                     continue;
                 }
-                if let (Some(provider), Some(Ok(callee_func))) =
+                let (Some(provider), Some(Ok(callee_func))) =
                     (metadata.get(&site.callee), funcs.get(&site.callee))
-                {
-                    let res = self
-                        .pool
-                        .pre_import_callee(caller_meta, provider, callee_func);
-                    entry.insert(site.callee.clone(), res);
+                else {
+                    continue;
+                };
+                let callee_bytes = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
+                let may_qualify = if site.host_boundary {
+                    (self.config.sole_referrer)(&site.callee, &item.caller)
+                } else {
+                    callee_bytes <= max_footprint
+                        || (self.config.sole_referrer)(&site.callee, &item.caller)
+                        || trivial_pure_leaf(callee_func)
+                        || {
+                            let looping = lazy_looping
+                                .get_or_insert_with(|| Cfg::of(caller_func).looping_blocks());
+                            looping.get(site.block).copied().unwrap_or(false)
+                        }
+                };
+                if !may_qualify {
+                    continue;
                 }
+                let same_interns = std::ptr::eq(
+                    self.pool.interns_of(caller_meta),
+                    self.pool.interns_of(provider),
+                );
+                if same_interns
+                    && caller_meta.compatible(provider)
+                    && self
+                        .validated_same_universe
+                        .contains(&(caller_uk, site.callee.clone()))
+                {
+                    entry.insert(site.callee.clone(), Ok(None));
+                    continue;
+                }
+                let res = self
+                    .pool
+                    .pre_import_callee(caller_meta, provider, callee_func);
+                if same_interns && matches!(res, Ok(None)) {
+                    self.validated_same_universe
+                        .insert((caller_uk, site.callee.clone()));
+                }
+                entry.insert(site.callee.clone(), res);
             }
         }
 
@@ -869,9 +1041,8 @@ impl<'a> InlineCx<'a> {
         let budget_limit = self.cost.budget as i64;
         for (item, maybe_res) in prepared.into_iter().zip(ordered_results) {
             let work_res = maybe_res.expect("every prepared caller produced a result");
-            let budget_conflict = (work_res.net_growth_charged > 0
-                && self.cost.growth + work_res.net_growth_charged > budget_limit)
-                || (base_growth <= budget_limit && self.cost.growth > budget_limit);
+            let budget_conflict = work_res.used_budget_check
+                && self.cost.growth + work_res.net_growth_charged > budget_limit;
             if budget_conflict {
                 self.run_prepared_caller_sequential(
                     &item.caller,
@@ -886,13 +1057,119 @@ impl<'a> InlineCx<'a> {
         }
     }
 
+    /// Processes a cyclic SCC in bottom-up parallel wavefronts over its intra-SCC
+    /// `can_inline_recursive_callee` dependency graph, keeping only true mutual sole-referrer
+    /// cycles sequential.
+    ///
+    /// Every callee in `scc` has `graph.recursive(callee) == true`, so `SiteCollector` can only
+    /// inline an intra-SCC edge `caller -> callee` when `self.cost.speed`,
+    /// `(self.config.sole_referrer)(callee, caller)`, `direct_site_count == 1`, and
+    /// `!directly_calls_self(callee)` all hold. Because `sole_referrer` bounds every vertex's
+    /// in-degree to at most 1, peeling vertices with zero remaining outgoing intra-SCC inline
+    /// edges runs almost the entire cyclic SCC (e.g. recursive-descent parser SCCs) in parallel
+    /// across all cores with exact callee-before-caller ordering.
+    fn run_cyclic_scc<'m>(
+        &mut self,
+        scc: &[JsName],
+        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) {
+        if let Some(eligible) = &self.active_eligible {
+            if !scc.iter().any(|caller| eligible.contains(caller)) {
+                return;
+            }
+        }
+        if scc.len() <= 1 || crate::par::num_threads() <= 1 {
+            for caller in scc {
+                self.run_caller_sequential(caller, funcs, metadata);
+            }
+            return;
+        }
+        if !self.cost.speed {
+            let refs: Vec<&JsName> = scc.iter().collect();
+            self.run_singleton_wave(&refs, funcs, metadata);
+            return;
+        }
+        let scc_idx_by_str: BTreeMap<&str, usize> = scc
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), i))
+            .collect();
+        let self_recursive: Vec<bool> = scc
+            .iter()
+            .map(|name| {
+                matches!(
+                    (funcs.get(name), metadata.get(name)),
+                    (Some(Ok(f)), Some(m)) if directly_calls_self(f, self.pool.interns_of(m), name)
+                )
+            })
+            .collect();
+        let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); scc.len()];
+        for (caller_i, caller) in scc.iter().enumerate() {
+            let (Some(Ok(func)), Some(meta)) = (funcs.get(caller), metadata.get(caller)) else {
+                continue;
+            };
+            let interns = self.pool.interns_of(meta);
+            let mut site_counts: BTreeMap<usize, u32> = BTreeMap::new();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if let OpKind::Call {
+                        callee: Callee::Direct { link_name, .. },
+                        ..
+                    } = &op.kind
+                    {
+                        if let Some(callee_str) = interns.str(*link_name) {
+                            if let Some(&callee_i) = scc_idx_by_str.get(callee_str) {
+                                if callee_i != caller_i {
+                                    *site_counts.entry(callee_i).or_default() += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (callee_i, count) in site_counts {
+                if count == 1
+                    && !self_recursive[callee_i]
+                    && (self.config.sole_referrer)(&scc[callee_i], caller)
+                {
+                    out_edges[caller_i].push(callee_i);
+                }
+            }
+        }
+        let mut remaining: Vec<bool> = vec![true; scc.len()];
+        loop {
+            let wave_indices: Vec<usize> = (0..scc.len())
+                .filter(|&i| remaining[i] && out_edges[i].iter().all(|&j| !remaining[j]))
+                .collect();
+            if wave_indices.is_empty() {
+                break;
+            }
+            for &i in &wave_indices {
+                remaining[i] = false;
+            }
+            let wave: Vec<&JsName> = wave_indices.iter().map(|&i| &scc[i]).collect();
+            self.run_singleton_wave(&wave, funcs, metadata);
+        }
+        for (i, caller) in scc.iter().enumerate() {
+            if remaining[i] {
+                self.run_caller_sequential(caller, funcs, metadata);
+            }
+        }
+    }
+
     fn run_caller_sequential<'m>(
         &mut self,
         caller: &JsName,
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) {
-        if self.inlined_mutual_callees.contains(caller) {
+        if self.inlined_mutual_callees.contains(caller)
+            || self
+                .active_eligible
+                .as_ref()
+                .is_some_and(|set| !set.contains(caller))
+        {
             return;
         }
         let Some(current_metadata) = metadata.get(caller) else {
@@ -963,7 +1240,16 @@ impl<'a> InlineCx<'a> {
         self.stats.merge(res.stats);
         self.inlined_mutual_callees.extend(res.mutual_inlined);
         if let Some(accepted) = res.accepted {
+            if let Some(eligible) = self.active_eligible.as_mut() {
+                if let Some(parents) = self.callers_of.get(caller) {
+                    for parent in parents {
+                        eligible.insert(parent.clone());
+                    }
+                }
+            }
             let caller_uk = InternsPool::universe_key(&accepted.metadata);
+            self.validated_same_universe
+                .remove(&(caller_uk, caller.clone()));
             if accepted.used_pool_interns || self.committed_universes.contains(&caller_uk) {
                 self.committed_universes.insert(caller_uk);
                 self.pool_updated_callers.push((caller.clone(), caller_uk));
@@ -972,6 +1258,9 @@ impl<'a> InlineCx<'a> {
             self.stats.bytes_before += res.entry_bytes;
             self.stats.bytes_after += accepted.bytes;
             self.stats.items.insert(caller.clone());
+            if accepted.inlined_non_leaf || accepted.bytes < res.entry_bytes {
+                self.stats.recheck_next_round.insert(caller.clone());
+            }
             self.sizes.insert(caller.clone(), accepted.bytes);
             funcs.insert(caller.clone(), Ok(accepted.func));
             metadata.insert(caller.clone(), accepted.metadata);
@@ -1043,6 +1332,7 @@ impl CallerWorker<'_, '_> {
                         accepted: None,
                         entry_bytes: 0,
                         net_growth_charged: 0,
+                        used_budget_check: false,
                         stats: self.stats,
                         mutual_inlined: self.mutual_inlined,
                     };
@@ -1060,8 +1350,11 @@ impl CallerWorker<'_, '_> {
             bytes: entry_bytes,
             looping,
             applied_here: 0,
+            probes: 0,
             accepted: None,
             used_pool_interns: false,
+            used_budget_check: false,
+            inlined_non_leaf: false,
         };
         // Back to front within each block, so an earlier splice never moves a later site in
         // the same block (splicing only splits `site.block` and appends new blocks). Under
@@ -1098,8 +1391,8 @@ impl CallerWorker<'_, '_> {
         };
         let empty_blocked = BTreeSet::new();
         // Under ReleaseSpeed, batch cap- and budget-exempt tiny leaf sites inside loops first so
-        // medium-large callers inline them in one lowering instead of N.
-        if self.cost.speed && state.current.blocks.len() >= 32 && first_cold >= 4 {
+        // callers with 2+ loop sites inline them in one lowering instead of N.
+        if self.cost.speed && first_cold >= 2 {
             let _ = self.try_speed_exempt_batch(
                 &mut state,
                 sites,
@@ -1133,42 +1426,42 @@ impl CallerWorker<'_, '_> {
         // Under ReleaseSpeed, resolve repeated cold callees first (committing or
         // fast-declining them in O(1) lowerings instead of bisecting heterogeneous chunks
         // full of one rejecting callee), then batch remaining heterogeneous cold sites.
-        if self.cost.speed
-            && state.current.blocks.len() >= 32
-            && site_order.len().saturating_sub(first_cold) >= 8
-        {
+        let cold_len = site_order.len().saturating_sub(first_cold);
+        if self.cost.speed && cold_len >= 2 {
             let cold_slice = &site_order[first_cold..];
-            let mut cold_counts: BTreeMap<&JsName, usize> = BTreeMap::new();
-            for &idx in cold_slice {
-                if !processed[idx] {
-                    *cold_counts.entry(&sites[idx].callee).or_default() += 1;
+            if cold_len >= 4 {
+                let mut cold_counts: BTreeMap<&JsName, usize> = BTreeMap::new();
+                for &idx in cold_slice {
+                    if !processed[idx] {
+                        *cold_counts.entry(&sites[idx].callee).or_default() += 1;
+                    }
                 }
-            }
-            let mut pre_blocked = BTreeSet::new();
-            for pos in 0..cold_slice.len() {
-                let site_idx = cold_slice[pos];
-                if processed[site_idx] {
-                    continue;
-                }
-                let site = &sites[site_idx];
-                if !pre_blocked.contains(&site.block)
-                    && cold_counts.get(&site.callee).copied().unwrap_or(0) >= 4
-                    && self.try_same_callee_batch_at(
-                        &mut state,
-                        sites,
-                        &cold_slice[pos..],
-                        SameCalleeBatchCx {
-                            processed: &mut processed,
-                            failed_callees: &mut batch_failed_callees,
-                            pre_blocked_blocks: &pre_blocked,
-                        },
-                        lookup,
-                    )
-                {
-                    continue;
-                }
-                if !processed[site_idx] {
-                    pre_blocked.insert(site.block);
+                let mut pre_blocked = BTreeSet::new();
+                for pos in 0..cold_slice.len() {
+                    let site_idx = cold_slice[pos];
+                    if processed[site_idx] {
+                        continue;
+                    }
+                    let site = &sites[site_idx];
+                    if !pre_blocked.contains(&site.block)
+                        && cold_counts.get(&site.callee).copied().unwrap_or(0) >= 4
+                        && self.try_same_callee_batch_at(
+                            &mut state,
+                            sites,
+                            &cold_slice[pos..],
+                            SameCalleeBatchCx {
+                                processed: &mut processed,
+                                failed_callees: &mut batch_failed_callees,
+                                pre_blocked_blocks: &pre_blocked,
+                            },
+                            lookup,
+                        )
+                    {
+                        continue;
+                    }
+                    if !processed[site_idx] {
+                        pre_blocked.insert(site.block);
+                    }
                 }
             }
             self.try_speed_cold_batches(&mut state, sites, cold_slice, &mut processed, lookup);
@@ -1208,11 +1501,20 @@ impl CallerWorker<'_, '_> {
             .into_iter()
             .filter_map(|(callee, count)| (count > 1).then_some(callee))
             .collect();
-        if !batch_callees.is_empty() {
+        let sole_batch_limit = state.limit.max(16_384).saturating_add(512);
+        if !batch_callees.is_empty()
+            && state.bytes <= sole_batch_limit
+            && !state.probe_budget_exhausted()
+        {
             if let Some(clean) = state.accepted.as_ref() {
                 state.current = clean.clone();
             }
             for callee in batch_callees {
+                if state.bytes > sole_batch_limit || state.probe_budget_exhausted() {
+                    self.stats.declined_budget += 1;
+                    self.stats.decline(InlineDecline::CostRejected);
+                    continue;
+                }
                 let remaining: Vec<Site> = self
                     .collect_sites_silent(state.caller, &state.current, &state.metadata, lookup)
                     .into_iter()
@@ -1236,7 +1538,7 @@ impl CallerWorker<'_, '_> {
                 };
                 match crate::profile::time("inline.sole_batch", || {
                     self.try_inline_sole_caller_batch(
-                        &state,
+                        &mut state,
                         &callee,
                         &remaining,
                         callee_func,
@@ -1251,6 +1553,9 @@ impl CallerWorker<'_, '_> {
                         state.metadata = batch.metadata;
                         state.current = batch.candidate.clone();
                         state.accepted = Some(batch.candidate);
+                        if !callee_is_inline_leaf(callee_func) {
+                            state.inlined_non_leaf = true;
+                        }
                     }
                     Err(reason) => {
                         if reason == InlineDecline::CostRejected {
@@ -1268,11 +1573,13 @@ impl CallerWorker<'_, '_> {
             bytes: state.bytes,
             used_pool_interns: state.used_pool_interns,
             applied_here: state.applied_here,
+            inlined_non_leaf: state.inlined_non_leaf,
         });
         CallerWorkResult {
             accepted,
             entry_bytes: state.entry_bytes,
             net_growth_charged: self.cost.growth - start_growth,
+            used_budget_check: state.used_budget_check,
             stats: self.stats,
             mutual_inlined: self.mutual_inlined,
         }
@@ -1290,30 +1597,42 @@ impl CallerWorker<'_, '_> {
         lookup: SiteLookup<'_, 'm>,
     ) -> BTreeSet<usize> {
         let mut deferred_blocks: BTreeSet<usize> = BTreeSet::new();
+        if state.probe_budget_exhausted() {
+            return deferred_blocks;
+        }
+        let exempt_headroom = state.speed_exempt_limit().saturating_sub(state.bytes);
+        if exempt_headroom == 0 {
+            return deferred_blocks;
+        }
         let mut exempt: Vec<usize> = Vec::new();
         let mut blocked_blocks: BTreeSet<usize> = BTreeSet::new();
+        let mut est_bytes = 0u64;
         for &idx in slice_order {
             if processed[idx] {
                 continue;
             }
             let site = &sites[idx];
+            let cb = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
+            let is_small_sole = state.bytes <= SPEED_SMALL_SOLE_CALLER_CAP
+                && cb <= 512
+                && (self.config.sole_referrer)(&site.callee, state.caller);
             let ok_exempt = !site.host_boundary
                 && !self.config.graph.recursive(&site.callee)
                 && !blocked_blocks.contains(&site.block)
                 && self.qualifies(state, site, lookup.funcs).is_some()
-                && lookup.funcs.get(&site.callee).is_some_and(|res| {
-                    res.as_ref().is_ok_and(|cf| {
-                        let cb = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
-                        is_speed_tiny_exempt(cf, cb, trivial_pure_leaf(cf))
-                    })
-                });
-            if ok_exempt {
+                && (is_small_sole
+                    || lookup.funcs.get(&site.callee).is_some_and(|res| {
+                        res.as_ref()
+                            .is_ok_and(|cf| is_speed_tiny_exempt(cf, cb, trivial_pure_leaf(cf)))
+                    }));
+            if ok_exempt && est_bytes.saturating_add(cb) <= exempt_headroom {
+                est_bytes = est_bytes.saturating_add(cb);
                 exempt.push(idx);
             } else {
                 blocked_blocks.insert(site.block);
             }
         }
-        if exempt.len() >= 4 {
+        if exempt.len() >= 2 {
             self.apply_speed_exempt_bisect(
                 state,
                 sites,
@@ -1326,10 +1645,10 @@ impl CallerWorker<'_, '_> {
         deferred_blocks
     }
 
-    /// Under `ReleaseSpeed`, batches cold sites in medium-large callers (`>= 32` blocks, `>= 8`
-    /// cold sites): first commits all cap-exempt tiny leaf sites in one shot (bisecting only on
-    /// rare verification failures), then packs non-exempt cold sites into headroom-bounded chunks
-    /// and stops re-lowering once the caller's hard size cap is saturated.
+    /// Under `ReleaseSpeed`, batches cold sites in callers with `>= 2` cold sites: first commits
+    /// all cap-exempt tiny leaf sites in one shot (bisecting only on rare verification failures),
+    /// then packs non-exempt cold sites into headroom-bounded chunks and stops re-lowering once
+    /// the caller's hard size cap is saturated.
     fn try_speed_cold_batches<'m>(
         &mut self,
         state: &mut CallerState<'_, 'm>,
@@ -1366,13 +1685,21 @@ impl CallerWorker<'_, '_> {
                 }
             }
         }
-        if cold_capped.len() < 4 {
+        if cold_capped.len() < 2 {
             return;
         }
         let max_cold_limit = state.limit.max(SPEED_HOT_LOOP_CALLER_CAP);
         let mut cursor = 0usize;
-        let mut cap_saturated = false;
+        let mut cap_saturated = state.bytes > max_cold_limit.saturating_add(512);
         while cursor < cold_capped.len() {
+            if state.probe_budget_exhausted() {
+                for &idx in &cold_capped[cursor..] {
+                    processed[idx] = true;
+                    self.stats.declined_budget += 1;
+                    self.stats.decline(InlineDecline::CostRejected);
+                }
+                break;
+            }
             let headroom = max_cold_limit.saturating_sub(state.bytes);
             if cap_saturated {
                 let idx = cold_capped[cursor];
@@ -1381,8 +1708,9 @@ impl CallerWorker<'_, '_> {
                     .get(&sites[idx].callee)
                     .copied()
                     .unwrap_or(u64::MAX);
-                let is_small_sole =
-                    cb <= 512 && (self.config.sole_referrer)(&sites[idx].callee, state.caller);
+                let is_small_sole = state.bytes <= SPEED_SMALL_SOLE_CALLER_CAP
+                    && cb <= 512
+                    && (self.config.sole_referrer)(&sites[idx].callee, state.caller);
                 if !is_small_sole && cb > headroom.saturating_add(128) {
                     processed[idx] = true;
                     self.stats.declined_budget += 1;
@@ -1407,8 +1735,9 @@ impl CallerWorker<'_, '_> {
                 while end < cold_capped.len() && end - cursor < 32 {
                     let s = &sites[cold_capped[end]];
                     let cb = self.sizes.get(&s.callee).copied().unwrap_or(u64::MAX);
-                    let is_small_sole =
-                        cb <= 512 && (self.config.sole_referrer)(&s.callee, state.caller);
+                    let is_small_sole = state.bytes <= SPEED_SMALL_SOLE_CALLER_CAP
+                        && cb <= 512
+                        && (self.config.sole_referrer)(&s.callee, state.caller);
                     if deferred_blocks.contains(&s.block)
                         || is_small_sole
                         || cb <= headroom.saturating_add(128)
@@ -1465,7 +1794,7 @@ impl CallerWorker<'_, '_> {
                 end += 1;
             }
             let slice = &cold_capped[cursor..end];
-            if slice.len() >= 4 {
+            if slice.len() >= 2 {
                 self.apply_speed_capped_bisect(
                     state,
                     sites,
@@ -1494,7 +1823,8 @@ impl CallerWorker<'_, '_> {
         deferred_blocks: &mut BTreeSet<usize>,
         lookup: SiteLookup<'_, 'm>,
     ) {
-        if slice.len() < 4
+        if slice.len() < 2
+            || state.probe_budget_exhausted()
             || slice
                 .iter()
                 .any(|&idx| deferred_blocks.contains(&sites[idx].block))
@@ -1508,6 +1838,12 @@ impl CallerWorker<'_, '_> {
             self.try_commit_speed_slice(state, sites, slice, processed, lookup, true),
             SpeedBatchOutcome::Committed
         ) {
+            return;
+        }
+        if slice.len() < 4 || state.probe_budget_exhausted() {
+            for &idx in slice {
+                deferred_blocks.insert(sites[idx].block);
+            }
             return;
         }
         let mid = slice.len() / 2;
@@ -1544,7 +1880,8 @@ impl CallerWorker<'_, '_> {
         max_cold_limit: u64,
         lookup: SiteLookup<'_, 'm>,
     ) {
-        if slice.len() < 4
+        if slice.len() < 2
+            || state.probe_budget_exhausted()
             || slice
                 .iter()
                 .any(|&idx| deferred_blocks.contains(&sites[idx].block))
@@ -1564,8 +1901,9 @@ impl CallerWorker<'_, '_> {
                         .get(&sites[idx].callee)
                         .copied()
                         .unwrap_or(u64::MAX);
-                    let is_small_sole =
-                        cb <= 512 && (self.config.sole_referrer)(&sites[idx].callee, state.caller);
+                    let is_small_sole = state.bytes <= SPEED_SMALL_SOLE_CALLER_CAP
+                        && cb <= 512
+                        && (self.config.sole_referrer)(&sites[idx].callee, state.caller);
                     !is_small_sole && cb > headroom.saturating_add(128)
                 }) {
                     *cap_saturated = true;
@@ -1578,6 +1916,12 @@ impl CallerWorker<'_, '_> {
                 }
             }
             SpeedBatchOutcome::Failed => {}
+        }
+        if slice.len() < 4 || state.probe_budget_exhausted() {
+            for &idx in slice {
+                deferred_blocks.insert(sites[idx].block);
+            }
+            return;
         }
         let mid = slice.len() / 2;
         self.apply_speed_capped_bisect(
@@ -1619,6 +1963,8 @@ impl CallerWorker<'_, '_> {
         let mut sum_effective: u64 = 0;
         let mut all_tiny_leaf = true;
         let mut all_budget_free = true;
+        let mut all_sole = true;
+        let mut any_non_leaf = false;
         let mut cross_count = 0u32;
         let mut sole_callees: BTreeMap<JsName, u64> = BTreeMap::new();
 
@@ -1631,12 +1977,15 @@ impl CallerWorker<'_, '_> {
                 return SpeedBatchOutcome::Failed;
             };
             let callee_bytes = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
-            if (self.config.sole_referrer)(&site.callee, state.caller) {
+            let is_sole = (self.config.sole_referrer)(&site.callee, state.caller);
+            if is_sole {
                 sole_callees
                     .entry(site.callee.clone())
                     .or_insert(callee_bytes);
             }
+            all_sole &= is_sole && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
             let callee_is_leaf = callee_is_inline_leaf(callee_func);
+            any_non_leaf |= !callee_is_leaf;
             let trivial_leaf = trivial_pure_leaf(callee_func);
             let speed_tiny_exempt = is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf);
             let speed_tiny_leaf = speed_tiny_exempt
@@ -1693,8 +2042,11 @@ impl CallerWorker<'_, '_> {
                 .limit
                 .max(SPEED_HOT_LOOP_CALLER_CAP)
                 .max(max_growth_bound)
+                .min(state.speed_exempt_limit())
         } else if all_budget_free {
             state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
+        } else if all_sole {
+            state.limit.max(SPEED_CALLER_CAP)
         } else {
             state.limit
         };
@@ -1715,6 +2067,7 @@ impl CallerWorker<'_, '_> {
         {
             return SpeedBatchOutcome::Failed;
         }
+        state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
             self.measure_with_pool(state.caller, &candidate, &trial_meta)
         }) else {
@@ -1729,6 +2082,9 @@ impl CallerWorker<'_, '_> {
         let net = delta.saturating_sub(removed.min(i64::MAX as u64) as i64);
         let charge = net.max(0);
         let budget_ok = all_budget_free || self.cost.growth + charge <= self.cost.budget as i64;
+        if !budget_ok {
+            self.stats.hit_program_budget = true;
+        }
         if after <= size_limit && after <= max_growth_bound && budget_ok {
             let count = slice.len() as u32;
             for &idx in slice {
@@ -1737,12 +2093,14 @@ impl CallerWorker<'_, '_> {
             if !all_tiny_leaf {
                 self.cost.growth += charge;
             }
+            state.used_budget_check |= !all_budget_free;
             self.stats.cross_object_applied += cross_count;
             state.used_pool_interns |= batch_used_pool;
             state.current = trial_spliced;
             state.metadata = trial_meta;
             state.bytes = after;
             state.applied_here += count;
+            state.inlined_non_leaf |= any_non_leaf;
             state.accepted = Some(candidate);
             return SpeedBatchOutcome::Committed;
         }
@@ -1757,6 +2115,10 @@ impl CallerWorker<'_, '_> {
     /// Attempts atomic same-callee batch splicing when `remaining_order[0]` is part of a multi-site
     /// group calling the same non-recursive, non-host-boundary callee with no same-block ordering
     /// hazard. Returns `true` when `remaining_order[0]` was fully handled (committed or fast-declined).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "atomic batch collect, pre-check, splice, clean, measure, cost-check, and fast-decline"
+    )]
     fn try_same_callee_batch_at<'m>(
         &mut self,
         state: &mut CallerState<'_, 'm>,
@@ -1813,6 +2175,28 @@ impl CallerWorker<'_, '_> {
         };
         let callee_bytes = self.sizes.get(callee).copied().unwrap_or(u64::MAX);
         let trivial_leaf = trivial_pure_leaf(callee_func);
+        // Fast pre-splice cap and probe-budget check matching `evaluate_site`: reject the
+        // entire same-callee batch in O(1) without cloning/lowering oversized callers.
+        let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
+        let blocked_by_cap = self.site_blocked_by_cap(
+            state,
+            &SiteCapQuery {
+                callee_func,
+                callee_bytes,
+                is_sole,
+                in_loop: first_in_loop,
+                has_track_caller: all_track_caller,
+                trivial_leaf,
+            },
+        );
+        if blocked_by_cap || state.probe_budget_exhausted() {
+            for &idx in &batch_indices {
+                processed[idx] = true;
+                self.stats.declined_budget += 1;
+                self.stats.decline(InlineDecline::CostRejected);
+            }
+            return true;
+        }
         let caller_uk = InternsPool::universe_key(&state.metadata);
         let mut trial_spliced = state.current.clone();
         let mut trial_meta = state.metadata.clone();
@@ -1881,6 +2265,7 @@ impl CallerWorker<'_, '_> {
             batch_failed_callees.insert(callee.clone());
             return false;
         }
+        state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
             self.measure_with_pool(state.caller, &candidate, &trial_meta)
         }) else {
@@ -1901,47 +2286,53 @@ impl CallerWorker<'_, '_> {
             callee_bytes
         };
         let max_growth_bound = state.bytes.saturating_add(k.saturating_mul(per_site_cap));
-        let (batch_accepted, batch_charge, batch_charge_growth) = if self.cost.speed {
-            let callee_is_leaf = callee_is_inline_leaf(callee_func);
-            let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
-            let speed_tiny_exempt = is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf);
-            let speed_hot_loop =
-                first_in_loop && callee_is_leaf && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
-            let speed_tiny_leaf = speed_tiny_exempt
-                || (callee_is_leaf
-                    && (callee_bytes <= 180
-                        || ((callee_func.sig.abi.inline.wants_inline() || all_track_caller)
-                            && callee_bytes <= 384)));
-            let speed_budget_free = speed_hot_loop || speed_tiny_leaf;
-            let size_limit = if speed_tiny_exempt {
-                state
-                    .limit
-                    .max(SPEED_HOT_LOOP_CALLER_CAP)
-                    .max(max_growth_bound)
-            } else if speed_budget_free {
-                state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
-            } else if is_sole && (net <= 0 || callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT) {
-                state.limit.max(SPEED_CALLER_CAP)
+        let (batch_accepted, batch_charge, batch_charge_growth, batch_used_budget) =
+            if self.cost.speed {
+                let callee_is_leaf = callee_is_inline_leaf(callee_func);
+                let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
+                let speed_tiny_exempt =
+                    is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf);
+                let speed_hot_loop =
+                    first_in_loop && callee_is_leaf && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
+                let speed_tiny_leaf = speed_tiny_exempt
+                    || (callee_is_leaf
+                        && (callee_bytes <= 180
+                            || ((callee_func.sig.abi.inline.wants_inline() || all_track_caller)
+                                && callee_bytes <= 384)));
+                let speed_budget_free = speed_hot_loop || speed_tiny_leaf;
+                let size_limit = if speed_tiny_exempt {
+                    state
+                        .limit
+                        .max(SPEED_HOT_LOOP_CALLER_CAP)
+                        .max(max_growth_bound)
+                } else if speed_budget_free {
+                    state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
+                } else if is_sole && (net <= 0 || callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT) {
+                    state.limit.max(SPEED_CALLER_CAP)
+                } else {
+                    state.limit
+                };
+                let charge = net.max(0);
+                let budget_ok =
+                    speed_budget_free || self.cost.growth + charge <= self.cost.budget as i64;
+                if !budget_ok {
+                    self.stats.hit_program_budget = true;
+                }
+                let accepted = after <= size_limit && after <= max_growth_bound && budget_ok;
+                (accepted, charge, !speed_tiny_leaf, !speed_budget_free)
             } else {
-                state.limit
+                let size_limit = if is_sole && net <= 0 {
+                    state.limit.max(16_384)
+                } else {
+                    state.limit
+                };
+                (
+                    net <= 0 && after <= size_limit && after <= max_growth_bound,
+                    0,
+                    false,
+                    false,
+                )
             };
-            let charge = net.max(0);
-            let accepted = after <= size_limit
-                && after <= max_growth_bound
-                && (speed_budget_free || self.cost.growth + charge <= self.cost.budget as i64);
-            (accepted, charge, !speed_tiny_leaf)
-        } else {
-            let size_limit = if is_sole && net <= 0 {
-                state.limit.max(16_384)
-            } else {
-                state.limit
-            };
-            (
-                net <= 0 && after <= size_limit && after <= max_growth_bound,
-                0,
-                false,
-            )
-        };
         if batch_accepted {
             let count = batch_indices.len() as u32;
             let cross =
@@ -1952,12 +2343,14 @@ impl CallerWorker<'_, '_> {
             if batch_charge_growth {
                 self.cost.growth += batch_charge;
             }
+            state.used_budget_check |= batch_used_budget;
             self.stats.cross_object_applied += cross;
             state.used_pool_interns |= batch_used_pool;
             state.current = trial_spliced;
             state.metadata = trial_meta;
             state.bytes = after;
             state.applied_here += count;
+            state.inlined_non_leaf |= !callee_is_inline_leaf(callee_func);
             state.accepted = Some(candidate);
             return true;
         }
@@ -1977,8 +2370,8 @@ impl CallerWorker<'_, '_> {
                 && !first_in_loop
                 && !trivial_leaf
                 && callee_bytes > 36
-                && batch_indices.len() >= 8
-                && state.current.blocks.len() >= 128
+                && batch_indices.len() >= 4
+                && state.current.blocks.len() >= 64
                 && delta > 0
         };
         if allow_fast_decline {
@@ -1995,6 +2388,44 @@ impl CallerWorker<'_, '_> {
             return true;
         }
         false
+    }
+
+    /// Exact pre-splice size-cap check matching [`CostModel::evaluate_site`], rejecting oversized
+    /// sites before cloning, cleaning, and lowering the caller.
+    fn site_blocked_by_cap(&self, state: &CallerState<'_, '_>, q: &SiteCapQuery<'_>) -> bool {
+        let speed_tiny_exempt =
+            self.cost.speed && is_speed_tiny_exempt(q.callee_func, q.callee_bytes, q.trivial_leaf);
+        let small_sole_exempt = self.cost.speed
+            && q.is_sole
+            && q.callee_bytes <= 512
+            && state.bytes <= SPEED_SMALL_SOLE_CALLER_CAP;
+        if speed_tiny_exempt || small_sole_exempt {
+            return state.bytes > state.speed_exempt_limit();
+        }
+        let max_size_limit = if self.cost.speed {
+            let callee_is_leaf = callee_is_inline_leaf(q.callee_func);
+            let speed_hot_loop =
+                q.in_loop && callee_is_leaf && q.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
+            let speed_tiny_leaf = callee_is_leaf
+                && (q.callee_bytes <= 180
+                    || ((q.callee_func.sig.abi.inline.wants_inline() || q.has_track_caller)
+                        && q.callee_bytes <= 384));
+            let speed_sole_loop = q.is_sole
+                && ((q.in_loop && q.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT)
+                    || (self.config.graph.recursive(state.caller) && q.callee_bytes <= 1_024));
+            if speed_hot_loop || speed_tiny_leaf || speed_sole_loop {
+                state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
+            } else if q.is_sole {
+                state.limit.max(SPEED_CALLER_CAP)
+            } else {
+                state.limit
+            }
+        } else if q.is_sole {
+            state.limit.max(16_384)
+        } else {
+            state.limit
+        };
+        state.bytes > max_size_limit.saturating_add(512)
     }
 
     /// Evaluates, splices, cleans, measures, and cost-checks one candidate call site.
@@ -2026,26 +2457,26 @@ impl CallerWorker<'_, '_> {
         };
         let callee_bytes = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
         let trivial_leaf = trivial_pure_leaf(callee_func);
-        // Fast pre-splice cap check: if this site is not cap-exempt and the caller is already
-        // well above the highest `size_limit` `evaluate_site` can grant (leaving 512 B headroom
-        // in case constant folding shrinks the caller below the cap), reject immediately without
-        // cloning, cleaning, lowering, and pretty-printing the caller.
-        let cap_exempt = self.cost.speed
-            && (is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf)
-                || (is_sole && callee_bytes <= 512));
-        if !cap_exempt {
-            let max_size_limit = if self.cost.speed {
-                state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
-            } else if is_sole {
-                state.limit.max(16_384)
-            } else {
-                state.limit
-            };
-            if state.bytes > max_size_limit.saturating_add(512) {
-                self.stats.declined_budget += 1;
-                self.stats.decline(InlineDecline::CostRejected);
-                return;
-            }
+        let in_loop = state.looping.get(site.block).copied().unwrap_or(false);
+        // Fast pre-splice cap and probe-budget check: if this site is over the exact
+        // `size_limit` `evaluate_site` can grant (leaving 512 B headroom in case constant folding
+        // shrinks the caller below the cap), or if a large caller exhausted its probe budget,
+        // reject immediately without cloning, cleaning, lowering, and pretty-printing the caller.
+        let over_cap = self.site_blocked_by_cap(
+            state,
+            &SiteCapQuery {
+                callee_func,
+                callee_bytes,
+                is_sole,
+                in_loop,
+                has_track_caller: site.has_track_caller,
+                trivial_leaf,
+            },
+        );
+        if over_cap || state.probe_budget_exhausted() {
+            self.stats.declined_budget += 1;
+            self.stats.decline(InlineDecline::CostRejected);
+            return;
         }
         let iterator_step = lookup.metadata.get(&site.callee).is_some_and(|meta| {
             bounded_iterator_step(callee_func, &self.backend.interns_of(meta).types)
@@ -2106,6 +2537,7 @@ impl CallerWorker<'_, '_> {
             self.stats.decline(reason);
             return;
         }
+        state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
             self.measure_with_pool(state.caller, &candidate, &imported)
         }) else {
@@ -2143,11 +2575,16 @@ impl CallerWorker<'_, '_> {
             Ok(cost) => cost,
             Err(reason) => {
                 // `cost.budget`: the whole site is reverted, never a partial inline.
+                let delta = after as i64 - state.bytes as i64;
+                if self.cost.growth + delta.max(MIN_SITE_CHARGE) > self.cost.budget as i64 {
+                    self.stats.hit_program_budget = true;
+                }
                 self.stats.declined_budget += 1;
                 self.stats.decline(reason);
                 return;
             }
         };
+        state.used_budget_check |= accepted_cost.used_budget_check;
         self.cost.commit(accepted_cost);
         if self.config.graph.recursive(&site.callee) {
             self.mutual_inlined.push(site.callee.clone());
@@ -2160,6 +2597,7 @@ impl CallerWorker<'_, '_> {
         state.metadata = imported;
         state.bytes = after;
         state.applied_here += 1;
+        state.inlined_non_leaf |= !callee_is_inline_leaf(&callee_func);
         state.accepted = Some(candidate);
     }
 
@@ -2167,7 +2605,7 @@ impl CallerWorker<'_, '_> {
     /// of `state`, returning [`InlinedBatch`] only if verification, cleanup, and cost all pass.
     fn try_inline_sole_caller_batch<'m>(
         &mut self,
-        state: &CallerState<'_, 'm>,
+        state: &mut CallerState<'_, 'm>,
         callee: &JsName,
         remaining: &[Site],
         callee_func: &Func,
@@ -2227,6 +2665,7 @@ impl CallerWorker<'_, '_> {
             &self.backend.interns_of(&trial_meta).types,
             sentinel_origin,
         )?;
+        state.probes = state.probes.saturating_add(1);
         let (after, refs) = self
             .measure_with_pool(state.caller, &candidate, &trial_meta)
             .ok_or(InlineDecline::CostUnavailable)?;
@@ -4289,10 +4728,26 @@ mod v6_2d_tests {
 
     #[test]
     fn megafunction_caller_cap_blocks_bloating_past_speed_cap() {
-        let cost = CostModel::new(true, 100_000);
+        let speed_cost = CostModel::new(true, 100_000);
         // A 15 KB caller has `caller_limit` capped at `SPEED_CALLER_CAP` (20_480 B), NOT 32 KB.
-        assert_eq!(cost.caller_limit(15_000), SPEED_CALLER_CAP);
-        assert_eq!(cost.caller_limit(25_000), SPEED_CALLER_CAP);
+        assert_eq!(speed_cost.caller_limit(15_000), SPEED_CALLER_CAP);
+        assert_eq!(speed_cost.caller_limit(25_000), SPEED_CALLER_CAP);
         const { assert!(SPEED_CALLER_CAP <= 24_576) };
+
+        let size_cost = CostModel::new(false, 100_000);
+        // Normal callers keep 2x headroom in size mode; giant callers cap at `SIZE_CALLER_CAP`.
+        assert_eq!(size_cost.caller_limit(5_000), 10_000);
+        assert_eq!(size_cost.caller_limit(15_000), SIZE_CALLER_CAP);
+        assert_eq!(size_cost.caller_limit(50_000), SIZE_CALLER_CAP);
+        const { assert!(SIZE_CALLER_CAP <= 24_576) };
+
+        // Normal callers have unbounded probes; giant callers get progressively tighter probe caps.
+        assert_eq!(caller_probe_budget(12, 2_000), None);
+        assert_eq!(caller_probe_budget(16, 2_000), Some(8));
+        assert_eq!(caller_probe_budget(32, 4_000), Some(6));
+        assert_eq!(caller_probe_budget(64, 8_000), Some(5));
+        assert_eq!(caller_probe_budget(128, 8_000), Some(4));
+        assert_eq!(caller_probe_budget(256, 8_000), Some(3));
+        assert_eq!(caller_probe_budget(600, 60_000), Some(3));
     }
 }
