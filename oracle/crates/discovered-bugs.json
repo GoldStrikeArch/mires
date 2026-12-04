@@ -180,7 +180,7 @@
     },
     {
       "id": "MIRES-ECO-011",
-      "status": "open",
+      "status": "fixed",
       "crate": "lyon_geom",
       "version": "1.0.20",
       "test": "lib (cubic_bezier::{x,y}_extrema_for_simple_cubic_segment; quadratic_bezier::{local_{x,y}_extremum_for_simple_segment, minimum_bounding_box_for_quadratic_bezier_segment, {x,y}_{maximum,minimum}_t_for_simple_segment}) + oracle/crates/tests/lyon.rs",
@@ -190,7 +190,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "Bezier extrema and bounding_box return wrong floating-point coordinates in release profiles (e.g., Box2D((0.0,0.0),(2.0,0.5)) vs Box2D((0.0,0.0),(2.0,0.0)); passes 100% in dev)",
-      "mitigation": "Re-verified still reproducing on 40abcf43 in release-size and release-speed (lyon_geom_quad_bounding_box panics while passing in dev). Kept ignored in oracle/crates/tests/lyon.rs and as 9 explicit releaseSkippedTests in oracle/upstream-crates/manifest.json for lyon_geom."
+      "mitigation": "Fixed in jsc-link/src/lower/js/post_opt/guards.rs::build_folded_range_check (guard integer bound tightening on is_exact_int32_or_u32 || NonNegI31OrNan so arbitrary float checks like `t > 0 && t < 1` never fold to false). Un-ignored lyon_geom_quad_bounding_box in oracle/crates/tests/lyon.rs (3/3 x 3) and removed all 9 releaseSkippedTests on lyon_geom@1.0.20 (90/90 x 3, 0 skips)."
     },
     {
       "id": "MIRES-ECO-012",
@@ -320,7 +320,8 @@
     },
     {
       "id": "MIRES-ECO-020",
-      "status": "open",
+      "status": "fixed",
+      "fixedOnCommit": "b5457980",
       "crate": "lyon_geom",
       "version": "1.0.20",
       "test": "lib (12 cubic_bezier_intersections::* tests)",
@@ -331,11 +332,11 @@
       ],
       "kind": "runtime_crash",
       "error": "False-positive UB panic: runtime error: unsafe precondition(s) violated: ptr::copy_nonoverlapping requires that both pointer arguments are aligned and non-null and the specified memory ranges do not overlap",
-      "mitigation": "Explicit skippedTests in oracle/upstream-crates/manifest.json for lyon_geom."
+      "mitigation": "Fixed by c34e53ed (merged in b5457980: tag $es on offset-0 elements in runtime/shim.js::erase_indirect). Removed stale skippedTests entries on lyon_geom@1.0.20 (verified 90/90 passing across dev, release-size, and release-speed, 0 skips)."
     },
     {
       "id": "MIRES-ECO-021",
-      "status": "open",
+      "status": "fixed",
       "crate": "glam",
       "version": "0.30.10",
       "test": "lib (features::impl_serde::{f32,f64}::test_affine{2,3}_serde)",
@@ -346,11 +347,11 @@
       ],
       "kind": "differential_mismatch",
       "error": "Affine2/Affine3 serde roundtrip tests panic under Mires (all 48 other glam serde/math tests pass across dev and release)",
-      "mitigation": "4 explicit skippedTests in oracle/upstream-crates/manifest.json for glam."
+      "mitigation": "Fixed via classify_common_pod_elem_dags in jsc-link/src/lower/js/pod_codec.rs and ptr.rs (supporting mixed-field and indirect-leaf common-element POD views such as Affine2->Cols3<Vec2> and Affine3A->Cols4<Vec3A>). Removed all 4 skippedTests on glam@0.30.10 (verified 52/52 passing across dev, release-size, and release-speed, 0 skips)."
     },
     {
       "id": "MIRES-ECO-022",
-      "status": "open",
+      "status": "fixed",
       "crate": "lyon_tessellation",
       "version": "1.0.23",
       "test": "lib (7 fill/stroke tests producing NaN in vertex attributes)",
@@ -361,7 +362,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "assertion failed: !p0.half_width.is_nan() / !attributes.position().x.is_nan() (184/191 tests pass across dev and release)",
-      "mitigation": "7 explicit skippedTests in oracle/upstream-crates/manifest.json for lyon_tessellation."
+      "mitigation": "Fixed via string-key _field_view wrapping in runtime/shim.js::{slice_from_parts,sfp}, optional elemOff in runtime/shim.js::pod_elem_view, and try_pod_elem_field_raw_view in jsc-link/src/lower/js/place.rs::raw_view. Removed all 7 skippedTests on lyon_tessellation@1.0.23 (verified 191/191 passing across dev, release-size, and release-speed, 0 skips)."
     },
     {
       "id": "MIRES-ECO-023",
@@ -380,7 +381,7 @@
     },
     {
       "id": "MIRES-ECO-024",
-      "status": "open",
+      "status": "fixed",
       "crate": "roaring",
       "version": "0.11.5",
       "test": "tests/clone.rs::{bitmap,bitmaps}",
@@ -391,7 +392,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "RoaringBitmap container clone_from panics under Mires (37 other roaring tests pass across dev and release)",
-      "mitigation": "Excluded tests/clone.rs in oracle/upstream-crates/manifest.json for roaring."
+      "mitigation": "Fixed in runtime/shim.js (guard non-window fast paths on $w === undefined, add _copy_window for copy/copy_nonoverlapping on flat $w array window slots, and add $w handling to write_bytes). Enabled tests/clone.rs in oracle/upstream-crates/manifest.json for roaring@0.11.5 (verified 42/42 passing across dev, release-size, and release-speed, 0 skips)."
     },
     {
       "id": "MIRES-ECO-025",

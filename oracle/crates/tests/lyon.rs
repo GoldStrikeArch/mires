@@ -27,7 +27,6 @@ fn lyon_geom_cubic_bezier_operations() {
 }
 
 #[test]
-#[ignore = "Compiler bug (MIRES-ECO-011): lyon_geom QuadraticBezierSegment::bounding_box returns wrong max.y in release-size/release-speed (passes in dev)"]
 fn lyon_geom_quad_bounding_box() {
     let quad = QuadraticBezierSegment {
         from: point(0.0_f64, 0.0),

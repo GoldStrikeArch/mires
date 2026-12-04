@@ -1839,8 +1839,204 @@ impl<'a> JsCx<'a> {
         self.slot_of(walk.place, walk.ty)
     }
 
+    /// Detects `&raw const agg.field` / `&agg.field as *const Leaf` where `agg` is a zero-padding
+    /// homogeneous POD aggregate over `Leaf` (`count >= 2`, e.g. `&points[idx].x as *const f32` in
+    /// `lyon_path::interpolated_attributes`) and lowers it to `__rt.pod_elem_view(agg_slot, count,
+    /// dag[, elem_off])` so downstream `slice::from_raw_parts` and pointer arithmetic can walk across
+    /// sibling fields and adjacent elements in the enclosing buffer.
+    fn try_pod_elem_field_raw_view(&mut self, root: &Root, path: &[Proj]) -> Res<Option<Expr>> {
+        // Unfold single-use inlined `BorrowView`/`RawView` chains (e.g. `RawView([Deref])` over
+        // `BorrowView([Deref, Index(idx), Field(0)])`), bounded to 8 hops.
+        let mut cur_root = *root;
+        let mut cur_path: Vec<Proj> = path.to_vec();
+        for _ in 0..8 {
+            if let (Root::Value(v), Some(Proj::Deref)) = (cur_root, cur_path.first()) {
+                if self.is_inline(v) {
+                    if let Some(Op {
+                        kind:
+                            OpKind::BorrowView {
+                                root: inner_root,
+                                path: inner_path,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: inner_root,
+                                path: inner_path,
+                                ..
+                            },
+                        ..
+                    }) = self.def_of(v)
+                    {
+                        cur_root = *inner_root;
+                        let mut combined = inner_path.clone();
+                        combined.extend_from_slice(&cur_path[1..]);
+                        cur_path = combined;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        if cur_path.is_empty() {
+            return Ok(None);
+        }
+        // Bail before emitting any AST if the place lands inside an SoA container.
+        if let Root::Value(v) = cur_root {
+            if self.state.soa_refs.contains_key(&v)
+                || self.state.soa_sub_refs.contains_key(&v)
+                || self.is_inline_soa_view(v)
+            {
+                return Ok(None);
+            }
+        }
+        // Symbolically walk types along `cur_path` to find the trailing pure-`Proj::Field` suffix.
+        let Some(mut ty) = self.func.root_ty(cur_root) else {
+            return Ok(None);
+        };
+        // `step_tys[i]` is the type *before* applying `cur_path[i]`; `step_tys[len]` is the leaf type.
+        let mut step_tys: Vec<TypeId> = Vec::with_capacity(cur_path.len() + 1);
+        let mut field_offsets: Vec<Option<u64>> = Vec::with_capacity(cur_path.len());
+        let mut variant: Option<u32> = None;
+        for proj in &cur_path {
+            step_tys.push(ty);
+            match proj {
+                Proj::Downcast { variant: v } => {
+                    variant = Some(*v);
+                    field_offsets.push(None);
+                }
+                Proj::Deref => {
+                    let Some(pt) = value::pointee_of(self.table, ty) else {
+                        return Ok(None);
+                    };
+                    if self.soa_layout(pt).is_some() {
+                        return Ok(None);
+                    }
+                    ty = pt;
+                    variant = None;
+                    field_offsets.push(None);
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let peeled = self.table.peeled(ty);
+                    let elem = match self.table.get(peeled).map(|d| &d.kind) {
+                        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                            *element
+                        }
+                        _ => return Ok(None),
+                    };
+                    if self.soa_layout(elem).is_some() {
+                        return Ok(None);
+                    }
+                    ty = elem;
+                    variant = None;
+                    field_offsets.push(None);
+                }
+                Proj::Subslice { .. } => {
+                    variant = None;
+                    field_offsets.push(None);
+                }
+                Proj::Field {
+                    field,
+                    ty: field_ty,
+                } => {
+                    if variant.is_some() {
+                        field_offsets.push(None);
+                    } else {
+                        let off = self.table.field(ty, None, *field).map(|d| d.offset);
+                        field_offsets.push(off);
+                    }
+                    if self.soa_layout(*field_ty).is_some() {
+                        return Ok(None);
+                    }
+                    ty = *field_ty;
+                    variant = None;
+                }
+            }
+        }
+        let leaf_ty = ty;
+        if self.table.is_zst(leaf_ty) || !is_slot_pointee(self.table, leaf_ty) {
+            return Ok(None);
+        }
+        let Some(elem_size) = value::size_of(self.table, leaf_ty).filter(|&s| s > 0) else {
+            return Ok(None);
+        };
+        // Find the start of the contiguous trailing pure-`Proj::Field` suffix.
+        let mut suffix_start = cur_path.len();
+        while suffix_start > 0
+            && matches!(cur_path[suffix_start - 1], Proj::Field { .. })
+            && field_offsets[suffix_start - 1].is_some()
+        {
+            suffix_start -= 1;
+        }
+        if suffix_start == cur_path.len() {
+            return Ok(None);
+        }
+        // Choose the outermost boundary `k` in `suffix_start..cur_path.len()` whose aggregate type
+        // is a zero-padding homogeneous POD aggregate of `>= 2` elements of `leaf_ty`.
+        let mut matched: Option<(usize, TypeId, u64, Expr, u64)> = None;
+        for k in suffix_start..cur_path.len() {
+            let agg_ty = step_tys[k];
+            if !self.table.is_indirect(agg_ty) || self.soa_layout(agg_ty).is_some() {
+                continue;
+            }
+            let suffix_byte_offset: u64 = field_offsets[k..].iter().flatten().sum();
+            if !suffix_byte_offset.is_multiple_of(elem_size) {
+                continue;
+            }
+            // Preserve `field_ptr` (`Arc::as_ptr` / `Rc::as_ptr` / `container_of`) when projecting
+            // a non-zero-offset field out of a `Slot` pointer deref (e.g. `ArcInner<usize>::data`).
+            if suffix_byte_offset > 0
+                && k > 0
+                && matches!(cur_path[k - 1], Proj::Deref)
+                && value::is_slot(self.table, step_tys[k - 1])
+            {
+                continue;
+            }
+            if let Some((count, dag)) = super::pod_codec::classify_pod_elem_dag(
+                self.table,
+                self.interns,
+                agg_ty,
+                leaf_ty,
+                true,
+            ) {
+                if count >= 2 {
+                    matched = Some((k, agg_ty, count, dag, suffix_byte_offset / elem_size));
+                    break;
+                }
+            }
+        }
+        let Some((k, agg_ty, count, dag, elem_off)) = matched else {
+            return Ok(None);
+        };
+        let walk_prefix = self.walk_place(&cur_root, &cur_path[..k])?;
+        if matches!(
+            walk_prefix.place,
+            JsPlace::SoaElem { .. }
+                | JsPlace::SoaBool { .. }
+                | JsPlace::Unit(_)
+                | JsPlace::ByteAt { .. }
+        ) {
+            return Ok(None);
+        }
+        let parent_slot = if let Some(identity) = walk_prefix.identity {
+            self.ref_to_raw(agg_ty, identity)
+        } else if walk_prefix.object {
+            let obj = self.read_place(&walk_prefix.place);
+            self.ref_to_raw(agg_ty, obj)
+        } else {
+            self.slot_of(walk_prefix.place, agg_ty)?
+        };
+        let mut args = vec![parent_slot, jsast::num(count as f64), dag];
+        if elem_off > 0 {
+            args.push(jsast::num(elem_off as f64));
+        }
+        Ok(Some(jsast::rt_call("pod_elem_view", args)))
+    }
+
     /// `&raw const place` / `&raw mut place` (`place.rs::codegen_raw_ptr`).
     pub fn raw_view(&mut self, root: &Root, path: &[Proj], mutable: bool) -> Res<Expr> {
+        if let Some(view) = self.try_pod_elem_field_raw_view(root, path)? {
+            return Ok(view);
+        }
         let walk = self.walk_place(root, path)?;
         if value::is_str(self.table, walk.ty) {
             let value = walk

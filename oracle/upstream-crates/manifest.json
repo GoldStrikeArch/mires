@@ -397,12 +397,7 @@
         "scalar-math",
         "serde"
       ],
-      "skippedTests": {
-        "features::impl_serde::f32::test_affine2_serde": "Compiler bug (MIRES-ECO-021): glam Affine2/Affine3 serde roundtrip panics under Mires.",
-        "features::impl_serde::f32::test_affine3_serde": "Compiler bug (MIRES-ECO-021): glam Affine2/Affine3 serde roundtrip panics under Mires.",
-        "features::impl_serde::f64::test_affine2_serde": "Compiler bug (MIRES-ECO-021): glam Affine2/Affine3 serde roundtrip panics under Mires.",
-        "features::impl_serde::f64::test_affine3_serde": "Compiler bug (MIRES-ECO-021): glam Affine2/Affine3 serde roundtrip panics under Mires."
-      }
+      "skippedTests": {}
     },
     {
       "name": "glob",
@@ -628,21 +623,7 @@
       "tier": "full",
       "lib": true,
       "tests": [],
-      "skippedTests": {
-        "cubic_bezier::test_cubic_intersection_deduping": "Compiler bug (MIRES-ECO-020): false-positive ptr::copy_nonoverlapping alignment/overlap UB precondition panic in dev.",
-        "cubic_bezier_intersections::": "Compiler bug (MIRES-ECO-020): false-positive ptr::copy_nonoverlapping alignment/overlap UB precondition panic in dev."
-      },
-      "releaseSkippedTests": {
-        "cubic_bezier::x_extrema_for_simple_cubic_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
-        "cubic_bezier::y_extrema_for_simple_cubic_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
-        "quadratic_bezier::local_x_extremum_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
-        "quadratic_bezier::local_y_extremum_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
-        "quadratic_bezier::minimum_bounding_box_for_quadratic_bezier_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
-        "quadratic_bezier::x_maximum_t_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
-        "quadratic_bezier::x_minimum_t_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
-        "quadratic_bezier::y_maximum_t_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev).",
-        "quadratic_bezier::y_minimum_t_for_simple_segment": "Compiler bug (MIRES-ECO-011): release profiles miscompute cubic/quadratic bezier extrema and bounding boxes (passes 100% in dev)."
-      }
+      "skippedTests": {}
     },
     {
       "name": "lyon_tessellation",
@@ -651,15 +632,7 @@
       "tier": "full",
       "lib": true,
       "tests": [],
-      "skippedTests": {
-        "fill::fill_vertex_source_02": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
-        "stroke::issue_821": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
-        "stroke::issue_891": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
-        "stroke::issue_894": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
-        "stroke::stroke_vertex_source_01": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
-        "stroke::test_empty_caps": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires.",
-        "stroke::test_square": "Compiler bug (MIRES-ECO-022): unexpected NaN in tessellated vertex attribute/half_width under Mires."
-      }
+      "skippedTests": {}
     },
     {
       "name": "md-5",
@@ -1110,12 +1083,13 @@
       "tier": "full",
       "lib": false,
       "tests": [
+        "clone",
         "difference_with",
         "intersect_with",
         "is_disjoint",
         "is_subset"
       ],
-      "notes": "4 integration suites; lib/iter require proptest, clone::bitmap/bitmaps hit MIRES-ECO-024.",
+      "notes": "5 integration suites; lib/iter require proptest.",
       "skippedTests": {}
     },
     {

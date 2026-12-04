@@ -188,3 +188,56 @@ test("nv_to_arr, nv_ssr_join, and ssr_esc handle empty, over-capacity, and HTML 
   assert.equal(rt.ssr_esc(`Hi & <"x">'`), "Hi &amp; &lt;&quot;x&quot;&gt;&#x27;");
   assert.equal(rt.ssr_esc(42), "42");
 });
+
+test("slice_from_parts, sfp, and pod_elem_view handle field slots and elemOff", () => {
+  const rt = makeRuntime();
+  const obj = { x: 1.5, y: 2.5 };
+  const s1 = rt.sfp({ $b: obj, $o: "x" }, 1);
+  assert.equal(s1.$o, 0);
+  assert.equal(s1.$l, 1);
+  assert.equal(s1.$b[0], 1.5);
+  s1.$b[0] = 9.25;
+  assert.equal(obj.x, 9.25);
+
+  const pts = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
+  const dag = [0, ["s", [], [0, "x", 0, 1], [1, "y", 0, 1]]];
+  const py = rt.pod_elem_view({ $b: pts, $o: 0 }, 2, dag, 1);
+  assert.equal(py.$o, 1);
+  assert.equal(py.$b[py.$o], 2);
+  assert.equal(py.$b[py.$o + 1], 3);
+  py.$b[py.$o + 2] = 40;
+  assert.equal(pts[1].y, 40);
+});
+
+test("copy, copy_nonoverlapping, and write_bytes handle $w array window slots", () => {
+  const rt = makeRuntime();
+  // Nested-array src -> flat $w window dst (roaring Box<[u64; N]>::clone)
+  const srcArr = [10n, 20n, 30n, 40n];
+  const dstBuf = [0n, 0n, 0n, 0n];
+  rt.copy_nonoverlapping(
+    { $b: dstBuf, $o: 0, $w: 4 },
+    { $b: [srcArr], $o: 0 },
+    1,
+    (e) => e.slice(),
+  );
+  assert.deepEqual(dstBuf, [10n, 20n, 30n, 40n]);
+
+  // Flat $w window src -> nested-array dst
+  const outNested = [[0n, 0n, 0n, 0n]];
+  rt.copy_nonoverlapping(
+    { $b: outNested, $o: 0 },
+    { $b: dstBuf, $o: 0, $w: 4 },
+    1,
+    (e) => e.slice(),
+  );
+  assert.deepEqual(outNested[0], [10n, 20n, 30n, 40n]);
+
+  // Overlapping flat $w copy (shift right by 1 element inside shared buffer)
+  const ov = [1, 2, 3, 4, 5, 6];
+  rt.copy({ $b: ov, $o: 2, $w: 2 }, { $b: ov, $o: 0, $w: 2 }, 2);
+  assert.deepEqual(ov, [1, 2, 1, 2, 3, 4]);
+
+  // write_bytes on flat $w window
+  rt.write_bytes({ $b: dstBuf, $o: 0, $w: 4 }, 0, 1, [0n, 0n, 0n, 0n]);
+  assert.deepEqual(dstBuf, [0n, 0n, 0n, 0n]);
+});

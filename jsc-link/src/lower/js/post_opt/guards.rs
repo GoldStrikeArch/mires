@@ -687,6 +687,12 @@ fn build_folded_range_check(
     negated: bool,
     kind: NumKind,
 ) -> Option<Expr> {
+    // Integer-tightened bounds (`>` -> `+ 1`, `<` -> `- 1`) are only sound for exact
+    // 32-bit integers or `NonNegI31OrNan`; arbitrary floats (`NumKind::Numeric`) can lie
+    // strictly between consecutive integers (e.g. `t > 0 && t < 1` -> `lo = 1 > hi = 0`).
+    if !(kind.is_exact_int32_or_u32() || kind == NumKind::NonNegI31OrNan) {
+        return None;
+    }
     if lo < 0 || hi > i64::from(i32::MAX) {
         return None;
     }
@@ -2713,6 +2719,44 @@ mod tests {
         assert_eq!(
             non_null_env.classify_expr(&jsast::id("e")),
             Some(NumKind::NonNegI31)
+        );
+    }
+
+    #[test]
+    fn float_unit_interval_check_is_not_folded_to_false() {
+        // Regression for MIRES-ECO-011: `t = a / b` has `NumKind::Numeric` (arbitrary JS number,
+        // including fractions in `(0, 1)`). Integer bound tightening (`lo = 1, hi = 0`) must NOT
+        // fold `t > 0 && t < 1` to `false`.
+        let mut body = vec![
+            jsast::assign_stmt(
+                jsast::id("t"),
+                jsast::binary(BinOp::Div, jsast::id("a"), jsast::id("b")),
+            ),
+            Stmt::If(
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::Gt, jsast::id("t"), Expr::Num(0.0)),
+                    jsast::binary(BinOp::Lt, jsast::id("t"), Expr::Num(1.0)),
+                ),
+                vec![Stmt::Return(Some(jsast::id("t")))],
+                None,
+            ),
+            Stmt::Return(Some(Expr::Num(0.0))),
+        ];
+        let locals: HashSet<String> = ["t".to_owned()].into_iter().collect();
+        fold_unsigned_range_checks(&mut body, &locals);
+        let js = jsast::stmt_to_string(&jsast::function(
+            "bezier_extremum",
+            vec!["a".into(), "b".into()],
+            body,
+        ));
+        assert!(
+            js.contains("t > 0 && t < 1"),
+            "float interval check `t > 0 && t < 1` must be preserved, got:\n{js}"
+        );
+        assert!(
+            !js.contains("if (false)") && !js.contains("if (!1)"),
+            "float interval check must never fold to false, got:\n{js}"
         );
     }
 }

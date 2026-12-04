@@ -2141,6 +2141,80 @@ pub(crate) fn classify_pod_elem_dag_auto(
     None
 }
 
+/// Finds a common zero-padding POD leaf element type shared by two distinct aggregates `from_ty`
+/// and `to_ty` (including mixed-field structs like `Affine2 { matrix2: Mat2, translation: Vec2 }`
+/// vs `Cols3<Vec2>` and indirect padded leaves like 16-byte-aligned `Vec3A` inside `Affine3A` vs
+/// `Cols4<Vec3A>`), returning `(from_count, from_dag, to_count, to_dag)` only when their JS DAG
+/// representations genuinely differ (`from_dag != to_dag`).
+pub(crate) fn classify_common_pod_elem_dags(
+    table: &TypeTable,
+    interns: &Interns,
+    from_ty: TypeId,
+    to_ty: TypeId,
+) -> Option<(u64, Expr, u64, Expr)> {
+    let from = table.peeled(from_ty);
+    let to = table.peeled(to_ty);
+    if from == to {
+        return None;
+    }
+    let mut cur = from;
+    for _ in 0..MAX_POD_DEPTH {
+        let desc = table.get(cur)?;
+        if !desc.layout.sized || desc.layout.zst || desc.meta.candidate.is_special_repr() {
+            return None;
+        }
+        if cur != from && cur != to {
+            let skip_byte_scalar =
+                !table.is_indirect(cur) && desc.layout.size.is_some_and(|s| s <= 1);
+            if !skip_byte_scalar {
+                if let (Some((from_cnt, from_dag)), Some((to_cnt, to_dag))) = (
+                    classify_pod_elem_dag(table, interns, from, cur, false),
+                    classify_pod_elem_dag(table, interns, to, cur, false),
+                ) {
+                    if from_dag != to_dag {
+                        return Some((from_cnt, from_dag, to_cnt, to_dag));
+                    }
+                    return None;
+                }
+            }
+        }
+        if !table.is_indirect(cur) {
+            return None;
+        }
+        match &desc.kind {
+            TypeKind::Array { element, length } if *length > 0 => {
+                cur = table.peeled(*element);
+            }
+            TypeKind::Tuple(_) => {
+                let first = desc
+                    .js
+                    .fields
+                    .iter()
+                    .filter(|f| !table.is_zst(f.ty))
+                    .min_by_key(|f| f.offset)?;
+                cur = table.peeled(first.ty);
+            }
+            TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            } => {
+                let [variant] = variants.as_slice() else {
+                    return None;
+                };
+                let first = variant
+                    .fields
+                    .iter()
+                    .filter(|f| !table.is_zst(f.ty))
+                    .min_by_key(|f| f.offset)?;
+                cur = table.peeled(first.ty);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use rcgjs_object::jir::interns::Interns;

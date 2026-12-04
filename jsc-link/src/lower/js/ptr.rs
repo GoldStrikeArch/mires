@@ -2668,6 +2668,24 @@ impl<'a> JsCx<'a> {
                 return Some(view_call(value.clone()));
             }
         }
+        if from != to
+            && from_size == to_size
+            && self.zero_offset_field(from, to).is_none()
+            && self.zero_offset_field(to, from).is_none()
+        {
+            if let Some((from_cnt, from_dag, to_cnt, to_dag)) =
+                super::pod_codec::classify_common_pod_elem_dags(table, self.interns, from, to)
+            {
+                let elems = jsast::rt_call(
+                    "pod_elem_view",
+                    vec![value.clone(), jsast::num(from_cnt as f64), from_dag],
+                );
+                return Some(jsast::rt_call(
+                    "pod_unelem_view",
+                    vec![elems, jsast::num(to_cnt as f64), to_dag],
+                ));
+            }
+        }
         if from != to && from_size >= to_size {
             if let Some((leaf_ty, from_cnt, from_dag)) =
                 super::pod_codec::classify_pod_elem_dag_auto(table, self.interns, from)
@@ -6925,6 +6943,9 @@ fn is_distinct_homogeneous_elems_pair(
 ) -> bool {
     if from == to {
         return false;
+    }
+    if super::pod_codec::classify_common_pod_elem_dags(table, interns, from, to).is_some() {
+        return true;
     }
     let Some((leaf_ty, _, _)) = super::pod_codec::classify_pod_elem_dag_auto(table, interns, from)
     else {

@@ -392,6 +392,9 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
       if (globalThis.__rt._bv !== null && byte !== undefined && (p.$es !== undefined || (_has_views && b[globalThis.__rt._view_sym] !== undefined))) {
         return globalThis.__rt._bv.slice(p, len, byte);
       }
+      if (typeof p.$o === "string") {
+        return { $b: globalThis.__rt._field_view(b, p.$o), $o: 0, $l: len };
+      }
       return { $b: b, $o: p.$o, $l: len };
     }
   } else if (p === undefined && len === 0) {
@@ -431,13 +434,16 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
   if (byte !== undefined && globalThis.__rt._bv !== null && (p.$es !== undefined || (_has_views && typeof p.$b === "object" && p.$b !== null && p.$b[globalThis.__rt._view_sym] !== undefined))) {
     return globalThis.__rt._bv.slice(p, len, byte);
   }
+  if (typeof p.$o === "string" && p.$b !== null && typeof p.$b === "object") {
+    return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $l: len };
+  }
   return { $b: p.$b, $o: p.$o, $l: len };
 };
 
 // Tiny V8-inlinable fast path for `slice_from_parts` when wide byte views and scaled pointers are
 // statically absent: TurboFan inlines this and can escape-analyze the returned slice record.
 globalThis.__rt.sfp = (p, len) =>
-  p && typeof p.$b === "object" && p.$b !== null
+  p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number"
     ? { $b: p.$b, $o: p.$o, $l: len }
     : globalThis.__rt.slice_from_parts(p, len);
 
@@ -2044,7 +2050,8 @@ globalThis.__rt.copy = (dst, src, count, clone, plain) => {
     clone === undefined && !_has_views &&
     typeof dst === "object" && dst !== null &&
     typeof src === "object" && src !== null &&
-    dst.$s === undefined && src.$s === undefined
+    dst.$s === undefined && src.$s === undefined &&
+    dst.$w === undefined && src.$w === undefined
   ) {
     const db = dst.$b, sb = src.$b, doff = dst.$o, soff = src.$o;
     if (
@@ -2128,8 +2135,9 @@ function _copy_slow(dst, src, count, clone, plain) {
       dst = sp.dst; src = sp.src; count = sp.count; clone = sp.cl;
     }
   }
+  if (globalThis.__rt._copy_window(dst, src, count, clone, plain, true)) return;
   if (clone === undefined && typeof dst === "object" && dst !== null && typeof src === "object" && src !== null
-      && dst.$s === undefined && src.$s === undefined) {
+      && dst.$s === undefined && src.$s === undefined && dst.$w === undefined && src.$w === undefined) {
     const db = dst.$b, sb = src.$b, doff = dst.$o, soff = src.$o;
     if (typeof doff === "number" && typeof soff === "number"
         && typeof db === "object" && db !== null && typeof sb === "object" && sb !== null
@@ -2398,7 +2406,8 @@ globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain) => {
     clone === undefined && !_has_views &&
     typeof dst === "object" && dst !== null &&
     typeof src === "object" && src !== null &&
-    dst.$s === undefined && src.$s === undefined
+    dst.$s === undefined && src.$s === undefined &&
+    dst.$w === undefined && src.$w === undefined
   ) {
     const db = dst.$b, sb = src.$b, doff = dst.$o, soff = src.$o;
     if (
@@ -2458,8 +2467,9 @@ function _copy_no_slow(dst, src, count, clone, plain) {
       dst = sp.dst; src = sp.src; count = sp.count; clone = sp.cl;
     }
   }
+  if (globalThis.__rt._copy_window(dst, src, count, clone, plain, false)) return;
   if (clone === undefined && typeof dst === "object" && dst !== null && typeof src === "object" && src !== null
-      && dst.$s === undefined && src.$s === undefined) {
+      && dst.$s === undefined && src.$s === undefined && dst.$w === undefined && src.$w === undefined) {
     const db = dst.$b, sb = src.$b, doff = dst.$o, soff = src.$o;
     if (typeof doff === "number" && typeof soff === "number") {
       if (typeof db === "object" && db !== null && typeof sb === "object" && sb !== null
@@ -2555,6 +2565,63 @@ function _copy_no_slow(dst, src, count, clone, plain) {
   for (let i = 0; i < s.n; i++) put(d.buf, d.off + i, each(s.buf[s.off + i]), dIsHeap);
 }
 
+// _copy_window(dst, src, count, clone, plain, overlapping): handles `copy` and
+// `copy_nonoverlapping` when either side is a flat `$w` array window slot
+// (`{ $b, $o, $w: W }`), copying `count` arrays of width `W` element by element
+// without writing a nested JS Array into flat scalar slot 0.
+globalThis.__rt._copy_window = (dst, src, count, clone, plain, overlapping) => {
+  const dw = dst !== null && typeof dst === "object" ? dst.$w : undefined;
+  const sw = src !== null && typeof src === "object" ? src.$w : undefined;
+  if (dw === undefined && sw === undefined) return false;
+  const w = dw !== undefined ? dw : sw;
+  if (w === 0 || count === 0) return true;
+  const op = overlapping ? "copy" : "copy_nonoverlapping";
+  if (typeof dst.$o === "string" && count > 1) {
+    throw __rt.abort_error(new Error("rustc_codegen_js: " + op + " of " + count + " elements into a single field"));
+  }
+  if (typeof src.$o === "string" && count > 1) {
+    throw __rt.abort_error(new Error("rustc_codegen_js: " + op + " of " + count + " elements from a single field"));
+  }
+  if (dst.$b !== null && typeof dst.$b === "object") {
+    const dBlk = globalThis.__rt._blk_get(dst.$b);
+    if (dBlk !== undefined && dBlk.es === 1 && dBlk.fresh) dBlk.fresh = false;
+  }
+  const readOne = (i) => {
+    const sSlot = sw !== undefined
+      ? { $b: src.$b, $o: src.$o + i * w, $w: w }
+      : (typeof src.$o === "string" ? src : { $b: src.$b, $o: src.$o + i });
+    let v = globalThis.__rt.read_array(sSlot, w);
+    if (v !== undefined && typeof clone === "function") v = clone(v);
+    return v;
+  };
+  const writeOne = (i, v) => {
+    const dSlot = dw !== undefined
+      ? { $b: dst.$b, $o: dst.$o + i * w, $w: w }
+      : (typeof dst.$o === "string" ? dst : { $b: dst.$b, $o: dst.$o + i });
+    const indirect = typeof clone === "function" && v !== undefined && v.length > 0 && v[0] !== null && typeof v[0] === "object";
+    globalThis.__rt.write_array(dSlot, v, indirect, plain);
+  };
+  if (overlapping && count > 1 && (dw === undefined) !== (sw === undefined)) {
+    const snap = new Array(count);
+    for (let i = 0; i < count; i++) snap[i] = readOne(i);
+    for (let i = 0; i < count; i++) writeOne(i, snap[i]);
+    return true;
+  }
+  const bv = globalThis.__rt._bv;
+  const dRaw = bv !== null ? bv.unwrap_buf(dst.$b) : dst.$b;
+  const sRaw = bv !== null ? bv.unwrap_buf(src.$b) : src.$b;
+  if (overlapping && dw !== undefined && sw !== undefined && dRaw === sRaw && dst.$o === src.$o) {
+    return true;
+  }
+  const down = overlapping && dw !== undefined && sw !== undefined && dRaw === sRaw && dst.$o > src.$o;
+  if (down) {
+    for (let i = count - 1; i >= 0; i--) writeOne(i, readOne(i));
+  } else {
+    for (let i = 0; i < count; i++) writeOne(i, readOne(i));
+  }
+  return true;
+};
+
 // write_bytes(dst, byte, count): sets `count` elements to the value that byte
 // pattern denotes, which is only a value this model can name for a byte-sized
 // or all-zero pointee.
@@ -2578,6 +2645,28 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
       ));
     }
     value = zero;
+  }
+  if (typeof dst === "object" && dst !== null && dst.$w !== undefined) {
+    const w = dst.$w;
+    if (w === 0) return;
+    if (dst.$b !== null && typeof dst.$b === "object") {
+      const blk = globalThis.__rt._blk_get(dst.$b);
+      if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
+    }
+    if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+      for (let i = 0; i < count; i++) {
+        globalThis.__rt.write_array({ $b: dst.$b, $o: dst.$o + i * w, $w: w }, value);
+      }
+    } else {
+      const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(dst.$b) : dst.$b;
+      const total = count * w;
+      if (Array.isArray(buf) || (ArrayBuffer.isView(buf) && !(buf instanceof DataView))) {
+        buf.fill(value, dst.$o, dst.$o + total);
+      } else {
+        for (let k = 0; k < total; k++) buf[dst.$o + k] = value;
+      }
+    }
+    return;
   }
   if (typeof dst === "object" && dst !== null && dst.$s === undefined) {
     const db = dst.$b, doff = dst.$o;
@@ -6422,7 +6511,8 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
   return view;
 };
 
-globalThis.__rt.pod_elem_view = (p, count, dag) => {
+globalThis.__rt.pod_elem_view = (p, count, dag, elemOff) => {
+  const add = elemOff || 0;
   if (typeof p === "number") return p;
   if (p === null || p === undefined) return 0;
   if (typeof p.$b === "number") return p;
@@ -6433,17 +6523,18 @@ globalThis.__rt.pod_elem_view = (p, count, dag) => {
   if (globalThis.__rt._pod_unelem_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
     const ub = globalThis.__rt._pod_unelem_of.get(p.$b);
     if (ub !== undefined) {
-      return { $b: ub.buf, $o: ub.off + p.$o * count };
+      return { $b: ub.buf, $o: ub.off + p.$o * count + add };
     }
   }
   if (globalThis.__rt._unelem_elem_of !== null && typeof p.$o === "number" && p.$b !== null && typeof p.$b === "object" && globalThis.__rt._boxed.has(p.$b)) {
     const ue = globalThis.__rt._unelem_elem_of.get(p.$b[0]);
     if (ue !== undefined) {
-      return { $b: ue.buf, $o: ue.off + p.$o * count };
+      return { $b: ue.buf, $o: ue.off + p.$o * count + add };
     }
   }
   if (
     count === 1 &&
+    add === 0 &&
     p.$s === undefined &&
     p.$w === undefined &&
     (typeof p.$o !== "number" || p.$f === 1) &&
@@ -6481,12 +6572,13 @@ globalThis.__rt.pod_elem_view = (p, count, dag) => {
     }
   }
   if (p.$pr !== undefined) {
-    return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o), $o: 0, $pr: p.$pr, $ps: p.$ps };
+    const view = globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o);
+    return add === 0 ? { $b: view, $o: 0, $pr: p.$pr, $ps: p.$ps } : { $b: view, $o: add };
   }
   if (typeof p.$o !== "number" || p.$f === 1) {
-    return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o), $o: 0 };
+    return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o), $o: add };
   }
-  return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag), $o: p.$o * count };
+  return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag), $o: p.$o * count + add };
 };
 
 globalThis.__rt.pod_unelem_view = (p, count, dag) => {
