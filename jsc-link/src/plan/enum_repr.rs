@@ -2029,6 +2029,10 @@ struct NicheCandidate {
 }
 
 /// Computes canonical bottom-up enum representation decisions over `global_types`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "borrows immutable scan sets directly without bundling an intermediate struct"
+)]
 fn select_enum_reprs(
     table: &BTreeMap<JsName, LinkItem>,
     global_types: &BTreeMap<TypeId, TypeDescriptor>,

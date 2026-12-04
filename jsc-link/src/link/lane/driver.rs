@@ -2152,6 +2152,10 @@ impl<'a> LaneDriver<'a> {
 
     /// Stage 6: hoist constant tables and ES2018 BigInts and insert synthesized spill, BigInt, and
     /// byte-string constant items into `self.table`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "installs outputs from stages A, B1, B2, and C into self.table"
+    )]
     fn install_synthesized_items(
         &mut self,
         lowered: &mut Vec<Lowered>,
