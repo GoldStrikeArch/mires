@@ -9,7 +9,7 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::analysis::heap::HeapPlan;
 use crate::diag::Sink;
-use crate::item::{item_map, ItemKind, ItemMap, JsItem, JsName, LinkItem, Linkage};
+use crate::item::{item_map, ItemKind, ItemMap, JsItem, JsName, LinkItem, LinkJir, Linkage};
 use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
 use crate::jir::repr::{Func, OpKind};
 use crate::jir::semantic::{
@@ -132,12 +132,120 @@ impl<'a> LaneIndexes<'a> {
     }
 }
 
+fn clone_jir_shell(jir: &mut LinkJir) -> LinkJir {
+    let summary = jir.summary.take();
+    let body = jir.body.take();
+    let origins = jir.origins.take();
+    let shell = jir.clone();
+    jir.summary = summary;
+    jir.body = body;
+    jir.origins = origins;
+    shell
+}
+
+fn restore_jir_shell(jir: &mut LinkJir, shell: &LinkJir) {
+    let summary = jir.summary.take();
+    let body = jir.body.take();
+    let origins = jir.origins.take();
+    *jir = shell.clone();
+    jir.summary = summary;
+    jir.body = body;
+    jir.origins = origins;
+}
+
+/// Lightweight O(1)-per-item snapshot of each `LinkItem`'s `Arc<Object>` and `Option<Arc<Interns>>`
+/// handles (empty `LinkJir` shells), avoiding full `BTreeMap<JsName, LinkItem>` deep clones for
+/// rare Phase A/C retries.
+struct JirShellSnapshot {
+    shells: Vec<(JsName, LinkJir)>,
+}
+
+impl JirShellSnapshot {
+    fn capture(table: &mut BTreeMap<JsName, LinkItem>) -> Self {
+        let mut shells = Vec::with_capacity(table.len());
+        for (name, item) in table.iter_mut() {
+            if item.jir.interns().is_some() {
+                shells.push((name.clone(), clone_jir_shell(&mut item.jir)));
+            }
+        }
+        Self { shells }
+    }
+
+    fn restore(&self, table: &mut BTreeMap<JsName, LinkItem>) {
+        for (name, shell) in &self.shells {
+            if let Some(item) = table.get_mut(name) {
+                restore_jir_shell(&mut item.jir, shell);
+            }
+        }
+    }
+}
+
+/// Incremental undo log recording original per-item `origins`, `summary`, `body`, and `js` values
+/// displaced while mutating `self.table` in place during Stages 2–4 so a rare Phase C retry
+/// restores `self.table` to its exact Stage A pristine state without cloning the table.
+#[derive(Default)]
+pub(super) struct TableUndoLog {
+    origins: BTreeMap<JsName, Option<crate::jir::origin::OriginTable>>,
+    summaries: BTreeMap<JsName, Option<crate::jir::summary::ItemSummary>>,
+    bodies: BTreeMap<JsName, Option<crate::jir::semantic::Body>>,
+    js: BTreeMap<JsName, String>,
+}
+
+impl TableUndoLog {
+    pub(super) fn record_origins(
+        &mut self,
+        name: &JsName,
+        prev: Option<crate::jir::origin::OriginTable>,
+    ) {
+        self.origins.entry(name.clone()).or_insert(prev);
+    }
+
+    pub(super) fn record_summary(
+        &mut self,
+        name: &JsName,
+        prev: Option<crate::jir::summary::ItemSummary>,
+    ) {
+        self.summaries.entry(name.clone()).or_insert(prev);
+    }
+
+    fn record_body(&mut self, name: &JsName, prev: Option<crate::jir::semantic::Body>) {
+        self.bodies.entry(name.clone()).or_insert(prev);
+    }
+
+    fn record_js(&mut self, name: &JsName, prev: String) {
+        self.js.entry(name.clone()).or_insert(prev);
+    }
+
+    fn restore(&mut self, table: &mut BTreeMap<JsName, LinkItem>) {
+        for (name, prev) in std::mem::take(&mut self.origins) {
+            if let Some(item) = table.get_mut(&name) {
+                item.jir.origins = prev;
+            }
+        }
+        for (name, prev) in std::mem::take(&mut self.summaries) {
+            if let Some(item) = table.get_mut(&name) {
+                item.jir.summary = prev;
+            }
+        }
+        for (name, prev) in std::mem::take(&mut self.bodies) {
+            if let Some(item) = table.get_mut(&name) {
+                item.jir.body = prev;
+            }
+        }
+        for (name, prev) in std::mem::take(&mut self.js) {
+            if let Some(item) = table.get_mut(&name) {
+                item.js = prev;
+            }
+        }
+    }
+}
+
 /// Outputs of Phase A (enum specialization and initial JIR-R build).
 struct StageA {
-    unspecialized_table: Option<BTreeMap<JsName, LinkItem>>,
+    unspec_shells: Option<JirShellSnapshot>,
     enum_excluded: BTreeSet<rcgjs_object::jir::semantic::TypeId>,
     enum_plan: EnumReprPlan,
-    pristine_table: Option<BTreeMap<JsName, LinkItem>>,
+    pristine_shells: Option<JirShellSnapshot>,
 }
 
 /// Installed region-scoped `fat_str` partition (`fat_items` lowered with `fat_str = true`,
@@ -205,7 +313,7 @@ impl InstalledFatRegion {
 /// Outputs of pre-representation Phase O, Phase B1 native types, and post-representation Phase O.
 struct StageB1 {
     funcs: BTreeMap<JsName, Result<Func, Decline>>,
-    work_table: BTreeMap<JsName, LinkItem>,
+    table_undo: TableUndoLog,
     o_stats: OGroup,
     effects: Option<EffectsSummaries>,
     o_range_asserts: u64,
@@ -305,13 +413,31 @@ impl<'a> LaneDriver<'a> {
         let synth = self.prepare_synthetic_names(
             &stage_b2.plan,
             &stage_b1.repr,
-            &stage_b1.work_table,
             stage_b1.fat_region.enabled,
+            &mut stage_b1.table_undo,
         );
         let mut result = self.lower_with_retry(&mut stage_a, &mut stage_b1, &mut stage_b2, &synth);
+        // Remove any tentative ABI or fat-region clones that did not lower `Ok` so downstream
+        // passes (`hoist_consts`, `commit_outcomes`) see the exact same `self.table` entries as
+        // staging clones in a scratch table and copying them in only on `Ok`.
+        if !stage_b2.abi_clone_names.is_empty() || !stage_b1.fat_region.added_items.is_empty() {
+            let lowered_ok: BTreeSet<&JsName> = result
+                .lowered
+                .iter()
+                .filter_map(|(name, res, _, _)| res.is_ok().then_some(name))
+                .collect();
+            for name in stage_b2
+                .abi_clone_names
+                .iter()
+                .chain(stage_b1.fat_region.added_items.iter())
+            {
+                if !lowered_ok.contains(name) {
+                    self.table.remove(name);
+                }
+            }
+        }
         let added_items = self.install_synthesized_items(
             &mut result.lowered,
-            &stage_b1.work_table,
             &stage_b2.plan,
             &stage_a.enum_plan,
             &stage_b2.abi_clone_names,
@@ -333,10 +459,11 @@ impl<'a> LaneDriver<'a> {
     fn run_o_if_enabled(
         &mut self,
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        undo: Option<&mut TableUndoLog>,
     ) -> (OGroup, Option<OGroupCache>) {
         if self.opts.analyzes(OptimizerPass::AstDce) {
             let ctx = self.indexes.o_group_ctx();
-            o_group(self.table, funcs, &ctx, &self.live)
+            o_group(self.table, funcs, &ctx, &self.live, undo)
         } else {
             (OGroup::default(), None)
         }
@@ -353,16 +480,20 @@ impl<'a> LaneDriver<'a> {
         // consistent `TypeTable`. Skipped completely under `Off`.
         let mut enum_excluded: BTreeSet<rcgjs_object::jir::semantic::TypeId> = BTreeSet::new();
         let allow_enum_repr = !crate::lower::js::pass_disabled("enum_repr");
-        let unspecialized_table =
-            (self.opts.is_optimized() && allow_enum_repr).then(|| self.table.clone());
+        let unspec_shells = crate::profile::time("lane.A.clone_unspec", || {
+            (self.opts.is_optimized() && allow_enum_repr)
+                .then(|| JirShellSnapshot::capture(self.table))
+        });
         let mut enum_plan = if allow_enum_repr {
-            crate::plan::enum_repr::specialize_table(
-                self.table,
-                self.reachable,
-                &self.original_names,
-                &enum_excluded,
-                self.opts,
-            )
+            crate::profile::time("lane.A.enum_repr", || {
+                crate::plan::enum_repr::specialize_table(
+                    self.table,
+                    self.reachable,
+                    &self.original_names,
+                    &enum_excluded,
+                    self.opts,
+                )
+            })
         } else {
             EnumReprPlan::default()
         };
@@ -382,10 +513,16 @@ impl<'a> LaneDriver<'a> {
                 .filter_map(|(n, res)| res.is_err().then_some(n.clone()))
                 .collect();
             if !declined_a.is_empty() {
-                if let Some(raw_table) = &unspecialized_table {
+                if let Some(unspec) = &unspec_shells {
                     let prev_len = enum_excluded.len();
+                    let spec_shells = JirShellSnapshot::capture(self.table);
+                    let removed_sentinel = enum_plan
+                        .sentinel_none
+                        .as_ref()
+                        .and_then(|s| self.table.remove(s));
+                    unspec.restore(self.table);
                     crate::plan::enum_repr::collect_item_signature_types(
-                        raw_table,
+                        self.table,
                         &declined_a,
                         &mut enum_excluded,
                     );
@@ -394,7 +531,6 @@ impl<'a> LaneDriver<'a> {
                             self.defined.remove(old_sentinel);
                             self.live.remove(old_sentinel);
                         }
-                        *self.table = raw_table.clone();
                         enum_plan = crate::plan::enum_repr::specialize_table(
                             self.table,
                             self.reachable,
@@ -405,6 +541,11 @@ impl<'a> LaneDriver<'a> {
                         self.install_enum_sentinels(&enum_plan);
                         let ctx = self.indexes.default_analysis_ctx(&default_heap);
                         pristine_funcs = build_funcs(self.table, &self.original_names, &ctx);
+                    } else {
+                        spec_shells.restore(self.table);
+                        if let Some(sentinel) = removed_sentinel {
+                            self.table.insert(sentinel.name.clone(), sentinel);
+                        }
                     }
                 }
             }
@@ -413,23 +554,27 @@ impl<'a> LaneDriver<'a> {
             fold_unused_custom_panic_hook(self.table, &self.live, &mut pristine_funcs);
         }
         let empty_native_bodies = BTreeMap::new();
-        let str_prov = crate::analysis::str_provenance::analyze_plan(
-            self.table,
-            &pristine_funcs,
-            &empty_native_bodies,
-            &self.opts.roots,
-        );
+        let str_prov = crate::profile::time("lane.A.str_prov", || {
+            crate::analysis::str_provenance::analyze_plan(
+                self.table,
+                &pristine_funcs,
+                &empty_native_bodies,
+                &self.opts.roots,
+            )
+        });
         self.indexes.fat_str = str_prov.fat_str;
         self.indexes.str_prov_string_obs = str_prov.string_provenance_observed;
-        let (byte_views, heap, plain_box_only) = refresh_heap_analyses(
-            self.table,
-            &pristine_funcs,
-            &empty_native_bodies,
-            self.opts,
-            &enum_plan,
-            self.indexes.fat_str,
-            self.indexes.str_prov_string_obs,
-        );
+        let (byte_views, heap, plain_box_only) = crate::profile::time("lane.A.heap", || {
+            refresh_heap_analyses(
+                self.table,
+                &pristine_funcs,
+                &empty_native_bodies,
+                self.opts,
+                &enum_plan,
+                self.indexes.fat_str,
+                self.indexes.str_prov_string_obs,
+            )
+        });
         self.indexes.byte_views = byte_views;
         self.indexes.heap = heap;
         self.indexes.plain_box_only = plain_box_only;
@@ -437,13 +582,17 @@ impl<'a> LaneDriver<'a> {
         if std::env::var("RCGJS_SUMMARY_REPORT").is_ok_and(|value| value == "1") {
             crate::analysis::effects::print_report(self.table, &pristine_funcs);
         }
-        let pristine_table = self.opts.is_optimized().then(|| self.table.clone());
+        let pristine_shells = crate::profile::time("lane.A.clone_pristine", || {
+            self.opts
+                .is_optimized()
+                .then(|| JirShellSnapshot::capture(self.table))
+        });
         (
             StageA {
-                unspecialized_table,
+                unspec_shells,
                 enum_excluded,
                 enum_plan,
-                pristine_table,
+                pristine_shells,
             },
             pristine_funcs,
         )
@@ -460,9 +609,14 @@ impl<'a> LaneDriver<'a> {
         stage_a: &StageA,
         mut funcs: BTreeMap<JsName, Result<Func, Decline>>,
     ) -> StageB1 {
+        let mut table_undo = TableUndoLog::default();
         let empty_native_bodies = BTreeMap::new();
-        let (mut o_stats, mut o_cache) =
-            crate::profile::time("lane.O", || self.run_o_if_enabled(&mut funcs));
+        let (mut o_stats, mut o_cache) = crate::profile::time("lane.O", || {
+            self.run_o_if_enabled(
+                &mut funcs,
+                self.opts.is_optimized().then_some(&mut table_undo),
+            )
+        });
         if self.indexes.fat_str && !self.indexes.str_prov_string_obs {
             let post_prov = crate::analysis::str_provenance::analyze_plan(
                 self.table,
@@ -472,15 +626,18 @@ impl<'a> LaneDriver<'a> {
             );
             self.indexes.str_prov_string_obs |= post_prov.string_provenance_observed;
         }
-        let (byte_views, heap, plain_box_only) = refresh_heap_analyses(
-            self.table,
-            &funcs,
-            &empty_native_bodies,
-            self.opts,
-            &stage_a.enum_plan,
-            self.indexes.fat_str,
-            self.indexes.str_prov_string_obs,
-        );
+        let (byte_views, heap, plain_box_only) =
+            crate::profile::time("lane.B1.heap_pre_repr", || {
+                refresh_heap_analyses(
+                    self.table,
+                    &funcs,
+                    &empty_native_bodies,
+                    self.opts,
+                    &stage_a.enum_plan,
+                    self.indexes.fat_str,
+                    self.indexes.str_prov_string_obs,
+                )
+            });
         self.indexes.byte_views = byte_views;
         self.indexes.heap = heap;
         self.indexes.plain_box_only = plain_box_only;
@@ -509,10 +666,9 @@ impl<'a> LaneDriver<'a> {
         } else {
             ReprOutcome::default()
         };
-        let mut work_table = self.table.clone();
         if self.opts.analyzes(OptimizerPass::AstDce) {
             let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
-                crate::opt::prune_drops::run(&work_table, &mut funcs, &self.indexes.heap)
+                crate::opt::prune_drops::run(self.table, &mut funcs, &self.indexes.heap)
             });
             if let Some(cache) = o_cache.as_mut() {
                 cache.mark_dirty(pruned_drops);
@@ -526,21 +682,22 @@ impl<'a> LaneDriver<'a> {
             let ctx = self.indexes.o_group_ctx();
             let post_o = crate::profile::time("lane.O.post_repr", || {
                 o_group_with_cache(
-                    &mut work_table,
+                    self.table,
                     &mut funcs,
                     &ctx,
                     &self.live,
                     true,
                     &mut o_cache,
+                    self.opts.is_optimized().then_some(&mut table_undo),
                 )
             });
             merge_o_stats(&mut o_stats, post_o);
             let post_pruned_drops =
-                crate::opt::prune_drops::run(&work_table, &mut funcs, &self.indexes.heap);
+                crate::opt::prune_drops::run(self.table, &mut funcs, &self.indexes.heap);
             if !post_pruned_drops.is_empty() && crate::opt::pipeline::OPass::Dce.enabled() {
                 let pruned = crate::profile::time("lane.B1.post_prune_invoke", || {
                     crate::opt::prune_invoke::run_checked(
-                        &work_table,
+                        self.table,
                         &mut funcs,
                         &self.live,
                         &self.opts.roots,
@@ -553,7 +710,7 @@ impl<'a> LaneDriver<'a> {
         }
         if self.indexes.fat_str && !self.indexes.str_prov_string_obs {
             let post_prov = crate::analysis::str_provenance::analyze_plan(
-                &work_table,
+                self.table,
                 &funcs,
                 &repr.bodies,
                 &self.opts.roots,
@@ -568,20 +725,22 @@ impl<'a> LaneDriver<'a> {
             // `native_vec_enabled`. Re-emit `repr.bodies` against the upgraded `HeapPlan` when
             // that happens so native bodies and lowered items stay in lockstep instead of clamping
             // the post-O upgrade back down to the stale pre-repr flags.
-            let (_, post_o_heap, _) = refresh_heap_analyses(
-                &work_table,
-                &funcs,
-                &repr.bodies,
-                self.opts,
-                &stage_a.enum_plan,
-                self.indexes.fat_str,
-                self.indexes.str_prov_string_obs,
-            );
+            let (_, post_o_heap, _) = crate::profile::time("lane.B1.heap_post_o_check", || {
+                refresh_heap_analyses(
+                    self.table,
+                    &funcs,
+                    &repr.bodies,
+                    self.opts,
+                    &stage_a.enum_plan,
+                    self.indexes.fat_str,
+                    self.indexes.str_prov_string_obs,
+                )
+            });
             let upgraded = (post_o_heap.native_string_enabled && !pre_repr_native_string)
                 || (post_o_heap.native_vec_enabled && !pre_repr_native_vec);
             if upgraded {
                 let repr_live = crate::analysis::heap::filter_live_for_repr(
-                    &work_table,
+                    self.table,
                     &funcs,
                     &self.live,
                     self.opts,
@@ -594,14 +753,11 @@ impl<'a> LaneDriver<'a> {
                 };
                 let new_repr = crate::profile::time("lane.B1.native_types.post_o", || {
                     crate::plan::native_types::plan_and_commit(
-                        &work_table,
-                        &funcs,
-                        &repr_live,
-                        &repr_cx,
+                        self.table, &funcs, &repr_live, &repr_cx,
                     )
                 });
                 let (_, verify_heap, _) = refresh_heap_analyses(
-                    &work_table,
+                    self.table,
                     &funcs,
                     &new_repr.bodies,
                     self.opts,
@@ -618,22 +774,23 @@ impl<'a> LaneDriver<'a> {
                 }
             }
         }
-        self.refresh_heap_post_repr(
-            &work_table,
-            &funcs,
-            &repr.bodies,
-            &stage_a.enum_plan,
-            pre_repr_native_string,
-            pre_repr_native_vec,
-        );
+        crate::profile::time("lane.B1.heap_post_repr", || {
+            self.refresh_heap_post_repr(
+                &funcs,
+                &repr.bodies,
+                &stage_a.enum_plan,
+                pre_repr_native_string,
+                pre_repr_native_vec,
+            );
+        });
         if self.opts.analyzes(OptimizerPass::AstDce) && self.indexes.heap != pre_refresh_heap {
             let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
             let refreshed_drops =
-                crate::opt::prune_drops::run(&work_table, &mut funcs, &self.indexes.heap);
+                crate::opt::prune_drops::run(self.table, &mut funcs, &self.indexes.heap);
             if !refreshed_drops.is_empty() && crate::opt::pipeline::OPass::Dce.enabled() {
                 let pruned = crate::profile::time("lane.B1.refreshed_prune_invoke", || {
                     crate::opt::prune_invoke::run_checked(
-                        &work_table,
+                        self.table,
                         &mut funcs,
                         &self.live,
                         &self.opts.roots,
@@ -653,15 +810,17 @@ impl<'a> LaneDriver<'a> {
             && crate::lower::bstr::enabled_for(self.opts)
             && !crate::lower::js::pass_disabled("bstr_opt")
         {
-            crate::analysis::str_provenance::compute_fat_region(
-                &work_table,
-                &funcs,
-                &repr.bodies,
-                &self.indexes.vtables,
-                &self.opts.roots,
-                self.indexes.heap.native_string_enabled,
-                fast_direct_bytes,
-            )
+            crate::profile::time("lane.B1.fat_region_plan", || {
+                crate::analysis::str_provenance::compute_fat_region(
+                    self.table,
+                    &funcs,
+                    &repr.bodies,
+                    &self.indexes.vtables,
+                    &self.opts.roots,
+                    self.indexes.heap.native_string_enabled,
+                    fast_direct_bytes,
+                )
+            })
         } else {
             crate::analysis::str_provenance::FatStrRegion::default()
         };
@@ -681,14 +840,15 @@ impl<'a> LaneDriver<'a> {
                 skip_bodies.extend(region_plan.fat_only.iter().cloned());
                 skip_bodies.extend(region_plan.shared_clones.iter().cloned());
             }
-            let fmt_touched =
+            let fmt_touched = crate::profile::time("lane.B1.fmt_kernel", || {
                 crate::lower::semantic_ops::fmt_kernel::commit_universal_native_string_sites(
-                    &work_table,
+                    self.table,
                     &mut funcs,
                     &self.live,
                     &skip_bodies,
                     &self.indexes.items,
-                );
+                )
+            });
             if !fmt_touched.is_empty() {
                 if self.opts.analyzes(OptimizerPass::AstDce)
                     && crate::opt::pipeline::OPass::Dce.enabled()
@@ -696,7 +856,7 @@ impl<'a> LaneDriver<'a> {
                     let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
                     let pruned = crate::profile::time("lane.B1.fmt_prune_invoke", || {
                         crate::opt::prune_invoke::run_checked(
-                            &work_table,
+                            self.table,
                             &mut funcs,
                             &self.live,
                             &self.opts.roots,
@@ -710,7 +870,6 @@ impl<'a> LaneDriver<'a> {
                 // remove the last raw-pointer erasure of `String` / formatted types from
                 // `heap.boxed_defs`; refresh before Phase B2/C.
                 self.refresh_heap_post_repr(
-                    &work_table,
                     &funcs,
                     &repr.bodies,
                     &stage_a.enum_plan,
@@ -721,12 +880,14 @@ impl<'a> LaneDriver<'a> {
             }
         }
 
-        let (fat_region, fat_str_opt) = self.install_fat_region_and_bodies(
-            &mut work_table,
-            &mut funcs,
-            &mut repr.bodies,
-            &region_plan,
-        );
+        let (fat_region, fat_str_opt) = crate::profile::time("lane.B1.install_fat_region", || {
+            self.install_fat_region_and_bodies(
+                &mut funcs,
+                &mut repr.bodies,
+                &region_plan,
+                self.opts.is_optimized().then_some(&mut table_undo),
+            )
+        });
         let (effects, o_range_asserts, o_range_comparisons) =
             o_cache.map_or((None, 0, 0), |cache| {
                 let (summaries, asserts, comps) = cache.into_effects_and_range();
@@ -735,7 +896,7 @@ impl<'a> LaneDriver<'a> {
 
         StageB1 {
             funcs,
-            work_table,
+            table_undo,
             o_stats,
             effects,
             o_range_asserts,
@@ -755,10 +916,10 @@ impl<'a> LaneDriver<'a> {
     )]
     fn install_fat_region_and_bodies(
         &mut self,
-        work_table: &mut BTreeMap<JsName, LinkItem>,
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         repr_bodies: &mut BTreeMap<JsName, NativeBody>,
         region_plan: &crate::analysis::str_provenance::FatStrRegion,
+        mut table_undo: Option<&mut TableUndoLog>,
     ) -> (InstalledFatRegion, FatStrOptCtx) {
         if !self.indexes.fat_str
             || !self.opts.is_optimized()
@@ -790,14 +951,14 @@ impl<'a> LaneDriver<'a> {
             let mut clone_name_map: BTreeMap<JsName, (JsName, ItemId)> = BTreeMap::new();
             let mut orig_id_to_clone: BTreeMap<ItemId, (JsName, ItemId)> = BTreeMap::new();
             for orig_name in &region_plan.shared_clones {
-                let Some(orig_item) = work_table.get(orig_name).cloned() else {
+                let Some(orig_item) = self.table.get(orig_name).cloned() else {
                     continue;
                 };
                 let Some(Ok(orig_func)) = funcs.get(orig_name).cloned() else {
                     continue;
                 };
                 let mut clone_name = JsName::new(format!("{}$fstr", orig_name.as_str()));
-                while work_table.contains_key(&clone_name) || self.defined.contains(&clone_name) {
+                while self.table.contains_key(&clone_name) || self.defined.contains(&clone_name) {
                     next_hash += 1;
                     clone_name = JsName::new(format!("{}$fstr{next_hash}", orig_name.as_str()));
                 }
@@ -831,7 +992,7 @@ impl<'a> LaneDriver<'a> {
                     self.indexes.items.insert(synth_id, entry);
                     installed.added_item_ids.push(synth_id);
                 }
-                work_table.insert(clone_name.clone(), cloned_item);
+                self.table.insert(clone_name.clone(), cloned_item);
                 funcs.insert(clone_name.clone(), Ok(cloned_func));
                 installed.fat_items.insert(clone_name.clone());
                 installed.added_items.insert(clone_name.clone());
@@ -850,7 +1011,7 @@ impl<'a> LaneDriver<'a> {
             let mut vtable_clone_names: BTreeMap<JsName, JsName> = BTreeMap::new();
             for vt_name in &region_plan.shared_vtables {
                 let mut clone_vt = JsName::new(format!("{}$fstr", vt_name.as_str()));
-                while work_table.contains_key(&clone_vt) || self.defined.contains(&clone_vt) {
+                while self.table.contains_key(&clone_vt) || self.defined.contains(&clone_vt) {
                     next_hash += 1;
                     clone_vt = JsName::new(format!("{}$fstr{next_hash}", vt_name.as_str()));
                 }
@@ -902,18 +1063,21 @@ impl<'a> LaneDriver<'a> {
                 }
             };
 
-            // Remap `fat_only_vtables` in place in `work_table`.
+            // Remap `fat_only_vtables` in place in `self.table`.
             for vt_name in &region_plan.fat_only_vtables {
-                if let Some(vt_item) = work_table.get_mut(vt_name) {
+                if let Some(vt_item) = self.table.get_mut(vt_name) {
+                    if let Some(log) = table_undo.as_deref_mut() {
+                        log.record_body(vt_name, vt_item.jir.body.clone());
+                    }
                     remap_vtable_item(vt_item);
                 }
             }
 
-            // Clone and remap `shared_vtables` into `work_table` and build `fat_vtables` index.
+            // Clone and remap `shared_vtables` into `self.table` and build `fat_vtables` index.
             if !vtable_clone_names.is_empty() {
                 let mut fat_vt_idx = self.indexes.vtables.clone();
                 for (orig_vt, clone_vt) in &vtable_clone_names {
-                    if let Some(orig_item) = work_table.get(orig_vt).cloned() {
+                    if let Some(orig_item) = self.table.get(orig_vt).cloned() {
                         let mut cloned_vt =
                             crate::plan::native_types::clone_link_item(orig_item, clone_vt);
                         remap_vtable_item(&mut cloned_vt);
@@ -926,7 +1090,7 @@ impl<'a> LaneDriver<'a> {
                             fat_vt_idx
                                 .insert((*concrete, *trait_ref), clone_vt.as_str().to_owned());
                         }
-                        work_table.insert(clone_vt.clone(), cloned_vt);
+                        self.table.insert(clone_vt.clone(), cloned_vt);
                         installed.fat_items.insert(clone_vt.clone());
                         installed.added_items.insert(clone_vt.clone());
                     }
@@ -937,7 +1101,7 @@ impl<'a> LaneDriver<'a> {
             // Install thin `$f2b` downward exit adapters for large shared single-`&str`-param
             // callees kept in `!R` (`fat_str = false`).
             for (exit_name, &str_param_idx) in &region_plan.exit_str_params {
-                let Some(exit_item) = work_table.get(exit_name).cloned() else {
+                let Some(exit_item) = self.table.get(exit_name).cloned() else {
                     continue;
                 };
                 let Some(Ok(exit_func)) = funcs.get(exit_name) else {
@@ -947,7 +1111,7 @@ impl<'a> LaneDriver<'a> {
                 let param_count = exit_func.sig.arguments.len();
                 let has_loc = exit_func.sig.abi.caller_location;
                 let mut adapter_name = JsName::new(format!("{}$f2b", exit_name.as_str()));
-                while work_table.contains_key(&adapter_name) || self.defined.contains(&adapter_name)
+                while self.table.contains_key(&adapter_name) || self.defined.contains(&adapter_name)
                 {
                     next_hash += 1;
                     adapter_name = JsName::new(format!("{}$f2b{next_hash}", exit_name.as_str()));
@@ -1016,7 +1180,7 @@ impl<'a> LaneDriver<'a> {
                     self.indexes.items.insert(synth_id, entry);
                     installed.added_item_ids.push(synth_id);
                 }
-                work_table.insert(adapter_name.clone(), adapter_item);
+                self.table.insert(adapter_name.clone(), adapter_item);
                 repr_bodies.insert(adapter_name.clone(), adapter_body);
                 installed.fat_items.insert(adapter_name.clone());
                 installed.added_items.insert(adapter_name.clone());
@@ -1037,7 +1201,7 @@ impl<'a> LaneDriver<'a> {
                     let Some(Ok(func)) = funcs.get_mut(fname) else {
                         continue;
                     };
-                    let Some(interns) = work_table.get(fname).and_then(|i| i.jir.interns()) else {
+                    let Some(interns) = self.table.get(fname).and_then(|i| i.jir.interns()) else {
                         continue;
                     };
                     for block in &mut func.blocks {
@@ -1069,7 +1233,7 @@ impl<'a> LaneDriver<'a> {
 
             // Install thin `$b2f` boundary entry adapters for any `!R -> R` entry with 1 `&str` param.
             for (entry_name, &str_param_idx) in &region_plan.entry_str_params {
-                let Some(entry_item) = work_table.get(entry_name).cloned() else {
+                let Some(entry_item) = self.table.get(entry_name).cloned() else {
                     continue;
                 };
                 let Some(Ok(entry_func)) = funcs.get(entry_name) else {
@@ -1079,7 +1243,7 @@ impl<'a> LaneDriver<'a> {
                 let param_count = entry_func.sig.arguments.len();
                 let has_loc = entry_func.sig.abi.caller_location;
                 let mut adapter_name = JsName::new(format!("{}$b2f", entry_name.as_str()));
-                while work_table.contains_key(&adapter_name) || self.defined.contains(&adapter_name)
+                while self.table.contains_key(&adapter_name) || self.defined.contains(&adapter_name)
                 {
                     next_hash += 1;
                     adapter_name = JsName::new(format!("{}$b2f{next_hash}", entry_name.as_str()));
@@ -1108,7 +1272,7 @@ impl<'a> LaneDriver<'a> {
                 };
                 let adapter_item =
                     crate::plan::native_types::clone_link_item(entry_item, &adapter_name);
-                work_table.insert(adapter_name.clone(), adapter_item);
+                self.table.insert(adapter_name.clone(), adapter_item);
                 repr_bodies.insert(adapter_name.clone(), adapter_body);
                 installed.fat_items.insert(adapter_name.clone());
                 installed.added_items.insert(adapter_name.clone());
@@ -1165,7 +1329,7 @@ impl<'a> LaneDriver<'a> {
         let offered_set: BTreeSet<JsName> = self.names.iter().cloned().collect();
         if fast_direct_bytes {
             let mut fast_ops = Vec::new();
-            for (name, item) in work_table.iter() {
+            for (name, item) in self.table.iter() {
                 if !self.live.contains(name)
                     || !offered_set.contains(name)
                     || repr_bodies.contains_key(name)
@@ -1189,11 +1353,11 @@ impl<'a> LaneDriver<'a> {
             }
             for (name, orig_id, op, native_body, cmp_variants) in fast_ops {
                 let installed_name = if installed.enabled {
-                    let Some(orig_item) = work_table.get(&name).cloned() else {
+                    let Some(orig_item) = self.table.get(&name).cloned() else {
                         continue;
                     };
                     let mut clone_name = JsName::new(format!("{}$fstr", name.as_str()));
-                    while work_table.contains_key(&clone_name) || self.defined.contains(&clone_name)
+                    while self.table.contains_key(&clone_name) || self.defined.contains(&clone_name)
                     {
                         next_hash += 1;
                         clone_name = JsName::new(format!("{}$fstr{next_hash}", name.as_str()));
@@ -1225,7 +1389,7 @@ impl<'a> LaneDriver<'a> {
                         self.indexes.items.insert(synth_id, entry);
                         installed.added_item_ids.push(synth_id);
                     }
-                    work_table.insert(clone_name.clone(), cloned_item);
+                    self.table.insert(clone_name.clone(), cloned_item);
                     repr_bodies.insert(clone_name.clone(), native_body);
                     installed.fat_items.insert(clone_name.clone());
                     installed.added_items.insert(clone_name.clone());
@@ -1275,7 +1439,7 @@ impl<'a> LaneDriver<'a> {
             let mut bridge_targets: BTreeMap<JsName, StandardOperation> = BTreeMap::new();
             let mut unbridgeable = false;
             if !installed.enabled {
-                for (name, item) in work_table.iter() {
+                for (name, item) in self.table.iter() {
                     if !self.live.contains(name) || !offered_set.contains(name) {
                         continue;
                     }
@@ -1295,7 +1459,7 @@ impl<'a> LaneDriver<'a> {
                     continue;
                 }
                 let Ok(func) = entry else { continue };
-                let Some(interns) = work_table.get(fname).and_then(|item| item.jir.interns())
+                let Some(interns) = self.table.get(fname).and_then(|item| item.jir.interns())
                 else {
                     continue;
                 };
@@ -1320,7 +1484,7 @@ impl<'a> LaneDriver<'a> {
                             };
                             let target_name = JsName::new(target_str.to_owned());
                             if !offered_set.contains(&target_name)
-                                || !work_table.contains_key(&target_name)
+                                || !self.table.contains_key(&target_name)
                             {
                                 unbridgeable = true;
                                 continue;
@@ -1337,12 +1501,12 @@ impl<'a> LaneDriver<'a> {
             } else {
                 for (target_name, op) in bridge_targets {
                     let installed_name = if installed.enabled {
-                        let Some(orig_item) = work_table.get(&target_name).cloned() else {
+                        let Some(orig_item) = self.table.get(&target_name).cloned() else {
                             continue;
                         };
                         let orig_id = orig_item.jir.body.as_ref().map(|b| b.item);
                         let mut clone_name = JsName::new(format!("{}$fstr", target_name.as_str()));
-                        while work_table.contains_key(&clone_name)
+                        while self.table.contains_key(&clone_name)
                             || self.defined.contains(&clone_name)
                         {
                             next_hash += 1;
@@ -1379,7 +1543,7 @@ impl<'a> LaneDriver<'a> {
                             }
                             fat_std_id_retargets.insert(oid, synth_id);
                         }
-                        work_table.insert(clone_name.clone(), cloned_item);
+                        self.table.insert(clone_name.clone(), cloned_item);
                         repr_bodies.insert(clone_name.clone(), build_fat_str_nstr_bridge_body(op));
                         installed.fat_items.insert(clone_name.clone());
                         installed.added_items.insert(clone_name.clone());
@@ -1448,7 +1612,7 @@ impl<'a> LaneDriver<'a> {
                 let Some(Ok(func)) = funcs.get_mut(fname) else {
                     continue;
                 };
-                let Some(interns) = work_table.get(fname).and_then(|i| i.jir.interns()) else {
+                let Some(interns) = self.table.get(fname).and_then(|i| i.jir.interns()) else {
                     continue;
                 };
                 for block in &mut func.blocks {
@@ -1487,7 +1651,6 @@ impl<'a> LaneDriver<'a> {
 
     fn refresh_heap_post_repr(
         &mut self,
-        work_table: &BTreeMap<JsName, LinkItem>,
         funcs: &BTreeMap<JsName, Result<Func, Decline>>,
         repr_bodies: &BTreeMap<JsName, NativeBody>,
         enum_plan: &EnumReprPlan,
@@ -1495,7 +1658,7 @@ impl<'a> LaneDriver<'a> {
         pre_repr_native_vec: bool,
     ) {
         let (byte_views, mut heap, plain_box_only) = refresh_heap_analyses(
-            work_table,
+            self.table,
             funcs,
             repr_bodies,
             self.opts,
@@ -1515,7 +1678,7 @@ impl<'a> LaneDriver<'a> {
     }
 
     /// Stage 3: plan and locally cost-screen the Phase B2 flat direct-call ABI and install ABI
-    /// clones into `work_table` / `funcs`.
+    /// clones into `self.table` / `funcs`.
     fn plan_and_price_abi(&mut self, stage_b1: &mut StageB1) -> StageB2 {
         let mut abi_excluded: BTreeSet<crate::jir::semantic::ItemId> = stage_b1
             .repr
@@ -1548,7 +1711,7 @@ impl<'a> LaneDriver<'a> {
         } else {
             crate::profile::time("lane.B2.abi_flat", || {
                 crate::plan::abi_flat::plan_excluding_with_fat_str(
-                    &stage_b1.work_table,
+                    self.table,
                     &stage_b1.funcs,
                     self.opts,
                     &abi_excluded,
@@ -1562,7 +1725,7 @@ impl<'a> LaneDriver<'a> {
             let _scope = crate::profile::scope("lane.B2.physical");
             let ctx = self.indexes.ctx();
             let screener = LocalAbiScreener::new(
-                &stage_b1.work_table,
+                self.table,
                 &stage_b1.funcs,
                 &ctx,
                 stage_b1.repr.has_native_map,
@@ -1575,7 +1738,7 @@ impl<'a> LaneDriver<'a> {
         }
         let abi_clone_names: BTreeSet<JsName> = plan.clones().keys().cloned().collect();
         if self.opts.is_optimized() {
-            plan.install_clones(&mut stage_b1.work_table, &mut stage_b1.funcs);
+            plan.install_clones(self.table, &mut stage_b1.funcs);
             for clone in &abi_clone_names {
                 self.names.push(clone.clone());
                 self.defined.insert(clone.clone());
@@ -1596,8 +1759,8 @@ impl<'a> LaneDriver<'a> {
         &mut self,
         plan: &AbiPlan,
         repr: &ReprOutcome,
-        work_table: &BTreeMap<JsName, LinkItem>,
         fat_region_enabled: bool,
+        table_undo: &mut TableUndoLog,
     ) -> SyntheticNames {
         // A spill register is an item the lane is about to add, so a lowering that names one names
         // something the link step has prepared. Known before phase C prints anything, because that
@@ -1622,7 +1785,7 @@ impl<'a> LaneDriver<'a> {
             }
         }
         for helper in
-            crate::lower::js::value::all_large_enum_clone_helper_names(work_table, self.reachable)
+            crate::lower::js::value::all_large_enum_clone_helper_names(self.table, self.reachable)
         {
             if !self.table.contains_key(&helper) {
                 self.defined.insert(helper.clone());
@@ -1634,6 +1797,7 @@ impl<'a> LaneDriver<'a> {
             && crate::lower::bstr::enabled_for(self.opts)
             && !crate::lower::js::pass_disabled("bstr_opt")
         {
+            let record_undo = self.opts.is_optimized();
             for (name, item) in self.table.iter_mut() {
                 if item.kind == rcgjs_object::object::ItemKind::Const
                     && name.as_str().starts_with("loc$h")
@@ -1642,7 +1806,10 @@ impl<'a> LaneDriver<'a> {
                     if let Some(rewritten) =
                         crate::link::hoist_consts::rewrite_bstr_location_const_item(&item.js)
                     {
-                        item.js = rewritten;
+                        let prev = std::mem::replace(&mut item.js, rewritten);
+                        if record_undo {
+                            table_undo.record_js(name, prev);
+                        }
                     }
                 }
             }
@@ -1672,7 +1839,7 @@ impl<'a> LaneDriver<'a> {
         // is allocated around every name the program spells, its first-pass clones and registers
         // included; a retry spells a subset of those.
         let bigint_names = if self.opts.ecma_target == crate::opts::EcmaTarget::Es2018 {
-            crate::lower::bigint::BigIntNames::allocate(work_table, plan.spill_names())
+            crate::lower::bigint::BigIntNames::allocate(self.table, plan.spill_names())
         } else {
             None
         };
@@ -1701,21 +1868,23 @@ impl<'a> LaneDriver<'a> {
         loop {
             {
                 let _rewrite_scope = crate::profile::scope("lane.rewrite");
-                stage_b2.plan.rewrite(&mut funcs, &stage_b1.work_table);
+                stage_b2.plan.rewrite(&mut funcs, self.table);
             }
             for helper in active_soa_helpers.drain(..) {
                 self.defined.remove(&helper);
                 self.live.remove(&helper);
             }
             let soa_plan = if soa_allowed && emitting_plans {
-                Arc::new(crate::plan::soa_vec::plan(
-                    &stage_b1.work_table,
-                    &funcs,
-                    &stage_b1.repr.bodies,
-                    &self.live,
-                    self.opts,
-                    &self.indexes.heap,
-                ))
+                crate::profile::time("lane.C.soa_plan", || {
+                    Arc::new(crate::plan::soa_vec::plan(
+                        self.table,
+                        &funcs,
+                        &stage_b1.repr.bodies,
+                        &self.live,
+                        self.opts,
+                        &self.indexes.heap,
+                    ))
+                })
             } else {
                 Arc::new(SoaPlan::default())
             };
@@ -1729,7 +1898,7 @@ impl<'a> LaneDriver<'a> {
             let (lowered, retry) = crate::profile::time("lane.C.lower_all", || {
                 let ctx = self.indexes.ctx();
                 let lcx = LowerAllCx {
-                    table: &stage_b1.work_table,
+                    table: self.table,
                     names: &self.names,
                     ctx: &ctx,
                     plan: &stage_b2.plan,
@@ -1745,7 +1914,8 @@ impl<'a> LaneDriver<'a> {
                 lower_all(&lcx, funcs)
             });
 
-            let enum_conflict_items = find_enum_conflicts(stage_a, &lowered, enum_retries);
+            let enum_conflict_items =
+                self.find_enum_conflicts(stage_a, stage_b1, stage_b2, &lowered, enum_retries);
             let needs_retry = !enum_conflict_items.is_empty()
                 || (retry
                     && (!stage_b2.plan.is_empty()
@@ -1774,6 +1944,60 @@ impl<'a> LaneDriver<'a> {
         }
     }
 
+    fn find_enum_conflicts(
+        &mut self,
+        stage_a: &StageA,
+        stage_b1: &StageB1,
+        stage_b2: &StageB2,
+        lowered: &[Lowered],
+        enum_retries: u32,
+    ) -> Vec<JsName> {
+        if stage_a.enum_plan.is_empty() || enum_retries >= 2 {
+            return Vec::new();
+        }
+        let declined_c: Vec<JsName> = lowered
+            .iter()
+            .filter_map(|(n, res, _, _)| res.is_err().then_some(n.clone()))
+            .collect();
+        if declined_c.is_empty() {
+            return Vec::new();
+        }
+        let Some(unspec) = &stage_a.unspec_shells else {
+            return Vec::new();
+        };
+        let saved_shells = JirShellSnapshot::capture(self.table);
+        let mut removed: Vec<LinkItem> = Vec::new();
+        for name in stage_b2
+            .abi_clone_names
+            .iter()
+            .chain(stage_b1.fat_region.added_items.iter())
+            .chain(stage_a.enum_plan.sentinel_none.iter())
+        {
+            if let Some(item) = self.table.remove(name) {
+                removed.push(item);
+            }
+        }
+        unspec.restore(self.table);
+        let mut sig_tys = BTreeSet::new();
+        crate::plan::enum_repr::collect_item_signature_types(self.table, &declined_c, &mut sig_tys);
+        for item in removed {
+            self.table.insert(item.name.clone(), item);
+        }
+        saved_shells.restore(self.table);
+        if sig_tys.iter().any(|t| {
+            stage_a.enum_plan.decisions.contains_key(t)
+                || stage_a
+                    .enum_plan
+                    .smi_u32_fields
+                    .iter()
+                    .any(|(st, _)| st == t)
+        }) {
+            declined_c
+        } else {
+            Vec::new()
+        }
+    }
+
     fn reset_for_retry(
         &mut self,
         stage_a: &mut StageA,
@@ -1792,10 +2016,12 @@ impl<'a> LaneDriver<'a> {
         }
         stage_b1.repr = stage_b1.repr.emptied();
         for clone in &stage_b2.abi_clone_names {
+            self.table.remove(clone);
             self.defined.remove(clone);
             self.live.remove(clone);
         }
         for added in &stage_b1.fat_region.added_items {
+            self.table.remove(added);
             self.defined.remove(added);
             self.live.remove(added);
         }
@@ -1804,18 +2030,20 @@ impl<'a> LaneDriver<'a> {
         }
         stage_b1.fat_region = InstalledFatRegion::default();
         self.names.clone_from(&self.original_names);
+        stage_b1.table_undo.restore(self.table);
         if !enum_conflict_items.is_empty() {
-            if let Some(raw_table) = &stage_a.unspecialized_table {
+            if let Some(unspec) = &stage_a.unspec_shells {
                 if let Some(old_sentinel) = &stage_a.enum_plan.sentinel_none {
+                    self.table.remove(old_sentinel);
                     self.defined.remove(old_sentinel);
                     self.live.remove(old_sentinel);
                 }
+                unspec.restore(self.table);
                 crate::plan::enum_repr::collect_item_signature_types(
-                    raw_table,
+                    self.table,
                     enum_conflict_items,
                     &mut stage_a.enum_excluded,
                 );
-                *self.table = raw_table.clone();
                 stage_a.enum_plan = crate::plan::enum_repr::specialize_table(
                     self.table,
                     self.reachable,
@@ -1824,11 +2052,12 @@ impl<'a> LaneDriver<'a> {
                     self.opts,
                 );
                 self.install_enum_sentinels(&stage_a.enum_plan);
-            } else if let Some(pristine_table) = &stage_a.pristine_table {
-                *self.table = pristine_table.clone();
+                stage_a.pristine_shells = Some(JirShellSnapshot::capture(self.table));
+            } else if let Some(pristine) = &stage_a.pristine_shells {
+                pristine.restore(self.table);
             }
-        } else if let Some(pristine_table) = &stage_a.pristine_table {
-            *self.table = pristine_table.clone();
+        } else if let Some(pristine) = &stage_a.pristine_shells {
+            pristine.restore(self.table);
         }
         let mut funcs = {
             let ctx = self.indexes.ctx();
@@ -1840,24 +2069,27 @@ impl<'a> LaneDriver<'a> {
         // The O group re-runs on the pristine table and Funcs (both `run_o` and `post_o`,
         // matching a plan-less run), so the retried program is byte-identical to
         // `js-jir-flat-abi=off`.
-        let (retry_o, mut retry_cache) = self.run_o_if_enabled(&mut funcs);
+        let (retry_o, mut retry_cache) = self.run_o_if_enabled(
+            &mut funcs,
+            self.opts.is_optimized().then_some(&mut stage_b1.table_undo),
+        );
         stage_b1.o_stats = retry_o;
-        stage_b1.work_table = self.table.clone();
         if self.opts.is_optimized() && self.opts.analyzes(OptimizerPass::AstDce) {
             let ctx = self.indexes.o_group_ctx();
             let post_o = o_group_with_cache(
-                &mut stage_b1.work_table,
+                self.table,
                 &mut funcs,
                 &ctx,
                 &self.live,
                 true,
                 &mut retry_cache,
+                Some(&mut stage_b1.table_undo),
             );
             merge_o_stats(&mut stage_b1.o_stats, post_o);
         }
         if self.indexes.fat_str && !self.indexes.str_prov_string_obs {
             let post_prov = crate::analysis::str_provenance::analyze_plan(
-                &stage_b1.work_table,
+                self.table,
                 &funcs,
                 &stage_b1.repr.bodies,
                 &self.opts.roots,
@@ -1873,7 +2105,7 @@ impl<'a> LaneDriver<'a> {
         stage_b1.o_range_asserts = o_range_asserts;
         stage_b1.o_range_comparisons = o_range_comparisons;
         let (byte_views, mut heap, plain_box_only) = refresh_heap_analyses(
-            &stage_b1.work_table,
+            self.table,
             &funcs,
             &stage_b1.repr.bodies,
             self.opts,
@@ -1894,7 +2126,7 @@ impl<'a> LaneDriver<'a> {
             && !crate::lower::js::pass_disabled("bstr_opt")
         {
             crate::analysis::str_provenance::compute_fat_region(
-                &stage_b1.work_table,
+                self.table,
                 &funcs,
                 &stage_b1.repr.bodies,
                 &self.indexes.vtables,
@@ -1908,10 +2140,10 @@ impl<'a> LaneDriver<'a> {
             crate::analysis::str_provenance::FatStrRegion::default()
         };
         let (fat_region, fat_str_opt) = self.install_fat_region_and_bodies(
-            &mut stage_b1.work_table,
             &mut funcs,
             &mut stage_b1.repr.bodies,
             &region_plan,
+            self.opts.is_optimized().then_some(&mut stage_b1.table_undo),
         );
         stage_b1.fat_region = fat_region;
         stage_b1.fat_str_opt = fat_str_opt;
@@ -1920,14 +2152,9 @@ impl<'a> LaneDriver<'a> {
 
     /// Stage 6: hoist constant tables and ES2018 BigInts and insert synthesized spill, BigInt, and
     /// byte-string constant items into `self.table`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "stage 6 aggregates lowered items and plans produced across stages 1-5"
-    )]
     fn install_synthesized_items(
         &mut self,
         lowered: &mut Vec<Lowered>,
-        work_table: &BTreeMap<JsName, LinkItem>,
         plan: &AbiPlan,
         enum_plan: &EnumReprPlan,
         abi_clone_names: &BTreeSet<JsName>,
@@ -1954,7 +2181,7 @@ impl<'a> LaneDriver<'a> {
         }
         let existing_names: BTreeSet<JsName> = self.table.keys().cloned().collect();
         for (helper_name, helper_lowering) in crate::lower::js::value::needed_enum_clone_lowerings(
-            work_table,
+            self.table,
             self.reachable,
             &clone_referenced,
             &existing_names,
@@ -2081,14 +2308,16 @@ impl<'a> LaneDriver<'a> {
         }
         if self.opts.is_optimized() {
             if !crate::lower::js::pass_disabled("hoist_consts") {
-                added_items |= crate::link::hoist_consts::run(
-                    self.table,
-                    lowered,
-                    &mut self.defined,
-                    &mut self.live,
-                    self.opts,
-                    self.indexes.fat_str,
-                );
+                added_items |= crate::profile::time("lane.S6.hoist_consts", || {
+                    crate::link::hoist_consts::run(
+                        self.table,
+                        lowered,
+                        &mut self.defined,
+                        &mut self.live,
+                        self.opts,
+                        self.indexes.fat_str,
+                    )
+                });
             }
             if self.indexes.fat_str
                 && fat_region.enabled
@@ -2199,29 +2428,20 @@ impl<'a> LaneDriver<'a> {
         );
         let mut witnesses_failed: u64 =
             u64::from(stage_b1.o_stats.witnesses_failed + stage_b1.o_stats.inline.witnesses_failed);
-        for (name, lowering_res, _, _) in &result.lowered {
-            if !self.table.contains_key(name)
-                && lowering_res.is_ok()
-                && (stage_b2.abi_clone_names.contains(name)
-                    || stage_b1.fat_region.added_items.contains(name))
-            {
-                if let Some(clone) = stage_b1.work_table.get(name).cloned() {
-                    self.table.insert(name.clone(), clone);
-                }
-            }
-        }
-        let prepared_commits = prepare_commits(
-            self.table,
-            &self.defined,
-            &self.live,
-            self.opts,
-            self.indexes.fat_str,
-            self.indexes.plain_box_only,
-            &stage_b1.fat_region,
-            &stage_b2.plan,
-            &stage_b1.fat_str_opt,
-            result.lowered,
-        );
+        let prepared_commits = crate::profile::time("lane.S7.prepare_commits", || {
+            prepare_commits(
+                self.table,
+                &self.defined,
+                &self.live,
+                self.opts,
+                self.indexes.fat_str,
+                self.indexes.plain_box_only,
+                &stage_b1.fat_region,
+                &stage_b2.plan,
+                &stage_b1.fat_str_opt,
+                result.lowered,
+            )
+        });
         let mut outcomes = BTreeMap::new();
         for prepared in prepared_commits {
             range_asserts += u64::from(prepared.stats.asserts_removed);
@@ -2413,36 +2633,6 @@ fn record_applied_passes(
         if opts.applies(OptimizerPass::AstDce) {
             passes.applied.devirt += 1;
         }
-    }
-}
-
-fn find_enum_conflicts(stage_a: &StageA, lowered: &[Lowered], enum_retries: u32) -> Vec<JsName> {
-    if stage_a.enum_plan.is_empty() || enum_retries >= 2 {
-        return Vec::new();
-    }
-    let declined_c: Vec<JsName> = lowered
-        .iter()
-        .filter_map(|(n, res, _, _)| res.is_err().then_some(n.clone()))
-        .collect();
-    if declined_c.is_empty() {
-        return Vec::new();
-    }
-    let Some(raw_table) = &stage_a.unspecialized_table else {
-        return Vec::new();
-    };
-    let mut sig_tys = BTreeSet::new();
-    crate::plan::enum_repr::collect_item_signature_types(raw_table, &declined_c, &mut sig_tys);
-    if sig_tys.iter().any(|t| {
-        stage_a.enum_plan.decisions.contains_key(t)
-            || stage_a
-                .enum_plan
-                .smi_u32_fields
-                .iter()
-                .any(|(st, _)| st == t)
-    }) {
-        declined_c
-    } else {
-        Vec::new()
     }
 }
 
@@ -3682,6 +3872,65 @@ struct PreparedCommit {
     action: CommitAction,
 }
 
+/// Fast O(prefix) pre-filter matching `post_opt::coalesce::collect_candidates(..., 221)`:
+/// returns `true` iff `decl` is a `FunctionDecl` whose leading `let`/`const` prefix declares at
+/// least 221 uninitialized `let` locals.
+fn has_coalesce_uninit_threshold(decl: &jsast::Stmt) -> bool {
+    let jsast::Stmt::FunctionDecl { body, .. } = decl else {
+        return false;
+    };
+    let mut uninit = 0usize;
+    for stmt in body {
+        match stmt {
+            jsast::Stmt::Let(_, init) => {
+                if init.is_none() {
+                    uninit += 1;
+                    if uninit >= 221 {
+                        return true;
+                    }
+                }
+            }
+            jsast::Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    if init.is_none() {
+                        uninit += 1;
+                        if uninit >= 221 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            jsast::Stmt::Const(_, _) => {}
+            _ => break,
+        }
+    }
+    false
+}
+
+fn stmt_shallow_weight(stmt: &jsast::Stmt) -> usize {
+    match stmt {
+        jsast::Stmt::Lets(decls) => decls.len().max(1),
+        jsast::Stmt::Switch(_, cases) => cases.iter().map(|c| c.body.len() + 1).sum::<usize>() + 1,
+        jsast::Stmt::LoopForever(_, body) | jsast::Stmt::While(_, body) => {
+            body.iter().map(stmt_shallow_weight).sum::<usize>() + 1
+        }
+        jsast::Stmt::If(_, then_b, else_b) => {
+            1 + then_b.len() + else_b.as_ref().map_or(0, Vec::len)
+        }
+        jsast::Stmt::TryCatch { body, handler, .. } => 1 + body.len() + handler.len(),
+        jsast::Stmt::Labeled(_, inner) => stmt_shallow_weight(inner) + 1,
+        _ => 1,
+    }
+}
+
+fn decl_work_weight(item: &LoweredItem) -> usize {
+    let body_weight = match &item.decl {
+        jsast::Stmt::FunctionDecl { body, .. } => body.iter().map(stmt_shallow_weight).sum(),
+        _ => 1,
+    };
+    body_weight + item.names.len() + item.refs.len()
+}
+
 /// Runs the pure per-item rewrite, local coalescing, local shortening, and JS printing passes in
 /// parallel while preserving the exact input order for diagnostic reporting and table installation.
 #[allow(
@@ -3702,6 +3951,7 @@ fn prepare_commits(
 ) -> Vec<PreparedCommit> {
     let needs_telemetry = opts.needs_lane_telemetry();
     let run_bstr_opt = !crate::lower::js::pass_disabled("bstr_opt");
+    let run_post_opt = !crate::lower::js::pass_disabled("post_opt");
     let mut fat_str_opt = fat_str_opt_base.clone();
     if run_bstr_opt && fat_str && opts.is_optimized() && crate::lower::bstr::enabled_for(opts) {
         for (_, res, _, _) in &lowered {
@@ -3750,12 +4000,37 @@ fn prepare_commits(
     } else {
         BTreeSet::new()
     };
-    let recursive_fns = opts.is_optimized().then(|| {
-        crate::lower::js::post_opt::recursive_function_names(
-            lowered
+    let needs_coalesce = run_post_opt
+        && opts.is_optimized()
+        && lowered.iter().any(|(_, res, _, _)| {
+            res.as_ref()
+                .is_ok_and(|item| has_coalesce_uninit_threshold(&item.decl))
+        });
+    let recursive_fns = needs_coalesce.then(|| {
+        if crate::par::num_threads() <= 1 {
+            crate::lower::js::post_opt::recursive_function_names(
+                lowered
+                    .iter()
+                    .filter_map(|(_, res, _, _)| res.as_ref().ok().map(|item| &item.decl)),
+            )
+        } else {
+            let decls: Vec<&jsast::Stmt> = lowered
                 .iter()
-                .filter_map(|(_, res, _, _)| res.as_ref().ok().map(|item| &item.decl)),
-        )
+                .filter_map(|(_, res, _, _)| res.as_ref().ok().map(|item| &item.decl))
+                .collect();
+            crate::lower::js::post_opt::recursive_function_names_par(&decls)
+        }
+    });
+    let verify_cfg = crate::opt::witness::enabled().then(|| {
+        let mut known_globals: BTreeSet<&str> = defined.iter().map(JsName::as_str).collect();
+        for spill in plan.spill_names() {
+            known_globals.insert(spill.as_str());
+        }
+        crate::lower::js::verify_ast::VerifyConfig {
+            spills: plan.spill_names(),
+            spills_exact: true,
+            known_globals,
+        }
     });
     let apply_ctx = ApplyCtx {
         defined,
@@ -3764,18 +4039,13 @@ fn prepare_commits(
         ascii_statics: &ascii_statics,
         fat_str_opt: &fat_str_opt,
         plain_box_only,
-        spills: plan.spill_names(),
+        verify_cfg: verify_cfg.as_ref(),
     };
     let total = lowered.len();
     let mut work: Vec<(usize, Lowered)> = lowered.into_iter().enumerate().collect();
     work.sort_by(|(a_idx, a), (b_idx, b)| {
-        let stmts = |entry: &Lowered| {
-            entry.1.as_ref().ok().map_or(0, |item| match &item.decl {
-                jsast::Stmt::FunctionDecl { body, .. } => body.len(),
-                _ => 0,
-            })
-        };
-        stmts(b).cmp(&stmts(a)).then_with(|| a_idx.cmp(b_idx))
+        let weight = |entry: &Lowered| entry.1.as_ref().ok().map_or(0, decl_work_weight);
+        weight(b).cmp(&weight(a)).then_with(|| a_idx.cmp(b_idx))
     });
     let prepared = crate::par::map_owned(work, |(idx, (name, lowering_res, stats, alloc))| {
         let js_alloc_json = if needs_telemetry {
@@ -3833,7 +4103,7 @@ struct ApplyCtx<'a> {
     ascii_statics: &'a BTreeSet<String>,
     fat_str_opt: &'a FatStrOptCtx,
     plain_box_only: bool,
-    spills: &'a [JsName],
+    verify_cfg: Option<&'a crate::lower::js::verify_ast::VerifyConfig<'a>>,
 }
 
 /// Validates, post-rewrites, coalesces locals, shortens locals, and prints one lowering without
@@ -3852,7 +4122,7 @@ fn prepare_apply(
         ascii_statics,
         fat_str_opt,
         plain_box_only,
-        spills,
+        verify_cfg,
     } = *ctx;
     // Validate that the lowerer's declared `refs` match its emitted declaration BEFORE `bstr::rewrite`
     // rewrites `__rt.*` calls and updates `lowered.refs` accordingly.
@@ -3874,6 +4144,7 @@ fn prepare_apply(
     // byte-string ones (`lower/bstr.rs`).
     // A helper that became a property read (`str_len`) or nothing (`native_str_wf`) takes its
     // `__rt` mention with it, so the refs are the rewritten declaration's.
+    let mut rewrote_decl = false;
     if !fat_str && crate::lower::bstr::enabled_for(opts) {
         if run_bstr_opt {
             crate::lower::bstr::rewrite_with_ascii_statics(&mut lowered.decl, opts, ascii_statics);
@@ -3890,33 +4161,29 @@ fn prepare_apply(
                 &empty_statics,
             );
         }
-        lowered.refs = refs_of(&lowered.decl, &item.name);
+        rewrote_decl = true;
     } else if run_bstr_opt
         && fat_str
         && opts.is_optimized()
         && crate::lower::bstr::enabled_for(opts)
     {
         crate::lower::bstr::rewrite_fat_str_decl(&mut lowered.decl, fat_str_opt);
-        lowered.refs = refs_of(&lowered.decl, &item.name);
+        rewrote_decl = true;
     }
     if run_bstr_opt && opts.is_optimized() && plain_box_only {
         crate::lower::bstr::rewrite_plain_boxes(&mut lowered.decl);
+        rewrote_decl = true;
+    }
+    if rewrote_decl {
         lowered.refs = refs_of(&lowered.decl, &item.name);
     }
-    if run_post_opt && opts.is_optimized() {
+    let coalesced =
+        run_post_opt && opts.is_optimized() && has_coalesce_uninit_threshold(&lowered.decl);
+    if coalesced {
         crate::lower::js::post_opt::coalesce_disjoint_locals_decl(&mut lowered.decl, is_recursive);
     }
-    if crate::opt::witness::enabled() {
-        let mut known_globals: BTreeSet<&str> = defined.iter().map(JsName::as_str).collect();
-        for spill in spills {
-            known_globals.insert(spill.as_str());
-        }
-        let cfg = crate::lower::js::verify_ast::VerifyConfig {
-            spills,
-            spills_exact: true,
-            known_globals,
-        };
-        if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&lowered.decl, &cfg) {
+    if let Some(cfg) = verify_cfg {
+        if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&lowered.decl, cfg) {
             let message = format!(
                 "internal error: JS-AST invariant verification failed for `{}` after post-link passes: {}",
                 item.name,
@@ -3926,8 +4193,13 @@ fn prepare_apply(
         }
     }
     // Before `shorten_locals`, which renames locals and so changes the identifier set: the
-    // baseline's `refs` was taken at the same point in the backend.
-    let refs = refs_of(&lowered.decl, &item.name);
+    // baseline's `refs` was taken at the same point in the backend. When coalescing did not run,
+    // `lowered.decl` has not changed since `lowered.refs` was verified or recomputed above.
+    let refs = if coalesced {
+        refs_of(&lowered.decl, &item.name)
+    } else {
+        lowered.refs.clone()
+    };
     let refs_changed = match refusal(item, &lowered, &refs, defined, live) {
         Ok(changed) => changed,
         Err((message, what)) => {
@@ -4001,6 +4273,12 @@ pub(super) fn apply(
 ) -> Result<Applied, Decline> {
     let empty_ascii = BTreeSet::new();
     let empty_fat_opt = FatStrOptCtx::default();
+    let verify_cfg =
+        crate::opt::witness::enabled().then(|| crate::lower::js::verify_ast::VerifyConfig {
+            spills: &[],
+            spills_exact: true,
+            known_globals: defined.iter().map(JsName::as_str).collect(),
+        });
     let ctx = ApplyCtx {
         defined,
         live,
@@ -4008,7 +4286,7 @@ pub(super) fn apply(
         ascii_statics: &empty_ascii,
         fat_str_opt: &empty_fat_opt,
         plain_box_only: false,
-        spills: &[],
+        verify_cfg: verify_cfg.as_ref(),
     };
     match prepare_apply(item, lowered, &ctx, fat_str, false) {
         Ok(prepared) => Ok(prepared.install(item)),
@@ -4096,7 +4374,7 @@ fn linkable<'a>(refs: &'a BTreeSet<JsName>, defined: &BTreeSet<JsName>) -> BTree
 pub(crate) fn refs_of(decl: &jsast::Stmt, name: &JsName) -> BTreeSet<JsName> {
     let mut refs = BTreeSet::new();
     jsast::visit_free_idents(decl, &mut |ident| {
-        if ident != name.as_str() {
+        if ident != name.as_str() && !refs.contains(ident) {
             refs.insert(JsName::new(ident.to_owned()));
         }
     });

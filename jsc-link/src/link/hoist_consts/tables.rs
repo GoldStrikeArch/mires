@@ -7,7 +7,7 @@ use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jsast::{self, walk_expr, walk_stmt, Expr, Stmt, UnOp, Visit, VisitMut};
 
 use super::exclusions::ProgramExclusions;
-use super::LoweredRow;
+use super::{par_chunks, LoweredRow};
 
 /// Immutable module-level `ItemKind::Const` environment for a single function body, tracking
 /// names shadowed by local bindings inside the function so shadowed locals are never treated as
@@ -242,6 +242,76 @@ pub(super) fn collect_bound_idents(
     for p in params {
         v.out.insert(p.clone());
     }
+    v.visit_stmts(body);
+    v.out
+}
+
+fn is_potential_table_rhs(rhs: &Expr) -> bool {
+    match rhs {
+        Expr::Array(elems) => elems.len() >= 2,
+        Expr::Object(entries) => {
+            entries.len() == 3
+                && entries[0].0 == rcgjs_object::ptr::BUF
+                && entries[1].0 == rcgjs_object::ptr::OFF
+                && entries[2].0 == rcgjs_object::ptr::LEN
+        }
+        _ => false,
+    }
+}
+
+/// Single-pass pre-filter collecting every identifier assigned or initialized to a candidate
+/// table/slice literal (`[a, b, ...]` or `{ $b, $o, $l }`) anywhere in `body`.
+///
+/// Exact superset of all locals that [`find_read_only_local_init`] can possibly accept, reducing
+/// per-function local-table discovery from `O(3 * locals * stmts)` to `O(stmts)` on functions
+/// without table initializers.
+pub(super) fn collect_potential_table_locals(body: &[Stmt]) -> BTreeSet<String> {
+    struct V {
+        out: BTreeSet<String>,
+    }
+    impl Visit for V {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            match s {
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                    if let Expr::Ident(n) = lhs.as_ref() {
+                        if is_potential_table_rhs(rhs) {
+                            self.out.insert(n.clone());
+                        }
+                    }
+                }
+                Stmt::ExprStmt(Expr::Seq(items)) => {
+                    for item in items {
+                        if let Expr::Assign(lhs, rhs) = item {
+                            if let Expr::Ident(n) = lhs.as_ref() {
+                                if is_potential_table_rhs(rhs) {
+                                    self.out.insert(n.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                Stmt::Let(n, Some(rhs)) => {
+                    if is_potential_table_rhs(rhs) {
+                        self.out.insert(n.clone());
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(rhs) = init {
+                            if is_potential_table_rhs(rhs) {
+                                self.out.insert(n.clone());
+                            }
+                        }
+                    }
+                }
+                _ => walk_stmt(self, s),
+            }
+        }
+        fn visit_expr(&mut self, _: &Expr) {}
+    }
+    let mut v = V {
+        out: BTreeSet::new(),
+    };
     v.visit_stmts(body);
     v.out
 }
@@ -1465,16 +1535,23 @@ pub(super) fn upgrade_readonly_static_int_arrays(
     exclusions: &ProgramExclusions,
 ) {
     struct UseChecker<'a> {
-        cands: &'a mut BTreeSet<String>,
+        cands: &'a BTreeSet<String>,
+        disqualified: &'a mut BTreeSet<String>,
     }
     impl UseChecker<'_> {
+        fn disqualify(&mut self, id: &str) {
+            if self.cands.contains(id) {
+                self.disqualified.insert(id.to_owned());
+            }
+        }
+
         fn expr(&mut self, e: &Expr, is_lhs: bool) {
-            if self.cands.is_empty() {
+            if self.disqualified.len() == self.cands.len() {
                 return;
             }
             match e {
                 Expr::Ident(id) => {
-                    self.cands.remove(id);
+                    self.disqualify(id);
                 }
                 Expr::Index(obj, idx) => {
                     if !is_lhs {
@@ -1504,7 +1581,7 @@ pub(super) fn upgrade_readonly_static_int_arrays(
                 }
                 Expr::Arrow(params, _) => {
                     for p in params {
-                        self.cands.remove(p);
+                        self.disqualify(p);
                     }
                     walk_expr(self, e);
                 }
@@ -1514,25 +1591,25 @@ pub(super) fn upgrade_readonly_static_int_arrays(
     }
     impl Visit for UseChecker<'_> {
         fn visit_stmt(&mut self, s: &Stmt) {
-            if self.cands.is_empty() {
+            if self.disqualified.len() == self.cands.len() {
                 return;
             }
             match s {
                 Stmt::Const(n, _) | Stmt::Let(n, _) => {
-                    self.cands.remove(n);
+                    self.disqualify(n);
                 }
                 Stmt::Lets(decls) => {
                     for (n, _) in decls {
-                        self.cands.remove(n);
+                        self.disqualify(n);
                     }
                 }
                 Stmt::TryCatch { binding, .. } => {
-                    self.cands.remove(binding);
+                    self.disqualify(binding);
                 }
                 Stmt::FunctionDecl { name, params, .. } => {
-                    self.cands.remove(name);
+                    self.disqualify(name);
                     for p in params {
-                        self.cands.remove(p);
+                        self.disqualify(p);
                     }
                 }
                 _ => {}
@@ -1592,17 +1669,30 @@ pub(super) fn upgrade_readonly_static_int_arrays(
     }
 
     // Verify every use across all lowered items is strictly read-only `T[idx]` or `T.length`.
-    for (item_name, res, _, _) in lowered.iter() {
-        if cands.is_empty() {
-            return;
+    let chunks = par_chunks(lowered.len());
+    let disqualified_chunks: Vec<BTreeSet<String>> = crate::par::map(&chunks, |range| {
+        let mut disqualified = BTreeSet::new();
+        for (item_name, res, _, _) in &lowered[range.clone()] {
+            if disqualified.len() == cands.len() {
+                break;
+            }
+            let Ok(item) = res else { continue };
+            if cands.contains(item_name.as_str()) {
+                // Skip scanning the candidate's own top-level declaration.
+                continue;
+            }
+            let mut checker = UseChecker {
+                cands: &cands,
+                disqualified: &mut disqualified,
+            };
+            checker.visit_stmt(&item.decl);
         }
-        let Ok(item) = res else { continue };
-        if cands.contains(item_name.as_str()) {
-            // Skip scanning the candidate's own top-level declaration.
-            continue;
+        disqualified
+    });
+    for part in disqualified_chunks {
+        for bad in part {
+            cands.remove(&bad);
         }
-        let mut checker = UseChecker { cands: &mut cands };
-        checker.visit_stmt(&item.decl);
     }
     if cands.is_empty() {
         return;

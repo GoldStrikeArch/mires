@@ -35,9 +35,10 @@ pub(super) use bstr_const::{
 use self::bigint_props::split_bigint_props;
 use self::exclusions::collect_program_exclusions;
 use self::tables::{
-    collect_bound_idents, collect_declared_locals, exact_int_lit, find_read_only_local_init,
-    is_scalar_array_lit, replace_ident_in_stmts, strip_hoisted_table_stmts,
-    upgrade_readonly_static_int_arrays, wrap_typed_num_array, ConstEnv, ReadOnlyKind,
+    collect_bound_idents, collect_declared_locals, collect_potential_table_locals, exact_int_lit,
+    find_read_only_local_init, is_scalar_array_lit, replace_ident_in_stmts,
+    strip_hoisted_table_stmts, upgrade_readonly_static_int_arrays, wrap_typed_num_array, ConstEnv,
+    ReadOnlyKind,
 };
 use self::tag_encode::encode_internal_tags;
 
@@ -47,6 +48,67 @@ pub(super) type LoweredRow = (
     OptStats,
     Option<String>,
 );
+
+/// Balanced chunk ranges for parallel read-only scans over `lowered` or item slices.
+pub(super) fn par_chunks(len: usize) -> Vec<std::ops::Range<usize>> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let n_chunks = (crate::par::num_threads() * 4).clamp(1, len);
+    let chunk_size = len.div_ceil(n_chunks).max(1);
+    (0..len)
+        .step_by(chunk_size)
+        .map(|start| start..(start + chunk_size).min(len))
+        .collect()
+}
+
+/// Applies `f` in-place to every element of `items` in parallel using safe scoped work-stealing
+/// over disjoint mutable chunks (respecting `RCGJS_THREADS`).
+pub(super) fn par_for_each_mut<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
+    let n = items.len();
+    let workers = crate::par::num_threads().min(n);
+    if workers <= 1 {
+        for item in items {
+            f(item);
+        }
+        return;
+    }
+    let n_chunks = (workers * 8).clamp(1, n);
+    let chunk_size = n.div_ceil(n_chunks).max(1);
+    let slots: Vec<std::sync::Mutex<Option<&mut [T]>>> = items
+        .chunks_mut(chunk_size)
+        .map(|chunk| std::sync::Mutex::new(Some(chunk)))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let total = slots.len();
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let chunk = slots[idx]
+                            .lock()
+                            .expect("chunk slot lock poisoned")
+                            .take()
+                            .expect("each chunk is claimed at most once");
+                        for item in chunk {
+                            f(item);
+                        }
+                    })
+                    .expect("spawn hoist_consts worker thread")
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("hoist_consts worker panicked");
+        }
+    });
+}
 
 fn is_pure_factory_expr(expr: &Expr, allow_bigint: bool) -> bool {
     match expr {
@@ -352,6 +414,9 @@ impl jsast::VisitMut for HoistRewriter<'_> {
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if self.const_map.is_empty() {
+            return;
+        }
         self.rewrite_expr(expr, false);
     }
 }
@@ -508,73 +573,140 @@ struct TableHoistState<'a> {
     table_dedup: &'a mut BTreeMap<String, JsName>,
 }
 
+struct DiscoveredFnTables {
+    idx: usize,
+    shadowed: BTreeSet<String>,
+    candidates: Vec<(String, String, Expr)>,
+}
+
+struct FnTableRewrite {
+    idx: usize,
+    shadowed: BTreeSet<String>,
+    hoisted_set: BTreeSet<String>,
+    replacements: Vec<(String, JsName)>,
+}
+
+fn build_synthesized_consts(
+    pending: Vec<(JsName, Stmt)>,
+    debug_path: &str,
+    opts: &Opts,
+) -> Vec<LinkItem> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    if pending.len() >= 16 && crate::par::num_threads() > 1 {
+        crate::par::map_owned(pending, |(name, decl)| {
+            build_synthesized_link_item_for(name, ItemKind::Const, decl, debug_path, opts)
+        })
+    } else {
+        pending
+            .into_iter()
+            .map(|(name, decl)| {
+                build_synthesized_link_item_for(name, ItemKind::Const, decl, debug_path, opts)
+            })
+            .collect()
+    }
+}
+
 /// Pass 1: Hoist single-assignment read-only scalar lookup tables (`len >= 2`, including
 /// small constant numeric/scalar array literals such as 4-word ASCII bitmasks inside loops),
 /// nested constant tables (`len >= 8`, up to depth 3 including immutable `ItemKind::Const`
 /// references), and constant slices (`len >= 4`), wrapping flat numeric tables in TypedArrays.
 fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_>) -> bool {
     const TABLE_MIN_LEN: usize = 2;
-    let mut added_any = false;
-    for (item_name, res, _, _) in lowered.iter_mut() {
-        let Ok(lowered_item) = res else { continue };
-        let Stmt::FunctionDecl {
-            name: fn_name,
-            params,
-            body,
-        } = &mut lowered_item.decl
-        else {
-            continue;
-        };
-        let param_set: BTreeSet<String> = params.iter().cloned().collect();
-        let mut declared_locals: Vec<String> = Vec::new();
-        collect_declared_locals(body, &param_set, &mut declared_locals);
-        let shadowed = collect_bound_idents(fn_name, params, body);
-        let const_env = ConstEnv {
-            const_items: state.const_items,
-            shadowed: &shadowed,
-        };
 
-        let mut candidates: Vec<(String, Expr, bool)> = Vec::new();
-        for local in &declared_locals {
-            if let Some(arr_expr) = find_read_only_local_init(
+    let const_items = state.const_items;
+    let allow_bigint = state.allow_bigint;
+    let chunks = par_chunks(lowered.len());
+    let discovered_chunks: Vec<Vec<DiscoveredFnTables>> = crate::par::map(&chunks, |range| {
+        let mut out = Vec::new();
+        for idx in range.clone() {
+            let Ok(lowered_item) = &lowered[idx].1 else {
+                continue;
+            };
+            let Stmt::FunctionDecl {
+                name: fn_name,
+                params,
                 body,
-                local,
-                state.allow_bigint,
-                ReadOnlyKind::ScalarTable {
-                    min_len: TABLE_MIN_LEN,
-                },
-                &const_env,
-            ) {
-                candidates.push((local.clone(), arr_expr, true));
-            } else if let Some(nested_expr) = find_read_only_local_init(
-                body,
-                local,
-                state.allow_bigint,
-                ReadOnlyKind::NestedArray,
-                &const_env,
-            ) {
-                candidates.push((local.clone(), nested_expr, false));
-            } else if let Some(slice_expr) = find_read_only_local_init(
-                body,
-                local,
-                state.allow_bigint,
-                ReadOnlyKind::ConstSlice,
-                &const_env,
-            ) {
-                candidates.push((local.clone(), slice_expr, false));
+            } = &lowered_item.decl
+            else {
+                continue;
+            };
+            let potential = collect_potential_table_locals(body);
+            if potential.is_empty() {
+                continue;
+            }
+            let param_set: BTreeSet<String> = params.iter().cloned().collect();
+            let mut declared_locals: Vec<String> = Vec::new();
+            collect_declared_locals(body, &param_set, &mut declared_locals);
+            let shadowed = collect_bound_idents(fn_name, params, body);
+            let const_env = ConstEnv {
+                const_items,
+                shadowed: &shadowed,
+            };
+
+            let mut candidates: Vec<(String, String, Expr)> = Vec::new();
+            for local in &declared_locals {
+                if !potential.contains(local) {
+                    continue;
+                }
+                let matched = if let Some(arr_expr) = find_read_only_local_init(
+                    body,
+                    local,
+                    allow_bigint,
+                    ReadOnlyKind::ScalarTable {
+                        min_len: TABLE_MIN_LEN,
+                    },
+                    &const_env,
+                ) {
+                    Some((arr_expr, true))
+                } else if let Some(nested_expr) = find_read_only_local_init(
+                    body,
+                    local,
+                    allow_bigint,
+                    ReadOnlyKind::NestedArray,
+                    &const_env,
+                ) {
+                    Some((nested_expr, false))
+                } else {
+                    find_read_only_local_init(
+                        body,
+                        local,
+                        allow_bigint,
+                        ReadOnlyKind::ConstSlice,
+                        &const_env,
+                    )
+                    .map(|slice_expr| (slice_expr, false))
+                };
+                if let Some((arr_expr, is_read_only_table)) = matched {
+                    let arr_expr = if is_read_only_table {
+                        wrap_typed_num_array(arr_expr, TABLE_MIN_LEN)
+                    } else {
+                        arr_expr
+                    };
+                    let key = format!("arr:{arr_expr}");
+                    candidates.push((local.clone(), key, arr_expr));
+                }
+            }
+            if !candidates.is_empty() {
+                out.push(DiscoveredFnTables {
+                    idx,
+                    shadowed,
+                    candidates,
+                });
             }
         }
+        out
+    });
 
-        if !candidates.is_empty() {
+    let mut added_any = false;
+    let mut pending_synth: Vec<(JsName, Stmt)> = Vec::new();
+    let mut rewrites: Vec<FnTableRewrite> = Vec::new();
+    for chunk in discovered_chunks {
+        for fn_tables in chunk {
             let mut hoisted_set: BTreeSet<String> = BTreeSet::new();
             let mut replacements: Vec<(String, JsName)> = Vec::new();
-            for (local, arr_expr, is_read_only_table) in candidates {
-                let arr_expr = if is_read_only_table {
-                    wrap_typed_num_array(arr_expr, TABLE_MIN_LEN)
-                } else {
-                    arr_expr
-                };
-                let key = format!("arr:{arr_expr}");
+            for (local, key, arr_expr) in fn_tables.candidates {
                 let hc_name = if let Some(existing) = state.table_dedup.get(&key) {
                     existing.clone()
                 } else {
@@ -582,14 +714,8 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
                         fresh_item_name("$hc", state.counter, state.table, state.defined);
                     state.defined.insert(new_name.clone());
                     state.live.insert(new_name.clone());
-                    let item = build_synthesized_link_item_for(
-                        new_name.clone(),
-                        ItemKind::Const,
-                        jsast::const_(new_name.as_str(), arr_expr),
-                        "hoisted constant table",
-                        state.opts,
-                    );
-                    state.synthesized.push(item);
+                    pending_synth
+                        .push((new_name.clone(), jsast::const_(new_name.as_str(), arr_expr)));
                     state.table_dedup.insert(key, new_name.clone());
                     added_any = true;
                     new_name
@@ -597,13 +723,36 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
                 hoisted_set.insert(local.clone());
                 replacements.push((local, hc_name));
             }
-
-            strip_hoisted_table_stmts(body, &hoisted_set, TABLE_MIN_LEN, &const_env);
-            for (local, hc_name) in replacements {
-                replace_ident_in_stmts(body, &local, hc_name.as_str());
-            }
-            lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
+            rewrites.push(FnTableRewrite {
+                idx: fn_tables.idx,
+                shadowed: fn_tables.shadowed,
+                hoisted_set,
+                replacements,
+            });
         }
+    }
+
+    state.synthesized.extend(build_synthesized_consts(
+        pending_synth,
+        "hoisted constant table",
+        state.opts,
+    ));
+
+    for rewrite in rewrites {
+        let (item_name, res, _, _) = &mut lowered[rewrite.idx];
+        let Ok(lowered_item) = res else { continue };
+        let Stmt::FunctionDecl { body, .. } = &mut lowered_item.decl else {
+            continue;
+        };
+        let const_env = ConstEnv {
+            const_items: state.const_items,
+            shadowed: &rewrite.shadowed,
+        };
+        strip_hoisted_table_stmts(body, &rewrite.hoisted_set, TABLE_MIN_LEN, &const_env);
+        for (local, hc_name) in rewrite.replacements {
+            replace_ident_in_stmts(body, &local, hc_name.as_str());
+        }
+        lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
     }
     added_any
 }
@@ -658,23 +807,40 @@ pub(crate) fn run(
     // LUTs, capture-free `() => <const>`) and shared unreachable-abort outlining. ES2018 BigInt
     // constants are hoisted afterwards by `lower::bigint::hoist` with load-safe `$BI_ok` / `$BI_no()` guards.
     let bstr_strings = !fat_str && crate::lower::bstr::enabled_for(opts);
-    let mut collector = HoistCollector {
-        allow_bigint,
-        bstr_strings,
-        allow_u8_lut: true,
-        in_loop: false,
-        counts: BTreeMap::new(),
-        unreachable_throws: 0,
-    };
-    for (_, res, _, _) in lowered.iter() {
-        if let Ok(lowered_item) = res {
-            collector.allow_u8_lut = !decl_shadows_ident(&lowered_item.decl, "Uint8Array");
-            collector.visit_stmt(&lowered_item.decl);
+    let collect_chunks = par_chunks(lowered.len());
+    let collector_partials: Vec<HoistCollector> = crate::par::map(&collect_chunks, |range| {
+        let mut collector = HoistCollector {
+            allow_bigint,
+            bstr_strings,
+            allow_u8_lut: true,
+            in_loop: false,
+            counts: BTreeMap::new(),
+            unreachable_throws: 0,
+        };
+        for (_, res, _, _) in &lowered[range.clone()] {
+            if let Ok(lowered_item) = res {
+                collector.allow_u8_lut = !decl_shadows_ident(&lowered_item.decl, "Uint8Array");
+                collector.visit_stmt(&lowered_item.decl);
+            }
+        }
+        collector
+    });
+    let mut counts: BTreeMap<String, (Expr, ConstUsage)> = BTreeMap::new();
+    let mut unreachable_throws = 0usize;
+    for part in collector_partials {
+        unreachable_throws += part.unreachable_throws;
+        for (key, (expr, usage)) in part.counts {
+            let entry = counts
+                .entry(key)
+                .or_insert_with(|| (expr, ConstUsage::default()));
+            entry.1.count += usage.count;
+            entry.1.in_loop |= usage.in_loop;
         }
     }
 
     let mut const_map: BTreeMap<String, JsName> = BTreeMap::new();
-    for (key, (expr, usage)) in &collector.counts {
+    let mut pending_const_synth: Vec<(JsName, Stmt)> = Vec::new();
+    for (key, (expr, usage)) in &counts {
         let qualify = if key.starts_with("u8lut:") || key.starts_with("loc:") {
             true
         } else if key.starts_with("str:") {
@@ -724,14 +890,7 @@ pub(crate) fn run(
                     }
                 }
             }
-            let item = build_synthesized_link_item_for(
-                new_name.clone(),
-                ItemKind::Const,
-                decl,
-                "hoisted constant",
-                opts,
-            );
-            synthesized.push(item);
+            pending_const_synth.push((new_name.clone(), decl));
             table_dedup.insert(dedup_key, new_name.clone());
             added_any = true;
             new_name
@@ -739,7 +898,13 @@ pub(crate) fn run(
         const_map.insert(key.clone(), hc_name);
     }
 
-    let unreachable_fn = if collector.unreachable_throws >= 2 {
+    synthesized.extend(build_synthesized_consts(
+        pending_const_synth,
+        "hoisted constant",
+        opts,
+    ));
+
+    let unreachable_fn = if unreachable_throws >= 2 {
         let ur_name = fresh_item_name("$ur", &mut counter, table, defined);
         defined.insert(ur_name.clone());
         live.insert(ur_name.clone());
@@ -775,8 +940,8 @@ pub(crate) fn run(
     };
 
     if !const_map.is_empty() || unreachable_fn.is_some() {
-        for (item_name, res, _, _) in lowered.iter_mut() {
-            let Ok(lowered_item) = res else { continue };
+        par_for_each_mut(lowered, |(item_name, res, _, _)| {
+            let Ok(lowered_item) = res else { return };
             let allow_u8_lut = !decl_shadows_ident(&lowered_item.decl, "Uint8Array");
             let mut rewriter = HoistRewriter {
                 allow_bigint,
@@ -790,7 +955,7 @@ pub(crate) fn run(
             if rewriter.changed {
                 lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
             }
-        }
+        });
     }
 
     // Install synthesized items before Pass 3 so `upgrade_readonly_static_int_arrays` sees any

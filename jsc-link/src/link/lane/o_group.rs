@@ -2,7 +2,7 @@
 //! projection cleanup, invoke pruning, and summary-driven pure-call DCE.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::analysis::byte_views::ByteViewPlan;
@@ -12,13 +12,15 @@ use crate::analysis::heap::HeapPlan;
 use crate::item::{write_program, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::origin::OriginTable;
-use crate::jir::repr::{Func, OpKind, RAssertMessage, RTerm};
+use crate::jir::repr::{Func, OpKind, Proj, RAssertMessage, RTerm};
+use crate::jir::semantic::{Callee, DefinitionId, TypeId};
 use crate::jir::summary::ItemSummary;
+use crate::jir::types::{TypeDescriptor, TypeKind, TypeTable};
 use crate::jir::Interns;
 use crate::opt::inline::{InlineConfig, Metadata};
 use crate::opt::pipeline::OPass;
 
-use super::driver::{lower_input, Ctx};
+use super::driver::{lower_input, Ctx, TableUndoLog};
 use super::report::OGroup;
 
 pub(super) fn merge_o_stats(dst: &mut OGroup, src: OGroup) {
@@ -60,13 +62,290 @@ impl OGroupCache {
         (self.summaries, self.range_asserts, self.range_comparisons)
     }
 
-    fn sync_analyses(&mut self, byte_views: ByteViewPlan, heap: &HeapPlan) {
-        if self.byte_views != byte_views || &self.heap != heap {
+    fn sync_analyses(
+        &mut self,
+        byte_views: ByteViewPlan,
+        heap: &HeapPlan,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    ) {
+        if self.byte_views == byte_views && &self.heap == heap {
+            return;
+        }
+        if self.round_state.dirty_items.is_none()
+            || self.byte_views != byte_views
+            || heap_globals_changed(&self.heap, heap)
+        {
             self.byte_views = byte_views;
             self.heap = heap.clone();
             self.round_state.dirty_items = None;
+            return;
+        }
+        if let Some(dirty) = self.round_state.dirty_items.as_mut() {
+            let mut changed_defs: HashSet<DefinitionId> = HashSet::new();
+            for def in self.heap.boxed_defs.symmetric_difference(&heap.boxed_defs) {
+                changed_defs.insert(*def);
+            }
+            for def in self
+                .heap
+                .raw_field_projected_defs
+                .symmetric_difference(&heap.raw_field_projected_defs)
+            {
+                changed_defs.insert(*def);
+            }
+            let mut changed_tys: HashSet<TypeId> = HashSet::new();
+            for ty in self
+                .heap
+                .packed_arr_vec_types
+                .symmetric_difference(&heap.packed_arr_vec_types)
+            {
+                changed_tys.insert(*ty);
+            }
+            for (ty, _) in self
+                .heap
+                .smi_u32_fields
+                .symmetric_difference(&heap.smi_u32_fields)
+            {
+                changed_tys.insert(*ty);
+            }
+            let mut changed_id_free_fns: HashSet<&str> = HashSet::new();
+            for (name, mask) in &self.heap.identity_free_array_params {
+                if heap.identity_free_array_params.get(name) != Some(mask) {
+                    changed_id_free_fns.insert(name.as_str());
+                }
+            }
+            for (name, mask) in &heap.identity_free_array_params {
+                if self.heap.identity_free_array_params.get(name) != Some(mask) {
+                    changed_id_free_fns.insert(name.as_str());
+                }
+            }
+            if !changed_defs.is_empty()
+                || !changed_tys.is_empty()
+                || !changed_id_free_fns.is_empty()
+            {
+                let mut affected_by_universe: HashMap<usize, HashSet<TypeId>> = HashMap::new();
+                for (name, res) in funcs {
+                    if dirty.contains(name) {
+                        continue;
+                    }
+                    if changed_id_free_fns.contains(name.as_str()) {
+                        dirty.insert(name.clone());
+                        continue;
+                    }
+                    let Ok(func) = res else {
+                        continue;
+                    };
+                    let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
+                        dirty.insert(name.clone());
+                        continue;
+                    };
+                    let uk = std::ptr::from_ref(interns) as usize;
+                    let affected_tys = affected_by_universe.entry(uk).or_insert_with(|| {
+                        if changed_defs.is_empty() && changed_tys.is_empty() {
+                            HashSet::new()
+                        } else {
+                            affected_types_in_table(&interns.types, &changed_defs, &changed_tys)
+                        }
+                    });
+                    if func_affected_by_heap_diff(func, interns, affected_tys, &changed_id_free_fns)
+                    {
+                        dirty.insert(name.clone());
+                    }
+                }
+            }
+        }
+        self.byte_views = byte_views;
+        self.heap = heap.clone();
+    }
+}
+
+fn heap_globals_changed(old: &HeapPlan, new: &HeapPlan) -> bool {
+    old.typed_heap_enabled != new.typed_heap_enabled
+        || old.native_string_enabled != new.native_string_enabled
+        || old.native_vec_enabled != new.native_vec_enabled
+        || old.raw_alloc_reachable != new.raw_alloc_reachable
+        || old.non_rc_raw_alloc_reachable != new.non_rc_raw_alloc_reachable
+        || old.any_boxed != new.any_boxed
+        || old.all_non_adt_boxed != new.all_non_adt_boxed
+        || old.all_adts_boxed != new.all_adts_boxed
+        || old.fat_str != new.fat_str
+        || old.boxed_non_adt_keys != new.boxed_non_adt_keys
+        || old.raw_field_projected_non_adt_keys != new.raw_field_projected_non_adt_keys
+        || old.all_zst_fields_observed != new.all_zst_fields_observed
+        || old.observed_zst_fields != new.observed_zst_fields
+}
+
+fn for_each_child_type(desc: &TypeDescriptor, mut f: impl FnMut(TypeId)) {
+    if desc.js.peeled != desc.id {
+        f(desc.js.peeled);
+    }
+    if let Some(transparent) = desc.js.transparent {
+        f(transparent.ty);
+    }
+    match &desc.kind {
+        TypeKind::Tuple(elements) => {
+            for &elem in elements {
+                f(elem);
+            }
+        }
+        TypeKind::Array { element, .. } | TypeKind::Slice(element) | TypeKind::Pattern(element) => {
+            f(*element)
+        }
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => f(*pointee),
+        TypeKind::Adt { args, variants, .. } => {
+            for &arg in args {
+                f(arg);
+            }
+            for variant in variants {
+                for field in &variant.fields {
+                    f(field.ty);
+                }
+            }
+        }
+        TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+            for &upvar in upvars {
+                f(upvar);
+            }
+        }
+        TypeKind::Coroutine {
+            upvars,
+            saved_locals,
+            variants,
+            ..
+        } => {
+            for &upvar in upvars {
+                f(upvar);
+            }
+            for &(_, saved) in saved_locals {
+                f(saved);
+            }
+            for variant in variants {
+                for field in &variant.fields {
+                    f(field.ty);
+                }
+            }
+        }
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float { .. }
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Foreign(_) => {}
+    }
+}
+
+fn affected_types_in_table(
+    table: &TypeTable,
+    changed_defs: &HashSet<DefinitionId>,
+    changed_tys: &HashSet<TypeId>,
+) -> HashSet<TypeId> {
+    let mut affected = HashSet::new();
+    let mut queue: Vec<TypeId> = Vec::new();
+    for desc in table.descriptors() {
+        let direct = changed_tys.contains(&desc.id)
+            || changed_tys.contains(&desc.js.peeled)
+            || matches!(&desc.kind, TypeKind::Adt { def, .. } if changed_defs.contains(def));
+        if direct && affected.insert(desc.id) {
+            queue.push(desc.id);
         }
     }
+    if queue.is_empty() {
+        return affected;
+    }
+    let mut parents: HashMap<TypeId, Vec<TypeId>> = HashMap::new();
+    for desc in table.descriptors() {
+        for_each_child_type(desc, |child| {
+            parents.entry(child).or_default().push(desc.id);
+        });
+    }
+    while let Some(ty) = queue.pop() {
+        if let Some(enclosing) = parents.get(&ty) {
+            for &parent in enclosing {
+                if affected.insert(parent) {
+                    queue.push(parent);
+                }
+            }
+        }
+    }
+    affected
+}
+
+fn func_affected_by_heap_diff(
+    func: &Func,
+    interns: &Interns,
+    affected_tys: &HashSet<TypeId>,
+    changed_id_free_fns: &HashSet<&str>,
+) -> bool {
+    if !affected_tys.is_empty()
+        && (affected_tys.contains(&func.sig.result)
+            || func
+                .sig
+                .arguments
+                .iter()
+                .any(|ty| affected_tys.contains(ty))
+            || func.values.iter().any(|v| affected_tys.contains(&v.ty))
+            || func.cells.iter().any(|c| affected_tys.contains(&c.ty)))
+    {
+        return true;
+    }
+    if affected_tys.is_empty() && changed_id_free_fns.is_empty() {
+        return false;
+    }
+    for block in &func.blocks {
+        if let RTerm::Switch { scrut_ty, .. } = &block.term {
+            if affected_tys.contains(scrut_ty) {
+                return true;
+            }
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Aggregate { ty, .. }
+                | OpKind::Binary { ty, .. }
+                | OpKind::Unary { ty, .. } => {
+                    if affected_tys.contains(ty) {
+                        return true;
+                    }
+                }
+                OpKind::Cast { from, to, .. } => {
+                    if affected_tys.contains(from) || affected_tys.contains(to) {
+                        return true;
+                    }
+                }
+                OpKind::Intrinsic { types, .. } => {
+                    if types.iter().any(|ty| affected_tys.contains(ty)) {
+                        return true;
+                    }
+                }
+                OpKind::BorrowView { path, .. }
+                | OpKind::RawView { path, .. }
+                | OpKind::Drop { path, .. } => {
+                    if path
+                        .iter()
+                        .any(|p| matches!(p, Proj::Field { ty, .. } if affected_tys.contains(ty)))
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Call {
+                    callee: Callee::Direct { link_name, .. },
+                    ..
+                } if !changed_id_free_fns.is_empty()
+                    && interns
+                        .str(*link_name)
+                        .is_some_and(|callee| changed_id_free_fns.contains(callee)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Phase O (phase 5, D5): the interprocedural group over the whole `funcs` map.
@@ -81,9 +360,10 @@ pub(super) fn o_group(
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
     ctx: &Ctx<'_>,
     live: &BTreeSet<JsName>,
+    undo: Option<&mut TableUndoLog>,
 ) -> (OGroup, Option<OGroupCache>) {
     let mut cache = None;
-    let group = o_group_with_cache(table, funcs, ctx, live, false, &mut cache);
+    let group = o_group_with_cache(table, funcs, ctx, live, false, &mut cache, undo);
     (group, cache)
 }
 
@@ -307,11 +587,12 @@ impl InlineRoundState {
     }
 
     /// Commits shared cross-object `Arc<Interns>` universes and per-caller origin/summary edits
-    /// back into `table`.
+    /// back into `table`, recording displaced values into `undo` when supplied.
     fn apply_metadata_updates(
         table: &mut BTreeMap<JsName, LinkItem>,
         shared_interns: BTreeMap<usize, Arc<Interns>>,
         updates: Vec<MetadataUpdate>,
+        mut undo: Option<&mut TableUndoLog>,
     ) {
         if !shared_interns.is_empty() {
             for item in table.values_mut() {
@@ -332,26 +613,36 @@ impl InlineRoundState {
                 .get_mut(&update.name)
                 .expect("inlined caller remains in the item table");
             if let Some(origins) = update.origins {
-                item.jir.origins = origins;
+                let prev = std::mem::replace(&mut item.jir.origins, origins);
+                if let Some(log) = undo.as_deref_mut() {
+                    log.record_origins(&update.name, prev);
+                }
             }
             if let Some(Some(summary)) = update.summary {
-                item.jir.summary = Some(summary);
+                let prev = item.jir.summary.replace(summary);
+                if let Some(log) = undo.as_deref_mut() {
+                    log.record_summary(&update.name, prev);
+                }
             }
         }
     }
 
     /// Runs one inlining round, updating `group.inline` and `table` metadata, and returning the
-    /// number of inlined sites, the set of modified callers, and a snapshot for incremental
-    /// follow-up rounds.
+    /// number of inlined sites, the set of modified callers needing re-measurement, and a snapshot
+    /// for incremental follow-up rounds.
     fn run_inline_round(
         &mut self,
-        table: &mut BTreeMap<JsName, LinkItem>,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        targets: InlineRoundTargets<'_>,
         ocx: &OGroupCx<'_>,
         graph: &Callgraph,
         prev_round: Option<&InlineRoundSnapshot>,
-        group: &mut OGroup,
     ) -> (u32, BTreeSet<JsName>, InlineRoundSnapshot) {
+        let InlineRoundTargets {
+            table,
+            funcs,
+            group,
+            undo,
+        } = targets;
         let program = crate::profile::time("o.inline_measure_dirty", || {
             self.measure_dirty(table, funcs, ocx.ctx)
         });
@@ -362,7 +653,15 @@ impl InlineRoundState {
         let eligible_callers = prev_round
             .filter(|prev| !prev.hit_program_budget)
             .map(|prev| compute_round_eligible(prev, &referrers, &cur_recursive, graph));
-        let (applied, dirty, recheck_callers, hit_program_budget, shared_interns, updates) = {
+        let (
+            applied,
+            dirty,
+            measurements,
+            recheck_callers,
+            hit_program_budget,
+            shared_interns,
+            updates,
+        ) = {
             let sole = |callee: &JsName, caller: &JsName| -> bool {
                 table.get(callee).is_some_and(|item| !item.linkage.root)
                     && !ocx
@@ -428,7 +727,13 @@ impl InlineRoundState {
             let applied = round_inline.applied;
             let hit_program_budget = round_inline.hit_program_budget;
             let recheck_callers = round_inline.recheck_next_round;
-            let dirty: BTreeSet<JsName> = round_inline.items.iter().cloned().collect();
+            let dirty: BTreeSet<JsName> = round_inline
+                .items
+                .iter()
+                .filter(|name| !round_inline.measurements.contains_key(*name))
+                .cloned()
+                .collect();
+            let measurements = round_inline.measurements;
             group.inline.applied += round_inline.applied;
             group.inline.cross_object_applied += round_inline.cross_object_applied;
             group.inline.declined_budget += round_inline.declined_budget;
@@ -444,14 +749,19 @@ impl InlineRoundState {
             (
                 applied,
                 dirty,
+                measurements,
                 recheck_callers,
                 hit_program_budget,
                 shared_interns,
                 updates,
             )
         };
+        for (name, (bytes, refs)) in measurements {
+            self.cached_sizes.insert(name.clone(), bytes);
+            self.cached_refs.insert(name, refs);
+        }
         crate::profile::time("o.inline_apply_meta", || {
-            Self::apply_metadata_updates(table, shared_interns, updates);
+            Self::apply_metadata_updates(table, shared_interns, updates, undo);
         });
         let snapshot = InlineRoundSnapshot {
             referrers,
@@ -462,6 +772,14 @@ impl InlineRoundState {
         };
         (applied, dirty, snapshot)
     }
+}
+
+/// Mutable tables and accounting targets passed into [`InlineRoundState::run_inline_round`].
+struct InlineRoundTargets<'a> {
+    table: &'a mut BTreeMap<JsName, LinkItem>,
+    funcs: &'a mut BTreeMap<JsName, Result<Func, Decline>>,
+    group: &'a mut OGroup,
+    undo: Option<&'a mut TableUndoLog>,
 }
 
 fn extract_metadata_updates(metadata: BTreeMap<JsName, Metadata<'_>>) -> Vec<MetadataUpdate> {
@@ -894,7 +1212,15 @@ pub(super) fn o_group_with_mode(
     allow_std_post_repr: bool,
 ) -> OGroup {
     let mut cache = None;
-    o_group_with_cache(table, funcs, ctx, live, allow_std_post_repr, &mut cache)
+    o_group_with_cache(
+        table,
+        funcs,
+        ctx,
+        live,
+        allow_std_post_repr,
+        &mut cache,
+        None,
+    )
 }
 
 pub(super) fn o_group_with_cache(
@@ -904,6 +1230,7 @@ pub(super) fn o_group_with_cache(
     live: &BTreeSet<JsName>,
     allow_std_post_repr: bool,
     cache: &mut Option<OGroupCache>,
+    mut undo: Option<&mut TableUndoLog>,
 ) -> OGroup {
     let mut group = OGroup::default();
     let ocx = OGroupCx {
@@ -957,7 +1284,7 @@ pub(super) fn o_group_with_cache(
     let speed_post_repr = allow_std_post_repr && ctx.opts.is_optimized();
     let mut active_cache = match cache.take() {
         Some(mut existing) => {
-            existing.sync_analyses(ctx.byte_views, ctx.heap);
+            existing.sync_analyses(ctx.byte_views, ctx.heap, table, funcs);
             existing.mark_dirty(pre_dirty);
             existing
         }
@@ -981,12 +1308,15 @@ pub(super) fn o_group_with_cache(
     for round in 0..max_rounds {
         let (round_inline_applied, mut round_dirty, mut snapshot) = if ocx.run_inline {
             let (a, d, s) = active_cache.round_state.run_inline_round(
-                table,
-                funcs,
+                InlineRoundTargets {
+                    table,
+                    funcs,
+                    group: &mut group,
+                    undo: undo.as_deref_mut(),
+                },
                 &ocx,
                 &graph,
                 prev_round.as_ref(),
-                &mut group,
             );
             (a, d, Some(s))
         } else {

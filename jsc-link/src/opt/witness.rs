@@ -28,7 +28,9 @@ use crate::jir::TypeTable;
 use super::cfg::{mask, mask_bits, sign_extend, Cfg, DefUse};
 use intervals::WitnessIntervals;
 
+#[cfg(test)]
 pub(crate) use invoke_check::check_invoke_pruning;
+pub(crate) use invoke_check::{check_invoke_pruning_with_program, InvokeCheckProgram};
 
 /// Raw scalar constant bits paired with their byte width for [`Witness::ConstFold`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -16,7 +16,7 @@ mod switch_lut;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rcgjs_object::jsast::{self, Expr, Stmt};
 
@@ -257,6 +257,61 @@ pub(super) fn run_speed_post_opts_with_mode(
     if !extra_decls.is_empty() {
         prepend_decls(body, extra_decls);
     }
+}
+
+/// Minimal post-SROA constant folding for throwaway inline-sizing probes when JS SROA changed
+/// the declaration (skips `elide_dead_fresh_slice_clones`, which only affects ABI allocation
+/// screening and final emission).
+pub(super) fn run_inline_probe_fold_const(decl: &mut Stmt) {
+    let Stmt::FunctionDecl { params, body, .. } = decl else {
+        return;
+    };
+    let (local_names, uninit_locals) = collect_fn_locals(params, body);
+    crate::profile::time("post_opt.fold_const", || {
+        dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names);
+    });
+}
+
+/// Parallel version of [`recursive_function_names`] for link-time commit preparation.
+pub(crate) fn recursive_function_names_par(decls: &[&Stmt]) -> HashSet<String> {
+    let mut fn_decls: Vec<(&str, &[Stmt])> = Vec::new();
+    let mut name_to_idx: HashMap<&str, usize> = HashMap::new();
+    for &decl in decls {
+        if let Stmt::FunctionDecl { name, body, .. } = decl {
+            let idx = fn_decls.len();
+            if name_to_idx.insert(name.as_str(), idx).is_none() {
+                fn_decls.push((name.as_str(), body.as_slice()));
+            }
+        }
+    }
+    let n = fn_decls.len();
+    if n == 0 {
+        return HashSet::new();
+    }
+    let edges: Vec<Vec<usize>> = crate::par::map(&fn_decls, |&(_, body)| {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let _ = jsast::try_visit_each_expr(body, |expr| {
+            if let Expr::Call(callee, _) = expr {
+                if let Expr::Ident(id) = callee.as_ref() {
+                    if let Some(&target) = name_to_idx.get(id.as_str()) {
+                        if seen.insert(target) {
+                            out.push(target);
+                        }
+                    }
+                }
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        out
+    });
+    let cyclic = crate::analysis::graph::cyclic_nodes(n, |i| edges[i].iter().copied());
+    fn_decls
+        .into_iter()
+        .zip(cyclic)
+        .filter(|&(_, is_cyclic)| is_cyclic)
+        .map(|((name, _), _)| name.to_owned())
+        .collect()
 }
 
 /// Re-runs dead fresh-object / move-out-overwrite shallow-clone elision after

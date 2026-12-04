@@ -10,6 +10,7 @@
 //! Runtime shim indexing and helper closure queries live in [`crate::runtime_shim`] and are
 //! re-exported here for callers that still reference them via `plan::cost`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::js_alloc::JsAllocSites;
@@ -63,17 +64,22 @@ impl Cost {
 }
 
 /// Runs the probe optimizer and JS lowerer for one function with `OptimizerMode::On`.
-fn lower_for_probe(
-    input: &LowerInput<'_>,
+fn lower_for_probe<'a>(
+    input: &LowerInput<'a>,
     func: &Func,
     inline_sizing: bool,
-) -> Result<(LoweredItem, Opts), Decline> {
+) -> Result<(LoweredItem, Cow<'a, Opts>), Decline> {
     crate::profile::bump(crate::profile::Counter::LowerItem);
     let mut func = func.clone();
-    let mut opts = input.opts.clone();
-    opts.optimizer = OptimizerMode::On;
-    let input = LowerInput {
-        opts: &opts,
+    let opts: Cow<'a, Opts> = if input.opts.optimizer == OptimizerMode::On {
+        Cow::Borrowed(input.opts)
+    } else {
+        let mut owned = input.opts.clone();
+        owned.optimizer = OptimizerMode::On;
+        Cow::Owned(owned)
+    };
+    let probe_input = LowerInput {
+        opts: opts.as_ref(),
         ..*input
     };
     let mut stats = OptStats::default();
@@ -81,17 +87,29 @@ fn lower_for_probe(
         if inline_sizing {
             crate::opt::optimize_for_inline_probe(
                 &mut func,
-                input.table,
-                input.interns,
-                &opts,
+                probe_input.table,
+                probe_input.interns,
+                opts.as_ref(),
                 &mut stats,
             )
         } else {
-            crate::opt::optimize_for_probe(&mut func, input.table, input.interns, &opts, &mut stats)
+            crate::opt::optimize_for_probe(
+                &mut func,
+                probe_input.table,
+                probe_input.interns,
+                opts.as_ref(),
+                &mut stats,
+            )
         }
     })?;
     let lowered = crate::profile::time("cost.lower_func", || {
-        crate::lower::lower_func(&input, &func)
+        if inline_sizing {
+            crate::lower::js::function::with_inline_sizing_probe(|| {
+                crate::lower::lower_func(&probe_input, &func)
+            })
+        } else {
+            crate::lower::lower_func(&probe_input, &func)
+        }
     })?;
     Ok((lowered, opts))
 }

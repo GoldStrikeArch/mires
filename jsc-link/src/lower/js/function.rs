@@ -1,7 +1,7 @@
 //! One item as a top level declaration: a function (`base.rs::codegen_fn` and `codegen_body`),
 //! a `static` (`base.rs::codegen_static`), or a vtable (`vtable.rs`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rcgjs_object::index_vec::IndexVec;
@@ -78,6 +78,32 @@ pub(super) struct LoweringFacts {
 
 thread_local! {
     static CURRENT_LOWERING_FACTS: RefCell<LoweringFacts> = RefCell::new(LoweringFacts::default());
+    static INLINE_SIZING_PROBE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct InlineSizingProbeGuard(bool);
+
+impl Drop for InlineSizingProbeGuard {
+    fn drop(&mut self) {
+        INLINE_SIZING_PROBE.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Runs `f` with the thread-local inline-sizing probe flag enabled, restoring the previous state
+/// even if `f` unwinds.
+///
+/// Used exclusively by [`crate::plan::cost::measure_inline_item`] so throwaway inliner byte-sizing
+/// probes skip post-AST cleanups that do not affect inlining decisions while leaving physical ABI
+/// screening (`plan::cost::lower_item`), Phase C final lowering, and direct lowering unit tests
+/// completely untouched.
+pub(crate) fn with_inline_sizing_probe<R>(f: impl FnOnce() -> R) -> R {
+    let prev = INLINE_SIZING_PROBE.with(|slot| slot.replace(true));
+    let _guard = InlineSizingProbeGuard(prev);
+    f()
+}
+
+fn is_inline_sizing_probe() -> bool {
+    INLINE_SIZING_PROBE.with(Cell::get)
 }
 
 struct LoweringFactsGuard(LoweringFacts);
@@ -255,6 +281,7 @@ fn lower_boundary_helper(
         input.bigints,
         &HashSet::new(),
         &LoweringFacts::default(),
+        true,
         std::collections::BTreeMap::new(),
     )
 }
@@ -357,6 +384,7 @@ fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
         input.bigints,
         &HashSet::new(),
         &LoweringFacts::default(),
+        true,
         std::collections::BTreeMap::new(),
     )
 }
@@ -597,23 +625,26 @@ fn lower_body_regions(
             body.truncate(last);
         }
     }
-    let body_mentions_initial = mentioned_names(&body);
+    let body_mentions_initial = (!unpacked_i64_params.is_empty() || !plan.copy_temps.is_empty())
+        .then(|| mentioned_names(&body));
     let mut entry_unpacks = Vec::new();
     let mut unpacked_pair_locals = Vec::new();
-    for (canonical, lo, hi) in unpacked_i64_params {
-        let uses_lo = body_mentions_initial.contains(&lo);
-        let uses_hi = body_mentions_initial.contains(&hi);
-        if !uses_lo && !uses_hi {
-            continue;
-        }
-        let (lo_expr, hi_expr) = super::i64_pair::unpack_bigint_exprs(jsast::id(canonical));
-        if uses_lo {
-            entry_unpacks.push(jsast::assign_stmt(jsast::id(lo.clone()), lo_expr));
-            unpacked_pair_locals.push(lo);
-        }
-        if uses_hi {
-            entry_unpacks.push(jsast::assign_stmt(jsast::id(hi.clone()), hi_expr));
-            unpacked_pair_locals.push(hi);
+    if let Some(mentions) = body_mentions_initial.as_ref() {
+        for (canonical, lo, hi) in unpacked_i64_params {
+            let uses_lo = mentions.contains(&lo);
+            let uses_hi = mentions.contains(&hi);
+            if !uses_lo && !uses_hi {
+                continue;
+            }
+            let (lo_expr, hi_expr) = super::i64_pair::unpack_bigint_exprs(jsast::id(canonical));
+            if uses_lo {
+                entry_unpacks.push(jsast::assign_stmt(jsast::id(lo.clone()), lo_expr));
+                unpacked_pair_locals.push(lo);
+            }
+            if uses_hi {
+                entry_unpacks.push(jsast::assign_stmt(jsast::id(hi.clone()), hi_expr));
+                unpacked_pair_locals.push(hi);
+            }
         }
     }
     if !entry_unpacks.is_empty() {
@@ -684,7 +715,11 @@ fn lower_body_regions(
         }
         let (lo, hi) = super::i64_pair::pair_names(name);
         for lane in [lo, hi] {
-            if body_mentions_initial.contains(&lane) && declared.insert(lane.clone()) {
+            if body_mentions_initial
+                .as_ref()
+                .is_some_and(|mentions| mentions.contains(&lane))
+                && declared.insert(lane.clone())
+            {
                 declarations.push((lane, None));
             }
         }
@@ -717,12 +752,8 @@ fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: 
             },
         );
     }
-    let mentioned = mentioned_names(&lowered_body.body);
-    if input.opts.queue {
-        let scoped = declared_names(&lowered_body.body);
-        lowered_body
-            .declarations
-            .retain(|(name, _)| mentioned.contains(name) && !scoped.contains(name));
+    if input.opts.queue && !lowered_body.declarations.is_empty() {
+        retain_used_declarations(&mut lowered_body.declarations, &lowered_body.body);
     }
 }
 
@@ -754,25 +785,27 @@ fn build_function_decl(
 
     let decl = jsast::function(input.name.as_str(), params, out);
     let mut immutable_slices: HashSet<String> = HashSet::new();
-    for &param in &func.params {
-        let Ok(ty) = cx.ty_of(param) else { continue };
-        if input.table.pointer_form(ty) != Some(rcgjs_object::jir::types::PointerForm::FatSlice)
-            && !(input.fat_str && value::is_const_str_ptr(input.table, ty))
-        {
-            continue;
-        }
-        let Some(name) = cx.name_of(param) else {
-            continue;
-        };
-        let is_boxed_param = plan
-            .param_cells
-            .iter()
-            .any(|(cell, p)| *p == param && cx.cell_boxed(*cell));
-        if !is_boxed_param && formal_param_names.contains(name) {
-            immutable_slices.insert(name.to_owned());
+    if input.final_lowering {
+        for &param in &func.params {
+            let Ok(ty) = cx.ty_of(param) else { continue };
+            if input.table.pointer_form(ty) != Some(rcgjs_object::jir::types::PointerForm::FatSlice)
+                && !(input.fat_str && value::is_const_str_ptr(input.table, ty))
+            {
+                continue;
+            }
+            let Some(name) = cx.name_of(param) else {
+                continue;
+            };
+            let is_boxed_param = plan
+                .param_cells
+                .iter()
+                .any(|(cell, p)| *p == param && cx.cell_boxed(*cell));
+            if !is_boxed_param && formal_param_names.contains(name) {
+                immutable_slices.insert(name.to_owned());
+            }
         }
     }
-    let facts = collect_lowering_facts(cx, input, func, plan, &formal_param_names);
+    let (facts, has_bigint_ty) = collect_lowering_facts(cx, input, func, plan, &formal_param_names);
     let allocation_origins = if input.final_lowering && input.opts.needs_lane_telemetry() {
         crate::analysis::js_alloc::Origin::many(
             cx.take_allocation_origins(),
@@ -792,6 +825,7 @@ fn build_function_decl(
         input.bigints,
         &immutable_slices,
         &facts,
+        has_bigint_ty,
         cx.take_hoisted_consts(),
     )
 }
@@ -802,11 +836,79 @@ fn collect_lowering_facts(
     func: &Func,
     plan: &Plan,
     formal_param_names: &HashSet<String>,
-) -> LoweringFacts {
+) -> (LoweringFacts, bool) {
     use rcgjs_object::jir::types::TypeKind;
 
     let mut facts = LoweringFacts::default();
     let table = input.table;
+
+    let mut has_u64 = false;
+    let mut has_i64 = false;
+    let mut has_128 = false;
+    let mut observe_ty = |ty: rcgjs_object::jir::semantic::TypeId| {
+        if let Some((signed, bits)) = table.int_info(table.peeled(ty)) {
+            if bits == 64 {
+                if signed {
+                    has_i64 = true;
+                } else {
+                    has_u64 = true;
+                }
+            } else if bits > 64 {
+                has_128 = true;
+            }
+        }
+    };
+    for &arg_ty in &func.sig.arguments {
+        observe_ty(arg_ty);
+    }
+    observe_ty(func.sig.result);
+    for def in &func.values {
+        observe_ty(def.ty);
+    }
+    for cell in &func.cells {
+        observe_ty(cell.ty);
+    }
+    let has_bigint_ty = has_u64 || has_i64 || has_128;
+    facts.all_bigints_u64 = has_u64 && !has_i64 && !has_128;
+    facts.all_bigints_i64 = has_i64 && !has_u64 && !has_128;
+
+    // Non-final probes never run `loop_opt` (`with_current_lowering_facts`); they only consult
+    // the 4 BigInt fields inside `i64_pair::elide_dead_bigint_unpack_repack_with_table`.
+    if !input.final_lowering {
+        if has_bigint_ty
+            && input.opts.applies(OptimizerPass::AstDce)
+            && input.opts.is_optimized()
+            && !super::pass_disabled("i64_pair")
+        {
+            for &param in &func.params {
+                let Ok(ty) = cx.ty_of(param) else { continue };
+                let Some(name) = cx.name_of(param) else {
+                    continue;
+                };
+                if !formal_param_names.contains(name) || table.is_indirect(ty) {
+                    continue;
+                }
+                let is_boxed_param = plan
+                    .param_cells
+                    .iter()
+                    .any(|(cell, p)| *p == param && cx.cell_boxed(*cell));
+                if is_boxed_param {
+                    continue;
+                }
+                match table.int_info(table.peeled(ty)) {
+                    Some((false, 64)) => {
+                        facts.u64_bigint_params.insert(name.to_owned());
+                    }
+                    Some((true, 64)) => {
+                        facts.i64_bigint_params.insert(name.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return (facts, has_bigint_ty);
+    }
+
     let native_vec_enabled = input.heap.is_some_and(|h| h.native_vec_enabled);
 
     for &param in &func.params {
@@ -927,39 +1029,10 @@ fn collect_lowering_facts(
         }
     }
 
-    let mut has_u64 = false;
-    let mut has_i64 = false;
-    let mut has_128 = false;
-    let mut observe_ty = |ty: rcgjs_object::jir::semantic::TypeId| {
-        if let Some((signed, bits)) = table.int_info(table.peeled(ty)) {
-            if bits == 64 {
-                if signed {
-                    has_i64 = true;
-                } else {
-                    has_u64 = true;
-                }
-            } else if bits > 64 {
-                has_128 = true;
-            }
-        }
-    };
-    for &arg_ty in &func.sig.arguments {
-        observe_ty(arg_ty);
-    }
-    observe_ty(func.sig.result);
-    for def in &func.values {
-        observe_ty(def.ty);
-    }
-    for cell in &func.cells {
-        observe_ty(cell.ty);
-    }
-    facts.all_bigints_u64 = has_u64 && !has_i64 && !has_128;
-    facts.all_bigints_i64 = has_i64 && !has_u64 && !has_128;
-
     // `u64_only_fields` / `i64_only_fields` are populated lazily inside
     // `i64_pair::elide_dead_bigint_unpack_repack_with_table` only when the lowered body actually
     // mentions `BigInt` and accesses struct fields, avoiding an O(|TypeTable|) scan per probe.
-    facts
+    (facts, has_bigint_ty)
 }
 
 /// Host-delegated lowering for `core::slice::sort::{stable,unstable}::sort`
@@ -1014,6 +1087,7 @@ fn try_lower_slice_sort(
             input.bigints,
             &HashSet::new(),
             &LoweringFacts::default(),
+            true,
             std::collections::BTreeMap::new(),
         )
         .map(Some);
@@ -1142,6 +1216,7 @@ fn try_lower_slice_sort(
         input.bigints,
         &HashSet::new(),
         &LoweringFacts::default(),
+        true,
         std::collections::BTreeMap::new(),
     )
     .map(Some)
@@ -1679,6 +1754,7 @@ pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, 
         None,
         &HashSet::new(),
         &LoweringFacts::default(),
+        true,
         cx.take_hoisted_consts(),
     )
 }
@@ -1722,6 +1798,7 @@ pub fn lower_vtable(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
         None,
         &HashSet::new(),
         &LoweringFacts::default(),
+        true,
         std::collections::BTreeMap::new(),
     )
 }
@@ -1754,8 +1831,10 @@ fn finish(
     bigints: Option<&crate::lower::bigint::BigIntNames>,
     immutable_slices: &HashSet<String>,
     facts: &LoweringFacts,
+    has_bigint_ty: bool,
     mut hoisted_consts: std::collections::BTreeMap<JsName, Expr>,
 ) -> Result<LoweredItem, Decline> {
+    let inline_probe = !input.final_lowering && is_inline_sizing_probe();
     // A baseline item passes through the shared finished-JavaScript SROA and DCE pipeline in
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
@@ -1797,22 +1876,32 @@ fn finish(
         let run_fn_opt = !super::pass_disabled("fn_opt");
         let run_post_opt = !super::pass_disabled("post_opt");
         let run_i64_pair = !super::pass_disabled("i64_pair");
-        if run_fn_opt && (input.final_lowering || sroa_changed || ast_opt_changed) {
+        if run_fn_opt
+            && (input.final_lowering || sroa_changed || (!inline_probe && ast_opt_changed))
+        {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_sroa_passes(params, body);
             }
         }
         if run_post_opt {
-            with_lowering_facts(facts.clone(), || {
-                super::post_opt::run_speed_post_opts_with_mode(
-                    &mut decl,
-                    input.final_lowering,
-                    immutable_slices,
-                );
-            });
+            if input.final_lowering {
+                with_lowering_facts(facts.clone(), || {
+                    super::post_opt::run_speed_post_opts_with_mode(
+                        &mut decl,
+                        true,
+                        immutable_slices,
+                    );
+                });
+            } else if inline_probe {
+                if sroa_changed {
+                    super::post_opt::run_inline_probe_fold_const(&mut decl);
+                }
+            } else {
+                super::post_opt::run_speed_post_opts_with_mode(&mut decl, false, immutable_slices);
+            }
         }
         if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
-            if run_i64_pair && input.opts.is_optimized() {
+            if run_i64_pair && input.opts.is_optimized() && (!inline_probe || has_bigint_ty) {
                 super::i64_pair::elide_dead_bigint_unpack_repack_with_table(
                     body,
                     facts,
@@ -1896,7 +1985,7 @@ fn finish(
     }
     let mut refs = BTreeSet::new();
     jsast::visit_free_idents(&decl, &mut |ident| {
-        if ident != input.name.as_str() {
+        if ident != input.name.as_str() && !refs.contains(ident) {
             refs.insert(JsName::new(ident.to_owned()));
         }
     });
@@ -1941,14 +2030,51 @@ fn finish(
     })
 }
 
-/// The names a finished body declares for itself (`base.rs::declared_names`).
-fn declared_names(body: &[Stmt]) -> HashSet<String> {
-    body.iter()
-        .filter_map(|stmt| match stmt {
-            Stmt::Const(name, _) | Stmt::Let(name, _) => Some(name.clone()),
-            _ => None,
-        })
-        .collect()
+/// Retains only prelude declarations that are mentioned in `body` and not re-declared at the top
+/// level of `body`, avoiding per-identifier `String` allocations.
+fn retain_used_declarations(declarations: &mut Vec<(String, Option<Expr>)>, body: &[Stmt]) {
+    let mut needed: HashMap<&str, bool> = declarations
+        .iter()
+        .map(|(name, _)| (name.as_str(), false))
+        .collect();
+    for stmt in body {
+        match stmt {
+            Stmt::Const(name, _) | Stmt::Let(name, _) => {
+                needed.remove(name.as_str());
+            }
+            _ => {}
+        }
+    }
+    if needed.is_empty() {
+        drop(needed);
+        declarations.clear();
+        return;
+    }
+    let mut remaining = needed.len();
+    for stmt in body {
+        if remaining == 0 {
+            break;
+        }
+        jsast::visit_idents(stmt, &mut |name| {
+            if let Some(seen) = needed.get_mut(name) {
+                if !*seen {
+                    *seen = true;
+                    remaining -= 1;
+                }
+            }
+        });
+    }
+    let keep: Vec<bool> = declarations
+        .iter()
+        .map(|(name, _)| needed.get(name.as_str()).copied().unwrap_or(false))
+        .collect();
+    drop(needed);
+    let mut idx = 0;
+    declarations.retain(|_| {
+        let keep_this = keep[idx];
+        idx += 1;
+        keep_this
+    });
 }
 
 /// Every identifier a finished body mentions (`base.rs::mentioned_names`).
@@ -1956,7 +2082,9 @@ fn mentioned_names(body: &[Stmt]) -> HashSet<String> {
     let mut names = HashSet::new();
     for stmt in body {
         jsast::visit_idents(stmt, &mut |name| {
-            names.insert(name.to_string());
+            if !names.contains(name) {
+                names.insert(name.to_string());
+            }
         });
     }
     names

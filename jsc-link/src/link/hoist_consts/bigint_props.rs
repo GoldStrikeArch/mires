@@ -7,7 +7,7 @@ use crate::jsast::{
 };
 
 use super::exclusions::{collect_js_text_tokens_and_strings, ProgramExclusions};
-use super::LoweredRow;
+use super::{par_chunks, par_for_each_mut, LoweredRow};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UnpackPart {
@@ -504,28 +504,37 @@ fn is_fixed_blacklisted_prop(name: &str) -> bool {
         || name.ends_with("$hi")
 }
 
-struct BigIntPropScanner {
+fn insert_excluded_prop_and_base(excluded: &mut BTreeSet<String>, name: &str) {
+    excluded.insert(name.to_owned());
+    if let Some(base) = name
+        .strip_suffix("$lo")
+        .or_else(|| name.strip_suffix("$hi"))
+    {
+        excluded.insert(base.to_owned());
+    }
+}
+
+struct BigIntPropScanner<'a> {
+    base_excluded: &'a BTreeSet<String>,
     excluded: BTreeSet<String>,
     has_pack_write: BTreeSet<String>,
 }
 
-impl BigIntPropScanner {
+impl BigIntPropScanner<'_> {
     fn exclude_prop_and_base(&mut self, name: &str) {
-        self.excluded.insert(name.to_owned());
-        if let Some(base) = name
-            .strip_suffix("$lo")
-            .or_else(|| name.strip_suffix("$hi"))
-        {
-            self.excluded.insert(base.to_owned());
-        }
+        insert_excluded_prop_and_base(&mut self.excluded, name);
+    }
+
+    fn is_excluded(&self, name: &str) -> bool {
+        self.base_excluded.contains(name) || self.excluded.contains(name)
     }
 
     fn scan_stmt(&mut self, stmt: &Stmt, temp_props: &BTreeMap<String, String>) {
-        struct S<'a, 'b> {
-            scanner: &'a mut BigIntPropScanner,
+        struct S<'a, 'b, 'e> {
+            scanner: &'a mut BigIntPropScanner<'e>,
             temp_props: &'b BTreeMap<String, String>,
         }
-        impl Visit for S<'_, '_> {
+        impl Visit for S<'_, '_, '_> {
             fn visit_stmt(&mut self, stmt: &Stmt) {
                 match stmt {
                     Stmt::FunctionDecl { params, body, .. } => {
@@ -616,7 +625,7 @@ impl BigIntPropScanner {
                             if !seen_keys.insert(k.as_str()) {
                                 self.scanner.exclude_prop_and_base(k);
                             }
-                            if is_fixed_blacklisted_prop(k) || self.scanner.excluded.contains(k) {
+                            if is_fixed_blacklisted_prop(k) || self.scanner.is_excluded(k) {
                                 self.scanner.exclude_prop_and_base(k);
                                 self.visit_expr(val);
                                 continue;
@@ -894,37 +903,49 @@ impl VisitMut for BigIntPropRewriter<'_> {
 }
 
 pub(super) fn split_bigint_props(lowered: &mut [LoweredRow], exclusions: &ProgramExclusions) {
-    let mut scanner = BigIntPropScanner {
-        excluded: BTreeSet::new(),
-        has_pack_write: BTreeSet::new(),
-    };
+    let mut base_excluded: BTreeSet<String> = BTreeSet::new();
     for s in exclusions
         .raw_tokens
         .iter()
         .chain(exclusions.raw_strings.iter())
         .chain(exclusions.boundary_fields.iter())
     {
-        scanner.exclude_prop_and_base(s);
+        insert_excluded_prop_and_base(&mut base_excluded, s);
     }
 
-    let empty = BTreeMap::new();
-    for (_, res, _, _) in lowered.iter() {
-        if let Ok(item) = res {
-            scanner.scan_stmt(&item.decl, &empty);
+    let chunks = par_chunks(lowered.len());
+    let partials: Vec<(BTreeSet<String>, BTreeSet<String>)> = crate::par::map(&chunks, |range| {
+        let mut scanner = BigIntPropScanner {
+            base_excluded: &base_excluded,
+            excluded: BTreeSet::new(),
+            has_pack_write: BTreeSet::new(),
+        };
+        let empty = BTreeMap::new();
+        for (_, res, _, _) in &lowered[range.clone()] {
+            if let Ok(item) = res {
+                scanner.scan_stmt(&item.decl, &empty);
+            }
         }
+        (scanner.excluded, scanner.has_pack_write)
+    });
+
+    let mut excluded = base_excluded;
+    let mut has_pack_write: BTreeSet<String> = BTreeSet::new();
+    for (part_excl, part_writes) in partials {
+        excluded.extend(part_excl);
+        has_pack_write.extend(part_writes);
     }
 
-    let split_props: BTreeSet<String> = scanner
-        .has_pack_write
+    let split_props: BTreeSet<String> = has_pack_write
         .into_iter()
-        .filter(|p| !is_fixed_blacklisted_prop(p) && !scanner.excluded.contains(p))
+        .filter(|p| !is_fixed_blacklisted_prop(p) && !excluded.contains(p))
         .collect();
     if split_props.is_empty() {
         return;
     }
 
-    for (item_name, res, _, _) in lowered.iter_mut() {
-        let Ok(item) = res else { continue };
+    par_for_each_mut(lowered, |(item_name, res, _, _)| {
+        let Ok(item) = res else { return };
         let mut rewriter = BigIntPropRewriter {
             split_props: &split_props,
             temp_props: BTreeMap::new(),
@@ -934,5 +955,5 @@ pub(super) fn split_bigint_props(lowered: &mut [LoweredRow], exclusions: &Progra
         if rewriter.changed {
             item.refs = super::super::lane::refs_of(&item.decl, item_name);
         }
-    }
+    });
 }

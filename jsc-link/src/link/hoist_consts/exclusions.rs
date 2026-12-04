@@ -8,7 +8,7 @@ use crate::jsast::{self, Expr, Stmt, Visit};
 use crate::jslex::{self, TokenKind};
 
 use super::tag_encode::collect_boundary_exclusions;
-use super::LoweredRow;
+use super::{par_chunks, LoweredRow};
 
 pub(super) struct ProgramExclusions {
     pub(super) raw_tokens: BTreeSet<String>,
@@ -274,15 +274,43 @@ pub(super) fn collect_program_exclusions(
     let mut raw_tokens = BTreeSet::new();
     let mut raw_strings = BTreeSet::new();
 
-    for item in table.values() {
-        if live.contains(&item.name) && !lowered_ok.contains(&item.name) {
-            collect_js_text_tokens_and_strings(&item.js, &mut raw_tokens, &mut raw_strings);
+    let non_lowered_live: Vec<&LinkItem> = table
+        .values()
+        .filter(|item| live.contains(&item.name) && !lowered_ok.contains(&item.name))
+        .collect();
+    if !non_lowered_live.is_empty() {
+        let chunks = par_chunks(non_lowered_live.len());
+        let partials: Vec<(BTreeSet<String>, BTreeSet<String>)> =
+            crate::par::map(&chunks, |range| {
+                let mut tokens = BTreeSet::new();
+                let mut strings = BTreeSet::new();
+                for &item in &non_lowered_live[range.clone()] {
+                    collect_js_text_tokens_and_strings(&item.js, &mut tokens, &mut strings);
+                }
+                (tokens, strings)
+            });
+        for (tokens, strings) in partials {
+            raw_tokens.extend(tokens);
+            raw_strings.extend(strings);
         }
     }
 
-    for (_, res, _, _) in lowered {
-        if let Ok(item) = res {
-            collect_raw_from_stmt(&item.decl, &mut raw_tokens, &mut raw_strings);
+    if !lowered.is_empty() {
+        let chunks = par_chunks(lowered.len());
+        let partials: Vec<(BTreeSet<String>, BTreeSet<String>)> =
+            crate::par::map(&chunks, |range| {
+                let mut tokens = BTreeSet::new();
+                let mut strings = BTreeSet::new();
+                for (_, res, _, _) in &lowered[range.clone()] {
+                    if let Ok(item) = res {
+                        collect_raw_from_stmt(&item.decl, &mut tokens, &mut strings);
+                    }
+                }
+                (tokens, strings)
+            });
+        for (tokens, strings) in partials {
+            raw_tokens.extend(tokens);
+            raw_strings.extend(strings);
         }
     }
 

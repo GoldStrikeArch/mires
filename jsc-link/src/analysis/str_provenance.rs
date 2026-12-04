@@ -24,7 +24,7 @@
 //! the link step promotes `&str` to `{ $b, $o, $l }` fat slices (`PointerForm::FatSlice`) unified
 //! with `&mut str` / `*const str` / `Box<str>`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use rcgjs_object::jir::decline::Decline;
@@ -170,23 +170,57 @@ pub fn analyze_plan_with_mode(
     extra_roots: &[String],
     mode: StrProvenanceMode,
 ) -> StrProvenancePlan {
+    analyze_plan_with_state(table, funcs, native_bodies, extra_roots, mode, false).plan
+}
+
+/// Intermediate state produced by [`analyze_plan_with_state`] so [`compute_fat_region_with_mode`]
+/// reuses the reachable function facts and converged interprocedural summaries without recomputing
+/// them.
+struct AnalysisState<'a> {
+    plan: StrProvenancePlan,
+    std_crate_ids: BTreeSet<u64>,
+    active_funcs: Vec<ActiveFunc<'a>>,
+    host_delegated_funcs: Vec<ActiveFunc<'a>>,
+    summaries: SummaryTable<'a>,
+}
+
+fn analyze_plan_with_state<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    extra_roots: &[String],
+    mode: StrProvenanceMode,
+    include_host_delegated: bool,
+) -> AnalysisState<'a> {
     let debug = str_prov_debug_enabled();
     match mode {
         StrProvenanceMode::Fat => {
             if debug {
                 eprintln!("[str-prov] forced fat_str=true via JSC_STR_PROVENANCE=fat");
             }
-            return StrProvenancePlan {
-                fat_str: true,
-                string_provenance_observed: true,
-                trigger_funcs: BTreeSet::new(),
+            return AnalysisState {
+                plan: StrProvenancePlan {
+                    fat_str: true,
+                    string_provenance_observed: true,
+                    trigger_funcs: BTreeSet::new(),
+                },
+                std_crate_ids: BTreeSet::new(),
+                active_funcs: Vec::new(),
+                host_delegated_funcs: Vec::new(),
+                summaries: SummaryTable::empty(),
             };
         }
         StrProvenanceMode::Off => {
             if debug {
                 eprintln!("[str-prov] forced fat_str=false via JSC_STR_PROVENANCE=off");
             }
-            return StrProvenancePlan::default();
+            return AnalysisState {
+                plan: StrProvenancePlan::default(),
+                std_crate_ids: BTreeSet::new(),
+                active_funcs: Vec::new(),
+                host_delegated_funcs: Vec::new(),
+                summaries: SummaryTable::empty(),
+            };
         }
         StrProvenanceMode::Auto => {}
     }
@@ -194,86 +228,36 @@ pub fn analyze_plan_with_mode(
     let std_crate_ids = collect_std_crate_ids(table);
     let reachable_items = collect_reachable_items(table, funcs, native_bodies, extra_roots);
 
-    // Precompute reachable blocks and metadata for every reachable JIR function.
-    let mut active_funcs: Vec<ActiveFunc<'_>> = Vec::new();
-    for name in &reachable_items {
-        if native_bodies.contains_key(name) {
-            continue;
-        }
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if reach::is_host_delegated_body(item, true) {
-            continue;
-        }
-        let Some(Ok(func)) = funcs.get(name) else {
-            continue;
-        };
-        let Some(interns) = item.jir.interns() else {
-            continue;
-        };
-        let reached = reachable_blocks(func, &interns.types);
-        let facts = FuncFacts::build(func, &reached);
-        let is_std = is_std_item(item, &std_crate_ids);
-        active_funcs.push(ActiveFunc {
-            name,
-            func,
-            interns,
-            reached,
-            facts,
-            is_std,
-        });
-    }
+    // Precompute reachable blocks and metadata for every reachable JIR function in parallel
+    // while preserving exact `reachable_items` order.
+    let (active_funcs, host_delegated_funcs) = build_active_funcs(
+        table,
+        funcs,
+        native_bodies,
+        &reachable_items,
+        &std_crate_ids,
+        include_host_delegated,
+    );
 
-    // Phase 1a: Fixed-point over return-flow summaries (`param_ret_*`, `returns_str_raw`).
-    // Return flow MUST converge before computing observations (`param_solo_obs`, `param_pair_obs`),
-    // because an uninitialized `param_ret_passthrough == 0` on iteration 0 makes a same-origin
-    // pair `(found, start)` look like `(empty, start)` and would falsely poison `param_solo_obs`.
-    let mut summaries: BTreeMap<JsName, FuncSummary> = BTreeMap::new();
-    for af in &active_funcs {
-        summaries.insert(af.name.clone(), FuncSummary::default());
-    }
+    // Phase 1a & 1b: Converge return-flow summaries, then observation summaries.
+    let mut summaries = SummaryTable::new(&active_funcs);
+    compute_all_summaries(&active_funcs, &std_crate_ids, &mut summaries);
 
-    const MAX_SUMMARY_ITERS: usize = 16;
-    for _ in 0..MAX_SUMMARY_ITERS {
-        let mut changed = false;
-        for af in &active_funcs {
-            let next = compute_summary(af, &std_crate_ids, &summaries, false);
-            let slot = summaries.entry(af.name.clone()).or_default();
-            if slot.merge_returns_from(&next) {
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    // Phase 2: Demand detection over reachable NON-stdlib functions only, in parallel.
+    let non_std_indices: Vec<usize> = active_funcs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, af)| (!af.is_std).then_some(idx))
+        .collect();
+    let demand_results = crate::par::map(&non_std_indices, |&idx| {
+        detect_func_demands(&active_funcs[idx], &std_crate_ids, &summaries)
+    });
 
-    // Phase 1b: Fixed-point over observation summaries (`param_solo_obs`, `param_pair_obs`),
-    // using the converged return-flow summaries from Phase 1a.
-    for _ in 0..MAX_SUMMARY_ITERS {
-        let mut changed = false;
-        for af in &active_funcs {
-            let next = compute_summary(af, &std_crate_ids, &summaries, true);
-            let slot = summaries.entry(af.name.clone()).or_default();
-            if slot.merge_obs_from(&next) {
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // Phase 2: Demand detection over reachable NON-stdlib functions only.
     let mut trigger_funcs = BTreeSet::new();
     let mut string_provenance_observed = false;
-    let mut func_from_string: BTreeMap<JsName, Vec<bool>> = BTreeMap::new();
-    for af in &active_funcs {
-        if af.is_std {
-            continue;
-        }
-        let (hits, from_str) = detect_func_demands(af, &std_crate_ids, &summaries);
+    let mut func_from_string: HashMap<&'a str, Vec<bool>> = HashMap::new();
+    for (&idx, (hits, from_str)) in non_std_indices.iter().zip(demand_results) {
+        let af = &active_funcs[idx];
         if !hits.is_empty() {
             trigger_funcs.insert(af.name.clone());
             for hit in &hits {
@@ -290,7 +274,9 @@ pub fn analyze_plan_with_mode(
                 }
             }
         }
-        func_from_string.insert(af.name.clone(), from_str);
+        if let Some(fs) = from_str {
+            func_from_string.insert(af.name.as_str(), fs);
+        }
     }
 
     let triggered = !trigger_funcs.is_empty();
@@ -311,10 +297,379 @@ pub fn analyze_plan_with_mode(
             active_funcs.len()
         );
     }
-    StrProvenancePlan {
-        fat_str: triggered,
-        string_provenance_observed,
-        trigger_funcs,
+    AnalysisState {
+        plan: StrProvenancePlan {
+            fat_str: triggered,
+            string_provenance_observed,
+            trigger_funcs,
+        },
+        std_crate_ids,
+        active_funcs,
+        host_delegated_funcs,
+        summaries,
+    }
+}
+
+fn build_active_funcs<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    reachable_items: &BTreeSet<JsName>,
+    std_crate_ids: &BTreeSet<u64>,
+    include_host_delegated: bool,
+) -> (Vec<ActiveFunc<'a>>, Vec<ActiveFunc<'a>>) {
+    let mut work: Vec<(&'a JsName, &'a LinkItem, &'a Func, &'a Interns, bool)> =
+        Vec::with_capacity(reachable_items.len());
+    for name in reachable_items {
+        if native_bodies.contains_key(name) {
+            continue;
+        }
+        let Some((key, item)) = table.get_key_value(name) else {
+            continue;
+        };
+        let host_delegated = reach::is_host_delegated_body(item, true);
+        if host_delegated && !include_host_delegated {
+            continue;
+        }
+        let Some(Ok(func)) = funcs.get(name) else {
+            continue;
+        };
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        work.push((key, item, func, interns, host_delegated));
+    }
+
+    let built = crate::par::map(&work, |&(name, item, func, interns, host_delegated)| {
+        let reached = if host_delegated {
+            BTreeSet::new()
+        } else {
+            reachable_blocks(func, &interns.types)
+        };
+        let facts = FuncFacts::build(func, &reached);
+        let is_std = is_std_item(item, std_crate_ids);
+        (
+            host_delegated,
+            ActiveFunc {
+                name,
+                func,
+                interns,
+                reached,
+                facts,
+                is_std,
+            },
+        )
+    });
+
+    let mut active_funcs = Vec::with_capacity(built.len());
+    let mut host_delegated_funcs = Vec::new();
+    for (host_delegated, af) in built {
+        if host_delegated {
+            host_delegated_funcs.push(af);
+        } else {
+            active_funcs.push(af);
+        }
+    }
+    (active_funcs, host_delegated_funcs)
+}
+
+fn merge_sorted_active_funcs<'a>(
+    primary: Vec<ActiveFunc<'a>>,
+    secondary: Vec<ActiveFunc<'a>>,
+) -> Vec<ActiveFunc<'a>> {
+    if secondary.is_empty() {
+        return primary;
+    }
+    let mut merged = Vec::with_capacity(primary.len() + secondary.len());
+    let mut a = primary.into_iter().peekable();
+    let mut b = secondary.into_iter().peekable();
+    while let (Some(pa), Some(pb)) = (a.peek(), b.peek()) {
+        if pa.name <= pb.name {
+            merged.push(a.next().expect("peeked primary element"));
+        } else {
+            merged.push(b.next().expect("peeked secondary element"));
+        }
+    }
+    merged.extend(a);
+    merged.extend(b);
+    merged
+}
+
+/// Dense summary table keyed by function link name in `O(1)` via `HashMap<&str, usize>` and
+/// backed by a contiguous `Vec<FuncSummary>` indexed by `active_funcs` position.
+struct SummaryTable<'a> {
+    name_to_idx: HashMap<&'a str, usize>,
+    entries: Vec<FuncSummary>,
+}
+
+impl<'a> SummaryTable<'a> {
+    fn empty() -> Self {
+        Self {
+            name_to_idx: HashMap::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn new(active_funcs: &[ActiveFunc<'a>]) -> Self {
+        let mut name_to_idx = HashMap::with_capacity(active_funcs.len());
+        for (idx, af) in active_funcs.iter().enumerate() {
+            name_to_idx.insert(af.name.as_str(), idx);
+        }
+        Self {
+            name_to_idx,
+            entries: vec![FuncSummary::default(); active_funcs.len()],
+        }
+    }
+
+    #[inline]
+    fn idx_of(&self, name: &str) -> Option<usize> {
+        self.name_to_idx.get(name).copied()
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<&FuncSummary> {
+        self.idx_of(name).map(|idx| &self.entries[idx])
+    }
+
+    #[inline]
+    fn get_idx_mut(&mut self, idx: usize) -> &mut FuncSummary {
+        &mut self.entries[idx]
+    }
+
+    fn insert_default(&mut self, name: &'a str) {
+        self.name_to_idx.entry(name).or_insert_with(|| {
+            let idx = self.entries.len();
+            self.entries.push(FuncSummary::default());
+            idx
+        });
+    }
+}
+
+struct SummaryDependents {
+    /// For each callee `idx`, sorted deduplicated caller indices that directly call `idx`.
+    return_callers: Vec<Vec<usize>>,
+    /// For each target `idx`, sorted deduplicated caller indices that either directly call `idx`
+    /// or coerce `idx` via `CastKind::PointerCoercion` (`FnDef`), excluding functions that can
+    /// never record parameter observations.
+    obs_callers: Vec<Vec<usize>>,
+}
+
+fn build_summary_dependents(
+    active_funcs: &[ActiveFunc<'_>],
+    summaries: &SummaryTable<'_>,
+) -> SummaryDependents {
+    let n = active_funcs.len();
+    let per_func = crate::par::map(active_funcs, |af| {
+        let ty_table = &af.interns.types;
+        let can_obs = !af.func.params.is_empty() && !is_std_alignment_helper(af.name, af.is_std);
+        let mut direct_callees: Vec<usize> = Vec::new();
+        let mut coerced_fns: Vec<usize> = Vec::new();
+        for &b_idx in &af.facts.reached_indices {
+            for op in af.func.blocks[b_idx].all_ops() {
+                match &op.kind {
+                    OpKind::Call {
+                        callee: Callee::Direct { link_name, .. },
+                        ..
+                    } => {
+                        if let Some(callee_idx) =
+                            af.interns.str(*link_name).and_then(|s| summaries.idx_of(s))
+                        {
+                            direct_callees.push(callee_idx);
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        from,
+                        ..
+                    } if can_obs => {
+                        if let Some(TypeKind::FnDef {
+                            instance: Some(inst),
+                            ..
+                        }) = value::kind(ty_table, ty_table.peeled(*from))
+                        {
+                            if let Some(target_idx) = af
+                                .interns
+                                .str(inst.link_name)
+                                .and_then(|s| summaries.idx_of(s))
+                            {
+                                coerced_fns.push(target_idx);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        direct_callees.sort_unstable();
+        direct_callees.dedup();
+        coerced_fns.sort_unstable();
+        coerced_fns.dedup();
+        (can_obs, direct_callees, coerced_fns)
+    });
+
+    let mut return_callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut obs_callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (caller_idx, (can_obs, direct_callees, coerced_fns)) in per_func.into_iter().enumerate() {
+        for callee_idx in direct_callees {
+            return_callers[callee_idx].push(caller_idx);
+            if can_obs {
+                obs_callers[callee_idx].push(caller_idx);
+            }
+        }
+        if can_obs {
+            for target_idx in coerced_fns {
+                if obs_callers[target_idx].last().copied() != Some(caller_idx) {
+                    obs_callers[target_idx].push(caller_idx);
+                }
+            }
+        }
+    }
+    SummaryDependents {
+        return_callers,
+        obs_callers,
+    }
+}
+
+fn compute_all_summaries(
+    active_funcs: &[ActiveFunc<'_>],
+    std_crate_ids: &BTreeSet<u64>,
+    summaries: &mut SummaryTable<'_>,
+) {
+    let n = active_funcs.len();
+    if n == 0 {
+        return;
+    }
+
+    let deps = build_summary_dependents(active_funcs, summaries);
+
+    // Cache converged intra-function `(val_taint, addr_taint)` from Phase 1a so Phase 1b does not
+    // re-run `propagate_summary_taint` (Phase 1b only mutates `param_solo_obs`/`param_pair_obs`,
+    // which `propagate_summary_taint` never reads).
+    let mut cached_taint: Vec<(Vec<ParamTaint>, Vec<ParamTaint>)> =
+        vec![(Vec::new(), Vec::new()); n];
+
+    // Phase 1a: Fixed-point over return-flow summaries (`param_ret_*`, `returns_str_raw`).
+    // Return flow MUST converge before computing observations (`param_solo_obs`, `param_pair_obs`),
+    // because an uninitialized `param_ret_passthrough == 0` on iteration 0 makes a same-origin
+    // pair `(found, start)` look like `(empty, start)` and would falsely poison `param_solo_obs`.
+    const MAX_SUMMARY_ITERS: usize = 32;
+    let mut dirty: Vec<usize> = (0..n).collect();
+    let mut in_next = vec![false; n];
+
+    for iter in 0..MAX_SUMMARY_ITERS {
+        let lookup = if iter == 0 { None } else { Some(&*summaries) };
+        let results = crate::par::map(&dirty, |&idx| {
+            let af = &active_funcs[idx];
+            let (val_taint, addr_taint) =
+                propagate_summary_taint(af, &af.facts, std_crate_ids, lookup);
+            let (next, _) = collect_summary_obs(
+                af,
+                &af.facts,
+                &val_taint,
+                &addr_taint,
+                std_crate_ids,
+                lookup,
+                false,
+            );
+            let keep_taint =
+                !af.func.params.is_empty() && !is_std_alignment_helper(af.name, af.is_std);
+            let taint = if keep_taint {
+                (val_taint, addr_taint)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (taint, next)
+        });
+
+        let mut next_dirty = Vec::new();
+        for (&idx, (taint, next)) in dirty.iter().zip(results) {
+            cached_taint[idx] = taint;
+            if summaries.get_idx_mut(idx).merge_returns_from(&next) {
+                for &caller in &deps.return_callers[idx] {
+                    if !in_next[caller] {
+                        in_next[caller] = true;
+                        next_dirty.push(caller);
+                    }
+                }
+            }
+        }
+        for &idx in &next_dirty {
+            in_next[idx] = false;
+        }
+        next_dirty.sort_unstable();
+        dirty = next_dirty;
+        if dirty.is_empty() {
+            break;
+        }
+    }
+
+    // If Phase 1a hit `MAX_SUMMARY_ITERS` with remaining dirty callers, refresh their cached taint
+    // against the final post-Phase-1a return summaries before Phase 1b reads them.
+    if !dirty.is_empty() {
+        let refresh_indices: Vec<usize> = dirty
+            .into_iter()
+            .filter(|&idx| {
+                let af = &active_funcs[idx];
+                !af.func.params.is_empty() && !is_std_alignment_helper(af.name, af.is_std)
+            })
+            .collect();
+        let lookup = Some(&*summaries);
+        let refreshed = crate::par::map(&refresh_indices, |&idx| {
+            let af = &active_funcs[idx];
+            propagate_summary_taint(af, &af.facts, std_crate_ids, lookup)
+        });
+        for (&idx, taint) in refresh_indices.iter().zip(refreshed) {
+            cached_taint[idx] = taint;
+        }
+    }
+
+    // Phase 1b: Fixed-point over observation summaries (`param_solo_obs`, `param_pair_obs`),
+    // using the converged return-flow summaries and cached parameter taints from Phase 1a.
+    let mut obs_dirty: Vec<usize> = (0..n)
+        .filter(|&idx| {
+            let af = &active_funcs[idx];
+            !af.func.params.is_empty() && !is_std_alignment_helper(af.name, af.is_std)
+        })
+        .collect();
+
+    for _ in 0..MAX_SUMMARY_ITERS {
+        if obs_dirty.is_empty() {
+            break;
+        }
+        let lookup = Some(&*summaries);
+        let results = crate::par::map(&obs_dirty, |&idx| {
+            let af = &active_funcs[idx];
+            let (val_taint, addr_taint) = &cached_taint[idx];
+            collect_summary_obs(
+                af,
+                &af.facts,
+                val_taint,
+                addr_taint,
+                std_crate_ids,
+                lookup,
+                true,
+            )
+        });
+
+        let mut next_dirty = Vec::new();
+        for (&idx, (next, debug_line)) in obs_dirty.iter().zip(results) {
+            if let Some(line) = debug_line {
+                eprintln!("{line}");
+            }
+            if summaries.get_idx_mut(idx).merge_obs_from(&next) {
+                for &caller in &deps.obs_callers[idx] {
+                    if !in_next[caller] {
+                        in_next[caller] = true;
+                        next_dirty.push(caller);
+                    }
+                }
+            }
+        }
+        for &idx in &next_dirty {
+            in_next[idx] = false;
+        }
+        next_dirty.sort_unstable();
+        obs_dirty = next_dirty;
     }
 }
 
@@ -353,6 +708,15 @@ struct FuncSummary {
 }
 
 impl FuncSummary {
+    #[inline]
+    fn has_return_flow(&self) -> bool {
+        self.returns_str_raw
+            || self.param_ret_str_raw != 0
+            || self.param_ret_str_bytes != 0
+            || self.param_ret_passthrough != 0
+            || self.param_ret_addr != 0
+    }
+
     fn merge_returns_from(&mut self, other: &Self) -> bool {
         let mut changed = false;
         let raw = self.param_ret_str_raw | other.param_ret_str_raw;
@@ -998,25 +1362,6 @@ fn for_each_bit(mut mask: u64, mut f: impl FnMut(u8)) {
     }
 }
 
-fn compute_summary(
-    af: &ActiveFunc<'_>,
-    std_crate_ids: &BTreeSet<u64>,
-    summaries: &BTreeMap<JsName, FuncSummary>,
-    collect_obs: bool,
-) -> FuncSummary {
-    let facts = &af.facts;
-    let (val_taint, addr_taint) = propagate_summary_taint(af, facts, std_crate_ids, summaries);
-    collect_summary_obs(
-        af,
-        facts,
-        &val_taint,
-        &addr_taint,
-        std_crate_ids,
-        summaries,
-        collect_obs,
-    )
-}
-
 #[allow(
     clippy::too_many_lines,
     reason = "single intra-function parameter taint propagation loop over all JIR OpKind variants"
@@ -1025,7 +1370,7 @@ fn propagate_summary_taint(
     af: &ActiveFunc<'_>,
     facts: &FuncFacts,
     std_crate_ids: &BTreeSet<u64>,
-    summaries: &BTreeMap<JsName, FuncSummary>,
+    summaries: Option<&SummaryTable<'_>>,
 ) -> (Vec<ParamTaint>, Vec<ParamTaint>) {
     let func = af.func;
     let interns = af.interns;
@@ -1075,18 +1420,21 @@ fn propagate_summary_taint(
                         }
                     }
                     OpKind::SetField { base, field, v, .. } => {
-                        let base_ty = func.values[*base].ty;
-                        if !is_fmt_arguments_template_field(
-                            ty_table,
-                            interns,
-                            base_ty,
-                            *field as usize,
-                            std_crate_ids,
-                        ) {
-                            let next = val_taint[base.0 as usize].join(val_taint[v.0 as usize]);
-                            if next != val_taint[base.0 as usize] {
-                                val_taint[base.0 as usize] = next;
-                                changed = true;
+                        let vt = val_taint[v.0 as usize];
+                        if !vt.is_empty() {
+                            let base_ty = func.values[*base].ty;
+                            if !is_fmt_arguments_template_field(
+                                ty_table,
+                                interns,
+                                base_ty,
+                                *field as usize,
+                                std_crate_ids,
+                            ) {
+                                let next = val_taint[base.0 as usize].join(vt);
+                                if next != val_taint[base.0 as usize] {
+                                    val_taint[base.0 as usize] = next;
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -1143,9 +1491,13 @@ fn propagate_summary_taint(
                     OpKind::Aggregate { ty, fields, .. } => {
                         // Propagate parameter taints across fields; do not carry `StrBytes` into
                         // user-defined ADTs (e.g. `SliceRead`) or `core::fmt::Arguments.template`.
-                        let allow_str_bytes = is_str_bytes_carrier(ty_table, *ty, std_crate_ids);
+                        let mut allow_str_bytes: Option<bool> = None;
                         let mut acc = ParamTaint::NONE;
                         for (idx, f) in fields.iter().enumerate() {
+                            let ft = val_taint[f.0 as usize];
+                            if ft.is_empty() {
+                                continue;
+                            }
                             if is_fmt_arguments_template_field(
                                 ty_table,
                                 interns,
@@ -1155,10 +1507,11 @@ fn propagate_summary_taint(
                             ) {
                                 continue;
                             }
-                            let ft = val_taint[f.0 as usize];
                             if ft.kind == ParamKind::StrBytes
                                 && !ft.local_str_raw
-                                && !allow_str_bytes
+                                && !*allow_str_bytes.get_or_insert_with(|| {
+                                    is_str_bytes_carrier(ty_table, *ty, std_crate_ids)
+                                })
                             {
                                 continue;
                             }
@@ -1180,25 +1533,27 @@ fn propagate_summary_taint(
                                 next_addr = next_addr.join(addr_taint[v.0 as usize]);
                             }
                             CastKind::Transmute => {
-                                if is_const_str_ref(ty_table, *from)
-                                    && is_byte_slice_ref(ty_table, *to)
-                                {
-                                    next = next.join(vt.upgrade_str_bytes());
-                                } else if is_const_str_ref(ty_table, *from)
-                                    && is_str_raw_transmute_target(ty_table, *to)
-                                {
-                                    next = next.join(vt.upgrade_str_raw());
+                                if is_const_str_ref(ty_table, *from) {
+                                    if is_byte_slice_ref(ty_table, *to) {
+                                        next = next.join(vt.upgrade_str_bytes());
+                                    } else if is_str_raw_transmute_target(ty_table, *to) {
+                                        next = next.join(vt.upgrade_str_raw());
+                                    } else {
+                                        next = next.join(vt);
+                                    }
                                 } else {
                                     next = next.join(vt);
                                 }
                             }
                             _ => {
-                                if is_const_str_ref(ty_table, *from) && is_raw_ptr(ty_table, *to) {
-                                    next = next.join(vt.upgrade_str_raw());
-                                } else if is_const_str_ref(ty_table, *from)
-                                    && is_byte_slice_ref(ty_table, *to)
-                                {
-                                    next = next.join(vt.upgrade_str_bytes());
+                                if is_const_str_ref(ty_table, *from) {
+                                    if is_raw_ptr(ty_table, *to) {
+                                        next = next.join(vt.upgrade_str_raw());
+                                    } else if is_byte_slice_ref(ty_table, *to) {
+                                        next = next.join(vt.upgrade_str_bytes());
+                                    } else {
+                                        next = next.join(vt);
+                                    }
                                 } else {
                                     next = next.join(vt);
                                 }
@@ -1217,14 +1572,14 @@ fn propagate_summary_taint(
                             if let Some(a0) = args.first() {
                                 let from = func.values[*a0].ty;
                                 let vt = val_taint[a0.0 as usize];
-                                if is_const_str_ref(ty_table, from)
-                                    && is_byte_slice_ref(ty_table, res_ty)
-                                {
-                                    next = next.join(vt.upgrade_str_bytes());
-                                } else if is_const_str_ref(ty_table, from)
-                                    && is_str_raw_transmute_target(ty_table, res_ty)
-                                {
-                                    next = next.join(vt.upgrade_str_raw());
+                                if is_const_str_ref(ty_table, from) {
+                                    if is_byte_slice_ref(ty_table, res_ty) {
+                                        next = next.join(vt.upgrade_str_bytes());
+                                    } else if is_str_raw_transmute_target(ty_table, res_ty) {
+                                        next = next.join(vt.upgrade_str_raw());
+                                    } else {
+                                        next = next.join(vt);
+                                    }
                                 } else {
                                     next = next.join(vt);
                                 }
@@ -1237,27 +1592,38 @@ fn propagate_summary_taint(
                         args,
                         ..
                     } => {
-                        if let Some(csum) = interns.str(*link_name).and_then(|s| summaries.get(s)) {
-                            if csum.returns_str_raw {
-                                next = next.join(ParamTaint::LOCAL_STR_RAW);
-                            }
-                            for (i, a) in args.iter().enumerate() {
-                                if i >= 64 {
-                                    break;
+                        if let Some(csum) =
+                            summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
+                        {
+                            if csum.has_return_flow() {
+                                if csum.returns_str_raw {
+                                    next = next.join(ParamTaint::LOCAL_STR_RAW);
                                 }
-                                let bit = 1u64 << i;
-                                let at = val_taint[a.0 as usize];
-                                if csum.param_ret_str_raw & bit != 0 {
-                                    next = next.join(at.upgrade_str_raw());
-                                }
-                                if csum.param_ret_str_bytes & bit != 0 {
-                                    next = next.join(at.upgrade_str_bytes());
-                                }
-                                if csum.param_ret_passthrough & bit != 0 {
-                                    next = next.join(at);
-                                }
-                                if csum.param_ret_addr & bit != 0 {
-                                    next_addr = next_addr.join(at);
+                                if (csum.param_ret_str_raw
+                                    | csum.param_ret_str_bytes
+                                    | csum.param_ret_passthrough
+                                    | csum.param_ret_addr)
+                                    != 0
+                                {
+                                    for (i, a) in args.iter().enumerate() {
+                                        if i >= 64 {
+                                            break;
+                                        }
+                                        let bit = 1u64 << i;
+                                        let at = val_taint[a.0 as usize];
+                                        if csum.param_ret_str_raw & bit != 0 {
+                                            next = next.join(at.upgrade_str_raw());
+                                        }
+                                        if csum.param_ret_str_bytes & bit != 0 {
+                                            next = next.join(at.upgrade_str_bytes());
+                                        }
+                                        if csum.param_ret_passthrough & bit != 0 {
+                                            next = next.join(at);
+                                        }
+                                        if csum.param_ret_addr & bit != 0 {
+                                            next_addr = next_addr.join(at);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1269,18 +1635,20 @@ fn propagate_summary_taint(
                 // raw byte-slice view: downgrade `StrRaw`/`StrBytes` back to `Direct` on `&str`,
                 // and clear provenance taint on owned `String`. Also do not carry `StrBytes` into
                 // non-stdlib user ADTs (such as `serde_json::SliceRead`).
-                if is_const_str_ref(ty_table, res_ty) {
-                    next = ParamTaint {
-                        params: next.params,
-                        kind: ParamKind::Direct,
-                        local_str_raw: false,
-                    };
-                } else if is_owned_string(ty_table, res_ty)
-                    || (next.kind == ParamKind::StrBytes
-                        && !next.local_str_raw
-                        && !is_str_bytes_carrier(ty_table, res_ty, std_crate_ids))
-                {
-                    next = ParamTaint::NONE;
+                if !next.is_empty() {
+                    if is_const_str_ref(ty_table, res_ty) {
+                        next = ParamTaint {
+                            params: next.params,
+                            kind: ParamKind::Direct,
+                            local_str_raw: false,
+                        };
+                    } else if is_owned_string(ty_table, res_ty)
+                        || (next.kind == ParamKind::StrBytes
+                            && !next.local_str_raw
+                            && !is_str_bytes_carrier(ty_table, res_ty, std_crate_ids))
+                    {
+                        next = ParamTaint::NONE;
+                    }
                 }
 
                 if next != val_taint[r] {
@@ -1295,7 +1663,7 @@ fn propagate_summary_taint(
 
             // Propagate across CFG edges to block parameters.
             let mut propagate_edge = |target: RBlockId, edge_args: &[ValueId]| {
-                if !reached.contains(&target) {
+                if edge_args.is_empty() || !reached.contains(&target) {
                     return;
                 }
                 let Some(tblock) = func.blocks.get(target) else {
@@ -1347,9 +1715,9 @@ fn collect_summary_obs(
     val_taint: &[ParamTaint],
     addr_taint: &[ParamTaint],
     std_crate_ids: &BTreeSet<u64>,
-    summaries: &BTreeMap<JsName, FuncSummary>,
+    summaries: Option<&SummaryTable<'_>>,
     collect_obs: bool,
-) -> FuncSummary {
+) -> (FuncSummary, Option<String>) {
     let name = af.name;
     let func = af.func;
     let interns = af.interns;
@@ -1407,27 +1775,31 @@ fn collect_summary_obs(
                 } => {
                     if let Some(res) = op.result {
                         let vt = val_taint[v.0 as usize];
-                        let use_out = classify_exposed_addr_uses(func, facts, res);
-                        if use_out.purely_returned {
-                            if vt.params != 0 && vt.kind == ParamKind::Direct && !vt.local_str_raw {
-                                out.param_ret_addr |= vt.params;
-                            } else if collect_obs && !ignore_obs {
-                                out.param_solo_obs |= vt.params;
-                            }
-                        } else if collect_obs {
-                            if use_out.escapes_or_solo && !ignore_obs {
-                                out.param_solo_obs |= vt.params;
-                            }
-                            for partner in use_out.pair_partners {
-                                record_pair(
-                                    &mut out,
-                                    &mut solo_reason,
-                                    vt,
-                                    addr_taint[partner.0 as usize],
-                                    false,
-                                    facts.int_consts[partner.0 as usize] == Some(0),
-                                    "expose_pair",
-                                );
+                        let can_ret_addr =
+                            vt.params != 0 && vt.kind == ParamKind::Direct && !vt.local_str_raw;
+                        if collect_obs || can_ret_addr {
+                            let use_out = classify_exposed_addr_uses(func, facts, res);
+                            if use_out.purely_returned {
+                                if can_ret_addr {
+                                    out.param_ret_addr |= vt.params;
+                                } else if collect_obs && !ignore_obs {
+                                    out.param_solo_obs |= vt.params;
+                                }
+                            } else if collect_obs {
+                                if use_out.escapes_or_solo && !ignore_obs {
+                                    out.param_solo_obs |= vt.params;
+                                }
+                                for partner in use_out.pair_partners {
+                                    record_pair(
+                                        &mut out,
+                                        &mut solo_reason,
+                                        vt,
+                                        addr_taint[partner.0 as usize],
+                                        false,
+                                        facts.int_consts[partner.0 as usize] == Some(0),
+                                        "expose_pair",
+                                    );
+                                }
                             }
                         }
                     }
@@ -1436,32 +1808,27 @@ fn collect_summary_obs(
                     kind: CastKind::PointerCoercion,
                     from,
                     ..
-                } => {
+                } if collect_obs && !ignore_obs => {
                     // Format-argument constructors like `Argument::new_pointer(&p)` coerce
                     // `<*const T as Pointer>::fmt` (which has `param_solo_obs & 1 != 0`) into a
                     // function pointer while storing param 0 (`&p`). Propagate that observation
                     // onto param 0 when param 0 is a reference/pointer.
-                    if collect_obs && !ignore_obs {
-                        if let Some(TypeKind::FnDef {
-                            instance: Some(inst),
-                            ..
-                        }) = value::kind(ty_table, ty_table.peeled(*from))
+                    if let Some(TypeKind::FnDef {
+                        instance: Some(inst),
+                        ..
+                    }) = value::kind(ty_table, ty_table.peeled(*from))
+                    {
+                        if let Some(csum) = summaries
+                            .and_then(|s| interns.str(inst.link_name).and_then(|n| s.get(n)))
                         {
-                            if let Some(csum) =
-                                interns.str(inst.link_name).and_then(|s| summaries.get(s))
-                            {
-                                if csum.param_solo_obs & 1 != 0 && !func.params.is_empty() {
-                                    let p0_ty = func.values[func.params[0]].ty;
-                                    if matches!(
-                                        value::kind(ty_table, ty_table.peeled(p0_ty)),
-                                        Some(
-                                            TypeKind::Reference { .. }
-                                                | TypeKind::RawPointer { .. }
-                                        )
-                                    ) && !is_const_str_ref(ty_table, p0_ty)
-                                    {
-                                        out.param_solo_obs |= 1;
-                                    }
+                            if csum.param_solo_obs & 1 != 0 && !func.params.is_empty() {
+                                let p0_ty = func.values[func.params[0]].ty;
+                                if matches!(
+                                    value::kind(ty_table, ty_table.peeled(p0_ty)),
+                                    Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                                ) && !is_const_str_ref(ty_table, p0_ty)
+                                {
+                                    out.param_solo_obs |= 1;
                                 }
                             }
                         }
@@ -1469,7 +1836,11 @@ fn collect_summary_obs(
                 }
                 OpKind::Binary {
                     op: bop, l, r, ty, ..
-                } if is_ptr_cmp_op(*bop) && is_raw_ptr(ty_table, *ty) => {
+                } if collect_obs
+                    && !ignore_obs
+                    && is_ptr_cmp_op(*bop)
+                    && is_raw_ptr(ty_table, *ty) =>
+                {
                     record_pair(
                         &mut out,
                         &mut solo_reason,
@@ -1482,7 +1853,7 @@ fn collect_summary_obs(
                 }
                 OpKind::Intrinsic {
                     name: iname, args, ..
-                } => {
+                } if collect_obs && !ignore_obs => {
                     if interns.str(*iname).is_some_and(is_offset_from_intrinsic) && args.len() >= 2
                     {
                         record_pair(
@@ -1501,8 +1872,10 @@ fn collect_summary_obs(
                     args,
                     ..
                 } => {
-                    if let Some(csum) = interns.str(*link_name).and_then(|s| summaries.get(s)) {
-                        if collect_obs && !ignore_obs {
+                    if let Some(csum) =
+                        summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
+                    {
+                        if collect_obs && !ignore_obs && csum.param_solo_obs != 0 {
                             for (i, a) in args.iter().enumerate() {
                                 if i >= 64 {
                                     break;
@@ -1512,52 +1885,65 @@ fn collect_summary_obs(
                                 }
                             }
                         }
-                        for &(i, j) in &csum.param_pair_obs {
-                            if let (Some(&ai), Some(&aj)) =
-                                (args.get(i as usize), args.get(j as usize))
-                            {
-                                record_pair(
-                                    &mut out,
-                                    &mut solo_reason,
-                                    val_taint[ai.0 as usize],
-                                    val_taint[aj.0 as usize],
-                                    facts.null_ptrs[ai.0 as usize],
-                                    facts.null_ptrs[aj.0 as usize],
-                                    interns.str(*link_name).unwrap_or("call_pair"),
-                                );
+                        if collect_obs && !ignore_obs {
+                            for &(i, j) in &csum.param_pair_obs {
+                                if let (Some(&ai), Some(&aj)) =
+                                    (args.get(i as usize), args.get(j as usize))
+                                {
+                                    record_pair(
+                                        &mut out,
+                                        &mut solo_reason,
+                                        val_taint[ai.0 as usize],
+                                        val_taint[aj.0 as usize],
+                                        facts.null_ptrs[ai.0 as usize],
+                                        facts.null_ptrs[aj.0 as usize],
+                                        interns.str(*link_name).unwrap_or("call_pair"),
+                                    );
+                                }
                             }
                         }
                         // If callee returned an exposed address via `param_ret_addr`, inspect
                         // how this function consumes that returned address.
                         if let Some(res) = op.result {
                             if csum.param_ret_addr != 0 {
-                                let use_out = classify_exposed_addr_uses(func, facts, res);
-                                for (i, a) in args.iter().enumerate() {
-                                    if i >= 64 || (csum.param_ret_addr & (1u64 << i)) == 0 {
-                                        continue;
-                                    }
-                                    let at = val_taint[a.0 as usize];
-                                    if use_out.purely_returned {
-                                        if at.params != 0
-                                            && at.kind == ParamKind::Direct
-                                            && !at.local_str_raw
-                                        {
-                                            out.param_ret_addr |= at.params;
+                                let need_uses = collect_obs
+                                    || args.iter().enumerate().any(|(i, a)| {
+                                        i < 64 && (csum.param_ret_addr & (1u64 << i)) != 0 && {
+                                            let at = val_taint[a.0 as usize];
+                                            at.params != 0
+                                                && at.kind == ParamKind::Direct
+                                                && !at.local_str_raw
                                         }
-                                    } else if collect_obs {
-                                        if use_out.escapes_or_solo && !ignore_obs {
-                                            out.param_solo_obs |= at.params;
+                                    });
+                                if need_uses {
+                                    let use_out = classify_exposed_addr_uses(func, facts, res);
+                                    for (i, a) in args.iter().enumerate() {
+                                        if i >= 64 || (csum.param_ret_addr & (1u64 << i)) == 0 {
+                                            continue;
                                         }
-                                        for partner in &use_out.pair_partners {
-                                            record_pair(
-                                                &mut out,
-                                                &mut solo_reason,
-                                                at,
-                                                addr_taint[partner.0 as usize],
-                                                false,
-                                                facts.int_consts[partner.0 as usize] == Some(0),
-                                                "ret_addr_pair",
-                                            );
+                                        let at = val_taint[a.0 as usize];
+                                        if use_out.purely_returned {
+                                            if at.params != 0
+                                                && at.kind == ParamKind::Direct
+                                                && !at.local_str_raw
+                                            {
+                                                out.param_ret_addr |= at.params;
+                                            }
+                                        } else if collect_obs {
+                                            if use_out.escapes_or_solo && !ignore_obs {
+                                                out.param_solo_obs |= at.params;
+                                            }
+                                            for partner in &use_out.pair_partners {
+                                                record_pair(
+                                                    &mut out,
+                                                    &mut solo_reason,
+                                                    at,
+                                                    addr_taint[partner.0 as usize],
+                                                    false,
+                                                    facts.int_consts[partner.0 as usize] == Some(0),
+                                                    "ret_addr_pair",
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1572,56 +1958,58 @@ fn collect_summary_obs(
             }
         }
 
-        if let RTerm::Return(Some(ret_v)) = block.term {
-            let ret_ty = func.values[ret_v].ty;
-            let rt = val_taint[ret_v.0 as usize];
-            if rt.params != 0 {
-                if is_const_str_ref(ty_table, ret_ty) {
-                    out.param_ret_passthrough |= rt.params;
-                } else if is_owned_string(ty_table, ret_ty) {
-                    // Fresh heap allocation; does not alias parameter provenance.
-                } else {
-                    match rt.kind {
-                        ParamKind::StrRaw => {
-                            if is_std && is_byte_slice_ref(ty_table, ret_ty) {
-                                out.param_ret_str_bytes |= rt.params;
-                            } else {
-                                out.param_ret_str_raw |= rt.params;
+        if !collect_obs || verbose {
+            if let RTerm::Return(Some(ret_v)) = block.term {
+                let ret_ty = func.values[ret_v].ty;
+                let rt = val_taint[ret_v.0 as usize];
+                if rt.params != 0 {
+                    if is_const_str_ref(ty_table, ret_ty) {
+                        out.param_ret_passthrough |= rt.params;
+                    } else if is_owned_string(ty_table, ret_ty) {
+                        // Fresh heap allocation; does not alias parameter provenance.
+                    } else {
+                        match rt.kind {
+                            ParamKind::StrRaw => {
+                                if is_std && is_byte_slice_ref(ty_table, ret_ty) {
+                                    out.param_ret_str_bytes |= rt.params;
+                                } else {
+                                    out.param_ret_str_raw |= rt.params;
+                                }
                             }
-                        }
-                        ParamKind::StrBytes => {
-                            if is_str_bytes_carrier(ty_table, ret_ty, std_crate_ids) {
-                                out.param_ret_str_bytes |= rt.params;
+                            ParamKind::StrBytes => {
+                                if is_str_bytes_carrier(ty_table, ret_ty, std_crate_ids) {
+                                    out.param_ret_str_bytes |= rt.params;
+                                }
                             }
-                        }
-                        ParamKind::Direct => {
-                            for_each_bit(rt.params, |param| {
-                                let bit = 1u64 << param;
-                                // Special case: `String::as_bytes(&self) -> &[u8]` / `String::as_ptr(&self) -> *const u8`
-                                // access `self.vec` directly inside `alloc` without going through `&str`.
-                                let p_ty =
-                                    func.params.get(param as usize).map(|v| func.values[*v].ty);
-                                if p_ty.is_some_and(|t| is_string_or_ref_string(ty_table, t)) {
-                                    if is_raw_ptr(ty_table, ret_ty) {
-                                        out.param_ret_str_raw |= bit;
-                                    } else if is_byte_slice_ref(ty_table, ret_ty) {
-                                        out.param_ret_str_bytes |= bit;
+                            ParamKind::Direct => {
+                                for_each_bit(rt.params, |param| {
+                                    let bit = 1u64 << param;
+                                    // Special case: `String::as_bytes(&self) -> &[u8]` / `String::as_ptr(&self) -> *const u8`
+                                    // access `self.vec` directly inside `alloc` without going through `&str`.
+                                    let p_ty =
+                                        func.params.get(param as usize).map(|v| func.values[*v].ty);
+                                    if p_ty.is_some_and(|t| is_string_or_ref_string(ty_table, t)) {
+                                        if is_raw_ptr(ty_table, ret_ty) {
+                                            out.param_ret_str_raw |= bit;
+                                        } else if is_byte_slice_ref(ty_table, ret_ty) {
+                                            out.param_ret_str_bytes |= bit;
+                                        } else {
+                                            out.param_ret_passthrough |= bit;
+                                        }
                                     } else {
                                         out.param_ret_passthrough |= bit;
                                     }
-                                } else {
-                                    out.param_ret_passthrough |= bit;
-                                }
-                            });
+                                });
+                            }
                         }
                     }
                 }
-            }
-            if rt.local_str_raw
-                && !is_const_str_ref(ty_table, ret_ty)
-                && !is_owned_string(ty_table, ret_ty)
-            {
-                out.returns_str_raw = true;
+                if rt.local_str_raw
+                    && !is_const_str_ref(ty_table, ret_ty)
+                    && !is_owned_string(ty_table, ret_ty)
+                {
+                    out.returns_str_raw = true;
+                }
             }
         }
     }
@@ -1630,7 +2018,7 @@ fn collect_summary_obs(
     // `str::len`, `fmt::Display`) claim `param_solo_obs` on a `&str` parameter. Provenance-observing
     // stdlib helpers either take raw pointers (`ptr::eq`, `offset_from`, `Pointer::fmt`) or compare
     // TWO `&str` parameters (`str::substr_range`, recorded in `param_pair_obs`).
-    if is_std {
+    if collect_obs && is_std && out.param_solo_obs != 0 {
         for (i, p) in func.params.iter().enumerate() {
             if i < 64 && is_const_str_ref(ty_table, func.values[*p].ty) {
                 out.param_solo_obs &= !(1u64 << i);
@@ -1638,18 +2026,20 @@ fn collect_summary_obs(
         }
     }
 
-    if verbose && out.param_solo_obs != 0 {
-        eprintln!(
+    let debug_line = if verbose && out.param_solo_obs != 0 {
+        Some(format!(
             "[str-prov:sum] `{}` solo={:#x} pair={:?} ret_pass={:#x} reason={}",
             name.as_str(),
             out.param_solo_obs,
             out.param_pair_obs,
             out.param_ret_passthrough,
             solo_reason.as_deref().unwrap_or("<none>"),
-        );
-    }
+        ))
+    } else {
+        None
+    };
 
-    out
+    (out, debug_line)
 }
 
 // ============================================================================
@@ -1709,17 +2099,49 @@ struct DemandHit {
     may_observe_string: bool,
 }
 
-fn detect_func_demands(
-    af: &ActiveFunc<'_>,
+/// Lazily-evaluated per-value boolean flags queried by [`check_demand_op`] only when a demand hit
+/// needs to check `from_string` or `const_or_static_str` origin.
+enum LazyFlags<'a, 'b> {
+    Fixed(&'a [bool]),
+    FromString {
+        af: &'a ActiveFunc<'b>,
+        summaries: &'a SummaryTable<'b>,
+        computed: Option<Vec<bool>>,
+    },
+}
+
+impl LazyFlags<'_, '_> {
+    fn get(&mut self, v: ValueId) -> bool {
+        match self {
+            Self::Fixed(flags) => flags[v.0 as usize],
+            Self::FromString {
+                af,
+                summaries,
+                computed,
+            } => {
+                let flags =
+                    computed.get_or_insert_with(|| propagate_from_string(af, &af.facts, summaries));
+                flags[v.0 as usize]
+            }
+        }
+    }
+}
+
+fn detect_func_demands<'a>(
+    af: &ActiveFunc<'a>,
     std_crate_ids: &BTreeSet<u64>,
-    summaries: &BTreeMap<JsName, FuncSummary>,
-) -> (Vec<DemandHit>, Vec<bool>) {
+    summaries: &SummaryTable<'a>,
+) -> (Vec<DemandHit>, Option<Vec<bool>>) {
     let func = af.func;
     let interns = af.interns;
     let ty_table = &interns.types;
     let facts = &af.facts;
     let (val_taint, addr_taint) = propagate_demand_taint(af, facts, std_crate_ids, summaries);
-    let from_string = propagate_from_string(af, facts, summaries);
+    let mut flags = LazyFlags::FromString {
+        af,
+        summaries,
+        computed: None,
+    };
 
     let mut hits = Vec::new();
     // Check demand sinks across all reachable blocks of this non-stdlib function.
@@ -1733,7 +2155,7 @@ fn detect_func_demands(
                 facts,
                 &val_taint,
                 &addr_taint,
-                &from_string,
+                &mut flags,
                 summaries,
                 b_idx,
                 o_idx,
@@ -1744,13 +2166,17 @@ fn detect_func_demands(
         }
     }
 
+    let from_string = match flags {
+        LazyFlags::FromString { computed, .. } => computed,
+        LazyFlags::Fixed(_) => None,
+    };
     (hits, from_string)
 }
 
 fn propagate_from_string(
     af: &ActiveFunc<'_>,
     facts: &FuncFacts,
-    summaries: &BTreeMap<JsName, FuncSummary>,
+    summaries: &SummaryTable<'_>,
 ) -> Vec<bool> {
     let func = af.func;
     let interns = af.interns;
@@ -1878,7 +2304,7 @@ fn propagate_from_string(
             }
 
             let mut propagate_edge = |target: RBlockId, edge_args: &[ValueId]| {
-                if !reached.contains(&target) {
+                if edge_args.is_empty() || !reached.contains(&target) {
                     return;
                 }
                 let Some(tblock) = func.blocks.get(target) else {
@@ -2048,28 +2474,28 @@ fn func_param_str_leaves(af: &ActiveFunc<'_>) -> StrLeafCount {
         })
 }
 
-fn collect_const_fn_refs<'a>(tree: &ConstTree, interns: &'a Interns, out: &mut BTreeSet<&'a str>) {
+fn visit_const_fn_refs<'a, F: FnMut(&'a str)>(tree: &ConstTree, interns: &'a Interns, f: &mut F) {
     match tree {
         ConstTree::Global {
             target: GlobalReference::Function { link_name, .. },
             ..
         } => {
             if let Some(name) = interns.str(*link_name) {
-                out.insert(name);
+                f(name);
             }
         }
         ConstTree::Aggregate(items) | ConstTree::Slice(items) => {
             for item in items {
-                collect_const_fn_refs(item, interns, out);
+                visit_const_fn_refs(item, interns, f);
             }
         }
         ConstTree::Variant { fields, .. } => {
             for field in fields {
-                collect_const_fn_refs(field, interns, out);
+                visit_const_fn_refs(field, interns, f);
             }
         }
         ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
-            collect_const_fn_refs(inner, interns, out);
+            visit_const_fn_refs(inner, interns, f);
         }
         ConstTree::Unit
         | ConstTree::Scalar { .. }
@@ -2082,11 +2508,14 @@ fn collect_const_fn_refs<'a>(tree: &ConstTree, interns: &'a Interns, out: &mut B
     }
 }
 
-fn collect_address_taken_funcs<'a>(
-    table: &'a BTreeMap<JsName, LinkItem>,
-    active_funcs: &[ActiveFunc<'a>],
-) -> BTreeSet<&'a str> {
-    let mut taken = BTreeSet::new();
+fn collect_const_fn_refs<'a>(tree: &ConstTree, interns: &'a Interns, out: &mut BTreeSet<&'a str>) {
+    visit_const_fn_refs(tree, interns, &mut |name| {
+        out.insert(name);
+    });
+}
+
+fn collect_table_address_taken_funcs(table: &BTreeMap<JsName, LinkItem>) -> HashSet<&str> {
+    let mut taken = HashSet::new();
     for item in table.values() {
         let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
             continue;
@@ -2105,18 +2534,51 @@ fn collect_address_taken_funcs<'a>(
                 }
             }
             BodyKind::Static { init, .. } => {
-                collect_const_fn_refs(init, interns, &mut taken);
+                visit_const_fn_refs(init, interns, &mut |name| {
+                    taken.insert(name);
+                });
             }
             BodyKind::Function { .. } => {}
         }
     }
-    for af in active_funcs {
+    taken
+}
+
+/// Checks whether any `String`-derived `&str` flows into a multi-`&str`-leaf provenance cone
+/// (e.g. `Pair(s1.as_str(), s2.as_str())` passed to a helper that compares `p.0` and `p.1`),
+/// or whether any function in that cone is address-taken / indirectly callable.
+fn check_multi_leaf_string_provenance<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    active_funcs: &[ActiveFunc<'a>],
+    summaries: &SummaryTable<'a>,
+    trigger_funcs: &BTreeSet<JsName>,
+    func_from_string: &HashMap<&str, Vec<bool>>,
+) -> bool {
+    let by_name: HashMap<&'a str, &ActiveFunc<'a>> = active_funcs
+        .iter()
+        .map(|af| (af.name.as_str(), af))
+        .collect();
+    let mut address_taken = collect_table_address_taken_funcs(table);
+
+    let per_func = crate::par::map(active_funcs, |af| {
         let ty_table = &af.interns.types;
+        let mut direct_callees: Vec<&'a str> = Vec::new();
+        let mut fn_ptrs: Vec<&'a str> = Vec::new();
         for &b_idx in &af.facts.reached_indices {
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
+                    OpKind::Call {
+                        callee: Callee::Direct { link_name, .. },
+                        ..
+                    } => {
+                        if let Some(callee) = af.interns.str(*link_name) {
+                            direct_callees.push(callee);
+                        }
+                    }
                     OpKind::Const(tree) => {
-                        collect_const_fn_refs(tree, af.interns, &mut taken);
+                        visit_const_fn_refs(tree, af.interns, &mut |name| {
+                            fn_ptrs.push(name);
+                        });
                     }
                     OpKind::Cast {
                         kind: CastKind::PointerCoercion,
@@ -2129,7 +2591,7 @@ fn collect_address_taken_funcs<'a>(
                         }) = ty_table.get(ty).map(|d| &d.kind)
                         {
                             if let Some(name) = af.interns.str(d.link_name) {
-                                taken.insert(name);
+                                fn_ptrs.push(name);
                             }
                         }
                     }
@@ -2137,49 +2599,26 @@ fn collect_address_taken_funcs<'a>(
                 }
             }
         }
-    }
-    taken
-}
+        direct_callees.sort_unstable();
+        direct_callees.dedup();
+        (direct_callees, fn_ptrs)
+    });
 
-/// Checks whether any `String`-derived `&str` flows into a multi-`&str`-leaf provenance cone
-/// (e.g. `Pair(s1.as_str(), s2.as_str())` passed to a helper that compares `p.0` and `p.1`),
-/// or whether any function in that cone is address-taken / indirectly callable.
-fn check_multi_leaf_string_provenance(
-    table: &BTreeMap<JsName, LinkItem>,
-    active_funcs: &[ActiveFunc<'_>],
-    summaries: &BTreeMap<JsName, FuncSummary>,
-    trigger_funcs: &BTreeSet<JsName>,
-    func_from_string: &BTreeMap<JsName, Vec<bool>>,
-) -> bool {
-    let by_name: BTreeMap<&str, &ActiveFunc<'_>> = active_funcs
-        .iter()
-        .map(|af| (af.name.as_str(), af))
-        .collect();
-    let address_taken = collect_address_taken_funcs(table, active_funcs);
-    let mut callers_of: BTreeMap<&str, Vec<&ActiveFunc<'_>>> = BTreeMap::new();
-    for af in active_funcs {
-        for &b_idx in &af.facts.reached_indices {
-            for op in af.func.blocks[b_idx].all_ops() {
-                if let OpKind::Call {
-                    callee: Callee::Direct { link_name, .. },
-                    ..
-                } = &op.kind
-                {
-                    if let Some(callee) = af.interns.str(*link_name) {
-                        callers_of.entry(callee).or_default().push(af);
-                    }
-                }
-            }
+    let mut callers_of: HashMap<&'a str, Vec<&ActiveFunc<'a>>> = HashMap::new();
+    for (af, (direct_callees, fn_ptrs)) in active_funcs.iter().zip(per_func) {
+        for callee in direct_callees {
+            callers_of.entry(callee).or_default().push(af);
         }
+        address_taken.extend(fn_ptrs);
     }
 
     // Collect every function in the upward provenance cone where parameters can carry multiple
     // `&str` leaves or observed provenance across arguments.
-    let mut multi_leaf_cone: BTreeSet<&str> = BTreeSet::new();
+    let mut multi_leaf_cone: HashSet<&str> = HashSet::new();
     let mut queue: VecDeque<&str> = VecDeque::new();
     for name in trigger_funcs {
         if let Some(&af) = by_name.get(name.as_str()) {
-            let sum = summaries.get(name);
+            let sum = summaries.get(name.as_str());
             let needs_caller = func_param_str_leaves(af).is_many()
                 || sum.is_some_and(|s| s.param_solo_obs != 0 || !s.param_pair_obs.is_empty());
             if needs_caller {
@@ -2192,14 +2631,14 @@ fn check_multi_leaf_string_provenance(
             }
         }
     }
-    let mut std_from_string_cache: BTreeMap<&str, Vec<bool>> = BTreeMap::new();
+    let mut from_string_cache: HashMap<&str, Vec<bool>> = HashMap::new();
     while let Some(callee_name) = queue.pop_front() {
         if let Some(callers) = callers_of.get(callee_name) {
             for &caller in callers {
-                let fs: &[bool] = if let Some(v) = func_from_string.get(caller.name) {
+                let fs: &[bool] = if let Some(v) = func_from_string.get(caller.name.as_str()) {
                     v.as_slice()
                 } else {
-                    std_from_string_cache
+                    from_string_cache
                         .entry(caller.name.as_str())
                         .or_insert_with(|| propagate_from_string(caller, &caller.facts, summaries))
                         .as_slice()
@@ -2221,7 +2660,7 @@ fn check_multi_leaf_string_provenance(
                         }
                     }
                 }
-                let sum = summaries.get(caller.name);
+                let sum = summaries.get(caller.name.as_str());
                 let needs_caller = func_param_str_leaves(caller).is_many()
                     || sum.is_some_and(|s| s.param_solo_obs != 0 || !s.param_pair_obs.is_empty());
                 if needs_caller {
@@ -2379,7 +2818,7 @@ fn collect_const_vtable_and_static_refs<'a>(
 fn collect_unsize_vtables<'a>(
     ty_table: &TypeTable,
     vtables_index: &crate::lower::js::unsize::VtableIndex,
-    all_vtable_names: &BTreeSet<&'a str>,
+    all_vtable_names: &HashSet<&'a str>,
     src_ty: TypeId,
     dst_ty: TypeId,
     out: &mut BTreeSet<&'a str>,
@@ -2452,11 +2891,10 @@ fn is_pure_non_ptr_scalar(table: &TypeTable, ty: TypeId) -> bool {
 /// any trigger function. Used to prove that a single-`&str`-parameter `$b2f` entry adapter cannot
 /// disturb comparisons against module-level constants/statics.
 fn any_const_or_static_str_in_demands(
-    table: &BTreeMap<JsName, LinkItem>,
     active_funcs: &[ActiveFunc<'_>],
     trigger_funcs: &BTreeSet<JsName>,
     std_crate_ids: &BTreeSet<u64>,
-    summaries: &BTreeMap<JsName, FuncSummary>,
+    summaries: &SummaryTable<'_>,
 ) -> bool {
     fn tree_has_const_or_static_str(tree: &ConstTree) -> bool {
         match tree {
@@ -2484,7 +2922,6 @@ fn any_const_or_static_str_in_demands(
         }
     }
 
-    let _ = table;
     for af in active_funcs {
         if !trigger_funcs.contains(af.name) {
             continue;
@@ -2576,9 +3013,10 @@ fn any_const_or_static_str_in_demands(
                                     | csum.param_ret_str_bytes
                                     | csum.param_ret_str_raw
                                     | csum.param_ret_addr;
-                                args.iter().enumerate().any(|(i, a)| {
-                                    i < 64 && (mask & (1u64 << i)) != 0 && val_cs[a.0 as usize]
-                                })
+                                mask != 0
+                                    && args.iter().enumerate().any(|(i, a)| {
+                                        i < 64 && (mask & (1u64 << i)) != 0 && val_cs[a.0 as usize]
+                                    })
                             }),
                         _ => false,
                     };
@@ -2588,7 +3026,7 @@ fn any_const_or_static_str_in_demands(
                     }
                 }
                 let mut prop_edge = |target: RBlockId, edge_args: &[ValueId]| {
-                    if !reached.contains(&target) {
+                    if edge_args.is_empty() || !reached.contains(&target) {
                         return;
                     }
                     let Some(tb) = func.blocks.get(target) else {
@@ -2622,6 +3060,7 @@ fn any_const_or_static_str_in_demands(
         }
 
         let (val_taint, addr_taint) = propagate_demand_taint(af, facts, std_crate_ids, summaries);
+        let mut flags = LazyFlags::Fixed(&val_cs);
         for &b_idx in &facts.reached_indices {
             for (o_idx, op) in func.blocks[b_idx].all_ops().enumerate() {
                 if let Some(hit) = check_demand_op(
@@ -2631,7 +3070,7 @@ fn any_const_or_static_str_in_demands(
                     facts,
                     &val_taint,
                     &addr_taint,
-                    &val_cs,
+                    &mut flags,
                     summaries,
                     b_idx,
                     o_idx,
@@ -2681,6 +3120,98 @@ pub fn compute_fat_region(
     )
 }
 
+struct FuncRegionRefs<'a, 'n> {
+    callees: BTreeSet<&'a str>,
+    repr_refs: BTreeSet<&'n str>,
+    vtables: BTreeSet<&'a str>,
+    statics: BTreeSet<&'a str>,
+    fn_ptrs: BTreeSet<&'a str>,
+}
+
+fn collect_func_region_refs<'a, 'n>(
+    active_funcs: &[ActiveFunc<'a>],
+    by_name: &HashMap<&'a str, &ActiveFunc<'a>>,
+    native_bodies: &'n BTreeMap<JsName, NativeBody>,
+    vtables_index: &crate::lower::js::unsize::VtableIndex,
+    all_vtable_names: &HashSet<&'a str>,
+) -> Vec<FuncRegionRefs<'a, 'n>> {
+    crate::par::map(active_funcs, |af| {
+        let ty_table = &af.interns.types;
+        let mut callees: BTreeSet<&'a str> = BTreeSet::new();
+        let mut repr_refs: BTreeSet<&'n str> = BTreeSet::new();
+        let mut vtables: BTreeSet<&'a str> = BTreeSet::new();
+        let mut statics: BTreeSet<&'a str> = BTreeSet::new();
+        let mut fn_ptrs: BTreeSet<&'a str> = BTreeSet::new();
+        for &b_idx in &af.facts.reached_indices {
+            for op in af.func.blocks[b_idx].all_ops() {
+                match &op.kind {
+                    OpKind::Call {
+                        callee: Callee::Direct { link_name, .. },
+                        ..
+                    }
+                    | OpKind::Drop {
+                        glue: DropGlue::Direct { link_name, .. },
+                        ..
+                    } => {
+                        if let Some(callee) = af.interns.str(*link_name) {
+                            if by_name.contains_key(callee) {
+                                callees.insert(callee);
+                            } else if !native_bodies.is_empty() {
+                                if let Some((rk, _)) = native_bodies.get_key_value(callee) {
+                                    repr_refs.insert(rk.as_str());
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Const(tree) => {
+                        collect_const_vtable_and_static_refs(
+                            tree,
+                            af.interns,
+                            &mut vtables,
+                            &mut statics,
+                        );
+                        collect_const_fn_refs(tree, af.interns, &mut fn_ptrs);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v,
+                        from,
+                        to,
+                    } => {
+                        let src_ty = af.func.values[*v].ty;
+                        let peeled_src = ty_table.peeled(src_ty);
+                        if let Some(TypeKind::FnDef {
+                            instance: Some(d), ..
+                        }) = ty_table.get(peeled_src).map(|d| &d.kind)
+                        {
+                            if let Some(name) = af.interns.str(d.link_name) {
+                                fn_ptrs.insert(name);
+                            }
+                        }
+                        collect_unsize_vtables(
+                            ty_table,
+                            vtables_index,
+                            all_vtable_names,
+                            *from,
+                            *to,
+                            &mut vtables,
+                            0,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        FuncRegionRefs {
+            callees,
+            repr_refs,
+            vtables,
+            statics,
+            fn_ptrs,
+        }
+    })
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -2700,174 +3231,108 @@ pub fn compute_fat_region_with_mode(
         return FatStrRegion::default();
     }
     let debug = str_prov_debug_enabled();
-    let plan = analyze_plan_with_mode(table, funcs, native_bodies, extra_roots, mode);
+    let AnalysisState {
+        plan,
+        std_crate_ids,
+        active_funcs,
+        host_delegated_funcs,
+        mut summaries,
+    } = analyze_plan_with_state(table, funcs, native_bodies, extra_roots, mode, true);
     if !plan.fat_str || plan.trigger_funcs.is_empty() {
         return FatStrRegion::default();
     }
 
-    let std_crate_ids = collect_std_crate_ids(table);
-    let reachable = collect_reachable_items(table, funcs, native_bodies, extra_roots);
-    let active_funcs: Vec<ActiveFunc<'_>> = reachable
-        .iter()
-        .filter_map(|name| {
-            if native_bodies.contains_key(name) {
-                return None;
-            }
-            let item = table.get(name)?;
-            let func = funcs.get(name)?.as_ref().ok()?;
-            let interns = item.jir.interns()?;
-            let reached = if reach::is_host_delegated_body(item, true) {
-                BTreeSet::new()
-            } else {
-                reachable_blocks(func, &interns.types)
-            };
-            let facts = FuncFacts::build(func, &reached);
-            let is_std = is_std_item(item, &std_crate_ids);
-            Some(ActiveFunc {
-                name,
-                func,
-                interns,
-                reached,
-                facts,
-                is_std,
-            })
-        })
-        .collect();
+    for af in &host_delegated_funcs {
+        summaries.insert_default(af.name.as_str());
+    }
+    let active_funcs = merge_sorted_active_funcs(active_funcs, host_delegated_funcs);
     if active_funcs.is_empty() {
         return FatStrRegion::default();
     }
 
-    // Recompute summaries for exact `param_solo_obs` / `param_pair_obs` checks at entry boundaries.
-    let mut summaries: BTreeMap<JsName, FuncSummary> = active_funcs
-        .iter()
-        .map(|af| (af.name.clone(), FuncSummary::default()))
-        .collect();
-    const MAX_SUMMARY_ITERS: usize = 16;
-    for _ in 0..MAX_SUMMARY_ITERS {
-        let mut changed = false;
-        for af in &active_funcs {
-            let next = compute_summary(af, &std_crate_ids, &summaries, false);
-            let slot = summaries.entry(af.name.clone()).or_default();
-            if slot.merge_returns_from(&next) {
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    for _ in 0..MAX_SUMMARY_ITERS {
-        let mut changed = false;
-        for af in &active_funcs {
-            let next = compute_summary(af, &std_crate_ids, &summaries, true);
-            let slot = summaries.entry(af.name.clone()).or_default();
-            if slot.merge_obs_from(&next) {
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let by_name: BTreeMap<&str, &ActiveFunc<'_>> = active_funcs
+    let by_name: HashMap<&str, &ActiveFunc<'_>> = active_funcs
         .iter()
         .map(|af| (af.name.as_str(), af))
         .collect();
-    let address_taken = collect_address_taken_funcs(table, &active_funcs);
 
-    // Build all live vtable & static metadata.
-    let mut all_vtable_names: BTreeSet<&str> = BTreeSet::new();
-    let mut all_static_names: BTreeSet<&str> = BTreeSet::new();
+    // Build all live vtable & static metadata, plus address-taken functions from vtables/statics.
+    let mut all_vtable_names: HashSet<&str> = HashSet::new();
+    let mut all_static_names: HashSet<&str> = HashSet::new();
+    let mut address_taken: HashSet<&str> = HashSet::new();
     for (name, item) in table {
         let Some(body) = item.jir.body.as_ref() else {
             continue;
         };
         match &body.kind {
-            BodyKind::Vtable { .. } => {
+            BodyKind::Vtable { entries, .. } => {
                 all_vtable_names.insert(name.as_str());
+                if let Some(interns) = item.jir.interns() {
+                    for entry in entries {
+                        match entry {
+                            VtableEntry::Drop(Some(d)) | VtableEntry::Method(d) => {
+                                if let Some(mname) = interns.str(d.link_name) {
+                                    address_taken.insert(mname);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
-            BodyKind::Static { .. } => {
+            BodyKind::Static { init, .. } => {
                 all_static_names.insert(name.as_str());
+                if let Some(interns) = item.jir.interns() {
+                    visit_const_fn_refs(init, interns, &mut |fname| {
+                        address_taken.insert(fname);
+                    });
+                }
             }
             BodyKind::Function { .. } => {}
         }
     }
 
     // Build call graph (including `DropGlue::Direct`), per-func vtable refs, static refs,
-    // and bare fn-pointer refs.
-    let mut callers_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut callees_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut func_vtables: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut func_statics: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut func_fn_ptrs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut func_repr_refs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // bare fn-pointer refs, and address-taken function set in parallel across all active funcs.
+    let per_func_refs = collect_func_region_refs(
+        &active_funcs,
+        &by_name,
+        native_bodies,
+        vtables_index,
+        &all_vtable_names,
+    );
+    let mut callers_of: HashMap<&str, BTreeSet<&str>> = HashMap::with_capacity(active_funcs.len());
+    let mut callees_of: HashMap<&str, BTreeSet<&str>> = HashMap::with_capacity(active_funcs.len());
+    let mut func_vtables: HashMap<&str, BTreeSet<&str>> =
+        HashMap::with_capacity(active_funcs.len());
+    let mut func_statics: HashMap<&str, BTreeSet<&str>> =
+        HashMap::with_capacity(active_funcs.len());
+    let mut func_fn_ptrs: HashMap<&str, BTreeSet<&str>> =
+        HashMap::with_capacity(active_funcs.len());
+    let mut func_repr_refs: HashMap<&str, BTreeSet<&str>> =
+        HashMap::with_capacity(active_funcs.len());
 
-    for af in &active_funcs {
-        let ty_table = &af.interns.types;
-        let vt_set = func_vtables.entry(af.name.as_str()).or_default();
-        let st_set = func_statics.entry(af.name.as_str()).or_default();
-        let fp_set = func_fn_ptrs.entry(af.name.as_str()).or_default();
-        let rr_set = func_repr_refs.entry(af.name.as_str()).or_default();
-        for &b_idx in &af.facts.reached_indices {
-            for op in af.func.blocks[b_idx].all_ops() {
-                match &op.kind {
-                    OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
-                        ..
-                    }
-                    | OpKind::Drop {
-                        glue: DropGlue::Direct { link_name, .. },
-                        ..
-                    } => {
-                        if let Some(callee) = af.interns.str(*link_name) {
-                            if by_name.contains_key(callee) {
-                                callers_of
-                                    .entry(callee)
-                                    .or_default()
-                                    .insert(af.name.as_str());
-                                callees_of
-                                    .entry(af.name.as_str())
-                                    .or_default()
-                                    .insert(callee);
-                            } else if let Some((rk, _)) = native_bodies.get_key_value(callee) {
-                                rr_set.insert(rk.as_str());
-                            }
-                        }
-                    }
-                    OpKind::Const(tree) => {
-                        collect_const_vtable_and_static_refs(tree, af.interns, vt_set, st_set);
-                        collect_const_fn_refs(tree, af.interns, fp_set);
-                    }
-                    OpKind::Cast {
-                        kind: CastKind::PointerCoercion,
-                        v,
-                        from,
-                        to,
-                    } => {
-                        let src_ty = af.func.values[*v].ty;
-                        let peeled_src = ty_table.peeled(src_ty);
-                        if let Some(TypeKind::FnDef {
-                            instance: Some(d), ..
-                        }) = ty_table.get(peeled_src).map(|d| &d.kind)
-                        {
-                            if let Some(name) = af.interns.str(d.link_name) {
-                                fp_set.insert(name);
-                            }
-                        }
-                        collect_unsize_vtables(
-                            ty_table,
-                            vtables_index,
-                            &all_vtable_names,
-                            *from,
-                            *to,
-                            vt_set,
-                            0,
-                        );
-                    }
-                    _ => {}
-                }
-            }
+    for (af, refs) in active_funcs.iter().zip(per_func_refs) {
+        let fname = af.name.as_str();
+        for &callee in &refs.callees {
+            callers_of.entry(callee).or_default().insert(fname);
+        }
+        if !refs.callees.is_empty() {
+            callees_of.insert(fname, refs.callees);
+        }
+        for &fp in &refs.fn_ptrs {
+            address_taken.insert(fp);
+        }
+        if !refs.vtables.is_empty() {
+            func_vtables.insert(fname, refs.vtables);
+        }
+        if !refs.statics.is_empty() {
+            func_statics.insert(fname, refs.statics);
+        }
+        if !refs.fn_ptrs.is_empty() {
+            func_fn_ptrs.insert(fname, refs.fn_ptrs);
+        }
+        if !refs.repr_refs.is_empty() {
+            func_repr_refs.insert(fname, refs.repr_refs);
         }
     }
 
@@ -2902,7 +3367,6 @@ pub fn compute_fat_region_with_mode(
 
     let const_str_in_demands = !plan.string_provenance_observed
         && any_const_or_static_str_in_demands(
-            table,
             &active_funcs,
             &plan.trigger_funcs,
             &std_crate_ids,
@@ -2943,7 +3407,7 @@ pub fn compute_fat_region_with_mode(
                 str_param_idx = Some(idx);
             }
         }
-        let sum = summaries.get(af.name);
+        let sum = summaries.get(af.name.as_str());
         if sum.is_some_and(|s| s.param_pair_obs.iter().any(|&(a, b)| a != b)) {
             return None;
         }
@@ -3122,7 +3586,7 @@ pub fn compute_fat_region_with_mode(
             }
         }
         let idx = str_param_idx?;
-        let sum = summaries.get(af.name)?;
+        let sum = summaries.get(af.name.as_str())?;
         if sum.param_solo_obs != 0
             || !sum.param_pair_obs.is_empty()
             || sum.param_ret_addr != 0
@@ -3214,7 +3678,7 @@ pub fn compute_fat_region_with_mode(
                     func_has_mut_str_param(af),
                     func_param_str_leaves(af),
                     ty_may_carry_str(&af.interns.types, af.func.sig.result),
-                    summaries.get(af.name),
+                    summaries.get(af.name.as_str()),
                 );
             }
         }
@@ -3653,7 +4117,7 @@ fn propagate_demand_taint(
     af: &ActiveFunc<'_>,
     facts: &FuncFacts,
     std_crate_ids: &BTreeSet<u64>,
-    summaries: &BTreeMap<JsName, FuncSummary>,
+    summaries: &SummaryTable<'_>,
 ) -> (Vec<DemandTaint>, Vec<DemandTaint>) {
     let func = af.func;
     let interns = af.interns;
@@ -3694,18 +4158,21 @@ fn propagate_demand_taint(
                         }
                     }
                     OpKind::SetField { base, field, v, .. } => {
-                        let base_ty = func.values[*base].ty;
-                        if !is_fmt_arguments_template_field(
-                            ty_table,
-                            interns,
-                            base_ty,
-                            *field as usize,
-                            std_crate_ids,
-                        ) {
-                            let next = val_taint[base.0 as usize].join(val_taint[v.0 as usize]);
-                            if next != val_taint[base.0 as usize] {
-                                val_taint[base.0 as usize] = next;
-                                changed = true;
+                        let vt = val_taint[v.0 as usize];
+                        if vt.is_tainted() {
+                            let base_ty = func.values[*base].ty;
+                            if !is_fmt_arguments_template_field(
+                                ty_table,
+                                interns,
+                                base_ty,
+                                *field as usize,
+                                std_crate_ids,
+                            ) {
+                                let next = val_taint[base.0 as usize].join(vt);
+                                if next != val_taint[base.0 as usize] {
+                                    val_taint[base.0 as usize] = next;
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -3767,13 +4234,13 @@ fn propagate_demand_taint(
                         // `Result`) and tuples/slices — NOT user structs (such as
                         // `serde_json::SliceRead`), where a single `s.as_bytes()` view is stored
                         // once and parsed internally.
-                        let allow_str_bytes = is_std_adt(ty_table, *ty, std_crate_ids)
-                            || matches!(
-                                value::kind(ty_table, ty_table.peeled(*ty)),
-                                Some(TypeKind::Tuple(_) | TypeKind::Array { .. })
-                            );
+                        let mut allow_str_bytes: Option<bool> = None;
                         let mut acc = DemandTaint::None;
                         for (idx, f) in fields.iter().enumerate() {
+                            let ft = val_taint[f.0 as usize];
+                            if !ft.is_tainted() {
+                                continue;
+                            }
                             if is_fmt_arguments_template_field(
                                 ty_table,
                                 interns,
@@ -3783,8 +4250,15 @@ fn propagate_demand_taint(
                             ) {
                                 continue;
                             }
-                            let ft = val_taint[f.0 as usize];
-                            if ft.is_str_raw_or_multi() || (allow_str_bytes && ft.is_tainted()) {
+                            if ft.is_str_raw_or_multi()
+                                || *allow_str_bytes.get_or_insert_with(|| {
+                                    is_std_adt(ty_table, *ty, std_crate_ids)
+                                        || matches!(
+                                            value::kind(ty_table, ty_table.peeled(*ty)),
+                                            Some(TypeKind::Tuple(_) | TypeKind::Array { .. })
+                                        )
+                                })
+                            {
                                 acc = acc.join(ft);
                             }
                         }
@@ -3802,25 +4276,29 @@ fn propagate_demand_taint(
                                 next_addr = next_addr.join(addr_taint[v.0 as usize]);
                             }
                             CastKind::Transmute => {
-                                if is_const_str_ref(ty_table, *from)
-                                    && is_byte_slice_ref(ty_table, *to)
-                                {
-                                    next = next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
-                                } else if is_const_str_ref(ty_table, *from)
-                                    && is_str_raw_transmute_target(ty_table, *to)
-                                {
-                                    next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
+                                if is_const_str_ref(ty_table, *from) {
+                                    if is_byte_slice_ref(ty_table, *to) {
+                                        next =
+                                            next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
+                                    } else if is_str_raw_transmute_target(ty_table, *to) {
+                                        next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
+                                    } else {
+                                        next = next.join(vt);
+                                    }
                                 } else {
                                     next = next.join(vt);
                                 }
                             }
                             _ => {
-                                if is_const_str_ref(ty_table, *from) && is_raw_ptr(ty_table, *to) {
-                                    next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
-                                } else if is_const_str_ref(ty_table, *from)
-                                    && is_byte_slice_ref(ty_table, *to)
-                                {
-                                    next = next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
+                                if is_const_str_ref(ty_table, *from) {
+                                    if is_raw_ptr(ty_table, *to) {
+                                        next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
+                                    } else if is_byte_slice_ref(ty_table, *to) {
+                                        next =
+                                            next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
+                                    } else {
+                                        next = next.join(vt);
+                                    }
                                 } else {
                                     next = next.join(vt);
                                 }
@@ -3839,14 +4317,15 @@ fn propagate_demand_taint(
                             if let Some(a0) = args.first() {
                                 let from = func.values[*a0].ty;
                                 let vt = val_taint[a0.0 as usize];
-                                if is_const_str_ref(ty_table, from)
-                                    && is_byte_slice_ref(ty_table, res_ty)
-                                {
-                                    next = next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
-                                } else if is_const_str_ref(ty_table, from)
-                                    && is_str_raw_transmute_target(ty_table, res_ty)
-                                {
-                                    next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
+                                if is_const_str_ref(ty_table, from) {
+                                    if is_byte_slice_ref(ty_table, res_ty) {
+                                        next =
+                                            next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
+                                    } else if is_str_raw_transmute_target(ty_table, res_ty) {
+                                        next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
+                                    } else {
+                                        next = next.join(vt);
+                                    }
                                 } else {
                                     next = next.join(vt);
                                 }
@@ -3860,35 +4339,46 @@ fn propagate_demand_taint(
                         ..
                     } => {
                         if let Some(csum) = interns.str(*link_name).and_then(|s| summaries.get(s)) {
-                            if csum.returns_str_raw {
-                                next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
-                            }
-                            for (i, a) in args.iter().enumerate() {
-                                if i >= 64 {
-                                    break;
-                                }
-                                let bit = 1u64 << i;
-                                let at = val_taint[a.0 as usize];
-                                let a_ty = func.values[*a].ty;
-                                if csum.param_ret_str_raw & bit != 0
-                                    && (is_const_str_ref(ty_table, a_ty)
-                                        || is_string_or_ref_string(ty_table, a_ty)
-                                        || at.is_tainted())
-                                {
+                            if csum.has_return_flow() {
+                                if csum.returns_str_raw {
                                     next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
                                 }
-                                if csum.param_ret_str_bytes & bit != 0
-                                    && (is_const_str_ref(ty_table, a_ty)
-                                        || is_string_or_ref_string(ty_table, a_ty)
-                                        || at.is_tainted())
+                                if (csum.param_ret_str_raw
+                                    | csum.param_ret_str_bytes
+                                    | csum.param_ret_passthrough
+                                    | csum.param_ret_addr)
+                                    != 0
                                 {
-                                    next = next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
-                                }
-                                if csum.param_ret_passthrough & bit != 0 {
-                                    next = next.join(at);
-                                }
-                                if csum.param_ret_addr & bit != 0 {
-                                    next_addr = next_addr.join(at);
+                                    for (i, a) in args.iter().enumerate() {
+                                        if i >= 64 {
+                                            break;
+                                        }
+                                        let bit = 1u64 << i;
+                                        let at = val_taint[a.0 as usize];
+                                        let a_ty = func.values[*a].ty;
+                                        if csum.param_ret_str_raw & bit != 0
+                                            && (is_const_str_ref(ty_table, a_ty)
+                                                || is_string_or_ref_string(ty_table, a_ty)
+                                                || at.is_tainted())
+                                        {
+                                            next = next
+                                                .join(DemandTaint::One(StrOrigin::StrRaw(site)));
+                                        }
+                                        if csum.param_ret_str_bytes & bit != 0
+                                            && (is_const_str_ref(ty_table, a_ty)
+                                                || is_string_or_ref_string(ty_table, a_ty)
+                                                || at.is_tainted())
+                                        {
+                                            next = next
+                                                .join(DemandTaint::One(StrOrigin::StrBytes(site)));
+                                        }
+                                        if csum.param_ret_passthrough & bit != 0 {
+                                            next = next.join(at);
+                                        }
+                                        if csum.param_ret_addr & bit != 0 {
+                                            next_addr = next_addr.join(at);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3898,10 +4388,11 @@ fn propagate_demand_taint(
 
                 // A safe `&str` or owned `String` is never an escaped raw pointer or byte-slice
                 // view; any subsequent `.as_ptr()` / `.as_bytes()` creates its own origin site.
-                if is_const_str_ref(ty_table, res_ty)
-                    || is_owned_string(ty_table, res_ty)
-                    || (matches!(next, DemandTaint::One(StrOrigin::StrBytes(_)))
-                        && !is_str_bytes_carrier(ty_table, res_ty, std_crate_ids))
+                if next.is_tainted()
+                    && (is_const_str_ref(ty_table, res_ty)
+                        || is_owned_string(ty_table, res_ty)
+                        || (matches!(next, DemandTaint::One(StrOrigin::StrBytes(_)))
+                            && !is_str_bytes_carrier(ty_table, res_ty, std_crate_ids)))
                 {
                     next = DemandTaint::None;
                 }
@@ -3917,7 +4408,7 @@ fn propagate_demand_taint(
             }
 
             let mut propagate_edge = |target: RBlockId, edge_args: &[ValueId]| {
-                if !reached.contains(&target) {
+                if edge_args.is_empty() || !reached.contains(&target) {
                     return;
                 }
                 let Some(tblock) = func.blocks.get(target) else {
@@ -3970,19 +4461,20 @@ fn check_demand_op(
     facts: &FuncFacts,
     val_taint: &[DemandTaint],
     addr_taint: &[DemandTaint],
-    from_string: &[bool],
-    summaries: &BTreeMap<JsName, FuncSummary>,
+    flags: &mut LazyFlags<'_, '_>,
+    summaries: &SummaryTable<'_>,
     b_idx: RBlockId,
     o_idx: usize,
     op: &Op,
 ) -> Option<DemandHit> {
     let b_num = b_idx.0;
-    let check_pair = |a: DemandTaint,
+    let check_pair = |flags: &mut LazyFlags<'_, '_>,
+                      a: DemandTaint,
                       b: DemandTaint,
+                      a_val: ValueId,
+                      b_val: ValueId,
                       a_is_null: bool,
                       b_is_null: bool,
-                      a_from_str: bool,
-                      b_from_str: bool,
                       force_str_obs: bool,
                       label: &str|
      -> Option<DemandHit> {
@@ -3991,10 +4483,10 @@ fn check_demand_op(
         }
         if (a.is_tainted() || b.is_tainted()) && !same_single_str_bytes(a, b) {
             let may_observe_string = force_str_obs
-                || a_from_str
-                || b_from_str
                 || a.is_str_raw_or_multi()
-                || b.is_str_raw_or_multi();
+                || b.is_str_raw_or_multi()
+                || flags.get(a_val)
+                || flags.get(b_val);
             return Some(DemandHit {
                 reason: format!("bb{b_num}#op{o_idx}: {label} ({a:?} vs {b:?})"),
                 may_observe_string,
@@ -4021,15 +4513,15 @@ fn check_demand_op(
                     may_observe_string: true,
                 });
             }
-            let v_fs = from_string[v.0 as usize];
             for partner in use_out.pair_partners {
                 if let Some(hit) = check_pair(
+                    flags,
                     vt,
                     addr_taint[partner.0 as usize],
+                    *v,
+                    partner,
                     false,
                     facts.int_consts[partner.0 as usize] == Some(0),
-                    v_fs,
-                    from_string[partner.0 as usize],
                     false,
                     "exposed-address arithmetic/comparison",
                 ) {
@@ -4041,12 +4533,13 @@ fn check_demand_op(
         OpKind::Binary {
             op: bop, l, r, ty, ..
         } if is_ptr_cmp_op(*bop) && is_raw_ptr(ty_table, *ty) => check_pair(
+            flags,
             val_taint[l.0 as usize],
             val_taint[r.0 as usize],
+            *l,
+            *r,
             facts.null_ptrs[l.0 as usize],
             facts.null_ptrs[r.0 as usize],
-            from_string[l.0 as usize],
-            from_string[r.0 as usize],
             true,
             "raw pointer comparison",
         ),
@@ -4056,12 +4549,13 @@ fn check_demand_op(
             if let Some(s) = interns.str(*iname) {
                 if is_offset_from_intrinsic(s) && args.len() >= 2 {
                     return check_pair(
+                        flags,
                         val_taint[args[0].0 as usize],
                         val_taint[args[1].0 as usize],
+                        args[0],
+                        args[1],
                         false,
                         false,
-                        from_string[args[0].0 as usize],
-                        from_string[args[1].0 as usize],
                         false,
                         s,
                     );
@@ -4087,19 +4581,21 @@ fn check_demand_op(
                     }
                     return None;
                 };
-                for (i, a) in args.iter().enumerate() {
-                    if i >= 64 {
-                        break;
-                    }
-                    if csum.param_solo_obs & (1u64 << i) != 0 {
-                        let at = val_taint[a.0 as usize];
-                        if at.is_tainted() {
-                            return Some(DemandHit {
-                                reason: format!(
-                                    "bb{b_num}#op{o_idx}: call `{callee_name}` solo-observes arg{i} ({at:?})"
-                                ),
-                                may_observe_string: true,
-                            });
+                if csum.param_solo_obs != 0 {
+                    for (i, a) in args.iter().enumerate() {
+                        if i >= 64 {
+                            break;
+                        }
+                        if csum.param_solo_obs & (1u64 << i) != 0 {
+                            let at = val_taint[a.0 as usize];
+                            if at.is_tainted() {
+                                return Some(DemandHit {
+                                    reason: format!(
+                                        "bb{b_num}#op{o_idx}: call `{callee_name}` solo-observes arg{i} ({at:?})"
+                                    ),
+                                    may_observe_string: true,
+                                });
+                            }
                         }
                     }
                 }
@@ -4107,15 +4603,14 @@ fn check_demand_op(
                     if let (Some(&ai), Some(&aj)) = (args.get(i as usize), args.get(j as usize)) {
                         let ti = val_taint[ai.0 as usize];
                         let tj = val_taint[aj.0 as usize];
-                        let fs_i = from_string[ai.0 as usize];
-                        let fs_j = from_string[aj.0 as usize];
                         if let Some(hit) = check_pair(
+                            flags,
                             ti,
                             tj,
+                            ai,
+                            aj,
                             facts.null_ptrs[ai.0 as usize],
                             facts.null_ptrs[aj.0 as usize],
-                            fs_i,
-                            fs_j,
                             false,
                             &format!("call `{callee_name}` pair({i},{j})"),
                         ) {
@@ -4129,7 +4624,7 @@ fn check_demand_op(
                                 reason: format!(
                                     "bb{b_num}#op{o_idx}: call `{callee_name}` compares `&str` provenance pair({i},{j})"
                                 ),
-                                may_observe_string: fs_i || fs_j,
+                                may_observe_string: flags.get(ai) || flags.get(aj),
                             });
                         }
                     }
@@ -4154,15 +4649,15 @@ fn check_demand_op(
                                     may_observe_string: true,
                                 });
                             }
-                            let a_fs = from_string[a.0 as usize];
                             for partner in &use_out.pair_partners {
                                 if let Some(hit) = check_pair(
+                                    flags,
                                     at,
                                     addr_taint[partner.0 as usize],
+                                    *a,
+                                    *partner,
                                     false,
                                     facts.int_consts[partner.0 as usize] == Some(0),
-                                    a_fs,
-                                    from_string[partner.0 as usize],
                                     false,
                                     &format!("exposed address from `{callee_name}` pair"),
                                 ) {

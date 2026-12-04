@@ -12,7 +12,7 @@ use crate::jir::{DefinitionId, Interns, ItemId};
 use crate::jsast::{self, BinOp, Expr, Stmt, Visit, VisitMut};
 
 use super::exclusions::ProgramExclusions;
-use super::LoweredRow;
+use super::{par_chunks, par_for_each_mut, LoweredRow};
 
 struct BoundaryWalkCtx<'a> {
     items_by_id: BTreeMap<ItemId, &'a LinkItem>,
@@ -204,6 +204,8 @@ pub(super) fn collect_boundary_exclusions(
     live: &BTreeSet<JsName>,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut ctx = BoundaryWalkCtx::new(table);
+    let lowered_ok_str: BTreeSet<&str> = lowered_ok.iter().map(|n| n.as_str()).collect();
+    let mut seen_interns: BTreeSet<usize> = BTreeSet::new();
 
     for item in table.values() {
         if !live.contains(&item.name) {
@@ -212,9 +214,11 @@ pub(super) fn collect_boundary_exclusions(
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        for desc in interns.types.descriptors() {
-            if desc.meta.boundary != PinnedBoundary::None || desc.meta.abi == NominalAbi::C {
-                ctx.walk_type(desc.id, interns);
+        if seen_interns.insert(interns as *const Interns as usize) {
+            for desc in interns.types.descriptors() {
+                if desc.meta.boundary != PinnedBoundary::None || desc.meta.abi == NominalAbi::C {
+                    ctx.walk_type(desc.id, interns);
+                }
             }
         }
         let Some(body) = &item.jir.body else {
@@ -250,9 +254,9 @@ pub(super) fn collect_boundary_exclusions(
                         let target_name = ctx
                             .items_by_id
                             .get(target_id)
-                            .map(|it| it.name.clone())
-                            .or_else(|| interns.str(*link_name).map(|s| JsName::new(s.to_owned())));
-                        !target_name.as_ref().is_some_and(|n| lowered_ok.contains(n))
+                            .map(|it| it.name.as_str())
+                            .or_else(|| interns.str(*link_name));
+                        !target_name.is_some_and(|n| lowered_ok_str.contains(n))
                     }
                     _ => false,
                 };
@@ -437,29 +441,36 @@ impl VisitMut for TagRewriter<'_> {
 }
 
 pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &ProgramExclusions) {
-    let mut scanner = TagScanner {
-        candidates: BTreeSet::new(),
-        bad: BTreeSet::new(),
-    };
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    let mut bad: BTreeSet<String> = BTreeSet::new();
     for s in ["Ok", "Err", "Ready", "Pending", ""] {
-        scanner.bad.insert(s.to_owned());
+        bad.insert(s.to_owned());
     }
-    scanner.bad.extend(exclusions.raw_tokens.iter().cloned());
-    scanner.bad.extend(exclusions.raw_strings.iter().cloned());
-    scanner
-        .bad
-        .extend(exclusions.boundary_variants.iter().cloned());
+    bad.extend(exclusions.raw_tokens.iter().cloned());
+    bad.extend(exclusions.raw_strings.iter().cloned());
+    bad.extend(exclusions.boundary_variants.iter().cloned());
 
-    for (_, res, _, _) in lowered.iter() {
-        if let Ok(item) = res {
-            scanner.visit_stmt(&item.decl);
+    let chunks = par_chunks(lowered.len());
+    let partials: Vec<TagScanner> = crate::par::map(&chunks, |range| {
+        let mut scanner = TagScanner {
+            candidates: BTreeSet::new(),
+            bad: BTreeSet::new(),
+        };
+        for (_, res, _, _) in &lowered[range.clone()] {
+            if let Ok(item) = res {
+                scanner.visit_stmt(&item.decl);
+            }
         }
+        scanner
+    });
+    for part in partials {
+        candidates.extend(part.candidates);
+        bad.extend(part.bad);
     }
 
-    let tag_map: BTreeMap<String, usize> = scanner
-        .candidates
+    let tag_map: BTreeMap<String, usize> = candidates
         .into_iter()
-        .filter(|s| !scanner.bad.contains(s))
+        .filter(|s| !bad.contains(s))
         .enumerate()
         .map(|(idx, s)| (s, idx))
         .collect();
@@ -467,8 +478,8 @@ pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &Prog
         return;
     }
 
-    for (item_name, res, _, _) in lowered.iter_mut() {
-        let Ok(item) = res else { continue };
+    par_for_each_mut(lowered, |(item_name, res, _, _)| {
+        let Ok(item) = res else { return };
         let mut rewriter = TagRewriter {
             tag_map: &tag_map,
             changed: false,
@@ -477,5 +488,5 @@ pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &Prog
         if rewriter.changed {
             item.refs = super::super::lane::refs_of(&item.decl, item_name);
         }
-    }
+    });
 }
