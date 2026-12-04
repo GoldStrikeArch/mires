@@ -1850,6 +1850,9 @@ fn finish(
         for spill in input.spills {
             known_globals.insert(spill.as_str());
         }
+        if let Some(sentinel) = input.abi.and_then(|abi| abi.sentinel_err_name()) {
+            known_globals.insert(sentinel.as_str());
+        }
         // Synthetic unit-test probes sometimes construct a manual `Plan` without appending `$loc`
         // to `plan.params` when testing `caller_location` forwarding; final lowering and
         // `driver::prepare_apply` still strictly require `$loc` to be declared as a parameter.

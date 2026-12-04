@@ -3,7 +3,8 @@
 use crate::jir::repr::{Func, Op, OpKind, ValueId};
 use crate::jir::semantic::{Callee, ConstTree, TypeId};
 use crate::jir::types::{
-    EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, PointerForm, TypeKind, TypeTable,
+    EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, PointerForm,
+    RepresentationCandidate, TypeKind, TypeTable,
 };
 use crate::opt::candidates;
 
@@ -35,8 +36,33 @@ pub enum ParamAccess {
     ByValue,
     /// Passed by shared reference (`&T`): read-only, no copy-back.
     SharedRef,
-    /// Passed by mutable reference (`&mut T`): copies fields back at every `Return` iff `written`.
-    MutRef { written: bool },
+    /// Passed by mutable reference (`&mut T`): copies fields whose bits are set in `written_mask`
+    /// back at every `Return`. `0` means read-only (no copy-back and no spill registers).
+    MutRef { written_mask: u16 },
+}
+
+impl ParamAccess {
+    /// Bitmask with a 1 bit for every passed field index `< 16`.
+    pub const fn all_written_mask(passed: &[u32]) -> u16 {
+        let mut mask = 0u16;
+        let mut i = 0;
+        while i < passed.len() {
+            let field = passed[i];
+            if field < 16 {
+                mask |= 1u16 << field;
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    /// Whether field `field` requires copy-back across this parameter's reference boundary.
+    pub const fn field_written(self, field: u32) -> bool {
+        match self {
+            Self::MutRef { written_mask } => field < 16 && (written_mask & (1u16 << field)) != 0,
+            Self::ByValue | Self::SharedRef => false,
+        }
+    }
 }
 
 /// Exclusive physical representation of a flattened parameter.
@@ -209,9 +235,12 @@ impl FlatParam {
         matches!(
             self.kind,
             FlatParamKind::Aggregate {
-                access: ParamAccess::MutRef { written: true },
+                access: ParamAccess::MutRef { written_mask },
                 ..
-            } | FlatParamKind::ScalarRef {
+            } if written_mask != 0
+        ) || matches!(
+            self.kind,
+            FlatParamKind::ScalarRef {
                 mutable: true,
                 written: true,
             } | FlatParamKind::MutEnum { written: true, .. }
@@ -222,10 +251,17 @@ impl FlatParam {
     pub(crate) fn set_written(&mut self, value: bool) {
         match &mut self.kind {
             FlatParamKind::Aggregate {
-                access: ParamAccess::MutRef { written },
+                passed,
+                access: ParamAccess::MutRef { written_mask },
                 ..
+            } => {
+                *written_mask = if value {
+                    ParamAccess::all_written_mask(passed)
+                } else {
+                    0
+                };
             }
-            | FlatParamKind::ScalarRef {
+            FlatParamKind::ScalarRef {
                 mutable: true,
                 written,
             }
@@ -233,6 +269,19 @@ impl FlatParam {
                 *written = value;
             }
             _ => {}
+        }
+    }
+
+    /// Restricts copy-back of a `&mut Struct` (`Aggregate`) parameter to the passed fields whose
+    /// bits are set in `mask`.
+    pub(crate) fn set_written_mask(&mut self, mask: u16) {
+        if let FlatParamKind::Aggregate {
+            passed,
+            access: ParamAccess::MutRef { written_mask },
+            ..
+        } = &mut self.kind
+        {
+            *written_mask = mask & ParamAccess::all_written_mask(passed);
         }
     }
 
@@ -422,15 +471,19 @@ impl RecursiveShape {
 /// One payload property of a tagged physical product.
 ///
 /// `variant` and `field` name a representative declaration whose JavaScript key carries the
-/// lane. When both variants use the same key and type (as `Result<T, T>` does), they share one
-/// lane. Missing properties are `undefined` and are never read on the inactive variant.
+/// lane. When multiple variants use the same key with physically compatible shapes (such as
+/// `Result<char, u8>`), they share one lane. Disjoint variants with distinct keys may also share
+/// physical spill slots via `slot_offset`. Missing properties are `undefined` and are never read
+/// on an inactive variant.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaggedLane {
     pub variant: u32,
     pub field: u32,
-    /// Variants carrying the same canonical property with this exact product shape.
+    /// Variants carrying the same canonical property with this exact physical product shape.
     pub present_variants: Vec<u32>,
     pub node: ProductNode,
+    /// Zero-based physical payload-lane offset (`0..payload_lanes`).
+    pub slot_offset: u32,
 }
 
 /// The common product description for a small tagged value: `tag, payload...`.
@@ -438,19 +491,87 @@ pub struct TaggedLane {
 pub struct TaggedShape {
     pub ty: TypeId,
     pub lanes: Vec<TaggedLane>,
+    /// Total physical payload lanes (excluding the leading tag lane).
+    pub payload_lanes: u32,
     /// Every semantic payload projection accepted by the shape, including zero-sized fields and
     /// fields that share another variant's physical property lane.
     pub fields: Vec<(u32, u32)>,
 }
 
 impl TaggedShape {
-    /// The JavaScript arity: one tag plus the live payload properties.
+    /// The JavaScript arity: one tag plus the packed payload slots.
     pub fn fields(&self) -> u32 {
-        1 + self
-            .lanes
+        1 + self.payload_lanes
+    }
+
+    /// Whether two or more distinct lanes share a physical payload slot across disjoint variants.
+    pub fn has_slot_reuse(&self) -> bool {
+        self.lanes
             .iter()
             .map(|lane| lane.node.fields())
             .sum::<u32>()
+            > self.payload_lanes
+    }
+}
+
+/// Multi-lane payload representation carried inside a [`NicheProductResultShape`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NichePayloadShape {
+    /// Fixed multi-lane product (`2..=8` lanes: tuples, small structs, slices, slot refs).
+    Product(ProductNode),
+    /// Nested 2..=4-variant tagged enum (`2..=8` lanes: e.g. `Result<char, u8>`).
+    Tagged(TaggedShape),
+}
+
+impl NichePayloadShape {
+    /// Total physical lanes of the `Some` payload (`2..=8`).
+    pub fn fields(&self) -> u32 {
+        match self {
+            Self::Product(node) => node.fields(),
+            Self::Tagged(tagged) => tagged.fields(),
+        }
+    }
+}
+
+pub(crate) fn product_node_leaf_needs_clone(table: &TypeTable, node: &ProductNode) -> bool {
+    match node {
+        ProductNode::Zst { .. } => false,
+        ProductNode::Leaf { ty, components } => {
+            components.as_slice() == [LaneComponent::Value] && table.needs_clone(*ty)
+        }
+        ProductNode::Product { fields, .. } => fields
+            .iter()
+            .any(|field| product_node_leaf_needs_clone(table, field)),
+    }
+}
+
+pub(crate) fn niche_payload_needs_clone(table: &TypeTable, payload: &NichePayloadShape) -> bool {
+    match payload {
+        NichePayloadShape::Product(node) => product_node_leaf_needs_clone(table, node),
+        NichePayloadShape::Tagged(tagged) => tagged
+            .lanes
+            .iter()
+            .any(|lane| product_node_leaf_needs_clone(table, &lane.node)),
+    }
+}
+
+/// A two-variant `NullNiche` or `SentinelNiche` enum whose `Some` payload is a multi-lane
+/// product or nested tagged enum (`2..=8` lanes), returned without allocating either wrapper or
+/// payload: `None` returns the private module-scope sentinel `$se`, and `Some(v)` writes
+/// `lanes[1..]` to `$r1..$r(k-1)` and returns `lanes[0]`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NicheProductResultShape {
+    pub ty: TypeId,
+    pub none_variant: u32,
+    pub some_variant: u32,
+    pub some_field: u32,
+    pub payload: NichePayloadShape,
+}
+
+impl NicheProductResultShape {
+    /// Physical result lanes (`2..=8`: primary return + `1..=7` spill registers).
+    pub fn fields(&self) -> u32 {
+        self.payload.fields()
     }
 }
 
@@ -501,6 +622,13 @@ pub enum FlatResultKind {
     Recursive(RecursiveShape),
     /// Sentinel flat-return form for two-variant `Result`-shaped enums under `OptimizerMode::On`.
     Sentinel(SentinelResultShape),
+    /// Flat-return form for `NullNiche`/`SentinelNiche` enums with multi-lane product or nested
+    /// tagged payloads (`Option<(usize, T)>`, `Option<SmallStruct>`, `Option<&[T]>`,
+    /// `Option<Result<char, u8>>`).
+    NicheProduct(NicheProductResultShape),
+    /// Top-level slice reference (`&[T]` / `&mut [T]`) returned as `(buf, $r1=off, $r2=len)`, or
+    /// `(buf, $r1=len)` when whole-program zero-offset analysis proves `off === 0`.
+    Slice { zero_offset: bool },
 }
 
 /// One aggregate/enum/scalar result the plan returns as independent physical lanes.
@@ -548,12 +676,69 @@ impl FlatResult {
         }
     }
 
+    pub fn niche_product_result(ty: TypeId, shape: NicheProductResultShape) -> Self {
+        Self {
+            ty,
+            kind: FlatResultKind::NicheProduct(shape),
+        }
+    }
+
+    pub fn slice_result(ty: TypeId, zero_offset: bool) -> Self {
+        Self {
+            ty,
+            kind: FlatResultKind::Slice { zero_offset },
+        }
+    }
+
     pub fn is_aggregate(&self) -> bool {
         matches!(self.kind, FlatResultKind::Aggregate { .. })
     }
 
     pub fn is_i64_pair(&self) -> bool {
         matches!(self.kind, FlatResultKind::I64Pair)
+    }
+
+    pub fn is_slice(&self) -> bool {
+        matches!(self.kind, FlatResultKind::Slice { .. })
+    }
+
+    pub fn is_off_zero_slice(&self) -> bool {
+        matches!(self.kind, FlatResultKind::Slice { zero_offset: true })
+    }
+
+    pub(crate) fn set_off_zero_slice(&mut self) -> bool {
+        if let FlatResultKind::Slice { zero_offset } = &mut self.kind {
+            if !*zero_offset {
+                *zero_offset = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Exposes a top-level `FlatResultKind::Slice` as a leaf `RecursiveShape` so Phase C return
+    /// and call lowering reuse `value::recursive_product_*`.
+    pub fn slice_as_recursive(&self) -> Option<RecursiveShape> {
+        let FlatResultKind::Slice { zero_offset } = self.kind else {
+            return None;
+        };
+        let components = if zero_offset {
+            vec![LaneComponent::Buffer, LaneComponent::Length]
+        } else {
+            vec![
+                LaneComponent::Buffer,
+                LaneComponent::Offset,
+                LaneComponent::Length,
+            ]
+        };
+        Some(RecursiveShape {
+            ty: self.ty,
+            root: ProductNode::Leaf {
+                ty: self.ty,
+                components,
+            },
+            fields: Vec::new(),
+        })
     }
 
     pub fn tagged(&self) -> Option<&TaggedShape> {
@@ -577,6 +762,13 @@ impl FlatResult {
         }
     }
 
+    pub fn niche_product(&self) -> Option<&NicheProductResultShape> {
+        match &self.kind {
+            FlatResultKind::NicheProduct(shape) => Some(shape),
+            _ => None,
+        }
+    }
+
     /// How many physical result lanes this semantic result takes.
     pub fn fields(&self) -> u32 {
         match &self.kind {
@@ -585,6 +777,14 @@ impl FlatResult {
             FlatResultKind::Tagged(shape) => shape.fields(),
             FlatResultKind::Recursive(shape) => shape.fields(),
             FlatResultKind::Sentinel(shape) => shape.fields(),
+            FlatResultKind::NicheProduct(shape) => shape.fields(),
+            FlatResultKind::Slice { zero_offset } => {
+                if *zero_offset {
+                    2
+                } else {
+                    3
+                }
+            }
         }
     }
 
@@ -607,6 +807,7 @@ impl FlatResult {
             ) => rf == pf && rp == pp,
             (FlatResultKind::Tagged(rt), FlatParamKind::Tagged(pt)) => rt == pt,
             (FlatResultKind::Recursive(rr), FlatParamKind::Recursive(pr)) => rr == pr,
+            (FlatResultKind::Slice { .. }, FlatParamKind::Slice { .. }) => true,
             _ => false,
         }
     }
@@ -743,10 +944,18 @@ impl FlatSig {
             match &param.kind {
                 FlatParamKind::Aggregate {
                     passed,
-                    access: ParamAccess::MutRef { written: true },
+                    access: ParamAccess::MutRef { written_mask },
                     ..
+                } if *written_mask != 0 => {
+                    out.extend(
+                        passed
+                            .iter()
+                            .copied()
+                            .filter(|&field| field < 16 && (*written_mask & (1u16 << field)) != 0)
+                            .map(|field| (position, field)),
+                    );
                 }
-                | FlatParamKind::MutEnum {
+                FlatParamKind::MutEnum {
                     passed,
                     written: true,
                     ..
@@ -811,6 +1020,8 @@ pub(crate) fn signature_shape(sig: &FlatSig) -> String {
         let kind = match &result.kind {
             FlatResultKind::I64Pair => "i64-pair-result",
             FlatResultKind::Sentinel(_) => "sentinel-result",
+            FlatResultKind::NicheProduct(_) => "niche-product-result",
+            FlatResultKind::Slice { .. } => "slice-result",
             FlatResultKind::Tagged(_) => "tagged-result",
             FlatResultKind::Recursive(_) => "recursive-product-result",
             FlatResultKind::Aggregate { .. } => "product-result",
@@ -880,7 +1091,13 @@ pub(super) fn flat_param_with(
     let access = match (by_ref, mutable) {
         (false, _) => ParamAccess::ByValue,
         (true, false) => ParamAccess::SharedRef,
-        (true, true) => ParamAccess::MutRef { written },
+        (true, true) => ParamAccess::MutRef {
+            written_mask: if written {
+                ParamAccess::all_written_mask(&passed)
+            } else {
+                0
+            },
+        },
     };
     Some(FlatParam::aggregate(aggregate, field_tys, passed, access))
 }
@@ -959,9 +1176,15 @@ pub(super) fn flat_result_with(
         if let Some(sentinel) = sentinel_result_shape(table, ty) {
             return Some(FlatResult::sentinel_result(ty, sentinel));
         }
+        if let Some(niche_product) = niche_product_result_shape(table, ty) {
+            return Some(FlatResult::niche_product_result(ty, niche_product));
+        }
     }
     if let Some(tagged) = tagged_shape(table, ty) {
         return Some(FlatResult::tagged_result(ty, tagged));
+    }
+    if let Some(slice) = slice_result_shape(table, ty) {
+        return Some(slice);
     }
     if let Some(recursive) = recursive_shape(table, ty) {
         return Some(FlatResult::recursive_result(ty, recursive));
@@ -1028,9 +1251,6 @@ pub(crate) fn sentinel_result_shape(table: &TypeTable, ty: TypeId) -> Option<Sen
     };
     let f0 = single_non_zst(0)?;
     let f1 = single_non_zst(1)?;
-    if f0.is_none() && f1.is_none() {
-        return None;
-    }
     let (ok_variant, ok_field, err_variant, err_field) = if variants[0].result_ok {
         (0, f0, 1, f1)
     } else if variants[1].result_ok {
@@ -1096,25 +1316,184 @@ pub(super) fn scalar_leaf_op(table: &TypeTable, func: &Func, op: &Op) -> bool {
     }
 }
 
-/// The bounded tagged-product shape shared by `Option`, `Result`, and ordinary two-variant enums.
-pub(super) fn tagged_shape(table: &TypeTable, ty: TypeId) -> Option<TaggedShape> {
-    const MAX_TAGGED_LANES: u32 = 12;
+/// Maximum physical lanes for [`NicheProductResultShape`].
+const MAX_NICHE_PRODUCT_LANES: u32 = 8;
 
+/// Checks whether `ty` is a two-variant `NullNiche`/`SentinelNiche` enum whose `Some` payload is
+/// a multi-lane product (`2..=8` lanes: tuple, small struct, slice, slot ref) or a nested
+/// small tagged enum (e.g. `Option<Result<char, u8>>`).
+pub(crate) fn niche_product_result_shape(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<NicheProductResultShape> {
     let descriptor = table.get(ty)?;
     if !descriptor.layout.sized
         || descriptor.layout.zst
-        || descriptor.layout.needs_drop
+        || descriptor.meta.abi == NominalAbi::C
+        || descriptor.meta.boundary != PinnedBoundary::None
+        || descriptor.js.transparent.is_some()
+        || descriptor.js.unsized_tail.is_some()
+    {
+        return None;
+    }
+    let repr = descriptor.js.enum_repr?;
+    let (none_variant, some_variant, some_field) = repr.niche_variants()?;
+    let TypeKind::Adt {
+        form: NominalForm::Enum,
+        variants,
+        ..
+    } = &descriptor.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let none_v = variants.get(none_variant as usize)?;
+    if none_v
+        .fields
+        .iter()
+        .any(|f| !table.is_zst(f.ty) || crate::lower::js::value::is_uninhabited(table, f.ty))
+    {
+        return None;
+    }
+    let some_v = variants.get(some_variant as usize)?;
+    let mut non_zst = None;
+    for (fi, field) in some_v.fields.iter().enumerate() {
+        if crate::lower::js::value::is_uninhabited(table, field.ty) {
+            return None;
+        }
+        if table.is_zst(field.ty) {
+            continue;
+        }
+        if field.key == FieldKey::Transparent || non_zst.is_some() {
+            return None;
+        }
+        non_zst = Some((fi as u32, field.ty));
+    }
+    let (found_field, some_ty) = non_zst?;
+    if found_field != some_field {
+        return None;
+    }
+    let payload = if let Some(node) = niche_product_node(table, some_ty, 0) {
+        let lanes = node.fields();
+        if !(2..=MAX_NICHE_PRODUCT_LANES).contains(&lanes) {
+            return None;
+        }
+        NichePayloadShape::Product(node)
+    } else {
+        let tagged = niche_tagged_shape(table, some_ty)?;
+        let lanes = tagged.fields();
+        if !(2..=MAX_NICHE_PRODUCT_LANES).contains(&lanes) {
+            return None;
+        }
+        NichePayloadShape::Tagged(tagged)
+    };
+    Some(NicheProductResultShape {
+        ty,
+        none_variant,
+        some_variant,
+        some_field,
+        payload,
+    })
+}
+
+/// Top-level slice reference (`&[T]` / `&mut [T]`) flat-return shape.
+pub(super) fn slice_result_shape(table: &TypeTable, ty: TypeId) -> Option<FlatResult> {
+    let descriptor = table.get(ty)?;
+    if !descriptor.layout.sized
+        || descriptor.layout.zst
+        || descriptor.meta.boundary != PinnedBoundary::None
+        || descriptor.js.transparent.is_some()
+        || descriptor.js.pointer_form != Some(PointerForm::FatSlice)
+    {
+        return None;
+    }
+    let TypeKind::Reference { pointee, .. } = descriptor.kind else {
+        return None;
+    };
+    if !matches!(
+        table.get(table.peeled(pointee)).map(|d| &d.kind),
+        Some(TypeKind::Slice(_))
+    ) {
+        return None;
+    }
+    Some(FlatResult::slice_result(ty, false))
+}
+
+fn product_nodes_compatible(a: &ProductNode, b: &ProductNode) -> bool {
+    match (a, b) {
+        (ProductNode::Zst { .. }, ProductNode::Zst { .. }) => true,
+        (ProductNode::Leaf { components: ca, .. }, ProductNode::Leaf { components: cb, .. }) => {
+            ca == cb
+        }
+        (
+            ProductNode::Product { ty: ta, fields: fa },
+            ProductNode::Product { ty: tb, fields: fb },
+        ) => {
+            ta == tb
+                && fa.len() == fb.len()
+                && fa
+                    .iter()
+                    .zip(fb)
+                    .all(|(x, y)| product_nodes_compatible(x, y))
+        }
+        _ => false,
+    }
+}
+
+fn pack_tagged_lanes(lanes: &mut [TaggedLane], max_lanes: u32) -> Option<u32> {
+    let mut payload_lanes = 0u32;
+    for i in 0..lanes.len() {
+        let width = lanes[i].node.fields();
+        let mut offset = 0u32;
+        loop {
+            let conflict = lanes[..i].iter().any(|prev| {
+                let prev_end = prev.slot_offset + prev.node.fields();
+                let overlaps = offset < prev_end && prev.slot_offset < offset + width;
+                overlaps
+                    && prev
+                        .present_variants
+                        .iter()
+                        .any(|v| lanes[i].present_variants.contains(v))
+            });
+            if !conflict {
+                break;
+            }
+            offset += 1;
+            if 1 + offset + width > max_lanes {
+                return None;
+            }
+        }
+        lanes[i].slot_offset = offset;
+        payload_lanes = payload_lanes.max(offset + width);
+        if 1 + payload_lanes > max_lanes {
+            return None;
+        }
+    }
+    Some(payload_lanes)
+}
+
+fn tagged_shape_inner(
+    table: &TypeTable,
+    ty: TypeId,
+    allow_needs_drop: bool,
+    allow_state: bool,
+    max_variants: usize,
+    max_lanes: u32,
+) -> Option<TaggedShape> {
+    let descriptor = table.get(ty)?;
+    if !descriptor.layout.sized
+        || descriptor.layout.zst
+        || (!allow_needs_drop && descriptor.layout.needs_drop)
         || descriptor.meta.abi == NominalAbi::C
         || descriptor.meta.boundary != PinnedBoundary::None
         || descriptor.js.transparent.is_some()
         || descriptor.js.unsized_tail.is_some()
         || !matches!(
             descriptor.js.enum_repr,
-            Some(
-                EnumRepr::Tag { fieldless: false }
-                    | EnumRepr::IntTag { fieldless: false }
-                    | EnumRepr::State
-            )
+            Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
+                | Some(EnumRepr::State) if allow_state || !matches!(descriptor.js.enum_repr, Some(EnumRepr::State))
         )
     {
         return None;
@@ -1127,56 +1506,213 @@ pub(super) fn tagged_shape(table: &TypeTable, ty: TypeId) -> Option<TaggedShape>
     else {
         return None;
     };
-    if variants.len() != 2 {
+    if !(2..=max_variants).contains(&variants.len()) {
         return None;
     }
 
     let mut keyed: Vec<(FieldKey, TaggedLane)> = Vec::new();
     let mut fields = Vec::new();
-    for (variant, descriptor) in variants.iter().enumerate() {
-        for (field, descriptor) in descriptor.fields.iter().enumerate() {
-            fields.push((variant as u32, field as u32));
-            if table.is_zst(descriptor.ty) {
-                continue;
-            }
-            if descriptor.key == FieldKey::Transparent {
+    for (variant, vdesc) in variants.iter().enumerate() {
+        for (field, fdesc) in vdesc.fields.iter().enumerate() {
+            if crate::lower::js::value::is_uninhabited(table, fdesc.ty) {
                 return None;
             }
-            let node = product_node(table, descriptor.ty, 1)?;
-            if let Some((_, lane)) = keyed.iter_mut().find(|(key, _)| *key == descriptor.key) {
-                if lane.node != node {
+            fields.push((variant as u32, field as u32));
+            if table.is_zst(fdesc.ty) {
+                continue;
+            }
+            if fdesc.key == FieldKey::Transparent {
+                return None;
+            }
+            let node = if allow_needs_drop {
+                niche_product_node(table, fdesc.ty, 1)?
+            } else {
+                product_node(table, fdesc.ty, 1)?
+            };
+            if let Some((_, lane)) = keyed.iter_mut().find(|(key, _)| *key == fdesc.key) {
+                if !product_nodes_compatible(&lane.node, &node) {
                     return None;
                 }
                 lane.present_variants.push(variant as u32);
                 continue;
             }
             keyed.push((
-                descriptor.key,
+                fdesc.key,
                 TaggedLane {
                     variant: variant as u32,
                     field: field as u32,
                     present_variants: vec![variant as u32],
                     node,
+                    slot_offset: 0,
                 },
             ));
-            if 1 + keyed
-                .iter()
-                .map(|(_, lane)| lane.node.fields())
-                .sum::<u32>()
-                > MAX_TAGGED_LANES
-            {
-                return None;
-            }
         }
     }
     if keyed.is_empty() {
         return None;
     }
+    let mut lanes: Vec<TaggedLane> = keyed.into_iter().map(|(_, lane)| lane).collect();
+    let payload_lanes = pack_tagged_lanes(&mut lanes, max_lanes)?;
     Some(TaggedShape {
         ty,
-        lanes: keyed.into_iter().map(|(_, lane)| lane).collect(),
+        lanes,
+        payload_lanes,
         fields,
     })
+}
+
+fn niche_tagged_shape(table: &TypeTable, ty: TypeId) -> Option<TaggedShape> {
+    tagged_shape_inner(table, ty, true, false, 4, MAX_NICHE_PRODUCT_LANES)
+}
+
+/// The bounded tagged-product shape shared by `Option`, `Result`, and small 2..=6-variant enums.
+pub(super) fn tagged_shape(table: &TypeTable, ty: TypeId) -> Option<TaggedShape> {
+    const MAX_TAGGED_VARIANTS: usize = 6;
+    const MAX_TAGGED_LANES: u32 = 12;
+    tagged_shape_inner(
+        table,
+        ty,
+        false,
+        true,
+        MAX_TAGGED_VARIANTS,
+        MAX_TAGGED_LANES,
+    )
+}
+
+fn niche_product_node(table: &TypeTable, ty: TypeId, depth: usize) -> Option<ProductNode> {
+    if depth > MAX_RECURSIVE_DEPTH {
+        let descriptor = table.get(ty)?;
+        if !descriptor.layout.sized || crate::lower::js::value::is_uninhabited(table, ty) {
+            return None;
+        }
+        if descriptor.layout.zst {
+            return Some(ProductNode::Zst { ty });
+        }
+        return Some(ProductNode::Leaf {
+            ty,
+            components: vec![LaneComponent::Value],
+        });
+    }
+    let descriptor = table.get(ty)?;
+    if !descriptor.layout.sized || crate::lower::js::value::is_uninhabited(table, ty) {
+        return None;
+    }
+    if descriptor.layout.zst {
+        return Some(ProductNode::Zst { ty });
+    }
+    if let Some(pointer) = descriptor.js.pointer_form {
+        let components = match pointer {
+            PointerForm::Thin | PointerForm::Str => vec![LaneComponent::Value],
+            PointerForm::Slot => {
+                let is_non_zst_ref = matches!(
+                    table.get(table.peeled(ty)).map(|d| &d.kind),
+                    Some(TypeKind::Reference { pointee, .. }) if !table.is_zst(*pointee)
+                );
+                if is_non_zst_ref {
+                    vec![LaneComponent::Buffer, LaneComponent::Offset]
+                } else {
+                    vec![LaneComponent::Value]
+                }
+            }
+            PointerForm::FatSlice => {
+                if descriptor.js.transparent.is_none()
+                    && descriptor.meta.boundary == PinnedBoundary::None
+                {
+                    vec![
+                        LaneComponent::Buffer,
+                        LaneComponent::Offset,
+                        LaneComponent::Length,
+                    ]
+                } else if depth > 0 {
+                    vec![LaneComponent::Value]
+                } else {
+                    return None;
+                }
+            }
+            PointerForm::FatDyn | PointerForm::FatTail => {
+                if depth > 0 {
+                    vec![LaneComponent::Value]
+                } else {
+                    return None;
+                }
+            }
+        };
+        return Some(ProductNode::Leaf { ty, components });
+    }
+
+    if matches!(
+        descriptor.kind,
+        TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float { .. }
+            | TypeKind::Str
+            | TypeKind::FnPtr { .. }
+    ) || descriptor.js.is_primitive_enum
+    {
+        return Some(ProductNode::Leaf {
+            ty,
+            components: vec![LaneComponent::Value],
+        });
+    }
+
+    let can_expand_product = descriptor.meta.abi != NominalAbi::C
+        && descriptor.meta.boundary == PinnedBoundary::None
+        && descriptor.meta.candidate == RepresentationCandidate::None
+        && descriptor.js.transparent.is_none()
+        && descriptor.js.unsized_tail.is_none()
+        && matches!(
+            descriptor.kind,
+            TypeKind::Tuple(_)
+                | TypeKind::Array { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::Adt {
+                    form: NominalForm::Struct,
+                    ..
+                }
+        );
+
+    if can_expand_product {
+        let field_tys: Option<Vec<TypeId>> = match &descriptor.kind {
+            TypeKind::Tuple(_)
+            | TypeKind::Adt {
+                form: NominalForm::Struct,
+                ..
+            } => Some(descriptor.js.fields.iter().map(|f| f.ty).collect()),
+            TypeKind::Array { element, length } => {
+                (*length <= MAX_RECURSIVE_FIELDS as u64).then(|| vec![*element; *length as usize])
+            }
+            TypeKind::Closure { upvars, .. } => Some(upvars.clone()),
+            _ => None,
+        };
+        if let Some(field_tys) = field_tys {
+            if !field_tys.is_empty()
+                && field_tys.len() <= MAX_RECURSIVE_FIELDS
+                && candidates::field_reads_resolve(table, ty, 0, field_tys.len())
+            {
+                if let Some(fields) = field_tys
+                    .into_iter()
+                    .map(|field| niche_product_node(table, field, depth + 1))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    let node = ProductNode::Product { ty, fields };
+                    if node.fields() <= MAX_NICHE_PRODUCT_LANES {
+                        return Some(node);
+                    }
+                }
+            }
+        }
+    }
+
+    // At depth >= 1, any remaining sized non-ZST Rust type (e.g. `String`, `Vec`, `Box`,
+    // nested enum, `Drop` struct) travels as one opaque JS value lane.
+    if depth > 0 {
+        return Some(ProductNode::Leaf {
+            ty,
+            components: vec![LaneComponent::Value],
+        });
+    }
+    None
 }
 
 const MAX_RECURSIVE_DEPTH: usize = 4;
@@ -1355,10 +1891,10 @@ pub(super) fn store_view_ty(table: &TypeTable, field: TypeId) -> Option<TypeId> 
     })
 }
 
-/// Whether `types` spells the same fields the plan chose, and has a type for every view the
-/// copy-back needs.
-pub(super) fn shapes_agree(types: &TypeTable, shapes: &[Option<FlatParam>]) -> bool {
-    shapes.iter().flatten().all(|shape| match &shape.kind {
+/// Whether `types` spells the same fields the plan chose, and (when `check_copy_back` is true)
+/// has a type for every view the copy-back needs.
+pub(super) fn shape_agrees(types: &TypeTable, shape: &FlatParam, check_copy_back: bool) -> bool {
+    match &shape.kind {
         FlatParamKind::I64Pair => crate::lower::js::i64_pair::is_i64(types, shape.ty),
         FlatParamKind::Slice { field_tys, .. } => {
             types.get(shape.ty).is_some()
@@ -1380,15 +1916,25 @@ pub(super) fn shapes_agree(types: &TypeTable, shapes: &[Option<FlatParam>]) -> b
             passed,
             access,
         } => {
-            let needs_copy_back = matches!(access, ParamAccess::MutRef { written: true });
             candidates::shape(types, shape.ty, 0).as_deref() == Some(field_tys.as_slice())
                 && candidates::field_reads_resolve(types, shape.ty, 0, field_tys.len())
-                && (!needs_copy_back
-                    || passed
-                        .iter()
-                        .all(|field| store_view_ty(types, field_tys[*field as usize]).is_some()))
+                && (!check_copy_back
+                    || passed.iter().all(|&field| {
+                        !access.field_written(field)
+                            || store_view_ty(types, field_tys[field as usize]).is_some()
+                    }))
         }
-    })
+    }
+}
+
+/// Whether `types` spells the same fields the plan chose, and has a type for every view the
+/// copy-back needs.
+#[cfg(test)]
+pub(super) fn shapes_agree(types: &TypeTable, shapes: &[Option<FlatParam>]) -> bool {
+    shapes
+        .iter()
+        .flatten()
+        .all(|shape| shape_agrees(types, shape, true))
 }
 
 /// Whether `ty` is a non-ZST `Copy` 1-lane scalar eligible for `&Scalar` / `&mut Scalar`
@@ -1812,7 +2358,7 @@ mod v6_2d_tests {
             mutable.kind,
             FlatParamKind::Aggregate {
                 ref passed,
-                access: ParamAccess::MutRef { written: true },
+                access: ParamAccess::MutRef { written_mask: 0b11 },
                 ..
             } if passed == &[0, 1]
         ));

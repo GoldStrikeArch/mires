@@ -8,8 +8,10 @@ use crate::analysis::param_use::{self, ParamKind, ParamUse};
 use crate::analysis::refs::{self, RefScan};
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::{BoundaryDecline, Decline, LowerDecline, OpClass};
-use crate::jir::repr::{Carrier, Func, OpKind, RBlockId, RTerm};
-use crate::jir::semantic::{BodySemantic, Callee, ItemId, TypeId};
+use crate::jir::repr::{Carrier, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use crate::jir::semantic::{
+    BodySemantic, Callee, CastKind, DropGlue, ItemId, StandardOperation, TypeId, UnaryOp,
+};
 use crate::jir::summary::{self, ItemClass};
 use crate::jir::types::TypeTable;
 use crate::lane_report::push_string;
@@ -21,10 +23,11 @@ use crate::plan::names::{synthesized_static_item, NamePool};
 
 use super::rewrite::{rewrite_callee_with, rewrite_calls, unbox_scalar_ref_cells};
 use super::shapes::{
-    flat_param_with, flat_result_with, recursive_shape, scalar_leaf_op, scalar_leaf_result,
-    sentinel_result_shape, shapes_agree, signature_shape, slice_param, tagged_shape, FlatParam,
-    FlatParamKind, FlatResult, FlatResultKind, FlatSig, LaneComponent, ProductNode,
-    SentinelResultShape,
+    flat_param_with, flat_result_with, niche_payload_needs_clone, niche_product_result_shape,
+    recursive_shape, scalar_leaf_op, scalar_leaf_result, sentinel_result_shape, shape_agrees,
+    signature_shape, slice_param, slice_result_shape, tagged_shape, FlatParam, FlatParamKind,
+    FlatResult, FlatResultKind, FlatSig, LaneComponent, NicheProductResultShape, ParamAccess,
+    ProductNode, SentinelResultShape,
 };
 use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext};
 
@@ -99,14 +102,17 @@ impl AbiPlan {
     }
 
     /// Whether any flattened signature in this plan specializes a slice parameter (top-level or
-    /// recursive product leaf) to zero-offset `(buf, len)`.
+    /// recursive product leaf) or top-level slice return to zero-offset `(buf, len)`.
     pub(crate) fn has_off_zero_slice(&self) -> bool {
         self.flat.values().any(|sig| {
             sig.params.iter().flatten().any(|p| {
                 p.is_off_zero_slice()
                     || p.recursive()
                         .is_some_and(|r| r.root.has_off_zero_slice_leaf())
-            })
+            }) || sig
+                .result
+                .as_ref()
+                .is_some_and(FlatResult::is_off_zero_slice)
         })
     }
 
@@ -130,6 +136,34 @@ impl AbiPlan {
         self.flat
             .values()
             .any(|sig| sig.result.as_ref().is_some_and(|r| r.sentinel().is_some()))
+    }
+
+    /// Whether any flattened signature in this plan uses [`NicheProductResultShape`].
+    pub(crate) fn has_niche_product_result(&self) -> bool {
+        self.flat.values().any(|sig| {
+            sig.result
+                .as_ref()
+                .is_some_and(|r| r.niche_product().is_some())
+        })
+    }
+
+    /// Whether any flattened signature in this plan returns a top-level flat slice (`&[T]`/`&mut [T]`).
+    pub(crate) fn has_slice_result(&self) -> bool {
+        self.flat
+            .values()
+            .any(|sig| sig.result.as_ref().is_some_and(FlatResult::is_slice))
+    }
+
+    /// Whether any flattened signature in this plan returns a Phase-C recursive product.
+    pub(crate) fn has_recursive_result(&self) -> bool {
+        self.flat
+            .values()
+            .any(|sig| sig.result.as_ref().is_some_and(|r| r.recursive().is_some()))
+    }
+
+    /// Whether this plan requires the module-scope sentinel token (`const $se = {};`).
+    pub(crate) fn needs_sentinel_err(&self) -> bool {
+        self.has_sentinel_result() || self.has_niche_product_result()
     }
 
     /// The allocated module-scope sentinel binding (`$se`) for [`SentinelResultShape`], if active.
@@ -237,6 +271,28 @@ impl AbiPlan {
             .and_then(|sig| sig.params.get_mut(param_pos))
             .and_then(Option::as_mut)
             .is_some_and(FlatParam::set_off_zero_slice)
+    }
+
+    /// Marks top-level slice return of `item` as zero-offset (`off === 0`) and updates its spill
+    /// count from 2 (`$r1=off, $r2=len`) to 1 (`$r1=len`).
+    pub(super) fn mark_zero_offset_slice_result(&mut self, item: ItemId) -> bool {
+        let Some(sig) = self.flat.get_mut(&item) else {
+            return false;
+        };
+        let changed = sig
+            .result
+            .as_mut()
+            .is_some_and(FlatResult::set_off_zero_slice);
+        if changed {
+            let outs = sig.out_fields().len() as u32;
+            sig.spill = sig.result_spills() + outs - u32::from(sig.returns_out_field);
+        }
+        changed
+    }
+
+    /// Recomputes the peak spill register count across all selected signatures.
+    pub(super) fn recompute_registers(&mut self) {
+        self.registers = self.flat.values().map(|sig| sig.spill).max().unwrap_or(0);
     }
 
     /// Narrows a direct slice leaf `field_idx` inside recursive parameter `param_pos` of `item`
@@ -461,9 +517,11 @@ impl AbiPlan {
             .take(registers as usize)
             .cloned()
             .collect();
-        let has_sentinel = flat
-            .values()
-            .any(|sig| sig.result.as_ref().is_some_and(|r| r.sentinel().is_some()));
+        let has_sentinel = flat.values().any(|sig| {
+            sig.result
+                .as_ref()
+                .is_some_and(|r| r.sentinel().is_some() || r.niche_product().is_some())
+        });
         let sentinel_err = has_sentinel.then(|| self.sentinel_err.clone()).flatten();
         AbiPlan {
             flat,
@@ -1005,17 +1063,18 @@ pub fn plan_excluding(
     opts: &Opts,
     excluded: &BTreeSet<ItemId>,
 ) -> AbiPlan {
-    plan_excluding_with_fat_str(table, funcs, opts, excluded, false)
+    plan_excluding_with_fat_str(table, funcs, opts, excluded, false, None)
 }
 
 /// Plans the flat ABI while retaining the baseline signature of `excluded` items and respecting
-/// selective fat-slice `&str` promotion (`fat_str`).
+/// selective fat-slice `&str` promotion (`fat_str`) and active native heap lowering (`heap`).
 pub fn plan_excluding_with_fat_str(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     opts: &Opts,
     excluded: &BTreeSet<ItemId>,
     fat_str: bool,
+    heap: Option<&crate::analysis::heap::HeapPlan>,
 ) -> AbiPlan {
     let mut plan = AbiPlan::default();
     if !opts.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
@@ -1025,7 +1084,7 @@ pub fn plan_excluding_with_fat_str(
     let chunked = crate::link::is_chunked(opts, table);
     let allow_sentinel = optimized && !chunked;
 
-    record_physical_summaries(table, funcs, allow_sentinel, &mut plan);
+    record_physical_summaries(table, funcs, allow_sentinel, heap, fat_str, &mut plan);
     let call_scan = scan_program_refs_and_callers(table, funcs, excluded, &mut plan);
     let potential_params = build_potential_params(table, funcs);
     let effects = compute_program_effects(table, funcs);
@@ -1037,6 +1096,8 @@ pub fn plan_excluding_with_fat_str(
             opts,
             excluded,
             allow_sentinel,
+            fat_str,
+            heap,
             call_scan: &call_scan,
             potential_params: &potential_params,
             effects: &effects,
@@ -1045,7 +1106,7 @@ pub fn plan_excluding_with_fat_str(
     );
     prune_isolated_tagged(&mut candidates, optimized);
 
-    let flat = close_over_forwards(&candidates);
+    let flat = solve_params_and_written_masks(table, &call_scan.callers, &mut candidates);
     let mut pool = NamePool::from_table(table);
     materialize_flat_candidates(
         candidates,
@@ -1093,10 +1154,48 @@ pub fn plan_excluding_with_fat_str(
     finalize_generated_names(&mut pool, plan)
 }
 
+fn is_call_site_intercepted_standard(
+    op: StandardOperation,
+    heap: Option<&crate::analysis::heap::HeapPlan>,
+    fat_str: bool,
+) -> bool {
+    let native_vec = heap.is_some_and(|h| h.native_vec_enabled);
+    let native_string = heap.is_some_and(|h| h.native_string_enabled);
+    let typed_heap = heap.is_some_and(|h| h.typed_heap_enabled);
+    op.is_str()
+        || (!fat_str && op.is_fast_str_op())
+        || (native_string
+            && (op.is_native_string()
+                || matches!(
+                    op,
+                    StandardOperation::StringAsStr
+                        | StandardOperation::StrToLowercase
+                        | StandardOperation::StrToUppercase
+                )))
+        || (native_vec
+            && (op.is_native_vec()
+                || matches!(
+                    op,
+                    StandardOperation::VecAsSlice | StandardOperation::VecResize
+                )))
+        || (typed_heap && op.is_typed_heap())
+        || op.is_btree_map_op()
+        || matches!(
+            op,
+            StandardOperation::BoxDrop
+                | StandardOperation::SliceSort
+                | StandardOperation::SliceSortCmp
+        )
+        || crate::lower::semantic_ops::fmt_kernel::is_format_machinery(op)
+        || crate::lower::semantic_ops::num::is_float_from_str(op)
+}
+
 fn record_physical_summaries(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     allow_sentinel: bool,
+    heap: Option<&crate::analysis::heap::HeapPlan>,
+    fat_str: bool,
     plan: &mut AbiPlan,
 ) {
     for (name, func) in funcs {
@@ -1104,12 +1203,12 @@ fn record_physical_summaries(
             .get(name)
             .and_then(|item| item.jir.summary.as_ref())
             .is_some_and(|summary| summary.class.contains(ItemClass::AGGREGATE));
-        let item_is_standard = matches!(
+        let item_intercepted_standard = matches!(
             table
                 .get(name)
                 .and_then(|item| item.jir.body.as_ref())
                 .map(|body| body.semantic),
-            Some(BodySemantic::Standard(_))
+            Some(BodySemantic::Standard(op)) if is_call_site_intercepted_standard(op, heap, fat_str)
         );
         let aggregate_signature = func.as_ref().ok().is_some_and(|func| {
             type_table(table, name).is_some_and(|types| {
@@ -1117,8 +1216,12 @@ fn record_physical_summaries(
                     let ty = func.values[*param].ty;
                     slice_param(func, types, *param, ty).is_some()
                         || flat_param_with(Some(func), types, ty, true).is_some()
-                }) || flat_result_with(types, func.sig.result, allow_sentinel && !item_is_standard)
-                    .is_some()
+                }) || flat_result_with(
+                    types,
+                    func.sig.result,
+                    allow_sentinel && !item_intercepted_standard,
+                )
+                .is_some()
             })
         });
         if !aggregate_body && !aggregate_signature {
@@ -1276,6 +1379,8 @@ struct CandidateBuildCx<'a> {
     opts: &'a Opts,
     excluded: &'a BTreeSet<ItemId>,
     allow_sentinel: bool,
+    fat_str: bool,
+    heap: Option<&'a crate::analysis::heap::HeapPlan>,
     call_scan: &'a ProgramCallScan,
     potential_params: &'a BTreeMap<ItemId, Vec<Option<FlatParam>>>,
     effects: &'a Summaries,
@@ -1312,7 +1417,13 @@ fn evaluate_result_candidate(
     };
 
     let mut observed_field = false;
-    let plain_speed_result = cx.opts.is_optimized() && candidate.is_aggregate();
+    let plain_speed_result = cx.opts.is_optimized()
+        && matches!(
+            candidate.kind,
+            FlatResultKind::Aggregate { .. }
+                | FlatResultKind::Recursive(_)
+                | FlatResultKind::Slice { .. }
+        );
     let mut accepted_callers = 0usize;
     let mut rejected_callers = 0usize;
 
@@ -1325,17 +1436,19 @@ fn evaluate_result_candidate(
             &candidate,
             cx.potential_params,
         ) {
-            Some(observed) => {
+            CallerResultStatus::Unboxed(observed) => {
                 accepted_callers += 1;
                 observed_field |= observed.read || !observed.forwards.is_empty();
                 out.forwards.extend(observed.forwards);
                 out.forward_sites += observed.forward_sites;
                 out.hot_forward |= observed.hot_forward;
             }
-            None if plain_speed_result && cx.funcs.get(caller).is_some_and(Result::is_ok) => {
+            CallerResultStatus::Escaping
+                if plain_speed_result && cx.funcs.get(caller).is_some_and(Result::is_ok) =>
+            {
                 rejected_callers += 1;
             }
-            None => {
+            CallerResultStatus::Escaping | CallerResultStatus::Incompatible => {
                 out.reason = Some("boundary.result-use");
                 return out;
             }
@@ -1360,6 +1473,8 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
         opts,
         excluded,
         allow_sentinel,
+        fat_str,
+        heap,
         call_scan,
         potential_params,
         effects,
@@ -1382,10 +1497,17 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
         let semantic = item
             .and_then(|item| item.jir.body.as_ref())
             .map(|body| body.semantic);
-        let item_is_standard = matches!(semantic, Some(BodySemantic::Standard(_)));
+        let item_intercepted_standard = matches!(
+            semantic,
+            Some(BodySemantic::Standard(op)) if is_call_site_intercepted_standard(op, heap, fat_str)
+        );
 
-        let eval_res =
-            evaluate_result_candidate(cx, func, types, allow_sentinel && !item_is_standard);
+        let mut eval_res = evaluate_result_candidate(
+            cx,
+            func,
+            types,
+            allow_sentinel && !item_intercepted_standard,
+        );
         if shapes.iter().all(Option::is_none) && eval_res.result.is_none() {
             if let Some(reason) = eval_res.reason {
                 plan.record_reason(name, reason);
@@ -1441,7 +1563,10 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
                 })
             })
             .collect();
-        let uses = param_use::summarize(func, types, &kinds);
+        let mut uses = param_use::summarize(func, types, &kinds);
+        if opts.is_optimized() {
+            probe_slice_params(func, item, types, opts, &kinds, &mut uses);
+        }
 
         let read_only_callee = effects
             .usable(name)
@@ -1492,21 +1617,31 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
             }
         }
 
-        let has_mut_enum = shapes
-            .iter()
-            .any(|shape| shape.as_ref().is_some_and(FlatParam::is_mut_enum));
-        let has_non_sentinel_result = eval_res
-            .result
-            .as_ref()
-            .is_some_and(|result| result.sentinel().is_none());
-        if (has_non_sentinel_result || has_mut_enum)
-            && call_scan.invoke_call_sites.contains(&func.item)
-        {
-            plan.decline(
-                name.clone(),
-                Decline::Boundary(BoundaryDecline::NonCallReference),
-            );
-            continue;
+        if call_scan.invoke_call_sites.contains(&func.item) {
+            let mut dropped_for_invoke = false;
+            for shape in &mut shapes {
+                if shape.as_ref().is_some_and(FlatParam::is_mut_enum) {
+                    *shape = None;
+                    dropped_for_invoke = true;
+                }
+            }
+            if eval_res
+                .result
+                .as_ref()
+                .is_some_and(FlatResult::is_aggregate)
+            {
+                eval_res.result = None;
+                eval_res.forwards.clear();
+                dropped_for_invoke = true;
+            }
+            if dropped_for_invoke && shapes.iter().all(Option::is_none) && eval_res.result.is_none()
+            {
+                plan.decline(
+                    name.clone(),
+                    Decline::Boundary(BoundaryDecline::NonCallReference),
+                );
+                continue;
+            }
         }
 
         let tagged_leaf_consumer = scalar_leaf_result(types, func.sig.result)
@@ -1524,7 +1659,24 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
                 continue;
             }
             if let Some(shape) = shape {
-                shape.set_written(use_.written);
+                if matches!(
+                    shape.kind,
+                    FlatParamKind::Aggregate {
+                        access: ParamAccess::MutRef { .. },
+                        ..
+                    }
+                ) && use_.whole_forwards.is_empty()
+                {
+                    if !use_.written {
+                        shape.set_written_mask(0);
+                    } else if let Some(mask) = use_.written_fields {
+                        shape.set_written_mask(mask);
+                    } else {
+                        shape.set_written(true);
+                    }
+                } else {
+                    shape.set_written(use_.written);
+                }
             }
         }
 
@@ -1533,7 +1685,7 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
             .get(&func.item)
             .into_iter()
             .flatten()
-            .all(|caller| caller_agrees(table, caller, &shapes))
+            .all(|caller| caller_agrees_initial(table, caller, &shapes, &uses))
         {
             plan.decline(
                 name.clone(),
@@ -1660,7 +1812,7 @@ fn finalize_generated_names(pool: &mut NamePool, mut plan: AbiPlan) -> AbiPlan {
         Some(names) => plan.spill_names = names,
         None => name_collision = true,
     }
-    if !name_collision && plan.has_sentinel_result() {
+    if !name_collision && plan.needs_sentinel_err() {
         match pool.alloc_suffixed("$se") {
             Some(name) => plan.sentinel_err = Some(name),
             None => name_collision = true,
@@ -1945,13 +2097,261 @@ pub(super) fn refuses(
     None
 }
 
-/// Whether `caller`'s own type table spells the same fields the plan chose.
-fn caller_agrees(
+/// Probes a scratch clone with lightweight intra-procedural optimization (`slice_iter` + 1-round
+/// PEA/DCE) ONLY for escaping `ParamKind::Slice` parameters on callees that contain unlowered
+/// `slice::Iter` / `TakeWhile`-like `Aggregate`/`RawView` ops.
+fn probe_slice_params(
+    func: &Func,
+    item: Option<&LinkItem>,
+    types: &TypeTable,
+    opts: &Opts,
+    kinds: &[Option<ParamKind>],
+    uses: &mut [ParamUse],
+) {
+    let escaping_slices: Vec<usize> = kinds
+        .iter()
+        .zip(uses.iter())
+        .enumerate()
+        .filter_map(|(pos, (kind, use_))| {
+            (*kind == Some(ParamKind::Slice) && use_.escapes).then_some(pos)
+        })
+        .collect();
+    if escaping_slices.is_empty() {
+        return;
+    }
+    let has_iter_like_ops = func.blocks.iter().any(|block| {
+        block
+            .all_ops()
+            .any(|op| matches!(op.kind, OpKind::Aggregate { .. } | OpKind::RawView { .. }))
+    });
+    if !has_iter_like_ops {
+        return;
+    }
+    let Some(interns) = item.and_then(|it| it.jir.interns()) else {
+        return;
+    };
+    let mut scratch = func.clone();
+    let mut stats = crate::opt::OptStats::default();
+    if crate::opt::optimize_for_inline_probe(&mut scratch, types, interns, opts, &mut stats)
+        .is_err()
+    {
+        scratch = func.clone();
+        let _ = crate::opt::slice_iter::run(&mut scratch, types);
+    }
+    if scratch.params.len() != func.params.len() {
+        return;
+    }
+    let mut probe_kinds: Vec<Option<ParamKind>> = vec![None; kinds.len()];
+    for &pos in &escaping_slices {
+        probe_kinds[pos] = Some(ParamKind::Slice);
+    }
+    let probe_uses = param_use::summarize(&scratch, types, &probe_kinds);
+    for pos in escaping_slices {
+        if let Some(probed) = probe_uses.get(pos) {
+            if !probed.escapes {
+                uses[pos] = probed.clone();
+            }
+        }
+    }
+}
+
+/// Whether `caller`'s own type table agrees on initial candidate shapes (deferring `store_view_ty`
+/// checks for `&mut Struct` params that still have `whole_forwards` until interprocedural
+/// `written_mask` propagation narrows them).
+fn caller_agrees_initial(
     table: &BTreeMap<JsName, LinkItem>,
     caller: &JsName,
     shapes: &[Option<FlatParam>],
+    uses: &[ParamUse],
 ) -> bool {
-    type_table(table, caller).is_some_and(|types| shapes_agree(types, shapes))
+    let Some(types) = type_table(table, caller) else {
+        return false;
+    };
+    shapes.iter().zip(uses).all(|(shape, use_)| {
+        let Some(shape) = shape else { return true };
+        let defer_copy_back = matches!(
+            shape.kind,
+            FlatParamKind::Aggregate {
+                access: ParamAccess::MutRef { .. },
+                ..
+            }
+        ) && !use_.whole_forwards.is_empty();
+        shape_agrees(types, shape, !defer_copy_back)
+    })
+}
+
+/// Closes parameter forwarding, narrows per-field `&mut Struct` `written_mask`s across direct-call
+/// `whole_forwards`, and re-checks caller `store_view_ty` agreement on the narrowed masks.
+fn solve_params_and_written_masks(
+    table: &BTreeMap<JsName, LinkItem>,
+    callers: &BTreeMap<ItemId, BTreeSet<JsName>>,
+    candidates: &mut BTreeMap<ItemId, Candidate>,
+) -> BTreeMap<ItemId, Vec<bool>> {
+    loop {
+        let flat = close_over_forwards(candidates);
+        propagate_mut_ref_written_masks(candidates, &flat);
+
+        // Verify caller `store_view_ty` agreement on the narrowed `written_mask` of every
+        // surviving `&mut Struct` parameter; drop any failing parameter and re-close if needed.
+        let mut dropped = Vec::new();
+        for (&item, candidate) in candidates.iter() {
+            let Some(item_callers) = callers.get(&item) else {
+                continue;
+            };
+            for (pos, (shape_opt, &kept)) in candidate.shapes.iter().zip(&flat[&item]).enumerate() {
+                if !kept {
+                    continue;
+                }
+                let Some(shape) = shape_opt else { continue };
+                if !matches!(
+                    shape.kind,
+                    FlatParamKind::Aggregate {
+                        access: ParamAccess::MutRef { written_mask },
+                        ..
+                    } if written_mask != 0
+                ) {
+                    continue;
+                }
+                let ok = item_callers.iter().all(|caller| {
+                    type_table(table, caller).is_some_and(|types| shape_agrees(types, shape, true))
+                });
+                if !ok {
+                    dropped.push((item, pos));
+                }
+            }
+        }
+        if dropped.is_empty() {
+            return flat;
+        }
+        for (item, pos) in dropped {
+            if let Some(candidate) = candidates.get_mut(&item) {
+                candidate.shapes[pos] = None;
+            }
+        }
+    }
+}
+
+/// Least fixpoint over `whole_forwards` computing the exact per-field `written_mask` of every
+/// surviving `&mut Struct` (`Aggregate`) parameter.
+fn propagate_mut_ref_written_masks(
+    candidates: &mut BTreeMap<ItemId, Candidate>,
+    flat: &BTreeMap<ItemId, Vec<bool>>,
+) {
+    let mut masks: BTreeMap<(ItemId, usize), u16> = BTreeMap::new();
+    for (&item, candidate) in candidates.iter() {
+        for (pos, (shape_opt, use_)) in candidate.shapes.iter().zip(&candidate.uses).enumerate() {
+            if !flat
+                .get(&item)
+                .and_then(|v| v.get(pos))
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(shape) = shape_opt else { continue };
+            let FlatParamKind::Aggregate { passed, access, .. } = &shape.kind else {
+                continue;
+            };
+            let seed = match access {
+                ParamAccess::SharedRef | ParamAccess::ByValue => {
+                    if !use_.written {
+                        0
+                    } else {
+                        use_.written_fields
+                            .unwrap_or_else(|| ParamAccess::all_written_mask(passed))
+                    }
+                }
+                ParamAccess::MutRef { .. } => {
+                    if !use_.written {
+                        0
+                    } else {
+                        use_.written_fields
+                            .unwrap_or_else(|| ParamAccess::all_written_mask(passed))
+                    }
+                }
+            };
+            masks.insert((item, pos), seed & ParamAccess::all_written_mask(passed));
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (&item, candidate) in candidates.iter() {
+            for (pos, (shape_opt, use_)) in candidate.shapes.iter().zip(&candidate.uses).enumerate()
+            {
+                let Some(&cur_mask) = masks.get(&(item, pos)) else {
+                    continue;
+                };
+                if use_.whole_forwards.is_empty() {
+                    continue;
+                }
+                let Some(shape) = shape_opt else { continue };
+                let FlatParamKind::Aggregate {
+                    field_tys, passed, ..
+                } = &shape.kind
+                else {
+                    continue;
+                };
+                let all_mask = ParamAccess::all_written_mask(passed);
+                let mut next_mask = cur_mask;
+                for &(callee, cpos) in &use_.whole_forwards {
+                    let compatible_callee = candidates
+                        .get(&callee)
+                        .and_then(|c| c.shapes.get(cpos))
+                        .and_then(Option::as_ref)
+                        .is_some_and(|cs| {
+                            cs.ty == shape.ty
+                                && matches!(
+                                    &cs.kind,
+                                    FlatParamKind::Aggregate {
+                                        field_tys: cf,
+                                        ..
+                                    } if cf == field_tys
+                                )
+                        });
+                    if compatible_callee {
+                        if let Some(&callee_mask) = masks.get(&(callee, cpos)) {
+                            next_mask |= callee_mask & all_mask;
+                        } else {
+                            next_mask |= all_mask;
+                        }
+                    } else {
+                        next_mask |= all_mask;
+                    }
+                }
+                if next_mask != cur_mask {
+                    masks.insert((item, pos), next_mask);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (&item, candidate) in candidates.iter_mut() {
+        for (pos, shape_opt) in candidate.shapes.iter_mut().enumerate() {
+            let Some(shape) = shape_opt else { continue };
+            if matches!(
+                shape.kind,
+                FlatParamKind::Aggregate {
+                    access: ParamAccess::MutRef { .. },
+                    ..
+                }
+            ) {
+                if let Some(&mask) = masks.get(&(item, pos)) {
+                    shape.set_written_mask(mask);
+                }
+            }
+        }
+    }
+}
+
+enum CallerResultStatus {
+    Unboxed(ResultUse),
+    Escaping,
+    Incompatible,
 }
 
 /// Whether `caller` can rebuild this result and every use of a result from `callee` is field-only.
@@ -1962,14 +2362,18 @@ fn caller_accepts_result(
     callee: ItemId,
     result: &FlatResult,
     potential_params: &BTreeMap<ItemId, Vec<Option<FlatParam>>>,
-) -> Option<ResultUse> {
-    let types = type_table(table, caller)?;
+) -> CallerResultStatus {
+    let Some(types) = type_table(table, caller) else {
+        return CallerResultStatus::Incompatible;
+    };
+    let Some(Ok(func)) = funcs.get(caller) else {
+        return CallerResultStatus::Incompatible;
+    };
     match &result.kind {
         FlatResultKind::I64Pair => {
             if !crate::lower::js::i64_pair::is_i64(types, result.ty) {
-                return None;
+                return CallerResultStatus::Incompatible;
             }
-            let func = funcs.get(caller)?.as_ref().ok()?;
             let mut saw_call = false;
             for block in &func.blocks {
                 for op in block.all_ops() {
@@ -1986,23 +2390,28 @@ fn caller_accepts_result(
                     }
                     saw_call = true;
                     if let Some(value) = op.result {
-                        let definition = func.values.get(value)?;
+                        let Some(definition) = func.values.get(value) else {
+                            return CallerResultStatus::Incompatible;
+                        };
                         if definition.ty != result.ty || definition.carrier != Carrier::Baseline {
-                            return None;
+                            return CallerResultStatus::Incompatible;
                         }
                     }
                 }
             }
-            return saw_call.then_some(ResultUse {
-                read: true,
-                ..ResultUse::default()
-            });
+            return if saw_call {
+                CallerResultStatus::Unboxed(ResultUse {
+                    read: true,
+                    ..ResultUse::default()
+                })
+            } else {
+                CallerResultStatus::Incompatible
+            };
         }
         FlatResultKind::Sentinel(sentinel) => {
             if sentinel_result_shape(types, result.ty).as_ref() != Some(sentinel) {
-                return None;
+                return CallerResultStatus::Incompatible;
             }
-            let func = funcs.get(caller)?.as_ref().ok()?;
             let caller_returns_same_sentinel = func.sig.result == result.ty
                 && sentinel_result_shape(types, func.sig.result).as_ref() == Some(sentinel)
                 && !table.get(caller).is_some_and(|item| item.linkage.exported);
@@ -2024,9 +2433,11 @@ fn caller_accepts_result(
                         use_.read = true;
                         continue;
                     };
-                    let definition = func.values.get(value)?;
+                    let Some(definition) = func.values.get(value) else {
+                        return CallerResultStatus::Incompatible;
+                    };
                     if definition.ty != result.ty || definition.carrier != Carrier::Baseline {
-                        return None;
+                        return CallerResultStatus::Incompatible;
                     }
                     if sentinel_result_site_unboxed(
                         func,
@@ -2039,16 +2450,65 @@ fn caller_accepts_result(
                     }
                 }
             }
-            return Some(use_);
+            return CallerResultStatus::Unboxed(use_);
+        }
+        FlatResultKind::NicheProduct(niche) => {
+            if niche_product_result_shape(types, result.ty).as_ref() != Some(niche) {
+                return CallerResultStatus::Incompatible;
+            }
+            let caller_returns_same_niche = func.sig.result == result.ty
+                && niche_product_result_shape(types, func.sig.result).as_ref() == Some(niche)
+                && !table.get(caller).is_some_and(|item| item.linkage.exported);
+            let mut use_ = ResultUse::default();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    let OpKind::Call {
+                        callee: Callee::Direct { item, .. },
+                        host: None,
+                        ..
+                    } = &op.kind
+                    else {
+                        continue;
+                    };
+                    if *item != callee {
+                        continue;
+                    }
+                    let Some(value) = op.result else {
+                        use_.read = true;
+                        continue;
+                    };
+                    let Some(definition) = func.values.get(value) else {
+                        return CallerResultStatus::Incompatible;
+                    };
+                    if definition.ty != result.ty || definition.carrier != Carrier::Baseline {
+                        return CallerResultStatus::Incompatible;
+                    }
+                    if niche_product_result_site_unboxed(
+                        func,
+                        types,
+                        value,
+                        niche,
+                        caller_returns_same_niche,
+                    ) {
+                        use_.read = true;
+                    }
+                }
+            }
+            return CallerResultStatus::Unboxed(use_);
+        }
+        FlatResultKind::Slice { .. } => {
+            if slice_result_shape(types, result.ty).is_none() {
+                return CallerResultStatus::Incompatible;
+            }
         }
         FlatResultKind::Tagged(tagged) => {
             if tagged_shape(types, result.ty).as_ref() != Some(tagged) {
-                return None;
+                return CallerResultStatus::Incompatible;
             }
         }
         FlatResultKind::Recursive(recursive) => {
             if recursive_shape(types, result.ty).as_ref() != Some(recursive) {
-                return None;
+                return CallerResultStatus::Incompatible;
             }
         }
         FlatResultKind::Aggregate { field_tys, .. } => {
@@ -2056,14 +2516,14 @@ fn caller_accepts_result(
                 == Some(field_tys.as_slice())
                 && candidates::field_reads_resolve(types, result.ty, 0, field_tys.len());
             if !agrees {
-                return None;
+                return CallerResultStatus::Incompatible;
             }
         }
     }
 
-    let func = funcs.get(caller)?.as_ref().ok()?;
     let loop_depths = crate::analysis::alloc_sites::loop_depths(func);
     let mut use_ = ResultUse::default();
+    let mut escaped = false;
     for block in &func.blocks {
         for op in block.all_ops() {
             let OpKind::Call {
@@ -2078,11 +2538,21 @@ fn caller_accepts_result(
                 continue;
             }
             let Some(value) = op.result else { continue };
-            let definition = func.values.get(value)?;
+            let Some(definition) = func.values.get(value) else {
+                return CallerResultStatus::Incompatible;
+            };
             if definition.ty != result.ty || definition.carrier != Carrier::Baseline {
-                return None;
+                return CallerResultStatus::Incompatible;
             }
-            let observed = field_only_value(func, value, result, potential_params)?;
+            let observed = if result.is_slice() {
+                slice_only_value(func, types, value, result, potential_params)
+            } else {
+                field_only_value(func, value, result, potential_params)
+            };
+            let Some(observed) = observed else {
+                escaped = true;
+                continue;
+            };
             use_.read |= observed.read;
             if !observed.forwards.is_empty() {
                 use_.forward_sites += 1;
@@ -2093,7 +2563,11 @@ fn caller_accepts_result(
             use_.forwards.extend(observed.forwards);
         }
     }
-    Some(use_)
+    if escaped {
+        CallerResultStatus::Escaping
+    } else {
+        CallerResultStatus::Unboxed(use_)
+    }
 }
 
 /// Field-sensitive uses of one prospective result-lane value.
@@ -2352,8 +2826,287 @@ fn result_accepts_field(result: &FlatResult, variant: Option<u32>, field: u32) -
         FlatResultKind::Aggregate { field_tys, .. } => {
             variant.is_none() && (field as usize) < field_tys.len()
         }
-        FlatResultKind::I64Pair | FlatResultKind::Sentinel(_) => false,
+        FlatResultKind::I64Pair
+        | FlatResultKind::Sentinel(_)
+        | FlatResultKind::NicheProduct(_)
+        | FlatResultKind::Slice { .. } => false,
     }
+}
+
+/// Whether `value` (returned by a `NicheProduct` direct call) is consumed without escaping.
+fn niche_product_result_site_unboxed(
+    func: &Func,
+    types: &TypeTable,
+    value: ValueId,
+    niche: &NicheProductResultShape,
+    caller_returns_same_niche: bool,
+) -> bool {
+    let payload_needs_clone = niche_payload_needs_clone(types, &niche.payload);
+    let mut aliases = BTreeSet::from([value]);
+    let block_index: BTreeMap<RBlockId, RBlockId> = func
+        .blocks
+        .iter_enumerated()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    loop {
+        let before = aliases.len();
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let source = match &op.kind {
+                    OpKind::Move(src) => *src,
+                    OpKind::Copy(src) if !payload_needs_clone => *src,
+                    _ => continue,
+                };
+                if aliases.contains(&source) {
+                    if let Some(res) = op.result {
+                        aliases.insert(res);
+                    }
+                }
+            }
+            for (target, args) in block.term.edges() {
+                if target == RBlockId(0) {
+                    continue;
+                }
+                let Some(&bi) = block_index.get(&target) else {
+                    continue;
+                };
+                for (pos, arg) in args.iter().enumerate() {
+                    if aliases.contains(arg) {
+                        if let Some(&param) = func.blocks[bi].params.get(pos) {
+                            aliases.insert(param);
+                        }
+                    }
+                }
+            }
+        }
+        if aliases.len() == before {
+            break;
+        }
+    }
+    if aliases.iter().any(|alias| {
+        func.values
+            .get(*alias)
+            .is_none_or(|d| d.ty != niche.ty || d.carrier != Carrier::Baseline)
+    }) {
+        return false;
+    }
+    let mut saw_use = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if !op.kind.uses().iter().any(|u| aliases.contains(u)) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Discriminant(base) if aliases.contains(base) => {
+                    saw_use = true;
+                }
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } if aliases.contains(base) => {
+                    let v = variant.unwrap_or(0);
+                    let res_zst = op
+                        .result
+                        .and_then(|r| func.ty(r))
+                        .is_some_and(|t| types.is_zst(t));
+                    let valid = (v == niche.some_variant
+                        && (*field == niche.some_field || res_zst))
+                        || (v == niche.none_variant && res_zst);
+                    if !valid {
+                        return false;
+                    }
+                    saw_use = true;
+                }
+                OpKind::Move(src) if aliases.contains(src) => {}
+                OpKind::Copy(src) if !payload_needs_clone && aliases.contains(src) => {}
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if aliases.contains(r) && path.is_empty() => {}
+                _ => return false,
+            }
+        }
+        match &block.term {
+            RTerm::Return(Some(v)) if aliases.contains(v) => {
+                if !caller_returns_same_niche {
+                    return false;
+                }
+                saw_use = true;
+            }
+            RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                if let RTerm::Switch { scrut, .. } = &block.term {
+                    if aliases.contains(scrut) {
+                        return false;
+                    }
+                }
+                for (target, args) in block.term.edges() {
+                    let Some(&bi) = block_index.get(&target) else {
+                        if args.iter().any(|a| aliases.contains(a)) {
+                            return false;
+                        }
+                        continue;
+                    };
+                    for (pos, arg) in args.iter().enumerate() {
+                        if aliases.contains(arg)
+                            && (target == RBlockId(0)
+                                || func.blocks[bi]
+                                    .params
+                                    .get(pos)
+                                    .is_none_or(|p| !aliases.contains(p)))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            RTerm::Throw(Some(v)) if aliases.contains(v) => return false,
+            _ => {}
+        }
+    }
+    saw_use || aliases.len() == 1
+}
+
+/// Whether `value` (returned by a `FlatResultKind::Slice` direct call) is consumed exclusively
+/// through slice metadata/indexing/subslicing/raw element casts or forwarded into flat slice params.
+fn slice_only_value(
+    func: &Func,
+    types: &TypeTable,
+    value: ValueId,
+    result: &FlatResult,
+    potential_params: &BTreeMap<ItemId, Vec<Option<FlatParam>>>,
+) -> Option<ResultUse> {
+    let mut aliases = BTreeSet::from([value]);
+    loop {
+        let before = aliases.len();
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let propagates = match &op.kind {
+                    OpKind::Move(src) | OpKind::Copy(src) if aliases.contains(src) => true,
+                    OpKind::SliceView { ptr, .. } if aliases.contains(ptr) => true,
+                    OpKind::BorrowView {
+                        root: Root::Value(root),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(root),
+                        path,
+                        ..
+                    } if aliases.contains(root)
+                        && param_use::slice_path(path)
+                        && (path.len() == 1
+                            || path.iter().any(|p| matches!(p, Proj::Subslice { .. }))) =>
+                    {
+                        true
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        v,
+                        to,
+                        ..
+                    } if aliases.contains(v) && param_use::is_slice_ptr_ty(types, *to) => true,
+                    _ => false,
+                };
+                if propagates {
+                    aliases.insert(op.result?);
+                }
+            }
+        }
+        if aliases.len() == before {
+            break;
+        }
+    }
+    if aliases.iter().any(|alias| {
+        func.values
+            .get(*alias)
+            .is_none_or(|d| d.carrier != Carrier::Baseline)
+    }) {
+        return None;
+    }
+
+    let mut use_ = ResultUse::default();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if !op.kind.uses().into_iter().any(|u| aliases.contains(&u)) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v,
+                    ..
+                } if aliases.contains(v) => {
+                    use_.read = true;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(root),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(root),
+                    path,
+                    ..
+                } if aliases.contains(root) && param_use::slice_path(path) => {
+                    use_.read = true;
+                }
+                OpKind::SliceView { ptr, .. } if aliases.contains(ptr) => {
+                    use_.read = true;
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                    v,
+                    to,
+                    ..
+                } if aliases.contains(v)
+                    && (param_use::is_slice_ptr_ty(types, *to)
+                        || param_use::is_sized_ptr_ty(types, *to)) =>
+                {
+                    use_.read = true;
+                }
+                OpKind::Move(src) | OpKind::Copy(src) if aliases.contains(src) => {}
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if aliases.contains(r) && path.is_empty() => {}
+                OpKind::Call {
+                    callee: Callee::Direct { item, .. },
+                    args,
+                    host: None,
+                    ..
+                } => {
+                    let mut forwarded = false;
+                    for (position, argument) in args.iter().enumerate() {
+                        if !aliases.contains(argument) {
+                            continue;
+                        }
+                        let shape = potential_params.get(item)?.get(position)?.as_ref()?;
+                        if !result.matches_by_value_param(shape) {
+                            return None;
+                        }
+                        use_.forwards.insert((*item, position));
+                        forwarded = true;
+                    }
+                    if !forwarded {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if block
+            .term
+            .uses()
+            .into_iter()
+            .any(|used| aliases.contains(&used))
+        {
+            return None;
+        }
+    }
+    Some(use_)
 }
 
 /// Whether every whole-result forward still targets a parameter selected by the parameter SCC

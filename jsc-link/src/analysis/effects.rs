@@ -824,8 +824,12 @@ impl Facts {
                 } else {
                     Purity::Read
                 });
+                let allocates = !matches!(
+                    operation,
+                    StandardOperation::StrByteAt | StandardOperation::StrSliceUnchecked
+                );
                 self.summary.may_unwind |= effects.can_throw
-                    || scan.cx.has_custom_allocator
+                    || (scan.cx.has_custom_allocator && allocates)
                     || registry_drop_may_unwind(*operation, scan.types, scan.func, args);
             }
             CallKind::GlobalAllocator => self.opaque(),
@@ -2415,6 +2419,48 @@ mod tests {
         prog.add("r2", calls(id(5), r1));
         assert_eq!(prog.compute().dump(), prog.compute().dump());
         assert!(!prog.compute().dump().is_empty());
+    }
+
+    #[test]
+    fn str_byte_at_and_slice_unchecked_are_read_only_and_non_unwinding() {
+        for op in [
+            StandardOperation::StrByteAt,
+            StandardOperation::StrSliceUnchecked,
+        ] {
+            let mut prog = Prog::new();
+            let callee = prog.intern("rcgjs_str_helper");
+            let mut b = FuncBuilder::new(id(1), sig(1));
+            let p = b.param(TY, O);
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                call(callee, CallSemantic::Standard(op), vec![p]),
+                TY,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            prog.add("caller", b.finish());
+
+            let interns: BTreeMap<JsName, &Interns> = prog
+                .funcs
+                .keys()
+                .map(|name| (name.clone(), &prog.interns))
+                .collect();
+            let graph = prog.graph();
+            for custom_alloc in [false, true] {
+                let summaries = compute_with_allocator(&prog.funcs, &interns, &graph, custom_alloc);
+                let summary = Prog::summary(&summaries, "caller")
+                    .expect("str byte/slice helper must summarize");
+                assert_eq!(
+                    summary,
+                    Summary {
+                        purity: Purity::Read,
+                        may_unwind: false,
+                        may_abort: false,
+                    },
+                    "op={op:?} custom_alloc={custom_alloc}"
+                );
+            }
+        }
     }
 }
 

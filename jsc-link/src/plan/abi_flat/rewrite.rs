@@ -276,7 +276,9 @@ fn rewrite_callee_returns(
                 FlatResultKind::I64Pair
                 | FlatResultKind::Tagged(_)
                 | FlatResultKind::Recursive(_)
-                | FlatResultKind::Sentinel(_) => Vec::new(),
+                | FlatResultKind::Sentinel(_)
+                | FlatResultKind::NicheProduct(_)
+                | FlatResultKind::Slice { .. } => Vec::new(),
             },
             None => Vec::new(),
         };
@@ -332,10 +334,13 @@ fn rewrite_callee_returns(
                 FlatParamKind::Aggregate {
                     field_tys,
                     passed,
-                    access: ParamAccess::MutRef { written: true },
-                } => {
+                    access: ParamAccess::MutRef { written_mask },
+                } if *written_mask != 0 => {
                     let base = state.aggregates[&position];
                     for &field in passed {
+                        if field >= 16 || (*written_mask & (1u16 << field)) == 0 {
+                            continue;
+                        }
                         let value = define(func, field_tys[field as usize], origin);
                         func.blocks[cur_block].plain_ops.push(Op {
                             result: Some(value),
@@ -966,9 +971,12 @@ impl CopyBackCx<'_> {
                 FlatParamKind::Aggregate {
                     field_tys,
                     passed,
-                    access: ParamAccess::MutRef { written: true },
-                } => {
+                    access: ParamAccess::MutRef { written_mask },
+                } if *written_mask != 0 => {
                     for &field in passed {
+                        if field >= 16 || (*written_mask & (1u16 << field)) == 0 {
+                            continue;
+                        }
                         let field_ty = field_tys[field as usize];
                         let value = out_values[out_cursor];
                         out_cursor += 1;

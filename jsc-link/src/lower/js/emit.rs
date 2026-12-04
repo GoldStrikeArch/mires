@@ -69,7 +69,7 @@ pub struct ScrutTy {
     pub ty: TypeId,
     pub tag_enum: Option<TypeId>,
     pub strict_i32: bool,
-    pub sentinel_result: Option<crate::plan::abi_flat::SentinelResultShape>,
+    pub sentinel_niche: Option<(TypeId, u32, u32)>,
 }
 
 /// The body of one function, and the names of the temporaries its prelude has to declare.
@@ -603,16 +603,17 @@ impl Emitter<'_, '_> {
             ty: self.cx.usize_ty(),
             tag_enum: None,
             strict_i32: false,
-            sentinel_result: None,
+            sentinel_niche: None,
         })
     }
 
     /// Returns `(enum_ty, sentinel_variant, payload_variant, sentinel_expr)` when `scrut_ty`
-    /// tests a 2-variant `NullNiche`, `SentinelNiche`, or virtual `SentinelResult` scrutinee.
+    /// tests a 2-variant `NullNiche`, `SentinelNiche`, virtual `SentinelResult`, or virtual
+    /// `NicheProduct` scrutinee.
     fn two_variant_niche_info(&self, scrut_ty: ScrutTy) -> Option<(TypeId, u32, u32, Expr)> {
-        if let Some(shape) = scrut_ty.sentinel_result {
+        if let Some((enum_ty, sentinel_variant, payload_variant)) = scrut_ty.sentinel_niche {
             let se = self.cx.sentinel_err_expr()?;
-            return Some((shape.ty, shape.err_variant, shape.ok_variant, se));
+            return Some((enum_ty, sentinel_variant, payload_variant, se));
         }
         let enum_ty = scrut_ty.tag_enum?;
         let repr = self.cx.table.enum_repr(self.cx.table.peeled(enum_ty))?;
@@ -944,11 +945,17 @@ impl<'a> JsCx<'a> {
                 ty,
                 tag_enum,
             } => {
-                let sentinel_result = if tag_enum.is_some() && self.plan.tag_values.contains(&value)
+                let sentinel_niche = if tag_enum.is_some() && self.plan.tag_values.contains(&value)
                 {
                     if let Some(OpKind::Discriminant(base)) = self.def_of(value).map(|op| &op.kind)
                     {
-                        self.virtual_sentinel_shape(*base)
+                        if let Some(shape) = self.virtual_sentinel_shape(*base) {
+                            Some((shape.ty, shape.err_variant, shape.ok_variant))
+                        } else if let Some(shape) = self.virtual_niche_product_shape(*base) {
+                            Some((shape.ty, shape.none_variant, shape.some_variant))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -959,14 +966,14 @@ impl<'a> JsCx<'a> {
                     ty,
                     tag_enum,
                     strict_i32: tag_enum.is_none() && self.is_strict_i32_u32(value),
-                    sentinel_result,
+                    sentinel_niche,
                 }
             }
             RScrut::Invoke(_) => ScrutTy {
                 ty: self.usize_ty(),
                 tag_enum: None,
                 strict_i32: false,
-                sentinel_result: None,
+                sentinel_niche: None,
             },
         }
     }
@@ -1073,137 +1080,7 @@ impl<'a> JsCx<'a> {
                             self.mark(&mut out, &mut last, loc);
                         }
                     }
-                    if let CopyOperand::Value(value) = copy.dst {
-                        if self.plan.physical_slices.contains(&value) {
-                            let src = match copy.src {
-                                CopyOperand::Value(v) => self.expr_of(v)?,
-                                CopyOperand::Temp(_) => {
-                                    jsast::id(self.copy_operand_name(copy.src)?)
-                                }
-                            };
-                            out.extend(self.assign_physical_slice(value, src)?);
-                            continue;
-                        }
-                        if self.plan.physical_slots.contains(&value) {
-                            let src = if let Some(bv) = self.byte_view(value) {
-                                match copy.src {
-                                    CopyOperand::Value(v) => rcgjs_object::ptr::slot(
-                                        self.byte_view_base_expr(bv, value)?,
-                                        self.byte_view_off_expr(v)?,
-                                    ),
-                                    CopyOperand::Temp(_) => {
-                                        jsast::id(self.copy_operand_name(copy.src)?)
-                                    }
-                                }
-                            } else {
-                                match copy.src {
-                                    CopyOperand::Value(v) => self.expr_of(v)?,
-                                    CopyOperand::Temp(_) => {
-                                        jsast::id(self.copy_operand_name(copy.src)?)
-                                    }
-                                }
-                            };
-                            out.extend(self.assign_physical_slot(value, src)?);
-                            continue;
-                        }
-                    }
-                    let dst_is_i64 = match copy.dst {
-                        CopyOperand::Value(v) => self.is_i64_value(v),
-                        CopyOperand::Temp(_) => false,
-                    };
-                    let src_is_i64 = match copy.src {
-                        CopyOperand::Value(v) => self.is_i64_value(v),
-                        CopyOperand::Temp(_) => false,
-                    };
-                    if dst_is_i64 || src_is_i64 {
-                        let dst_base = self.copy_operand_name(copy.dst)?;
-                        let (dst_lo, dst_hi) = super::i64_pair::pair_names(&dst_base);
-                        let (src_lo, src_hi) = match copy.src {
-                            CopyOperand::Value(v) => self.pair_of(v)?,
-                            CopyOperand::Temp(_) => {
-                                let src_base = self.copy_operand_name(copy.src)?;
-                                let (slo, shi) = super::i64_pair::pair_names(&src_base);
-                                (jsast::id(slo), jsast::id(shi))
-                            }
-                        };
-                        let mut pair_stmts = Vec::new();
-                        super::i64_pair::emit_assign_pair(
-                            self,
-                            &mut pair_stmts,
-                            &dst_lo,
-                            &dst_hi,
-                            (src_lo, src_hi),
-                        );
-                        out.extend(pair_stmts);
-                        continue;
-                    }
-                    match (copy.dst, copy.src) {
-                        (CopyOperand::Value(dst_v), CopyOperand::Value(src_v))
-                            if self.virtual_sentinel_shape(dst_v).is_some() =>
-                        {
-                            let super::VirtualSentinelRep::Slot { val_var, err_var } =
-                                self.virtual_sentinel(dst_v).expect("checked").rep
-                            else {
-                                return Err(decline(
-                                    OpClass::Terminator,
-                                    "virtual sentinel edge copy target has no slot",
-                                ));
-                            };
-                            out.extend(self.emit_assign_virtual_sentinel(
-                                &val_var,
-                                err_var.as_deref(),
-                                src_v,
-                            )?);
-                            continue;
-                        }
-                        (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v))
-                            if self.virtual_sentinel_shape(src_v).is_some() =>
-                        {
-                            let vs = self.virtual_sentinel(src_v).expect("checked");
-                            let dst_val = self.copy_operand_name(copy.dst)?;
-                            let dst_err =
-                                vs.shape.err_field.map(|_| self.copy_temp_err_var(tmp_idx));
-                            out.extend(self.emit_assign_virtual_sentinel(
-                                &dst_val,
-                                dst_err.as_deref(),
-                                src_v,
-                            )?);
-                            continue;
-                        }
-                        (CopyOperand::Value(dst_v), CopyOperand::Temp(tmp_idx))
-                            if self.virtual_sentinel_shape(dst_v).is_some() =>
-                        {
-                            let super::VirtualSentinelRep::Slot { val_var, err_var } =
-                                self.virtual_sentinel(dst_v).expect("checked").rep
-                            else {
-                                return Err(decline(
-                                    OpClass::Terminator,
-                                    "virtual sentinel edge copy target has no slot",
-                                ));
-                            };
-                            let src_val = jsast::id(self.copy_operand_name(copy.src)?);
-                            out.push(jsast::assign_stmt(jsast::id(val_var), src_val));
-                            if let Some(de) = err_var {
-                                let src_err = jsast::id(self.copy_temp_err_var(tmp_idx));
-                                out.push(jsast::assign_stmt(jsast::id(de), src_err));
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    let dst = self.copy_operand_name(copy.dst)?;
-                    let src = match (copy.dst, copy.src) {
-                        (CopyOperand::Value(dst_val), CopyOperand::Value(v))
-                            if self
-                                .byte_view(dst_val)
-                                .is_some_and(|b| b.mode == super::ByteViewMode::ThinPtr) =>
-                        {
-                            self.byte_view_off_expr(v)?
-                        }
-                        (_, CopyOperand::Value(v)) => self.expr_of(v)?,
-                        (_, CopyOperand::Temp(_)) => jsast::id(self.copy_operand_name(copy.src)?),
-                    };
-                    out.push(jsast::assign_stmt(jsast::id(dst), src));
+                    self.emit_edge_copy(*copy, &mut out)?;
                 }
             }
         }
@@ -1221,6 +1098,186 @@ impl<'a> JsCx<'a> {
             }
         }
         Ok(out)
+    }
+
+    fn emit_edge_copy(&mut self, copy: plan::EdgeCopy, out: &mut Vec<Stmt>) -> Res<()> {
+        if let CopyOperand::Value(value) = copy.dst {
+            if self.plan.physical_slices.contains(&value) {
+                let src = match copy.src {
+                    CopyOperand::Value(v) => self.expr_of(v)?,
+                    CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
+                };
+                out.extend(self.assign_physical_slice(value, src)?);
+                return Ok(());
+            }
+            if self.plan.physical_slots.contains(&value) {
+                let src = if let Some(bv) = self.byte_view(value) {
+                    match copy.src {
+                        CopyOperand::Value(v) => rcgjs_object::ptr::slot(
+                            self.byte_view_base_expr(bv, value)?,
+                            self.byte_view_off_expr(v)?,
+                        ),
+                        CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
+                    }
+                } else {
+                    match copy.src {
+                        CopyOperand::Value(v) => self.expr_of(v)?,
+                        CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
+                    }
+                };
+                out.extend(self.assign_physical_slot(value, src)?);
+                return Ok(());
+            }
+        }
+        let dst_is_i64 = match copy.dst {
+            CopyOperand::Value(v) => self.is_i64_value(v),
+            CopyOperand::Temp(_) => false,
+        };
+        let src_is_i64 = match copy.src {
+            CopyOperand::Value(v) => self.is_i64_value(v),
+            CopyOperand::Temp(_) => false,
+        };
+        if dst_is_i64 || src_is_i64 {
+            let dst_base = self.copy_operand_name(copy.dst)?;
+            let (dst_lo, dst_hi) = super::i64_pair::pair_names(&dst_base);
+            let (src_lo, src_hi) = match copy.src {
+                CopyOperand::Value(v) => self.pair_of(v)?,
+                CopyOperand::Temp(_) => {
+                    let src_base = self.copy_operand_name(copy.src)?;
+                    let (slo, shi) = super::i64_pair::pair_names(&src_base);
+                    (jsast::id(slo), jsast::id(shi))
+                }
+            };
+            let mut pair_stmts = Vec::new();
+            super::i64_pair::emit_assign_pair(
+                self,
+                &mut pair_stmts,
+                &dst_lo,
+                &dst_hi,
+                (src_lo, src_hi),
+            );
+            out.extend(pair_stmts);
+            return Ok(());
+        }
+        match (copy.dst, copy.src) {
+            (CopyOperand::Value(dst_v), CopyOperand::Value(src_v))
+                if self.virtual_sentinel_shape(dst_v).is_some() =>
+            {
+                let super::VirtualSentinelRep::Slot { val_var, err_var } =
+                    self.virtual_sentinel(dst_v).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "virtual sentinel edge copy target has no slot",
+                    ));
+                };
+                out.extend(self.emit_assign_virtual_sentinel(
+                    &val_var,
+                    err_var.as_deref(),
+                    src_v,
+                )?);
+                return Ok(());
+            }
+            (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v))
+                if self.virtual_sentinel_shape(src_v).is_some() =>
+            {
+                let vs = self.virtual_sentinel(src_v).expect("checked");
+                let dst_val = self.copy_operand_name(copy.dst)?;
+                let dst_err = vs.shape.err_field.map(|_| self.copy_temp_err_var(tmp_idx));
+                out.extend(self.emit_assign_virtual_sentinel(
+                    &dst_val,
+                    dst_err.as_deref(),
+                    src_v,
+                )?);
+                return Ok(());
+            }
+            (CopyOperand::Value(dst_v), CopyOperand::Temp(tmp_idx))
+                if self.virtual_sentinel_shape(dst_v).is_some() =>
+            {
+                let super::VirtualSentinelRep::Slot { val_var, err_var } =
+                    self.virtual_sentinel(dst_v).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "virtual sentinel edge copy target has no slot",
+                    ));
+                };
+                let src_val = jsast::id(self.copy_operand_name(copy.src)?);
+                out.push(jsast::assign_stmt(jsast::id(val_var), src_val));
+                if let Some(de) = err_var {
+                    let src_err = jsast::id(self.copy_temp_err_var(tmp_idx));
+                    out.push(jsast::assign_stmt(jsast::id(de), src_err));
+                }
+                return Ok(());
+            }
+            (CopyOperand::Value(dst_v), CopyOperand::Value(src_v))
+                if self.virtual_niche_product_shape(dst_v).is_some() =>
+            {
+                let super::VirtualNicheProductRep::Slot { lane_vars } =
+                    self.virtual_niche_product(dst_v).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "virtual niche product edge copy target has no slot",
+                    ));
+                };
+                out.extend(self.emit_assign_virtual_niche_product(&lane_vars, src_v)?);
+                return Ok(());
+            }
+            (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v))
+                if self.virtual_niche_product_shape(src_v).is_some() =>
+            {
+                let vnp = self.virtual_niche_product(src_v).expect("checked");
+                let lane_count = vnp.shape.fields() as usize;
+                let mut dst_lanes = Vec::with_capacity(lane_count);
+                dst_lanes.push(self.copy_operand_name(copy.dst)?);
+                for lane_idx in 1..lane_count {
+                    dst_lanes.push(self.copy_temp_niche_lane_var(tmp_idx, lane_idx));
+                }
+                out.extend(self.emit_assign_virtual_niche_product(&dst_lanes, src_v)?);
+                return Ok(());
+            }
+            (CopyOperand::Value(dst_v), CopyOperand::Temp(tmp_idx))
+                if self.virtual_niche_product_shape(dst_v).is_some() =>
+            {
+                let super::VirtualNicheProductRep::Slot { lane_vars } =
+                    self.virtual_niche_product(dst_v).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "virtual niche product edge copy target has no slot",
+                    ));
+                };
+                let src_primary = jsast::id(self.copy_operand_name(copy.src)?);
+                out.push(jsast::assign_stmt(
+                    jsast::id(lane_vars[0].clone()),
+                    src_primary,
+                ));
+                for (lane_idx, dst_var) in lane_vars.iter().enumerate().skip(1) {
+                    let src_var = self.copy_temp_niche_lane_var(tmp_idx, lane_idx);
+                    out.push(jsast::assign_stmt(
+                        jsast::id(dst_var.clone()),
+                        jsast::id(src_var),
+                    ));
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let dst = self.copy_operand_name(copy.dst)?;
+        let src = match (copy.dst, copy.src) {
+            (CopyOperand::Value(dst_val), CopyOperand::Value(v))
+                if self
+                    .byte_view(dst_val)
+                    .is_some_and(|b| b.mode == super::ByteViewMode::ThinPtr) =>
+            {
+                self.byte_view_off_expr(v)?
+            }
+            (_, CopyOperand::Value(v)) => self.expr_of(v)?,
+            (_, CopyOperand::Temp(_)) => jsast::id(self.copy_operand_name(copy.src)?),
+        };
+        out.push(jsast::assign_stmt(jsast::id(dst), src));
+        Ok(())
     }
 
     /// The name a copy operand is assigned through.
@@ -1307,6 +1364,16 @@ impl<'a> JsCx<'a> {
                     self.state.pending_return = Some(super::PendingReturn::Sentinel(pending));
                     return Ok(Vec::new());
                 }
+                if let Some(shape) = self
+                    .target_abi
+                    .and_then(|sig| sig.result.as_ref())
+                    .and_then(|result| result.niche_product())
+                    .cloned()
+                {
+                    let pending = self.prepare_niche_product_return(*v, shape)?;
+                    self.state.pending_return = Some(super::PendingReturn::NicheProduct(pending));
+                    return Ok(Vec::new());
+                }
                 if self
                     .target_abi
                     .and_then(|sig| sig.result.as_ref())
@@ -1349,11 +1416,59 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Builds `($t = ..., $r1 = lanes[1], ..., $rK = lanes[K], lanes[0])` while snapshotting any
+    /// later lane or return expression that references an earlier spill register into a fresh local
+    /// before overwriting that spill register.
+    fn emit_flat_lane_return_seq(&mut self, setup: Option<Expr>, mut lanes: Vec<Expr>) -> Expr {
+        let mut ret_val = lanes.remove(0);
+        let spill_names: Vec<String> = (0..lanes.len())
+            .map(|index| spill_name_of(self.spills, index as u32 + 1))
+            .collect();
+        let mut pre_assigns = Vec::new();
+        for j in 1..lanes.len() {
+            if spill_names[..j]
+                .iter()
+                .any(|s| super::ast_util::expr_mentions_ident(&lanes[j], s))
+            {
+                let tmp = jsast::id(self.alloc_temp());
+                let expr = std::mem::replace(&mut lanes[j], tmp.clone());
+                pre_assigns.push(jsast::assign(tmp, expr));
+            }
+        }
+        if spill_names
+            .iter()
+            .any(|s| super::ast_util::expr_mentions_ident(&ret_val, s))
+        {
+            let tmp = jsast::id(self.alloc_temp());
+            let expr = std::mem::replace(&mut ret_val, tmp.clone());
+            pre_assigns.push(jsast::assign(tmp, expr));
+        }
+        let mut sequence =
+            Vec::with_capacity(usize::from(setup.is_some()) + pre_assigns.len() + lanes.len() + 1);
+        sequence.extend(setup);
+        sequence.extend(pre_assigns);
+        sequence.extend(
+            spill_names
+                .into_iter()
+                .zip(lanes)
+                .map(|(name, payload)| jsast::assign(jsast::id(name), payload)),
+        );
+        sequence.push(ret_val);
+        if sequence.len() == 1 {
+            sequence.pop().expect("len == 1")
+        } else {
+            jsast::seq(sequence)
+        }
+    }
+
     /// `Region::Return`: `return <value>` with the value the returning block parked, or a bare
     /// `return` for a `()` function.
     fn return_stmt(&mut self) -> Res<Stmt> {
         match self.state.pending_return.take() {
             Some(super::PendingReturn::Sentinel(pending)) => self.emit_sentinel_return(pending),
+            Some(super::PendingReturn::NicheProduct(pending)) => {
+                self.emit_niche_product_return(pending)
+            }
             Some(super::PendingReturn::I64Pair(lo, hi)) => {
                 let spill_str = spill_name_of(self.spills, 1);
                 let spill = jsast::id(spill_str.clone());
@@ -1376,11 +1491,16 @@ impl<'a> JsCx<'a> {
                 let recursive = self
                     .target_abi
                     .and_then(|sig| sig.result.as_ref())
-                    .and_then(|result| result.recursive());
+                    .and_then(|result| {
+                        result
+                            .recursive()
+                            .cloned()
+                            .or_else(|| result.slice_as_recursive())
+                    });
                 if tagged.is_none() && recursive.is_none() {
                     return Ok(jsast::ret(value));
                 }
-                let keys = match (tagged, recursive) {
+                let keys = match (tagged, recursive.as_ref()) {
                     (Some(tagged), None) => {
                         value::tagged_product_keys(self.table, self.interns, tagged)
                     }
@@ -1397,7 +1517,7 @@ impl<'a> JsCx<'a> {
                 };
                 let reads = keys.iter().map(String::as_str).collect::<Vec<_>>();
                 let (setup, value) = self.reread(value, &reads);
-                let lanes = match (tagged, recursive) {
+                let lanes = match (tagged, recursive.as_ref()) {
                     (Some(tagged), None) => {
                         value::tagged_product_lanes(self.table, self.interns, tagged, value)
                     }
@@ -1406,48 +1526,13 @@ impl<'a> JsCx<'a> {
                     }
                     _ => None,
                 };
-                let Some(mut lanes) = lanes else {
+                let Some(lanes) = lanes else {
                     return Err(decline(
                         OpClass::Terminator,
                         "physical return lanes do not agree with its type",
                     ));
                 };
-                let mut tag = lanes.remove(0);
-                let spill_names: Vec<String> = (0..lanes.len())
-                    .map(|index| spill_name_of(self.spills, index as u32 + 1))
-                    .collect();
-                let mut pre_assigns = Vec::new();
-                for j in 1..lanes.len() {
-                    if spill_names[..j]
-                        .iter()
-                        .any(|s| super::ast_util::expr_mentions_ident(&lanes[j], s))
-                    {
-                        let tmp = jsast::id(self.alloc_temp());
-                        let expr = std::mem::replace(&mut lanes[j], tmp.clone());
-                        pre_assigns.push(jsast::assign(tmp, expr));
-                    }
-                }
-                if spill_names
-                    .iter()
-                    .any(|s| super::ast_util::expr_mentions_ident(&tag, s))
-                {
-                    let tmp = jsast::id(self.alloc_temp());
-                    let expr = std::mem::replace(&mut tag, tmp.clone());
-                    pre_assigns.push(jsast::assign(tmp, expr));
-                }
-                let mut sequence = Vec::with_capacity(
-                    usize::from(setup.is_some()) + pre_assigns.len() + lanes.len() + 1,
-                );
-                sequence.extend(setup);
-                sequence.extend(pre_assigns);
-                sequence.extend(
-                    spill_names
-                        .into_iter()
-                        .zip(lanes)
-                        .map(|(name, payload)| jsast::assign(jsast::id(name), payload)),
-                );
-                sequence.push(tag);
-                Ok(jsast::ret(jsast::seq(sequence)))
+                Ok(jsast::ret(self.emit_flat_lane_return_seq(setup, lanes)))
             }
             None if self.table.is_zst(self.func.sig.result) => Ok(jsast::ret_void()),
             None => Err(decline(
@@ -1494,12 +1579,18 @@ impl<'a> JsCx<'a> {
             glue: rcgjs_object::jir::semantic::DropGlue::None,
         } = &op.kind
         {
-            if path.is_empty() && self.virtual_sentinel_shape(*v).is_some() {
+            if path.is_empty()
+                && (self.virtual_sentinel_shape(*v).is_some()
+                    || self.virtual_niche_product_shape(*v).is_some())
+            {
                 return Ok(Some(Vec::new()));
             }
         }
         if let Some(shape) = self.sentinel_call_shape(op) {
             return self.sentinel_call_stmts(op, shape).map(Some);
+        }
+        if let Some(shape) = self.niche_product_call_shape(op) {
+            return self.niche_product_call_stmts(op, &shape).map(Some);
         }
         if let Some(result) = op.result {
             if let Some(vs) = self.virtual_sentinel(result) {
@@ -1527,6 +1618,74 @@ impl<'a> JsCx<'a> {
                         }
                         _ => {}
                     },
+                }
+            }
+            if let Some(vnp) = self.virtual_niche_product(result) {
+                match vnp.rep {
+                    super::VirtualNicheProductRep::InlineAlias(_)
+                    | super::VirtualNicheProductRep::InlineConstruct => {
+                        return Ok(Some(Vec::new()));
+                    }
+                    super::VirtualNicheProductRep::Slot { lane_vars } => match &op.kind {
+                        OpKind::Move(src) | OpKind::Copy(src) => {
+                            return self
+                                .emit_assign_virtual_niche_product(&lane_vars, *src)
+                                .map(Some);
+                        }
+                        OpKind::Aggregate { .. }
+                        | OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Variant {
+                            ..
+                        }) => {
+                            return self
+                                .emit_construct_virtual_niche_product(&lane_vars, &vnp.shape, op)
+                                .map(Some);
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            if self.is_virtual_niche_payload(result) {
+                if let OpKind::Field { base, .. } = &op.kind {
+                    let resolved = self.resolve_virtual_niche_product(*base);
+                    if let Some(vnp) = self.virtual_niche_product(resolved) {
+                        if let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep {
+                            let primary = self
+                                .name_of(result)
+                                .ok_or_else(|| {
+                                    decline(
+                                        OpClass::Place,
+                                        "virtual niche payload unwrap has no local name",
+                                    )
+                                })?
+                                .to_owned();
+                            let mut dst_lanes = Vec::with_capacity(lane_vars.len());
+                            dst_lanes.push(primary);
+                            for _ in 1..lane_vars.len() {
+                                dst_lanes.push(self.alloc_temp());
+                            }
+                            let mut stmts = Vec::with_capacity(lane_vars.len());
+                            for (dst, src) in dst_lanes.iter().zip(lane_vars.iter()) {
+                                stmts.push(jsast::assign_stmt(
+                                    jsast::id(dst.clone()),
+                                    jsast::id(src.clone()),
+                                ));
+                            }
+                            let lane_exprs = dst_lanes.into_iter().map(jsast::id).collect();
+                            let Some(virt_expr) = value::niche_payload_value(
+                                self.table,
+                                self.interns,
+                                &vnp.shape.payload,
+                                lane_exprs,
+                            ) else {
+                                return Err(decline(
+                                    OpClass::Place,
+                                    "virtual niche payload rebuild failed",
+                                ));
+                            };
+                            self.bind_tagged_expr(result, virt_expr);
+                            return Ok(Some(stmts));
+                        }
+                    }
                 }
             }
         }
@@ -1621,10 +1780,31 @@ impl<'a> JsCx<'a> {
     }
 
     fn try_physical_lane_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        let is_call_like = matches!(
+            op.kind,
+            OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+        ) && !self.is_byte_view_intrinsic(op);
         if let Some(result) = op
             .result
             .filter(|result| self.plan.physical_slices.contains(result))
         {
+            if is_call_like {
+                let (mut prelude, value) = match self.lower_call_like(op)? {
+                    Lowered::Value(prelude, value) | Lowered::Virtual(prelude, value) => {
+                        (prelude, value)
+                    }
+                    Lowered::Done(stmts) => return Ok(Some(stmts)),
+                    Lowered::Pair(..) => {
+                        return Err(decline(
+                            OpClass::Call,
+                            "physical slice call unexpectedly returned i64 pair",
+                        ));
+                    }
+                };
+                self.record_allocation_origin(result, &value);
+                prelude.extend(self.assign_physical_slice(result, value)?);
+                return Ok(Some(prelude));
+            }
             let value = match &op.kind {
                 // A fat slice is a Copy value. Cloning its temporary JavaScript record would
                 // reintroduce precisely the allocation the lanes remove.
@@ -1648,6 +1828,23 @@ impl<'a> JsCx<'a> {
                 let value = rcgjs_object::ptr::slot(self.byte_view_base_expr(bv, result)?, off);
                 self.record_allocation_origin(result, &value);
                 return self.assign_physical_slot(result, value).map(Some);
+            }
+            if is_call_like {
+                let (mut prelude, value) = match self.lower_call_like(op)? {
+                    Lowered::Value(prelude, value) | Lowered::Virtual(prelude, value) => {
+                        (prelude, value)
+                    }
+                    Lowered::Done(stmts) => return Ok(Some(stmts)),
+                    Lowered::Pair(..) => {
+                        return Err(decline(
+                            OpClass::Call,
+                            "physical slot call unexpectedly returned i64 pair",
+                        ));
+                    }
+                };
+                self.record_allocation_origin(result, &value);
+                prelude.extend(self.assign_physical_slot(result, value)?);
+                return Ok(Some(prelude));
             }
             let value = match &op.kind {
                 OpKind::Copy(source) | OpKind::Move(source) => self.expr_of(*source)?,
@@ -2966,6 +3163,41 @@ impl<'a> JsCx<'a> {
                 format!("field {field} on variant {vi} of virtual sentinel result"),
             ));
         }
+        if let Some(vnp) = self.virtual_niche_product(base) {
+            if table.is_zst(result_ty) {
+                return Ok(jsast::undefined());
+            }
+            let resolved = self.resolve_virtual_niche_product(base);
+            let super::VirtualNicheProductRep::Slot { lane_vars } =
+                self.virtual_niche_product(resolved).expect("checked").rep
+            else {
+                return Err(decline(
+                    OpClass::Place,
+                    "virtual niche product field read has no backing slot",
+                ));
+            };
+            let vi = variant.unwrap_or(0);
+            if vi == vnp.shape.some_variant && field == vnp.shape.some_field {
+                let lanes = lane_vars.into_iter().map(jsast::id).collect();
+                let Some(expr) = value::niche_payload_canonical_value(
+                    self.table,
+                    self.interns,
+                    &vnp.shape.payload,
+                    lanes,
+                    self.opts.is_optimized(),
+                ) else {
+                    return Err(decline(
+                        OpClass::Place,
+                        "virtual niche product payload reconstruction failed",
+                    ));
+                };
+                return Ok(expr);
+            }
+            return Err(decline(
+                OpClass::Place,
+                format!("field {field} on variant {vi} of virtual niche product result"),
+            ));
+        }
         let base_ty = self.ty_of(base)?;
         if table.is_zst(result_ty)
             && matches!(
@@ -3169,6 +3401,42 @@ impl<'a> JsCx<'a> {
                 jsast::binary(BinOp::StrictEq, jsast::id(val_var), se),
                 value::discriminant_literal(table, vs.shape.ty, vs.shape.err_variant, discr_repr),
                 value::discriminant_literal(table, vs.shape.ty, vs.shape.ok_variant, discr_repr),
+            ));
+        }
+        if let Some(vnp) = self.virtual_niche_product(base) {
+            let resolved = self.resolve_virtual_niche_product(base);
+            let super::VirtualNicheProductRep::Slot { lane_vars } =
+                self.virtual_niche_product(resolved).expect("checked").rep
+            else {
+                return Err(decline(
+                    OpClass::Rvalue,
+                    "virtual niche product discriminant read has no backing slot",
+                ));
+            };
+            if self.plan.tag_values.contains(&result) {
+                return Ok(jsast::id(lane_vars[0].clone()));
+            }
+            let Some(se) = self.sentinel_err_expr() else {
+                return Err(decline(
+                    OpClass::Rvalue,
+                    "virtual niche product discriminant missing sentinel binding",
+                ));
+            };
+            let discr_repr = table.int_repr(result_ty);
+            return Ok(jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::id(lane_vars[0].clone()), se),
+                value::discriminant_literal(
+                    table,
+                    vnp.shape.ty,
+                    vnp.shape.none_variant,
+                    discr_repr,
+                ),
+                value::discriminant_literal(
+                    table,
+                    vnp.shape.ty,
+                    vnp.shape.some_variant,
+                    discr_repr,
+                ),
             ));
         }
         let base_ty = self.ty_of(base)?;
@@ -3638,14 +3906,13 @@ impl<'a> JsCx<'a> {
                     shape.ok_variant,
                     shape.ok_field.map(|_| raw_id.clone()),
                 )?;
-                let spill = jsast::id(spill_name_of(self.spills, 1));
-                let err_obj = self.build_canonical_sentinel_variant(
-                    shape,
-                    shape.err_variant,
-                    shape.err_field.map(|_| spill.clone()),
-                )?;
+                let spill = shape
+                    .err_field
+                    .map(|_| jsast::id(spill_name_of(self.spills, 1)));
+                let err_obj =
+                    self.build_canonical_sentinel_variant(shape, shape.err_variant, spill.clone())?;
                 let mut then_stmts = vec![jsast::assign_stmt(dst.clone(), err_obj)];
-                if shape.err_field.is_some() {
+                if let Some(spill) = spill {
                     then_stmts.push(jsast::assign_stmt(spill, jsast::undefined()));
                 }
                 let else_stmts = vec![jsast::assign_stmt(dst, ok_obj)];
@@ -3984,6 +4251,434 @@ impl<'a> JsCx<'a> {
                     None => jsast::undefined(),
                 };
                 let body = jsast::cond(is_err, err_branch, ok_branch);
+                Ok(jsast::ret(match setup {
+                    Some(setup) => jsast::seq(vec![setup, body]),
+                    None => body,
+                }))
+            }
+        }
+    }
+
+    /// Lowers a direct call to a `NicheProduct` callee: captures lanes into a virtual slot on the
+    /// unboxed path, materializes canonical `none_expr` / rebuilt payload at escaping call sites,
+    /// or clears object-holding spill registers on `Some` when the result is discarded.
+    fn niche_product_call_stmts(
+        &mut self,
+        op: &Op,
+        shape: &crate::plan::abi_flat::NicheProductResultShape,
+    ) -> Res<Vec<Stmt>> {
+        let (mut out, call_expr) = match self.lower_call_like(op)? {
+            Lowered::Done(stmts) => return Ok(stmts),
+            Lowered::Value(prelude, value) => (prelude, value),
+            _ => {
+                return Err(decline(
+                    OpClass::Call,
+                    "niche product call did not produce a JS call expression",
+                ));
+            }
+        };
+        let Some(se) = self.sentinel_err_expr() else {
+            return Err(decline(
+                OpClass::Call,
+                "niche product call missing sentinel error binding",
+            ));
+        };
+        let fields = shape.fields();
+        let may_hold_obj = value::niche_payload_lane_may_hold_object(self.table, &shape.payload);
+        if let Some(result) = op.result {
+            if let Some(vnp) = self.virtual_niche_product(result) {
+                let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep else {
+                    return Err(decline(
+                        OpClass::Call,
+                        "virtual niche product call result has no backing slot",
+                    ));
+                };
+                out.push(jsast::assign_stmt(
+                    jsast::id(lane_vars[0].clone()),
+                    call_expr,
+                ));
+                let mut some_stmts = Vec::with_capacity((fields as usize - 1) * 2);
+                for index in 1..fields {
+                    let spill = jsast::id(spill_name_of(self.spills, index));
+                    some_stmts.push(jsast::assign_stmt(
+                        jsast::id(lane_vars[index as usize].clone()),
+                        spill.clone(),
+                    ));
+                    if may_hold_obj.get(index as usize).copied().unwrap_or(false) {
+                        some_stmts.push(jsast::assign_stmt(spill, jsast::undefined()));
+                    }
+                }
+                if !some_stmts.is_empty() {
+                    out.push(jsast::if_(
+                        jsast::binary(BinOp::StrictNe, jsast::id(lane_vars[0].clone()), se),
+                        some_stmts,
+                    ));
+                }
+                return Ok(out);
+            }
+            let dst = if self.is_inline(result) {
+                let tmp_out = self.alloc_temp();
+                self.cache_expr(result, jsast::id(tmp_out.clone()));
+                Some(jsast::id(tmp_out))
+            } else {
+                self.name_of(result).map(jsast::id)
+            };
+            if let Some(dst) = dst {
+                let peeled = self.table.peeled(shape.ty);
+                let Some(repr) = self.table.enum_repr(peeled) else {
+                    return Err(decline(
+                        OpClass::Call,
+                        "niche product canonical materialization at non-enum type",
+                    ));
+                };
+                let Some(none_expr) = value::niche_none_expr(self.table, repr) else {
+                    return Err(decline(
+                        OpClass::Call,
+                        "niche product canonical materialization missing none expression",
+                    ));
+                };
+                let (bind, raw_id) = self.temp(call_expr);
+                out.push(bind);
+                let then_stmts = vec![jsast::assign_stmt(dst.clone(), none_expr)];
+                let mut else_stmts = Vec::with_capacity((fields as usize) * 2);
+                let mut lanes = Vec::with_capacity(fields as usize);
+                lanes.push(raw_id.clone());
+                for index in 1..fields {
+                    let spill = jsast::id(spill_name_of(self.spills, index));
+                    let (bind_lane, lane_id) = self.temp(spill.clone());
+                    else_stmts.push(bind_lane);
+                    if may_hold_obj.get(index as usize).copied().unwrap_or(false) {
+                        else_stmts.push(jsast::assign_stmt(spill, jsast::undefined()));
+                    }
+                    lanes.push(lane_id);
+                }
+                let Some(some_obj) = value::niche_payload_canonical_value(
+                    self.table,
+                    self.interns,
+                    &shape.payload,
+                    lanes,
+                    self.opts.is_optimized(),
+                ) else {
+                    return Err(decline(
+                        OpClass::Call,
+                        "niche product canonical payload materialization failed",
+                    ));
+                };
+                else_stmts.push(jsast::assign_stmt(dst, some_obj));
+                out.push(jsast::if_else(
+                    jsast::binary(BinOp::StrictEq, raw_id, se),
+                    then_stmts,
+                    else_stmts,
+                ));
+                return Ok(out);
+            }
+        }
+        // Discarded result: clear any object-holding spill registers on `Some`.
+        let clear_stmts: Vec<Stmt> = (1..fields)
+            .filter(|index| may_hold_obj.get(*index as usize).copied().unwrap_or(false))
+            .map(|index| {
+                jsast::assign_stmt(
+                    jsast::id(spill_name_of(self.spills, index)),
+                    jsast::undefined(),
+                )
+            })
+            .collect();
+        if clear_stmts.is_empty() {
+            out.push(jsast::expr_stmt(call_expr));
+        } else {
+            out.push(jsast::if_(
+                jsast::binary(BinOp::StrictNe, call_expr, se),
+                clear_stmts,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Extracts `(is_some, payload_expr)` from a virtual `Aggregate` or `Const(Variant)` op for a
+    /// `NicheProductResultShape`.
+    fn extract_niche_product_construct(
+        &mut self,
+        shape: &crate::plan::abi_flat::NicheProductResultShape,
+        op: &Op,
+    ) -> Res<(bool, Option<Expr>)> {
+        match &op.kind {
+            OpKind::Aggregate {
+                variant, fields, ..
+            } => {
+                if *variant == shape.none_variant {
+                    Ok((false, None))
+                } else if *variant == shape.some_variant {
+                    let Some(&payload_v) = fields.get(shape.some_field as usize) else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "niche product aggregate payload field out of range",
+                        ));
+                    };
+                    Ok((true, Some(self.expr_of(payload_v)?)))
+                } else {
+                    Err(decline(
+                        OpClass::Rvalue,
+                        "niche product aggregate variant out of range",
+                    ))
+                }
+            }
+            OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Variant { variant, fields }) => {
+                if *variant == shape.none_variant {
+                    Ok((false, None))
+                } else if *variant == shape.some_variant {
+                    let Some(payload_tree) = fields.get(shape.some_field as usize) else {
+                        return Err(decline(
+                            OpClass::Constant,
+                            "niche product constant payload field out of range",
+                        ));
+                    };
+                    let Some(field_desc) =
+                        self.table
+                            .field(shape.ty, Some(shape.some_variant), shape.some_field)
+                    else {
+                        return Err(decline(
+                            OpClass::Constant,
+                            "niche product constant payload descriptor missing",
+                        ));
+                    };
+                    Ok((true, Some(self.const_expr(payload_tree, field_desc.ty)?)))
+                } else {
+                    Err(decline(
+                        OpClass::Constant,
+                        "niche product constant variant out of range",
+                    ))
+                }
+            }
+            _ => Err(decline(
+                OpClass::Rvalue,
+                "expected Aggregate or Const(Variant) for virtual niche product construct",
+            )),
+        }
+    }
+
+    /// Writes a constructed `None` / `Some(payload)` directly into virtual `NicheProduct` slot
+    /// `dst_lanes`.
+    fn emit_construct_virtual_niche_product(
+        &mut self,
+        dst_lanes: &[String],
+        shape: &crate::plan::abi_flat::NicheProductResultShape,
+        op: &Op,
+    ) -> Res<Vec<Stmt>> {
+        let (is_some, payload) = self.extract_niche_product_construct(shape, op)?;
+        if !is_some {
+            let Some(se) = self.sentinel_err_expr() else {
+                return Err(decline(
+                    OpClass::Rvalue,
+                    "virtual niche product construct missing sentinel error binding",
+                ));
+            };
+            return Ok(vec![jsast::assign_stmt(
+                jsast::id(dst_lanes[0].clone()),
+                se,
+            )]);
+        }
+        let Some(payload_expr) = payload else {
+            return Err(decline(
+                OpClass::Rvalue,
+                "virtual niche product Some construct missing payload",
+            ));
+        };
+        let Some(keys) = value::niche_payload_keys(self.table, self.interns, &shape.payload) else {
+            return Err(decline(
+                OpClass::Rvalue,
+                "virtual niche product construct has an unprintable payload shape",
+            ));
+        };
+        let reads: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let (setup, payload_expr) = self.reread(payload_expr, &reads);
+        let Some(mut lanes) =
+            value::niche_payload_lanes(self.table, self.interns, &shape.payload, payload_expr)
+        else {
+            return Err(decline(
+                OpClass::Rvalue,
+                "virtual niche product construct lanes do not agree with its type",
+            ));
+        };
+        if lanes.len() != dst_lanes.len() {
+            return Err(decline(
+                OpClass::Rvalue,
+                "virtual niche product lane count mismatch",
+            ));
+        }
+        let mut stmts = Vec::with_capacity(usize::from(setup.is_some()) + lanes.len() * 2);
+        if let Some(setup) = setup {
+            stmts.push(jsast::expr_stmt(setup));
+        }
+        for j in 1..lanes.len() {
+            if dst_lanes[..j]
+                .iter()
+                .any(|d| super::ast_util::expr_mentions_ident(&lanes[j], d))
+            {
+                let tmp = jsast::id(self.alloc_temp());
+                let expr = std::mem::replace(&mut lanes[j], tmp.clone());
+                stmts.push(jsast::assign_stmt(tmp, expr));
+            }
+        }
+        for (dst, lane) in dst_lanes.iter().zip(lanes) {
+            stmts.push(jsast::assign_stmt(jsast::id(dst.clone()), lane));
+        }
+        Ok(stmts)
+    }
+
+    /// Copies a virtual `NicheProduct` value `src` into `dst_lanes`.
+    fn emit_assign_virtual_niche_product(
+        &mut self,
+        dst_lanes: &[String],
+        src: ValueId,
+    ) -> Res<Vec<Stmt>> {
+        let resolved = self.resolve_virtual_niche_product(src);
+        let Some(vnp) = self.virtual_niche_product(resolved) else {
+            return Err(decline(
+                OpClass::Terminator,
+                "virtual niche product assignment source is not virtual",
+            ));
+        };
+        match vnp.rep {
+            super::VirtualNicheProductRep::InlineConstruct => {
+                let Some(def) = self.def_of(resolved) else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "inline virtual niche product construct has no defining op",
+                    ));
+                };
+                self.emit_construct_virtual_niche_product(dst_lanes, &vnp.shape, def)
+            }
+            super::VirtualNicheProductRep::Slot { lane_vars } => {
+                let mut stmts = Vec::with_capacity(dst_lanes.len());
+                for (dst, src_var) in dst_lanes.iter().zip(lane_vars.iter()) {
+                    if dst != src_var {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::id(dst.clone()),
+                            jsast::id(src_var.clone()),
+                        ));
+                    }
+                }
+                Ok(stmts)
+            }
+            super::VirtualNicheProductRep::InlineAlias(_) => unreachable!("resolved above"),
+        }
+    }
+
+    /// Parks the pending return payload for a callee returning `NicheProductResultShape`.
+    fn prepare_niche_product_return(
+        &mut self,
+        v: ValueId,
+        shape: crate::plan::abi_flat::NicheProductResultShape,
+    ) -> Res<super::PendingNicheProductReturn> {
+        if let Some(vnp) = self.virtual_niche_product(v) {
+            if vnp.shape == shape {
+                let resolved = self.resolve_virtual_niche_product(v);
+                let vnp = self.virtual_niche_product(resolved).expect("checked");
+                return match vnp.rep {
+                    super::VirtualNicheProductRep::InlineConstruct => {
+                        let Some(def) = self.def_of(resolved) else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "inline niche product return construct has no defining op",
+                            ));
+                        };
+                        let (is_some, payload) =
+                            self.extract_niche_product_construct(&shape, def)?;
+                        if is_some {
+                            let Some(expr) = payload else {
+                                return Err(decline(
+                                    OpClass::Terminator,
+                                    "niche product Some return missing payload",
+                                ));
+                            };
+                            Ok(super::PendingNicheProductReturn::Some { expr, shape })
+                        } else {
+                            Ok(super::PendingNicheProductReturn::None)
+                        }
+                    }
+                    super::VirtualNicheProductRep::Slot { lane_vars } => {
+                        Ok(super::PendingNicheProductReturn::Virtual {
+                            lanes: lane_vars.into_iter().map(jsast::id).collect(),
+                        })
+                    }
+                    super::VirtualNicheProductRep::InlineAlias(_) => unreachable!("resolved above"),
+                };
+            }
+        }
+        Ok(super::PendingNicheProductReturn::Canonical {
+            value: self.expr_of(v)?,
+            shape,
+        })
+    }
+
+    /// Emits `return` for a callee returning `NicheProductResultShape`.
+    fn emit_niche_product_return(
+        &mut self,
+        pending: super::PendingNicheProductReturn,
+    ) -> Res<Stmt> {
+        let Some(se) = self.sentinel_err_expr() else {
+            return Err(decline(
+                OpClass::Terminator,
+                "niche product return missing sentinel error binding",
+            ));
+        };
+        match pending {
+            super::PendingNicheProductReturn::None => Ok(jsast::ret(se)),
+            super::PendingNicheProductReturn::Some { expr, shape } => {
+                let Some(keys) =
+                    value::niche_payload_keys(self.table, self.interns, &shape.payload)
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "niche product return has an unprintable payload shape",
+                    ));
+                };
+                let reads: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let (setup, expr) = self.reread(expr, &reads);
+                let Some(lanes) =
+                    value::niche_payload_lanes(self.table, self.interns, &shape.payload, expr)
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "niche product return lanes do not agree with its type",
+                    ));
+                };
+                Ok(jsast::ret(self.emit_flat_lane_return_seq(setup, lanes)))
+            }
+            super::PendingNicheProductReturn::Virtual { lanes } => {
+                let l0 = lanes[0].clone();
+                let some_seq = self.emit_flat_lane_return_seq(None, lanes);
+                Ok(jsast::ret(jsast::cond(
+                    jsast::binary(BinOp::StrictEq, l0, se.clone()),
+                    se,
+                    some_seq,
+                )))
+            }
+            super::PendingNicheProductReturn::Canonical { value, shape } => {
+                let peeled = self.table.peeled(shape.ty);
+                let Some(repr) = self.table.enum_repr(peeled) else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "canonical niche product return at non-enum type",
+                    ));
+                };
+                let Some(none_expr) = value::niche_none_expr(self.table, repr) else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "canonical niche product return missing none expression",
+                    ));
+                };
+                let (setup, v) = self.reread(value, &[]);
+                let Some(lanes) =
+                    value::niche_payload_lanes(self.table, self.interns, &shape.payload, v.clone())
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "canonical niche product return lanes do not agree with its type",
+                    ));
+                };
+                let some_seq = self.emit_flat_lane_return_seq(None, lanes);
+                let body = jsast::cond(jsast::binary(BinOp::StrictEq, v, none_expr), se, some_seq);
                 Ok(jsast::ret(match setup {
                     Some(setup) => jsast::seq(vec![setup, body]),
                     None => body,
@@ -5654,6 +6349,952 @@ mod sentinel_tests {
         assert!(
             unopt_js.contains("throw new Error(\"rustc_codegen_js: bad block \" + $s0);"),
             "unoptimized dispatch must preserve Error message: {unopt_js}"
+        );
+    }
+
+    fn render_and_verify_func(
+        name: &str,
+        func: &Func,
+        interns: &Interns,
+        abi: Option<&AbiPlan>,
+        target_abi: Option<&FlatSig>,
+        spills: &[JsName],
+    ) -> String {
+        use std::collections::BTreeSet;
+
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let plan = fuse::plan(func, None, &interns.types, interns, &opts);
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: name.to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let mut cx = JsCx::with_plans(
+            func,
+            &plan,
+            &interns.types,
+            interns,
+            &opts,
+            &summary,
+            crate::lower::js::ProgramPlans {
+                spills,
+                abi,
+                target_abi,
+                ..crate::lower::js::ProgramPlans::default()
+            },
+        );
+        let structured = crate::lower::structure::structure(func, &plan, &interns.types, false)
+            .expect("structure");
+        let (emitted, tmps) = super::emit(&mut cx, structured.region).expect("emit");
+        let params: Vec<String> = func
+            .params
+            .iter()
+            .map(|v| plan.names.get(v).cloned().unwrap_or_default())
+            .collect();
+        let param_set: BTreeSet<&str> = params.iter().map(String::as_str).collect();
+        let mut decl_names: BTreeSet<String> = BTreeSet::new();
+        for (&v, local) in &plan.names {
+            if param_set.contains(local.as_str()) {
+                continue;
+            }
+            if plan.physical_slices.contains(&v) {
+                decl_names.insert(format!("{local}$buf"));
+                decl_names.insert(format!("{local}$off"));
+                decl_names.insert(format!("{local}$len"));
+            } else if plan.physical_slots.contains(&v) {
+                decl_names.insert(format!("{local}$buf"));
+                decl_names.insert(format!("{local}$off"));
+            } else {
+                decl_names.insert(local.clone());
+            }
+        }
+        for name in &plan.copy_temps {
+            decl_names.insert(name.clone());
+        }
+        for name in plan.invoke_names.values() {
+            decl_names.insert(name.clone());
+        }
+        if let Some(exc) = &plan.exception_name {
+            decl_names.insert(exc.clone());
+        }
+        for t in cx.temps() {
+            decl_names.insert(t);
+        }
+        for t in tmps {
+            decl_names.insert(t);
+        }
+        let mut body = Vec::with_capacity(decl_names.len() + emitted.len());
+        for local in decl_names {
+            body.push(jsast::let_uninit(local));
+        }
+        body.extend(emitted);
+        let decl = jsast::function(name.to_owned(), params, body);
+        let mut known_globals: BTreeSet<&str> = BTreeSet::new();
+        for spill in spills {
+            known_globals.insert(spill.as_str());
+        }
+        if let Some(se) = abi.and_then(|a| a.sentinel_err_name()) {
+            known_globals.insert(se.as_str());
+        }
+        known_globals.insert("$sn");
+        let cfg = crate::lower::js::verify_ast::VerifyConfig {
+            spills,
+            spills_exact: true,
+            known_globals,
+        };
+        if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&decl, &cfg) {
+            panic!(
+                "verify_ast failed for `{name}`:\n{}\nJS:\n{}",
+                crate::lower::js::verify_ast::format_errors(&errors),
+                jsast::stmt_to_string(&decl)
+            );
+        }
+        jsast::stmt_to_string(&decl)
+    }
+
+    #[test]
+    fn track_b_all_zst_sentinel_lowers_with_zero_spills_and_passes_verify_ast() {
+        let mut interns = Interns::new();
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_f0 = interns.intern_str("_0");
+        let s_fmt = interns.intern_str("write_fmt");
+
+        let t_u32 = TypeId(1);
+        let t_unit = TypeId(2);
+        let t_res = TypeId(3);
+        let mut u32_d = TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_u32),
+        };
+        u32_d.js.int = Some(IntFacts {
+            signed: false,
+            bits: 32,
+            repr: IntRepr::Number,
+        });
+        interns.types.insert(u32_d);
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                zst: true,
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_unit),
+        });
+        let mut res_d = TypeDescriptor {
+            id: t_res,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 70,
+                },
+                args: vec![t_unit, t_unit],
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_ok,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_unit,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                        physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
+                        result_ok: true,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_err,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_unit,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 1 }),
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(1),
+                align: Some(1),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_res),
+        };
+        res_d.js.is_indirect = true;
+        res_d.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+        interns.types.insert(res_d);
+
+        let shape = SentinelResultShape {
+            ty: t_res,
+            ok_variant: 0,
+            ok_field: None,
+            err_variant: 1,
+            err_field: None,
+        };
+        let fmt_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 71,
+            },
+            instantiation: 0,
+        };
+        let fmt_sig = FlatSig {
+            params: vec![None],
+            result: Some(FlatResult::sentinel_result(t_res, shape)),
+            spill: 0,
+            returns_out_field: false,
+        };
+        let abi =
+            AbiPlan::for_target_test(fmt_id, JsName::new("write_fmt".to_owned()), fmt_sig.clone())
+                .with_sentinel_err_test(JsName::new("$se".to_owned()));
+
+        let mut fb = FuncBuilder::new(
+            fmt_id,
+            Signature {
+                arguments: vec![t_u32],
+                result: t_res,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let x = fb.param(t_u32, OriginId(0));
+        let b_ok = fb.block();
+        let b_err = fb.block();
+        fb.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: x,
+                scrut_ty: t_u32,
+                cases: vec![(0, b_ok, Vec::new())],
+                default: (b_err, Vec::new()),
+            },
+        );
+        let u0 = fb.op(b_ok, OpKind::Const(ConstTree::Unit), t_unit, OriginId(0));
+        let ok = fb.op(
+            b_ok,
+            OpKind::Aggregate {
+                ty: t_res,
+                variant: 0,
+                active_field: None,
+                fields: vec![u0],
+            },
+            t_res,
+            OriginId(0),
+        );
+        fb.terminate(b_ok, RTerm::Return(Some(ok)));
+        let u1 = fb.op(b_err, OpKind::Const(ConstTree::Unit), t_unit, OriginId(0));
+        let err = fb.op(
+            b_err,
+            OpKind::Aggregate {
+                ty: t_res,
+                variant: 1,
+                active_field: None,
+                fields: vec![u1],
+            },
+            t_res,
+            OriginId(0),
+        );
+        fb.terminate(b_err, RTerm::Return(Some(err)));
+        let fmt_func = fb.finish();
+
+        // Escaping caller calling `write_fmt`.
+        let mut wb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 72,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32],
+                result: t_res,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let wx = wb.param(t_u32, OriginId(0));
+        let wres = wb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: fmt_id,
+                    link_name: s_fmt,
+                },
+                function: None,
+                args: vec![wx],
+                track_caller: super::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            t_res,
+            OriginId(0),
+        );
+        wb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(wres)));
+        let wrap_func = wb.finish();
+
+        let callee_js = render_and_verify_func(
+            "write_fmt",
+            &fmt_func,
+            &interns,
+            Some(&abi),
+            Some(&fmt_sig),
+            &[],
+        );
+        assert!(
+            callee_js.contains("return $se;"),
+            "expected `return $se;`:\n{callee_js}"
+        );
+        assert!(
+            !callee_js.contains("$r1"),
+            "all-ZST sentinel must not touch $r1:\n{callee_js}"
+        );
+        assert!(
+            !callee_js.contains("TAG"),
+            "all-ZST sentinel callee must not allocate:\n{callee_js}"
+        );
+
+        let wrap_js =
+            render_and_verify_func("wrap_fmt", &wrap_func, &interns, Some(&abi), None, &[]);
+        assert!(
+            wrap_js.contains("=== $se"),
+            "escaping caller must test === $se:\n{wrap_js}"
+        );
+        assert!(
+            !wrap_js.contains("$r1"),
+            "all-ZST escaping caller must not touch $r1:\n{wrap_js}"
+        );
+        assert!(
+            wrap_js.contains("TAG: \"Ok\"") && wrap_js.contains("TAG: \"Err\""),
+            "escaping caller must materialize Ok/Err objects:\n{wrap_js}"
+        );
+    }
+
+    #[test]
+    fn track_b_niche_product_invoke_and_escaping_caller_pass_verify_ast() {
+        use crate::plan::abi_flat::{
+            LaneComponent, NichePayloadShape, NicheProductResultShape, ProductNode,
+        };
+
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_step = interns.intern_str("next_slice");
+
+        let t_u32 = TypeId(1);
+        let t_slice = TypeId(2);
+        let t_ref_slice = TypeId(3);
+        let t_opt_slice = TypeId(4);
+        let mut u32_d = TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_u32),
+        };
+        u32_d.js.int = Some(IntFacts {
+            signed: false,
+            bits: 32,
+            repr: IntRepr::Number,
+        });
+        interns.types.insert(u32_d);
+        let mut sl_d = TypeDescriptor {
+            id: t_slice,
+            name: None,
+            kind: TypeKind::Slice(t_u32),
+            layout: LayoutFacts {
+                sized: false,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_slice),
+        };
+        sl_d.js.is_indirect = true;
+        interns.types.insert(sl_d);
+        let mut ref_sl_d = TypeDescriptor {
+            id: t_ref_slice,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_slice,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_ref_slice),
+        };
+        ref_sl_d.js.pointer_form = Some(super::PointerForm::FatSlice);
+        interns.types.insert(ref_sl_d);
+        let mut opt_d = TypeDescriptor {
+            id: t_opt_slice,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 80,
+                },
+                args: vec![t_ref_slice],
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_ref_slice,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_opt_slice),
+        };
+        opt_d.js.is_indirect = true;
+        opt_d.js.enum_repr = Some(EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        });
+        interns.types.insert(opt_d);
+
+        let shape = NicheProductResultShape {
+            ty: t_opt_slice,
+            none_variant: 0,
+            some_variant: 1,
+            some_field: 0,
+            payload: NichePayloadShape::Product(ProductNode::Leaf {
+                ty: t_ref_slice,
+                components: vec![
+                    LaneComponent::Buffer,
+                    LaneComponent::Offset,
+                    LaneComponent::Length,
+                ],
+            }),
+        };
+        let step_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 81,
+            },
+            instantiation: 0,
+        };
+        let step_sig = FlatSig {
+            params: vec![None],
+            result: Some(FlatResult::niche_product_result(t_opt_slice, shape)),
+            spill: 2,
+            returns_out_field: false,
+        };
+        let abi = AbiPlan::for_target_test(
+            step_id,
+            JsName::new("next_slice".to_owned()),
+            step_sig.clone(),
+        )
+        .with_sentinel_err_test(JsName::new("$se".to_owned()));
+        let spills = vec![JsName::new("$r1".to_owned()), JsName::new("$r2".to_owned())];
+
+        // Recursive `next_slice(n)` using `RTerm::Invoke`, unboxed branch, and virtual return.
+        let mut sb = FuncBuilder::new(
+            step_id,
+            Signature {
+                arguments: vec![t_u32],
+                result: t_opt_slice,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let n = sb.param(t_u32, OriginId(0));
+        let b_none = sb.block();
+        let b_rec = sb.block();
+        let b_norm = sb.block();
+        let b_unw = sb.block();
+        let b_is_none = sb.block();
+        let b_is_some = sb.block();
+        sb.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: n,
+                scrut_ty: t_u32,
+                cases: vec![(0, b_none, Vec::new())],
+                default: (b_rec, Vec::new()),
+            },
+        );
+        let none_v = sb.op(
+            b_none,
+            OpKind::Const(ConstTree::Variant {
+                variant: 0,
+                fields: Vec::new(),
+            }),
+            t_opt_slice,
+            OriginId(0),
+        );
+        sb.terminate(b_none, RTerm::Return(Some(none_v)));
+
+        let sub = sb.invoke_op(
+            b_rec,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: step_id,
+                    link_name: s_step,
+                },
+                function: None,
+                args: vec![n],
+                track_caller: super::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            t_opt_slice,
+            OriginId(0),
+            (b_norm, Vec::new()),
+            (b_unw, Vec::new()),
+        );
+        sb.terminate(b_unw, RTerm::Throw(None));
+        let discr = sb.op(b_norm, OpKind::Discriminant(sub), t_u32, OriginId(0));
+        sb.terminate(
+            b_norm,
+            RTerm::Switch {
+                scrut: discr,
+                scrut_ty: t_u32,
+                cases: vec![(0, b_is_none, Vec::new())],
+                default: (b_is_some, Vec::new()),
+            },
+        );
+        let empty_sl = sb.op(
+            b_is_none,
+            OpKind::Const(ConstTree::Slice(Vec::new())),
+            t_ref_slice,
+            OriginId(0),
+        );
+        let some_empty = sb.op(
+            b_is_none,
+            OpKind::Aggregate {
+                ty: t_opt_slice,
+                variant: 1,
+                active_field: None,
+                fields: vec![empty_sl],
+            },
+            t_opt_slice,
+            OriginId(0),
+        );
+        sb.terminate(b_is_none, RTerm::Return(Some(some_empty)));
+
+        let sl = sb.op(
+            b_is_some,
+            OpKind::Field {
+                base: sub,
+                variant: Some(1),
+                field: 0,
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let ret_some = sb.op(
+            b_is_some,
+            OpKind::Aggregate {
+                ty: t_opt_slice,
+                variant: 1,
+                active_field: None,
+                fields: vec![sl],
+            },
+            t_opt_slice,
+            OriginId(0),
+        );
+        sb.terminate(b_is_some, RTerm::Return(Some(ret_some)));
+        let step_func = sb.finish();
+
+        // Escaping caller materializing canonical `null` / `{ $b, $o, $l }`.
+        let mut eb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 82,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32],
+                result: t_opt_slice,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let ex = eb.param(t_u32, OriginId(0));
+        let eres = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: step_id,
+                    link_name: s_step,
+                },
+                function: None,
+                args: vec![ex],
+                track_caller: super::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            t_opt_slice,
+            OriginId(0),
+        );
+        eb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(eres)));
+        let esc_func = eb.finish();
+
+        let step_js = render_and_verify_func(
+            "next_slice",
+            &step_func,
+            &interns,
+            Some(&abi),
+            Some(&step_sig),
+            &spills,
+        );
+        assert!(
+            step_js.contains("try {"),
+            "Invoke must stay inside try:\n{step_js}"
+        );
+        assert!(
+            step_js.contains("!== $se"),
+            "must capture spills under !== $se:\n{step_js}"
+        );
+        assert!(
+            step_js.contains("return $se;"),
+            "None must return $se:\n{step_js}"
+        );
+        assert!(
+            !step_js.contains("$b:"),
+            "unboxed NicheProduct callee must emit ZERO slice object literals:\n{step_js}"
+        );
+
+        let esc_js =
+            render_and_verify_func("esc_slice", &esc_func, &interns, Some(&abi), None, &spills);
+        assert!(
+            esc_js.contains("=== $se"),
+            "escaping caller must branch on === $se:\n{esc_js}"
+        );
+        assert!(
+            esc_js.contains("null"),
+            "NullNiche escaping caller must materialize null:\n{esc_js}"
+        );
+        assert!(
+            esc_js.contains("$b:"),
+            "escaping caller must materialize slice object:\n{esc_js}"
+        );
+    }
+
+    #[test]
+    fn track_b_slice_result_lowers_unboxed_and_escaping_callers_and_passes_verify_ast() {
+        let mut interns = Interns::new();
+        let s_get = interns.intern_str("as_slice");
+
+        let t_u32 = TypeId(1);
+        let t_slice = TypeId(2);
+        let t_ref_slice = TypeId(3);
+        let mut u32_d = TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_u32),
+        };
+        u32_d.js.int = Some(IntFacts {
+            signed: false,
+            bits: 32,
+            repr: IntRepr::Number,
+        });
+        interns.types.insert(u32_d);
+        let mut sl_d = TypeDescriptor {
+            id: t_slice,
+            name: None,
+            kind: TypeKind::Slice(t_u32),
+            layout: LayoutFacts {
+                sized: false,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_slice),
+        };
+        sl_d.js.is_indirect = true;
+        interns.types.insert(sl_d);
+        let mut ref_sl_d = TypeDescriptor {
+            id: t_ref_slice,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_slice,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_ref_slice),
+        };
+        ref_sl_d.js.pointer_form = Some(super::PointerForm::FatSlice);
+        interns.types.insert(ref_sl_d);
+
+        let get_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 90,
+            },
+            instantiation: 0,
+        };
+        let get_sig = FlatSig {
+            params: vec![None],
+            result: Some(FlatResult::slice_result(t_ref_slice, true)),
+            spill: 1,
+            returns_out_field: false,
+        };
+        let abi =
+            AbiPlan::for_target_test(get_id, JsName::new("as_slice".to_owned()), get_sig.clone());
+        let spills = vec![JsName::new("$r1".to_owned())];
+
+        let mut gb = FuncBuilder::new(
+            get_id,
+            Signature {
+                arguments: vec![t_u32],
+                result: t_ref_slice,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _p = gb.param(t_u32, OriginId(0));
+        let sl = gb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Slice(Vec::new())),
+            t_ref_slice,
+            OriginId(0),
+        );
+        gb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sl)));
+        let get_func = gb.finish();
+
+        // Unboxed caller reading `.len()` with zero slice object allocation.
+        let mut ub = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 91,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let ux = ub.param(t_u32, OriginId(0));
+        let usl = ub.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: get_id,
+                    link_name: s_get,
+                },
+                function: None,
+                args: vec![ux],
+                track_caller: super::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let ulen = ub.op(
+            FuncBuilder::ENTRY,
+            OpKind::Unary {
+                op: rcgjs_object::jir::semantic::UnaryOp::PtrMetadata,
+                v: usl,
+                ty: t_ref_slice,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        ub.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ulen)));
+        let unboxed_func = ub.finish();
+
+        // Escaping caller materializing `{ $b, $o: 0, $l }` once.
+        let mut eb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 92,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32],
+                result: t_ref_slice,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let ex = eb.param(t_u32, OriginId(0));
+        let esl = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: get_id,
+                    link_name: s_get,
+                },
+                function: None,
+                args: vec![ex],
+                track_caller: super::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        eb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(esl)));
+        let escaping_func = eb.finish();
+
+        let callee_js = render_and_verify_func(
+            "as_slice",
+            &get_func,
+            &interns,
+            Some(&abi),
+            Some(&get_sig),
+            &spills,
+        );
+        assert!(
+            callee_js.contains("$r1 ="),
+            "zero-offset slice callee must write len to $r1:\n{callee_js}"
+        );
+        assert!(
+            !callee_js.contains("$r2"),
+            "zero-offset slice callee must not use $r2:\n{callee_js}"
+        );
+
+        let unboxed_js = render_and_verify_func(
+            "read_len",
+            &unboxed_func,
+            &interns,
+            Some(&abi),
+            None,
+            &spills,
+        );
+        assert!(
+            !unboxed_js.contains("$b:"),
+            "unboxed slice caller must not allocate a slice object:\n{unboxed_js}"
+        );
+
+        let esc_js = render_and_verify_func(
+            "escape_slice",
+            &escaping_func,
+            &interns,
+            Some(&abi),
+            None,
+            &spills,
+        );
+        assert!(
+            esc_js.contains("$b:") && esc_js.contains("$o: 0") && esc_js.contains("$l:"),
+            "escaping zero-offset slice caller must materialize canonical slice with $o: 0:\n{esc_js}"
         );
     }
 }

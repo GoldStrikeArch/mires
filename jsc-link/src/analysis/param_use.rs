@@ -25,9 +25,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::jir::repr::{Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
-use crate::jir::semantic::{Callee, ItemId, UnaryOp};
+use crate::jir::repr::{Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use crate::jir::semantic::{Callee, CastKind, DropGlue, ItemId, UnaryOp};
+use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
+use crate::opt::candidates;
 
 /// How one parameter is passed, which decides which rules apply to it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +61,15 @@ pub struct ParamUse {
     /// conservatively for reference copy-back, but tagged by-value lanes only need to reject an
     /// actual `SetField`, `SetDiscriminant`, or store through a view.
     pub mutated: bool,
+    /// Local top-level field write bitmask (`bit i` = field `i` written) for `ParamKind::ByRef`,
+    /// or `None` when all fields must conservatively be treated as written (whole-struct
+    /// `StoreThrough`, `SetDiscriminant`, or field index >= 16). Excludes writes through
+    /// `whole_forwards`, which `plan/abi_flat` propagates interprocedurally.
+    pub written_fields: Option<u16>,
+    /// Direct-call `(callee, parameter index)` forwards of the whole `ByRef` aggregate (`p` /
+    /// `&*p` / `&mut *p`), distinct from subfield forwards (`&mut (*p).fi`) that only taint field
+    /// `fi` in `written_fields`.
+    pub whole_forwards: BTreeSet<(ItemId, usize)>,
     /// The `(callee, parameter index)` pairs the parameter flows into as a direct call argument.
     /// Field-only *if* those parameters are themselves flattened.
     pub forwards: BTreeSet<(ItemId, usize)>,
@@ -83,16 +94,19 @@ pub fn summarize(func: &Func, table: &TypeTable, kinds: &[Option<ParamKind>]) ->
         .collect()
 }
 
-/// Where each value is used: the ops that read it, and whether a terminator does.
+/// Where each value is used: the ops that read it, escaping terminator uses, and non-entry
+/// branch-edge target block parameters.
 struct UseIndex {
     ops: BTreeMap<ValueId, Vec<(RBlockId, usize)>>,
-    terminator: BTreeSet<ValueId>,
+    term_escapes: BTreeSet<ValueId>,
+    edge_targets: BTreeMap<ValueId, Vec<ValueId>>,
 }
 
 impl UseIndex {
     fn of(func: &Func) -> UseIndex {
         let mut ops: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
-        let mut terminator = BTreeSet::new();
+        let mut term_escapes = BTreeSet::new();
+        let mut edge_targets: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
         for block in &func.blocks {
             for (position, op) in block.all_ops().enumerate() {
                 for v in op.kind.uses() {
@@ -102,9 +116,39 @@ impl UseIndex {
                     }
                 }
             }
-            terminator.extend(block.term.uses());
+            match &block.term {
+                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                    term_escapes.insert(*v);
+                }
+                RTerm::Switch { scrut, .. } => {
+                    term_escapes.insert(*scrut);
+                }
+                _ => {}
+            }
+            for (target, args) in block.term.edges() {
+                if target == RBlockId(0) {
+                    term_escapes.extend(args.iter().copied());
+                    continue;
+                }
+                let target_params = func
+                    .blocks
+                    .get(target)
+                    .map(|b| b.params.as_slice())
+                    .unwrap_or_default();
+                for (pos, &arg) in args.iter().enumerate() {
+                    if let Some(&param) = target_params.get(pos) {
+                        edge_targets.entry(arg).or_default().push(param);
+                    } else {
+                        term_escapes.insert(arg);
+                    }
+                }
+            }
         }
-        UseIndex { ops, terminator }
+        UseIndex {
+            ops,
+            term_escapes,
+            edge_targets,
+        }
     }
 
     fn op<'a>(&self, func: &'a Func, site: (RBlockId, usize)) -> &'a Op {
@@ -112,18 +156,84 @@ impl UseIndex {
             .op(site.1)
             .expect("UseIndex op index in bounds")
     }
+
+    fn has_any_terminator_use(&self, v: ValueId) -> bool {
+        self.term_escapes.contains(&v) || self.edge_targets.contains_key(&v)
+    }
+}
+
+/// Which top-level slice of a `ByRef` aggregate a tracked object/view addresses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewTarget {
+    Whole,
+    Field(u32),
+}
+
+impl ViewTarget {
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else {
+            Self::Whole
+        }
+    }
+}
+
+fn insert_target(map: &mut BTreeMap<ValueId, ViewTarget>, v: ValueId, target: ViewTarget) -> bool {
+    match map.get_mut(&v) {
+        Some(existing) => {
+            let joined = existing.join(target);
+            if *existing != joined {
+                *existing = joined;
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            map.insert(v, target);
+            true
+        }
+    }
+}
+
+fn mark_field_written(mask: &mut Option<u16>, field: u32) {
+    if let Some(bits) = mask {
+        if field < 16 {
+            *bits |= 1u16 << field;
+        } else {
+            *mask = None;
+        }
+    }
+}
+
+fn borrow_child_target(parent: ViewTarget, path: &[Proj], through_pointer: bool) -> ViewTarget {
+    if let ViewTarget::Field(fi) = parent {
+        return ViewTarget::Field(fi);
+    }
+    let rest = if through_pointer {
+        path.get(1..).unwrap_or_default()
+    } else {
+        path
+    };
+    for proj in rest {
+        if let Proj::Field { field, .. } = proj {
+            return ViewTarget::Field(*field);
+        }
+    }
+    ViewTarget::Whole
 }
 
 /// The verdict one op passes on one tracked value.
 enum Verdict {
     /// A field read: nothing more to track.
     Fine,
-    /// A field write.
-    Wrote,
-    /// The op's result is the same aggregate.
-    Object,
-    /// The op's result is another pointer into the aggregate.
-    View,
+    /// A write targeting either the whole aggregate (`None`) or one top-level field (`Some(fi)`).
+    Wrote(Option<u32>),
+    /// The op's result is the same aggregate (or sub-aggregate).
+    Object(ViewTarget),
+    /// The op's result is another pointer into the aggregate (or subfield).
+    View(ViewTarget),
     /// The op's result is a scalar subfield view inside an enum (`&mut (*p).field`).
     SubView,
     /// The value is a direct call argument, at these positions.
@@ -138,80 +248,529 @@ fn summarize_one(
     param: ValueId,
     kind: ParamKind,
 ) -> ParamUse {
-    let mut objects: BTreeSet<ValueId> = BTreeSet::new();
-    let mut views: BTreeSet<ValueId> = BTreeSet::new();
+    if kind == ParamKind::Slice {
+        return summarize_slice(func, table, index, param);
+    }
+    let mut objects: BTreeMap<ValueId, ViewTarget> = BTreeMap::new();
+    let mut views: BTreeMap<ValueId, ViewTarget> = BTreeMap::new();
     let mut sub_views: BTreeSet<ValueId> = BTreeSet::new();
     match kind {
-        ParamKind::ByValue => objects.insert(param),
-        ParamKind::ByRef | ParamKind::ByRefScalar | ParamKind::ByRefEnum | ParamKind::Slice => {
-            views.insert(param)
+        ParamKind::ByValue => {
+            objects.insert(param, ViewTarget::Whole);
         }
-    };
+        ParamKind::ByRef | ParamKind::ByRefScalar | ParamKind::ByRefEnum => {
+            views.insert(param, ViewTarget::Whole);
+        }
+        ParamKind::Slice => unreachable!("handled above"),
+    }
     let mut use_ = ParamUse::default();
-    // The sets only grow, so re-walking them until none changes terminates.
+    let mut written_mask: Option<u16> = Some(0);
+    // The maps/sets only grow monotonically, so re-walking until none changes terminates.
     loop {
-        let (before_objects, before_views, before_sub_views) =
-            (objects.len(), views.len(), sub_views.len());
-        let tracked: Vec<(ValueId, TrackedRole)> = objects
+        let mut changed = false;
+        let tracked: Vec<(ValueId, TrackedRole, ViewTarget)> = objects
             .iter()
-            .map(|v| (*v, TrackedRole::Object))
-            .chain(views.iter().map(|v| (*v, TrackedRole::View)))
-            .chain(sub_views.iter().map(|v| (*v, TrackedRole::SubView)))
+            .map(|(v, t)| (*v, TrackedRole::Object, *t))
+            .chain(views.iter().map(|(v, t)| (*v, TrackedRole::View, *t)))
+            .chain(
+                sub_views
+                    .iter()
+                    .map(|v| (*v, TrackedRole::SubView, ViewTarget::Whole)),
+            )
             .collect();
-        for (v, role) in tracked {
-            if index.terminator.contains(&v) {
+        for (v, role, target) in tracked {
+            if index.has_any_terminator_use(v) {
                 use_.escapes = true;
             }
             for site in index.ops.get(&v).map(Vec::as_slice).unwrap_or_default() {
                 let op = index.op(func, *site);
-                match classify(op, v, role, kind, func, table) {
+                match classify(op, v, role, target, kind, func, table) {
                     Verdict::Fine => {}
                     // A `Deref` of a view yields either the aggregate itself, which is another
                     // object to track, or one scalar field, which is a plain read.
-                    Verdict::Object => match op.result {
+                    Verdict::Object(child_target) => match op.result {
                         Some(result) => {
                             let aggregate = !matches!(op.kind, OpKind::Deref(_))
                                 || table.needs_clone(func.values[result].ty);
                             if aggregate {
-                                objects.insert(result);
+                                changed |= insert_target(&mut objects, result, child_target);
                             }
                         }
                         None => use_.escapes = true,
                     },
-                    Verdict::View => match op.result {
+                    Verdict::View(child_target) => match op.result {
                         Some(result) => {
-                            views.insert(result);
+                            changed |= insert_target(&mut views, result, child_target);
                         }
                         None => use_.escapes = true,
                     },
                     Verdict::SubView => match op.result {
                         Some(result) => {
-                            sub_views.insert(result);
+                            changed |= sub_views.insert(result);
                         }
                         None => use_.escapes = true,
                     },
-                    Verdict::Wrote => {
+                    Verdict::Wrote(field_opt) => {
                         use_.written = true;
                         use_.mutated = true;
+                        match field_opt {
+                            Some(field) => mark_field_written(&mut written_mask, field),
+                            None => written_mask = None,
+                        }
                     }
                     Verdict::Forward(item, positions) => {
                         use_.written = true;
                         if kind == ParamKind::ByValue && role == TrackedRole::View {
                             use_.mutated = true;
                         }
-                        use_.forwards
-                            .extend(positions.into_iter().map(|position| (item, position)));
+                        for position in positions {
+                            use_.forwards.insert((item, position));
+                            if kind == ParamKind::ByRef {
+                                match target {
+                                    ViewTarget::Whole => {
+                                        use_.whole_forwards.insert((item, position));
+                                    }
+                                    ViewTarget::Field(fi) => {
+                                        mark_field_written(&mut written_mask, fi);
+                                    }
+                                }
+                            }
+                        }
                     }
                     Verdict::Escape => use_.escapes = true,
                 }
             }
         }
-        if use_.escapes
-            || (objects.len() == before_objects
-                && views.len() == before_views
-                && sub_views.len() == before_sub_views)
-        {
+        if use_.escapes || !changed {
             break;
+        }
+    }
+    if kind == ParamKind::ByRef {
+        use_.written_fields = written_mask;
+    }
+    use_
+}
+
+fn merge_field_set(
+    map: &mut BTreeMap<ValueId, BTreeSet<u32>>,
+    key: ValueId,
+    fields: &BTreeSet<u32>,
+) -> bool {
+    let entry = map.entry(key).or_default();
+    let before = entry.len();
+    entry.extend(fields.iter().copied());
+    entry.len() > before
+}
+
+struct SliceTraceState {
+    views: BTreeSet<ValueId>,
+    slice_aggs: BTreeMap<ValueId, BTreeSet<u32>>,
+    slice_agg_views: BTreeMap<ValueId, BTreeSet<u32>>,
+    slice_field_views: BTreeSet<ValueId>,
+    deferred_set_fields: Vec<(ValueId, u32)>,
+    deferred_store_throughs: Vec<ValueId>,
+}
+
+fn step_slice_aggs(
+    func: &Func,
+    table: &TypeTable,
+    index: &UseIndex,
+    state: &mut SliceTraceState,
+    use_: &mut ParamUse,
+) -> bool {
+    let mut changed = false;
+    let cur_aggs: Vec<(ValueId, BTreeSet<u32>)> = state
+        .slice_aggs
+        .iter()
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    for (agg, slice_fields) in cur_aggs {
+        if index.term_escapes.contains(&agg) {
+            use_.escapes = true;
+        }
+        if let Some(targets) = index.edge_targets.get(&agg) {
+            let agg_ty = func.ty(agg);
+            for &target_param in targets {
+                if agg_ty.is_some() && func.ty(target_param) == agg_ty {
+                    let was_present = state.slice_aggs.contains_key(&target_param);
+                    let grew = merge_field_set(&mut state.slice_aggs, target_param, &slice_fields);
+                    changed |= !was_present || grew;
+                } else {
+                    use_.escapes = true;
+                }
+            }
+        }
+        for site in index.ops.get(&agg).map(Vec::as_slice).unwrap_or_default() {
+            let op = index.op(func, *site);
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) if *src == agg => {
+                    if let Some(result) = op.result {
+                        let was_present = state.slice_aggs.contains_key(&result);
+                        let grew = merge_field_set(&mut state.slice_aggs, result, &slice_fields);
+                        changed |= !was_present || grew;
+                    } else {
+                        use_.escapes = true;
+                    }
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } if *base == agg => {
+                    if slice_fields.contains(field) {
+                        match op.result {
+                            Some(res)
+                                if func.ty(res).is_some_and(|ty| is_slice_ptr_ty(table, ty)) =>
+                            {
+                                changed |= state.views.insert(res);
+                            }
+                            _ => use_.escapes = true,
+                        }
+                    }
+                }
+                OpKind::SetField {
+                    base,
+                    field,
+                    v: rhs,
+                    ..
+                } if *base == agg && *rhs != agg => {
+                    if state.views.contains(rhs) {
+                        if let Some(fset) = state.slice_aggs.get_mut(&agg) {
+                            changed |= fset.insert(*field);
+                        }
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(root),
+                    path,
+                    ..
+                } if *root == agg && view_path(path, false) => {
+                    let Some(result) = op.result else {
+                        use_.escapes = true;
+                        continue;
+                    };
+                    if path.is_empty() {
+                        let was_present = state.slice_agg_views.contains_key(&result);
+                        let grew =
+                            merge_field_set(&mut state.slice_agg_views, result, &slice_fields);
+                        changed |= !was_present || grew;
+                    } else if let Some(Proj::Field { field, .. }) = path.first() {
+                        if slice_fields.contains(field) {
+                            if path.len() == 1 {
+                                changed |= state.slice_field_views.insert(result);
+                            } else {
+                                use_.escapes = true;
+                            }
+                        }
+                    } else {
+                        use_.escapes = true;
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(root),
+                    path,
+                    glue: DropGlue::None,
+                } if *root == agg && path.is_empty() => {}
+                _ => use_.escapes = true,
+            }
+        }
+    }
+    changed
+}
+
+fn step_slice_agg_views(
+    func: &Func,
+    table: &TypeTable,
+    index: &UseIndex,
+    state: &mut SliceTraceState,
+    use_: &mut ParamUse,
+) -> bool {
+    let mut changed = false;
+    let cur_agg_views: Vec<(ValueId, BTreeSet<u32>)> = state
+        .slice_agg_views
+        .iter()
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    for (agg_v, slice_fields) in cur_agg_views {
+        if index.has_any_terminator_use(agg_v) {
+            use_.escapes = true;
+        }
+        for site in index.ops.get(&agg_v).map(Vec::as_slice).unwrap_or_default() {
+            let op = index.op(func, *site);
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) if *src == agg_v => {
+                    if let Some(result) = op.result {
+                        let was_present = state.slice_agg_views.contains_key(&result);
+                        let grew =
+                            merge_field_set(&mut state.slice_agg_views, result, &slice_fields);
+                        changed |= !was_present || grew;
+                    } else {
+                        use_.escapes = true;
+                    }
+                }
+                OpKind::Deref(ptr) if *ptr == agg_v => {
+                    if let Some(result) = op.result {
+                        let was_present = state.slice_aggs.contains_key(&result);
+                        let grew = merge_field_set(&mut state.slice_aggs, result, &slice_fields);
+                        changed |= !was_present || grew;
+                    } else {
+                        use_.escapes = true;
+                    }
+                }
+                OpKind::StoreThrough { ptr, v: rhs } if *ptr == agg_v && *rhs != agg_v => {}
+                OpKind::BorrowView {
+                    root: Root::Value(root),
+                    path,
+                    ..
+                } if *root == agg_v && view_path(path, true) => {
+                    let Some(result) = op.result else {
+                        use_.escapes = true;
+                        continue;
+                    };
+                    let rest = &path[1..];
+                    if rest.is_empty() {
+                        let was_present = state.slice_agg_views.contains_key(&result);
+                        let grew =
+                            merge_field_set(&mut state.slice_agg_views, result, &slice_fields);
+                        changed |= !was_present || grew;
+                    } else if let Some(Proj::Field { field, .. }) = rest.first() {
+                        if slice_fields.contains(field) {
+                            if rest.len() == 1 {
+                                changed |= state.slice_field_views.insert(result);
+                            } else {
+                                use_.escapes = true;
+                            }
+                        }
+                    } else {
+                        use_.escapes = true;
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(root),
+                    path,
+                    glue: DropGlue::None,
+                } if *root == agg_v && path.is_empty() => {}
+                _ => use_.escapes = true,
+            }
+        }
+    }
+
+    let cur_field_views: Vec<ValueId> = state.slice_field_views.iter().copied().collect();
+    for fv in cur_field_views {
+        if index.has_any_terminator_use(fv) {
+            use_.escapes = true;
+        }
+        for site in index.ops.get(&fv).map(Vec::as_slice).unwrap_or_default() {
+            let op = index.op(func, *site);
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) if *src == fv => match op.result {
+                    Some(result) => changed |= state.slice_field_views.insert(result),
+                    None => use_.escapes = true,
+                },
+                OpKind::BorrowView {
+                    root: Root::Value(root),
+                    path,
+                    ..
+                } if *root == fv && path.as_slice() == [Proj::Deref] => match op.result {
+                    Some(result) => changed |= state.slice_field_views.insert(result),
+                    None => use_.escapes = true,
+                },
+                OpKind::Deref(ptr) if *ptr == fv => match op.result {
+                    Some(res) if func.ty(res).is_some_and(|ty| is_slice_ptr_ty(table, ty)) => {
+                        changed |= state.views.insert(res);
+                    }
+                    _ => use_.escapes = true,
+                },
+                OpKind::StoreThrough { ptr, v: rhs } if *ptr == fv && *rhs != fv => {}
+                OpKind::Drop {
+                    root: Root::Value(root),
+                    path,
+                    glue: DropGlue::None,
+                } if *root == fv && path.is_empty() => {}
+                _ => use_.escapes = true,
+            }
+        }
+    }
+    changed
+}
+
+fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: ValueId) -> ParamUse {
+    let mut state = SliceTraceState {
+        views: BTreeSet::from([param]),
+        slice_aggs: BTreeMap::new(),
+        slice_agg_views: BTreeMap::new(),
+        slice_field_views: BTreeSet::new(),
+        deferred_set_fields: Vec::new(),
+        deferred_store_throughs: Vec::new(),
+    };
+    let mut use_ = ParamUse::default();
+
+    loop {
+        let mut changed = false;
+
+        let cur_views: Vec<ValueId> = state.views.iter().copied().collect();
+        for v in cur_views {
+            if index.term_escapes.contains(&v) {
+                use_.escapes = true;
+            }
+            if let Some(targets) = index.edge_targets.get(&v) {
+                for &target_param in targets {
+                    if func
+                        .ty(target_param)
+                        .is_some_and(|ty| is_slice_ptr_ty(table, ty))
+                    {
+                        changed |= state.views.insert(target_param);
+                    } else {
+                        use_.escapes = true;
+                    }
+                }
+            }
+            for site in index.ops.get(&v).map(Vec::as_slice).unwrap_or_default() {
+                let op = index.op(func, *site);
+                match &op.kind {
+                    OpKind::Copy(source) | OpKind::Move(source) if *source == v => {
+                        match op.result {
+                            Some(result) => changed |= state.views.insert(result),
+                            None => use_.escapes = true,
+                        }
+                    }
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v: source,
+                        ..
+                    } if *source == v => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(root),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(root),
+                        path,
+                        ..
+                    } if *root == v && slice_path(path) => {
+                        if path.len() == 1
+                            || path
+                                .iter()
+                                .any(|proj| matches!(proj, Proj::Subslice { .. }))
+                        {
+                            match op.result {
+                                Some(result) => changed |= state.views.insert(result),
+                                None => use_.escapes = true,
+                            }
+                        }
+                    }
+                    OpKind::SliceView { ptr, .. } if *ptr == v => match op.result {
+                        Some(result) => changed |= state.views.insert(result),
+                        None => use_.escapes = true,
+                    },
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        v: source,
+                        to,
+                        ..
+                    } if *source == v => {
+                        if is_slice_ptr_ty(table, *to) {
+                            match op.result {
+                                Some(result) => changed |= state.views.insert(result),
+                                None => use_.escapes = true,
+                            }
+                        } else if !is_sized_ptr_ty(table, *to) {
+                            use_.escapes = true;
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(root),
+                        path,
+                        glue: DropGlue::None,
+                    } if *root == v && path.is_empty() => {}
+                    OpKind::Aggregate {
+                        ty,
+                        variant: 0,
+                        active_field: None,
+                        fields,
+                    } if fields.contains(&v) && candidates::shape(table, *ty, 0).is_some() => {
+                        if let Some(agg) = op.result {
+                            let fset: BTreeSet<u32> = fields
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, f)| **f == v)
+                                .map(|(i, _)| i as u32)
+                                .collect();
+                            let was_present = state.slice_aggs.contains_key(&agg);
+                            let grew = merge_field_set(&mut state.slice_aggs, agg, &fset);
+                            changed |= !was_present || grew;
+                        } else {
+                            use_.escapes = true;
+                        }
+                    }
+                    OpKind::SetField {
+                        base,
+                        field,
+                        v: rhs,
+                        ..
+                    } if *rhs == v => {
+                        if let Some(fset) = state.slice_aggs.get_mut(base) {
+                            changed |= fset.insert(*field);
+                        } else {
+                            state.deferred_set_fields.push((*base, *field));
+                        }
+                    }
+                    OpKind::StoreThrough { ptr, v: rhs } if *rhs == v => {
+                        if !state.slice_field_views.contains(ptr) {
+                            state.deferred_store_throughs.push(*ptr);
+                        }
+                    }
+                    OpKind::Call {
+                        callee: Callee::Direct { item, .. },
+                        args,
+                        host: None,
+                        ..
+                    } => {
+                        let positions: Vec<usize> = args
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, arg)| **arg == v)
+                            .map(|(position, _)| position)
+                            .collect();
+                        if positions.is_empty() {
+                            use_.escapes = true;
+                        } else {
+                            use_.written = true;
+                            use_.forwards
+                                .extend(positions.into_iter().map(|position| (*item, position)));
+                        }
+                    }
+                    _ => use_.escapes = true,
+                }
+            }
+        }
+
+        changed |= step_slice_aggs(func, table, index, &mut state, &mut use_);
+        changed |= step_slice_agg_views(func, table, index, &mut state, &mut use_);
+
+        if use_.escapes || !changed {
+            break;
+        }
+    }
+    if !use_.escapes {
+        for (base, field) in state.deferred_set_fields {
+            if !state
+                .slice_aggs
+                .get(&base)
+                .is_some_and(|fset| fset.contains(&field))
+            {
+                use_.escapes = true;
+                break;
+            }
+        }
+    }
+    if !use_.escapes {
+        for ptr in state.deferred_store_throughs {
+            if !state.slice_field_views.contains(&ptr) {
+                use_.escapes = true;
+                break;
+            }
         }
     }
     use_
@@ -232,6 +791,7 @@ fn classify(
     op: &Op,
     v: ValueId,
     role: TrackedRole,
+    target: ViewTarget,
     kind: ParamKind,
     func: &Func,
     table: &TypeTable,
@@ -253,21 +813,21 @@ fn classify(
                 Some(ty) if !table.needs_clone(ty) => Verdict::Fine,
                 _ => Verdict::Escape,
             },
-            OpKind::StoreThrough { ptr, .. } if *ptr == v => Verdict::Wrote,
+            OpKind::StoreThrough { ptr, .. } if *ptr == v => Verdict::Wrote(None),
             _ => Verdict::Escape,
         };
     }
     let is_view = role == TrackedRole::View;
     if kind == ParamKind::ByRefScalar {
         return match &op.kind {
-            OpKind::Copy(src) | OpKind::Move(src) if *src == v => Verdict::View,
+            OpKind::Copy(src) | OpKind::Move(src) if *src == v => Verdict::View(target),
             OpKind::Deref(ptr) if *ptr == v => Verdict::Fine,
-            OpKind::StoreThrough { ptr, .. } if *ptr == v => Verdict::Wrote,
+            OpKind::StoreThrough { ptr, .. } if *ptr == v => Verdict::Wrote(None),
             OpKind::BorrowView {
                 root: Root::Value(root),
                 path,
                 ..
-            } if *root == v && path.as_slice() == [Proj::Deref] => Verdict::View,
+            } if *root == v && path.as_slice() == [Proj::Deref] => Verdict::View(target),
             OpKind::Call {
                 callee: Callee::Direct { item, .. },
                 args,
@@ -291,25 +851,25 @@ fn classify(
     if kind == ParamKind::ByRefEnum {
         return match &op.kind {
             OpKind::Copy(_) | OpKind::Move(_) => match is_view {
-                true => Verdict::View,
-                false => Verdict::Object,
+                true => Verdict::View(target),
+                false => Verdict::Object(target),
             },
             OpKind::Discriminant(base) if !is_view && *base == v => Verdict::Fine,
             OpKind::Field { base, .. } if !is_view && *base == v => Verdict::Fine,
             OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. }
                 if !is_view && *base == v =>
             {
-                Verdict::Wrote
+                Verdict::Wrote(None)
             }
-            OpKind::Deref(ptr) if is_view && *ptr == v => Verdict::Object,
-            OpKind::StoreThrough { ptr, .. } if is_view && *ptr == v => Verdict::Wrote,
+            OpKind::Deref(ptr) if is_view && *ptr == v => Verdict::Object(target),
+            OpKind::StoreThrough { ptr, .. } if is_view && *ptr == v => Verdict::Wrote(None),
             OpKind::BorrowView {
                 root: Root::Value(root),
                 path,
                 ..
             } if is_view && *root == v => {
                 if path.as_slice() == [Proj::Deref] {
-                    Verdict::View
+                    Verdict::View(target)
                 } else if enum_subfield_path(path) {
                     Verdict::SubView
                 } else {
@@ -336,75 +896,35 @@ fn classify(
             _ => Verdict::Escape,
         };
     }
-    if kind == ParamKind::Slice {
-        return match &op.kind {
-            OpKind::Copy(source) | OpKind::Move(source) if *source == v => Verdict::View,
-            OpKind::Unary {
-                op: UnaryOp::PtrMetadata,
-                v: source,
-                ..
-            } if *source == v => Verdict::Fine,
-            // An element/subslice view preserves the underlying buffer and offset. Its own uses
-            // need no materialized fat-pointer object at this boundary.
-            OpKind::BorrowView {
-                root: Root::Value(root),
-                path,
-                ..
-            }
-            | OpKind::RawView {
-                root: Root::Value(root),
-                path,
-                ..
-            } if *root == v && slice_path(path) => {
-                if path.len() == 1
-                    || path
-                        .iter()
-                        .any(|proj| matches!(proj, Proj::Subslice { .. }))
-                {
-                    Verdict::View
-                } else {
-                    Verdict::Fine
-                }
-            }
-            OpKind::SliceView { ptr, .. } if *ptr == v => Verdict::View,
-            OpKind::Call {
-                callee: Callee::Direct { item, .. },
-                args,
-                host: None,
-                ..
-            } => {
-                let positions: Vec<usize> = args
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, arg)| **arg == v)
-                    .map(|(position, _)| position)
-                    .collect();
-                match positions.is_empty() {
-                    false => Verdict::Forward(*item, positions),
-                    true => Verdict::Escape,
-                }
-            }
-            _ => Verdict::Escape,
-        };
-    }
     match &op.kind {
         OpKind::Copy(_) | OpKind::Move(_) => match is_view {
-            true => Verdict::View,
-            false => Verdict::Object,
+            true => Verdict::View(target),
+            false => Verdict::Object(target),
         },
         OpKind::Field { base, .. } if !is_view && *base == v => Verdict::Fine,
-        OpKind::SetField { base, .. } if !is_view && *base == v => Verdict::Wrote,
-        OpKind::SetDiscriminant { base, .. } if !is_view && *base == v => Verdict::Wrote,
+        OpKind::SetField { base, field, .. } if !is_view && *base == v => match target {
+            ViewTarget::Whole => Verdict::Wrote(Some(*field)),
+            ViewTarget::Field(fi) => Verdict::Wrote(Some(fi)),
+        },
+        OpKind::SetDiscriminant { base, .. } if !is_view && *base == v => match target {
+            ViewTarget::Whole => Verdict::Wrote(None),
+            ViewTarget::Field(fi) => Verdict::Wrote(Some(fi)),
+        },
         OpKind::Discriminant(base) if !is_view && *base == v => Verdict::Fine,
-        OpKind::Deref(ptr) if is_view && *ptr == v => Verdict::Object,
-        OpKind::StoreThrough { ptr, .. } if is_view && *ptr == v => Verdict::Wrote,
+        OpKind::Deref(ptr) if is_view && *ptr == v => Verdict::Object(target),
+        OpKind::StoreThrough { ptr, .. } if is_view && *ptr == v => match target {
+            ViewTarget::Whole => Verdict::Wrote(None),
+            ViewTarget::Field(fi) => Verdict::Wrote(Some(fi)),
+        },
         // `lower/ssa.rs` writes `(*self).field = x` as a mutable view of the parameter and a
         // store through it. Its path starts with the `Deref` when the root is a pointer.
         OpKind::BorrowView {
             root: Root::Value(root),
             path,
             ..
-        } if *root == v && view_path(path, is_view) => Verdict::View,
+        } if *root == v && view_path(path, is_view) => {
+            Verdict::View(borrow_child_target(target, path, is_view))
+        }
         OpKind::Call {
             callee: Callee::Direct { item, .. },
             args,
@@ -427,10 +947,42 @@ fn classify(
     }
 }
 
+/// Whether `ty` is a slice reference or raw slice pointer (`&[T]`, `&mut [T]`, `*const [T]`,
+/// `*mut [T]`).
+pub(crate) fn is_slice_ptr_ty(table: &TypeTable, ty: crate::jir::semantic::TypeId) -> bool {
+    let Some(pointee) = (match table.get(table.peeled(ty)).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            Some(*pointee)
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    matches!(
+        table.get(table.peeled(pointee)).map(|d| &d.kind),
+        Some(TypeKind::Slice(_))
+    )
+}
+
+/// Whether `ty` is a reference or raw pointer to a sized pointee (e.g. `*const T`, `*mut u8`).
+pub(crate) fn is_sized_ptr_ty(table: &TypeTable, ty: crate::jir::semantic::TypeId) -> bool {
+    let Some(pointee) = (match table.get(table.peeled(ty)).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            Some(*pointee)
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    table
+        .get(table.peeled(pointee))
+        .is_some_and(|d| d.layout.sized)
+}
+
 /// A place walk that consumes a slice through its data, never its materialized fat-pointer
 /// identity. Rust begins these paths with `Deref`; the remainder stays within an element or a
 /// subslice.
-fn slice_path(path: &[Proj]) -> bool {
+pub(crate) fn slice_path(path: &[Proj]) -> bool {
     matches!(path.first(), Some(Proj::Deref))
         && path[1..].iter().all(|proj| {
             matches!(

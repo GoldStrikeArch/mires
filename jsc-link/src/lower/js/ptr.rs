@@ -6770,9 +6770,19 @@ fn duplicable(value: &Expr, reads: &[&str]) -> bool {
             duplicable(object, reads)
                 && matches!(&**index, Expr::Num(_) | Expr::Str(_) | Expr::Ident(_))
         }
-        Expr::Object(entries) => reads
-            .iter()
-            .all(|name| jsast::folds_property(entries, name)),
+        Expr::Object(entries) => {
+            !reads.is_empty()
+                && reads
+                    .iter()
+                    .all(|name| jsast::folds_property(entries, name))
+        }
+        Expr::Array(items) => {
+            !reads.is_empty()
+                && items.iter().all(jsast::is_droppable)
+                && reads
+                    .iter()
+                    .all(|name| name.parse::<usize>().is_ok_and(|idx| idx < items.len()))
+        }
         _ => false,
     }
 }

@@ -385,7 +385,7 @@ fn flat_pair() -> FlatParam {
         PAIR,
         vec![U32, U32],
         vec![0, 1],
-        ParamAccess::MutRef { written: true },
+        ParamAccess::MutRef { written_mask: 0b11 },
     )
 }
 
@@ -539,7 +539,7 @@ fn a_reference_to_an_aggregate_is_a_flat_parameter_and_a_scalar_is_not() {
         FlatParamKind::Aggregate {
             field_tys: vec![U32, U32],
             passed: vec![0, 1],
-            access: ParamAccess::MutRef { written: true },
+            access: ParamAccess::MutRef { written_mask: 0b11 },
         }
     );
     assert!(flat.by_ref() && flat.mutable() && flat.written());
@@ -3860,4 +3860,1575 @@ fn jir_param_positions_handles_mixed_expanded_and_physical_params() {
     assert_eq!(sig.slice_jir_positions(), vec![5]);
     assert_eq!(sig.recursive_jir_positions().len(), 1);
     assert_eq!(sig.recursive_jir_positions()[0].0, 3);
+}
+
+#[test]
+fn track_b_all_zst_sentinel_result_uses_zero_spills() {
+    use crate::jir::semantic::{BasicBlock, BlockId, Body, BodyKind, CallSemantic, Terminator};
+    use crate::jir::summary::{Availability, ItemClass, ItemSummary, PhysicalSummary, SemanticKey};
+    use crate::jir::types::{NominalAbi, NominalDiscriminant, VariantDescriptor};
+
+    let mut shared = interns();
+    let s_ok = shared.intern_str("Ok");
+    let s_err = shared.intern_str("Err");
+    let s_f0 = shared.intern_str("_0");
+    let s_write = shared.intern_str("write_fmt");
+    let t_fmt_err = TypeId(40);
+    let t_fmt_res = TypeId(41);
+    shared.types.insert(TypeDescriptor {
+        id: t_fmt_err,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 40,
+            },
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: s_err,
+                fields: Vec::new(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(0),
+            align: Some(1),
+            zst: true,
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_fmt_err,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    shared.types.insert(TypeDescriptor {
+        id: t_fmt_res,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 41,
+            },
+            args: vec![UNIT, t_fmt_err],
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: s_ok,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: UNIT,
+                        offset: 0,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
+                    result_ok: true,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_err,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_fmt_err,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 1 }),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(1),
+            align: Some(1),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta {
+            abi: NominalAbi::Rust,
+            ..Default::default()
+        },
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_fmt_res,
+            unsized_tail: None,
+            enum_repr: Some(EnumRepr::Tag { fieldless: false }),
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let shape = sentinel_result_shape(&shared.types, t_fmt_res)
+        .expect("all-ZST fmt::Result must produce SentinelResultShape");
+    assert_eq!(shape.ok_field, None);
+    assert_eq!(shape.err_field, None);
+    assert_eq!(shape.fields(), 1);
+
+    let shared = std::sync::Arc::new(shared);
+    let write_id = item(50);
+    let mut wb = FuncBuilder::new(write_id, signature(vec![U32], t_fmt_res));
+    let _x = wb.param(U32, NO_ORIGIN);
+    let ok_u = wb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Unit),
+        UNIT,
+        NO_ORIGIN,
+    );
+    let ok = wb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: t_fmt_res,
+            variant: 0,
+            active_field: None,
+            fields: vec![ok_u],
+        },
+        t_fmt_res,
+        NO_ORIGIN,
+    );
+    wb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ok)));
+    let write_fn = wb.finish();
+
+    let caller_id = item(51);
+    let mut cb = FuncBuilder::new(caller_id, signature(vec![U32], U32));
+    let cx = cb.param(U32, NO_ORIGIN);
+    let r = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: write_id,
+                link_name: s_write,
+            },
+            function: None,
+            args: vec![cx],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        t_fmt_res,
+        NO_ORIGIN,
+    );
+    let d = cb.op(FuncBuilder::ENTRY, OpKind::Discriminant(r), U32, NO_ORIGIN);
+    cb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(d)));
+    let caller_fn = cb.finish();
+
+    let mk_item = |name: &str, id: ItemId, sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.to_owned());
+        }
+        let body = Body {
+            item: id,
+            kind: BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: sig,
+        };
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        it.jir.body = Some(body);
+        it.jir.summary = Some(ItemSummary {
+            key: SemanticKey {
+                link_name: name.to_owned(),
+                item: Some(id),
+            },
+            body_hash: None,
+            semantic_hash: Some(hash),
+            availability: Availability::Available,
+            deps: refs.iter().map(|r| (*r).to_owned()).collect(),
+            abi: None,
+            physical,
+            kind: ItemKind::Fn,
+            linkage: it.linkage.clone(),
+            order: None,
+            dts: false,
+            fallback: rcgjs_object::object::BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::AGGREGATE,
+        });
+        it.jir.use_shared_interns(shared.clone());
+        it
+    };
+
+    let table = BTreeMap::from([
+        (
+            JsName::new("write_fmt".to_owned()),
+            mk_item("write_fmt", write_id, write_fn.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::new("entry".to_owned()),
+            mk_item(
+                "entry",
+                caller_id,
+                caller_fn.sig.clone(),
+                true,
+                &["write_fmt"],
+            ),
+        ),
+    ]);
+    let funcs = BTreeMap::from([
+        (JsName::new("write_fmt".to_owned()), Ok(write_fn)),
+        (JsName::new("entry".to_owned()), Ok(caller_fn)),
+    ]);
+    let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        flat_abi: true,
+        ..Opts::default()
+    };
+    let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
+    let sig = plan
+        .call_signature(write_id)
+        .expect("all-ZST fmt::Result callee must be flattened");
+    assert!(sig
+        .result
+        .as_ref()
+        .is_some_and(|r| r.sentinel() == Some(shape)));
+    assert_eq!(sig.spill, 0, "all-ZST sentinel needs zero spill registers");
+    assert_eq!(plan.registers, 0, "plan must allocate zero spill registers");
+    assert_eq!(plan.sentinel_err_name().map(JsName::as_str), Some("$se"));
+    let items = plan.spill_items();
+    assert_eq!(items.len(), 1, "only $se token item should be synthesized");
+    assert!(items[0].js.contains("const $se = {};"));
+}
+
+#[test]
+fn track_b_niche_product_result_shapes_positive_and_fail_closed() {
+    use crate::jir::types::{NominalAbi, VariantDescriptor};
+
+    let mut interns = interns();
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_f0 = interns.intern_str("_0");
+    let t_slice_u32 = TypeId(60);
+    let t_ref_slice_u32 = TypeId(61);
+    let t_opt_pair = TypeId(62);
+    let t_opt_slice = TypeId(63);
+    let t_opt_u32 = TypeId(64);
+    let t_arr9 = TypeId(65);
+    let t_opt_arr9 = TypeId(66);
+    let t_res_char_u8 = TypeId(67);
+    let t_opt_res = TypeId(68);
+    let t_c_niche = TypeId(69);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_slice_u32,
+        name: None,
+        kind: TypeKind::Slice(U32),
+        layout: LayoutFacts {
+            sized: false,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_slice_u32,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_slice_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_slice_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts {
+            size: Some(8),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_ref_slice_u32,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: Some(PointerForm::FatSlice),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arr9,
+        name: None,
+        kind: TypeKind::Array {
+            element: U32,
+            length: 9,
+        },
+        layout: LayoutFacts {
+            size: Some(36),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_arr9,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_res_char_u8,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 67,
+            },
+            args: vec![U32, U32],
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: s_ok,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: U32,
+                        offset: 4,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: true,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_err,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: U32,
+                        offset: 4,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(8),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_res_char_u8,
+            unsized_tail: None,
+            enum_repr: Some(EnumRepr::IntTag { fieldless: false }),
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let mk_opt = |id: TypeId, payload_ty: TypeId, repr: EnumRepr, abi: NominalAbi| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: id.0 as u64,
+            },
+            args: vec![payload_ty],
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: s_none,
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_some,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: payload_ty,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(8),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta {
+            abi,
+            ..Default::default()
+        },
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: Some(repr),
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    let null_niche = EnumRepr::NullNiche {
+        none_variant: 0,
+        some_variant: 1,
+    };
+    let sentinel_niche = EnumRepr::SentinelNiche {
+        none_variant: 0,
+        some_variant: 1,
+        some_field: 0,
+    };
+    interns
+        .types
+        .insert(mk_opt(t_opt_pair, PAIR, null_niche, NominalAbi::Rust));
+    interns.types.insert(mk_opt(
+        t_opt_slice,
+        t_ref_slice_u32,
+        sentinel_niche,
+        NominalAbi::Rust,
+    ));
+    interns
+        .types
+        .insert(mk_opt(t_opt_u32, U32, null_niche, NominalAbi::Rust));
+    interns
+        .types
+        .insert(mk_opt(t_opt_arr9, t_arr9, null_niche, NominalAbi::Rust));
+    interns.types.insert(mk_opt(
+        t_opt_res,
+        t_res_char_u8,
+        null_niche,
+        NominalAbi::Rust,
+    ));
+    interns
+        .types
+        .insert(mk_opt(t_c_niche, PAIR, null_niche, NominalAbi::C));
+
+    // Positive: NullNiche Option<(u32, u32)>, SentinelNiche Option<&[u32]>, NullNiche Option<Result<char, u8>>.
+    let s_pair = niche_product_result_shape(&interns.types, t_opt_pair)
+        .expect("Option<(u32, u32)> must accept NicheProduct");
+    assert_eq!(s_pair.fields(), 2);
+    let s_slice = niche_product_result_shape(&interns.types, t_opt_slice)
+        .expect("Option<&[u32]> must accept NicheProduct");
+    assert_eq!(s_slice.fields(), 3);
+    let s_res = niche_product_result_shape(&interns.types, t_opt_res)
+        .expect("Option<Result<char, u8>> must accept NicheProduct(Tagged)");
+    assert_eq!(s_res.fields(), 2);
+    assert!(matches!(s_res.payload, NichePayloadShape::Tagged(_)));
+
+    // Negative / fail-closed: single-lane Option<u32>, >8 lanes Option<[u32; 9]>, C ABI, non-niche enum.
+    assert_eq!(niche_product_result_shape(&interns.types, t_opt_u32), None);
+    assert_eq!(niche_product_result_shape(&interns.types, t_opt_arr9), None);
+    assert_eq!(niche_product_result_shape(&interns.types, t_c_niche), None);
+    assert_eq!(niche_product_result_shape(&interns.types, RESULT), None);
+}
+
+#[test]
+fn track_b_slice_result_mixed_escaping_threshold_zero_offset_and_invoke() {
+    use crate::jir::semantic::{
+        BasicBlock, BlockId, Body, BodyKind, CallSemantic, StandardOperation, Terminator, UnaryOp,
+    };
+    use crate::jir::summary::{Availability, ItemClass, ItemSummary, PhysicalSummary, SemanticKey};
+
+    let mut shared = interns();
+    let t_slice_u32 = TypeId(70);
+    let t_ref_slice = TypeId(71);
+    let s_get = shared.intern_str("get_slice");
+    let s_bad = shared.intern_str("get_slice_esc");
+    shared.types.insert(TypeDescriptor {
+        id: t_slice_u32,
+        name: None,
+        kind: TypeKind::Slice(U32),
+        layout: LayoutFacts {
+            sized: false,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_slice_u32,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    shared.types.insert(TypeDescriptor {
+        id: t_ref_slice,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_slice_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts {
+            size: Some(8),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_ref_slice,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: Some(PointerForm::FatSlice),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let shared = std::sync::Arc::new(shared);
+
+    // Callee 1 (`get_slice`): StandardOperation::NativeVecAsSlice returning `&[u32]`, called by
+    // 1 unboxed Invoke caller + 1 escaping caller (`accepted == 1 >= rejected == 1`).
+    let get_id = item(70);
+    let get_fn = {
+        let mut b = FuncBuilder::new(get_id, signature(vec![U32], t_ref_slice));
+        let _p = b.param(U32, NO_ORIGIN);
+        let sl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Slice(Vec::new())),
+            t_ref_slice,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sl)));
+        b.finish()
+    };
+
+    // Callee 2 (`get_slice_esc`): called by 1 unboxed caller + 2 escaping callers (`1 < 2` => rejected).
+    let bad_id = item(71);
+    let bad_fn = {
+        let mut b = FuncBuilder::new(bad_id, signature(vec![U32], t_ref_slice));
+        let _p = b.param(U32, NO_ORIGIN);
+        let sl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Slice(Vec::new())),
+            t_ref_slice,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sl)));
+        b.finish()
+    };
+
+    let unboxed_caller = |id: ItemId, target: ItemId, sym: StrId, use_invoke: bool| {
+        let mut b = FuncBuilder::new(id, signature(vec![U32], U32));
+        let x = b.param(U32, NO_ORIGIN);
+        let (sl, blk) = if use_invoke {
+            let b_norm = b.block();
+            let b_unw = b.block();
+            let v = b.invoke_op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: target,
+                        link_name: sym,
+                    },
+                    function: None,
+                    args: vec![x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+                t_ref_slice,
+                NO_ORIGIN,
+                (b_norm, Vec::new()),
+                (b_unw, Vec::new()),
+            );
+            b.terminate(b_unw, RTerm::Throw(None));
+            (v, b_norm)
+        } else {
+            let v = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: target,
+                        link_name: sym,
+                    },
+                    function: None,
+                    args: vec![x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+                t_ref_slice,
+                NO_ORIGIN,
+            );
+            (v, FuncBuilder::ENTRY)
+        };
+        let len = b.op(
+            blk,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: sl,
+                ty: t_ref_slice,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(blk, RTerm::Return(Some(len)));
+        b.finish()
+    };
+    let escaping_caller = |id: ItemId, target: ItemId, sym: StrId| {
+        let mut b = FuncBuilder::new(id, signature(vec![U32], t_ref_slice));
+        let x = b.param(U32, NO_ORIGIN);
+        let sl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: target,
+                    link_name: sym,
+                },
+                function: None,
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            t_ref_slice,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sl)));
+        b.finish()
+    };
+
+    let c1_id = item(72);
+    let c2_id = item(73);
+    let c3_id = item(74);
+    let c4_id = item(75);
+    let c5_id = item(76);
+    let c1_fn = unboxed_caller(c1_id, get_id, s_get, true);
+    let c2_fn = escaping_caller(c2_id, get_id, s_get);
+    let c3_fn = unboxed_caller(c3_id, bad_id, s_bad, false);
+    let c4_fn = escaping_caller(c4_id, bad_id, s_bad);
+    let c5_fn = escaping_caller(c5_id, bad_id, s_bad);
+
+    let mk_item = |name: &str,
+                   id: ItemId,
+                   sig: Signature,
+                   exported: bool,
+                   semantic: BodySemantic,
+                   refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.to_owned());
+        }
+        let body = Body {
+            item: id,
+            kind: BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            },
+            semantic,
+            signature: sig,
+        };
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        it.jir.body = Some(body);
+        it.jir.summary = Some(ItemSummary {
+            key: SemanticKey {
+                link_name: name.to_owned(),
+                item: Some(id),
+            },
+            body_hash: None,
+            semantic_hash: Some(hash),
+            availability: Availability::Available,
+            deps: refs.iter().map(|r| (*r).to_owned()).collect(),
+            abi: None,
+            physical,
+            kind: ItemKind::Fn,
+            linkage: it.linkage.clone(),
+            order: None,
+            dts: false,
+            fallback: rcgjs_object::object::BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::AGGREGATE,
+        });
+        it.jir.use_shared_interns(shared.clone());
+        it
+    };
+
+    let table = BTreeMap::from([
+        (
+            JsName::new("get_slice".to_owned()),
+            mk_item(
+                "get_slice",
+                get_id,
+                get_fn.sig.clone(),
+                false,
+                BodySemantic::Standard(StandardOperation::NativeVecAsSlice),
+                &[],
+            ),
+        ),
+        (
+            JsName::new("get_slice_esc".to_owned()),
+            mk_item(
+                "get_slice_esc",
+                bad_id,
+                bad_fn.sig.clone(),
+                false,
+                BodySemantic::Ordinary,
+                &[],
+            ),
+        ),
+        (
+            JsName::new("c1".to_owned()),
+            mk_item(
+                "c1",
+                c1_id,
+                c1_fn.sig.clone(),
+                true,
+                BodySemantic::Ordinary,
+                &["get_slice"],
+            ),
+        ),
+        (
+            JsName::new("c2".to_owned()),
+            mk_item(
+                "c2",
+                c2_id,
+                c2_fn.sig.clone(),
+                true,
+                BodySemantic::Ordinary,
+                &["get_slice"],
+            ),
+        ),
+        (
+            JsName::new("c3".to_owned()),
+            mk_item(
+                "c3",
+                c3_id,
+                c3_fn.sig.clone(),
+                true,
+                BodySemantic::Ordinary,
+                &["get_slice_esc"],
+            ),
+        ),
+        (
+            JsName::new("c4".to_owned()),
+            mk_item(
+                "c4",
+                c4_id,
+                c4_fn.sig.clone(),
+                true,
+                BodySemantic::Ordinary,
+                &["get_slice_esc"],
+            ),
+        ),
+        (
+            JsName::new("c5".to_owned()),
+            mk_item(
+                "c5",
+                c5_id,
+                c5_fn.sig.clone(),
+                true,
+                BodySemantic::Ordinary,
+                &["get_slice_esc"],
+            ),
+        ),
+    ]);
+    let funcs = BTreeMap::from([
+        (JsName::new("get_slice".to_owned()), Ok(get_fn)),
+        (JsName::new("get_slice_esc".to_owned()), Ok(bad_fn)),
+        (JsName::new("c1".to_owned()), Ok(c1_fn)),
+        (JsName::new("c2".to_owned()), Ok(c2_fn)),
+        (JsName::new("c3".to_owned()), Ok(c3_fn)),
+        (JsName::new("c4".to_owned()), Ok(c4_fn)),
+        (JsName::new("c5".to_owned()), Ok(c5_fn)),
+    ]);
+    let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        flat_abi: true,
+        ..Opts::default()
+    };
+    let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
+
+    let sig = plan
+        .call_signature(get_id)
+        .expect("get_slice (1 unboxed Invoke + 1 escaping) must flatten");
+    let res = sig.result.as_ref().expect("slice result");
+    assert!(
+        res.is_slice(),
+        "expected FlatResultKind::Slice, got {res:?}"
+    );
+    assert!(
+        res.is_off_zero_slice(),
+        "NativeVecAsSlice must narrow to zero_offset = true (2 lanes)"
+    );
+    assert_eq!(res.fields(), 2);
+    assert_eq!(sig.spill, 1);
+
+    // Negative: `get_slice_esc` has 1 unboxed vs 2 escaping -> rejected.
+    assert!(
+        plan.call_signature(bad_id).is_none(),
+        "slice result with accepted < rejected must fail closed"
+    );
+}
+
+#[test]
+fn track_b_relaxed_slice_param_and_per_field_mut_ref_written_mask() {
+    use crate::analysis::param_use::{self, ParamKind};
+    use crate::jir::semantic::{BasicBlock, BlockId, Body, BodyKind, CallSemantic, Terminator};
+    use crate::jir::summary::{Availability, ItemClass, ItemSummary, PhysicalSummary, SemanticKey};
+
+    let mut shared = interns();
+    let t_slice_u32 = TypeId(80);
+    let t_ref_slice = TypeId(81);
+    let t_raw_slice = TypeId(82);
+    let t_raw_u32 = TypeId(83);
+    let t_wrap = TypeId(84);
+    let t_state = TypeId(85);
+    let t_mut_state = TypeId(86);
+    let s_inner = shared.intern_str("inner");
+    let s_bytes = shared.intern_str("bytes");
+    let s_pos = shared.intern_str("pos");
+    let s_step = shared.intern_str("step_state");
+    let s_fwd = shared.intern_str("fwd_state");
+
+    let mk_ptr = |id: TypeId, kind: TypeKind, form: PointerForm| TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout: LayoutFacts {
+            size: Some(if form == PointerForm::FatSlice { 8 } else { 4 }),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: Some(form),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    shared.types.insert(TypeDescriptor {
+        id: t_slice_u32,
+        name: None,
+        kind: TypeKind::Slice(U32),
+        layout: LayoutFacts {
+            sized: false,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_slice_u32,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    shared.types.insert(mk_ptr(
+        t_ref_slice,
+        TypeKind::Reference {
+            pointee: t_slice_u32,
+            mutable: false,
+        },
+        PointerForm::FatSlice,
+    ));
+    shared.types.insert(mk_ptr(
+        t_raw_slice,
+        TypeKind::RawPointer {
+            pointee: t_slice_u32,
+            mutable: false,
+        },
+        PointerForm::FatSlice,
+    ));
+    shared.types.insert(mk_ptr(
+        t_raw_u32,
+        TypeKind::RawPointer {
+            pointee: U32,
+            mutable: false,
+        },
+        PointerForm::Slot,
+    ));
+    shared.types.insert(TypeDescriptor {
+        id: t_wrap,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 84,
+            },
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: vec![crate::jir::types::VariantDescriptor {
+                name: s_inner,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(s_inner),
+                    ty: t_ref_slice,
+                    offset: 0,
+                }],
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(8),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_wrap,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Name(s_inner),
+                ty: t_ref_slice,
+                offset: 0,
+            }],
+        },
+    });
+    // `State { bytes: &[u32], pos: u32 }` — deliberately omit `&mut &[u32]` from `TypeTable`
+    // while keeping `REF_U32 = &mut u32` so only field 1 has a `store_view_ty`.
+    shared.types.insert(TypeDescriptor {
+        id: t_state,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 85,
+            },
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: vec![crate::jir::types::VariantDescriptor {
+                name: s_bytes,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_bytes),
+                        ty: t_ref_slice,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_pos),
+                        ty: U32,
+                        offset: 8,
+                    },
+                ],
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(12),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_state,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_bytes),
+                    ty: t_ref_slice,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_pos),
+                    ty: U32,
+                    offset: 8,
+                },
+            ],
+        },
+    });
+    shared.types.insert(TypeDescriptor {
+        id: t_mut_state,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_state,
+            mutable: true,
+        },
+        layout: LayoutFacts {
+            size: Some(4),
+            align: Some(4),
+            sized: true,
+            ..Default::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_mut_state,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: Some(PointerForm::Thin),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    // 1. Positive relaxed slice param: loop-carried block param + Cast(PtrToPtr) + non-escaping Aggregate.
+    let f_slice_ok = {
+        let mut b = FuncBuilder::new(item(80), signature(vec![t_ref_slice], U32));
+        let p = b.param(t_ref_slice, NO_ORIGIN);
+        let b_loop = b.block();
+        let lp = b.block_param(b_loop, t_ref_slice, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(b_loop, vec![p]));
+        let raw_sl = b.op(
+            b_loop,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: lp,
+                from: t_ref_slice,
+                to: t_raw_slice,
+            },
+            t_raw_slice,
+            NO_ORIGIN,
+        );
+        let _elem_ptr = b.op(
+            b_loop,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_sl,
+                from: t_raw_slice,
+                to: t_raw_u32,
+            },
+            t_raw_u32,
+            NO_ORIGIN,
+        );
+        let wrap = b.op(
+            b_loop,
+            OpKind::Aggregate {
+                ty: t_wrap,
+                variant: 0,
+                active_field: None,
+                fields: vec![lp],
+            },
+            t_wrap,
+            NO_ORIGIN,
+        );
+        let unwrapped = b.op(
+            b_loop,
+            OpKind::Field {
+                base: wrap,
+                variant: None,
+                field: 0,
+            },
+            t_ref_slice,
+            NO_ORIGIN,
+        );
+        let len = b.op(
+            b_loop,
+            OpKind::Unary {
+                op: crate::jir::semantic::UnaryOp::PtrMetadata,
+                v: unwrapped,
+                ty: t_ref_slice,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(b_loop, RTerm::Return(Some(len)));
+        b.finish()
+    };
+    let u_ok = param_use::summarize(&f_slice_ok, &shared.types, &[Some(ParamKind::Slice)]);
+    assert!(
+        !u_ok[0].escapes,
+        "loop-carried Cast + non-escaping Aggregate must not escape slice param"
+    );
+
+    // 2. Negative fail-closed slice param: returning local Aggregate holding slice MUST escape.
+    let f_slice_esc = {
+        let mut b = FuncBuilder::new(item(81), signature(vec![t_ref_slice], t_wrap));
+        let p = b.param(t_ref_slice, NO_ORIGIN);
+        let wrap = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_wrap,
+                variant: 0,
+                active_field: None,
+                fields: vec![p],
+            },
+            t_wrap,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(wrap)));
+        b.finish()
+    };
+    let u_esc = param_use::summarize(&f_slice_esc, &shared.types, &[Some(ParamKind::Slice)]);
+    assert!(
+        u_esc[0].escapes,
+        "escaping local Aggregate holding slice must fail closed"
+    );
+
+    // 3. Per-field `&mut State` written_mask: `step_state` reads `bytes` (field 0) and writes ONLY
+    //    `pos` (field 1); `fwd_state` forwards `&mut State` to `step_state` and inherits mask `0b10`.
+    let step_id = item(82);
+    let step_fn = {
+        let mut b = FuncBuilder::new(step_id, signature(vec![t_mut_state], U32));
+        let st = b.param(t_mut_state, NO_ORIGIN);
+        let v_bytes = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(st),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_ref_slice,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_slice,
+            NO_ORIGIN,
+        );
+        let sl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Deref(v_bytes),
+            t_ref_slice,
+            NO_ORIGIN,
+        );
+        let len = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Unary {
+                op: crate::jir::semantic::UnaryOp::PtrMetadata,
+                v: sl,
+                ty: t_ref_slice,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let v_pos = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(st),
+                path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                mutable: true,
+            },
+            REF_U32,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: v_pos, v: len },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(len)));
+        b.finish()
+    };
+    let step_use = param_use::summarize(&step_fn, &shared.types, &[Some(ParamKind::ByRef)]);
+    assert!(!step_use[0].escapes && step_use[0].written);
+    assert_eq!(step_use[0].written_fields, Some(0b10));
+
+    let fwd_id = item(83);
+    let fwd_fn = {
+        let mut b = FuncBuilder::new(fwd_id, signature(vec![t_mut_state], U32));
+        let st = b.param(t_mut_state, NO_ORIGIN);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: step_id,
+                    link_name: s_step,
+                },
+                function: None,
+                args: vec![st],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    };
+    let fwd_use = param_use::summarize(&fwd_fn, &shared.types, &[Some(ParamKind::ByRef)]);
+    assert!(!fwd_use[0].escapes);
+    assert_eq!(fwd_use[0].written_fields, Some(0));
+    assert!(fwd_use[0].whole_forwards.contains(&(step_id, 0)));
+
+    // Negative: whole-struct `StoreThrough` marks `written_fields = None` (conservative all-fields).
+    let whole_store_fn = {
+        let mut b = FuncBuilder::new(item(84), signature(vec![t_mut_state, t_state], UNIT));
+        let st = b.param(t_mut_state, NO_ORIGIN);
+        let val = b.param(t_state, NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: st, v: val },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        b.finish()
+    };
+    let whole_use = param_use::summarize(
+        &whole_store_fn,
+        &shared.types,
+        &[Some(ParamKind::ByRef), None],
+    );
+    assert!(whole_use[0].written);
+    assert_eq!(whole_use[0].written_fields, None);
+
+    // Full planning check: both `step_state` and `fwd_state` flatten with `written_mask = 0b10`,
+    // skipping field 0 (`bytes: &[u32]`) copy-back despite `&mut &[u32]` being absent from TypeTable!
+    let shared = std::sync::Arc::new(shared);
+    let entry_id = item(85);
+    let entry_fn = {
+        let mut b = FuncBuilder::new(entry_id, signature(vec![t_mut_state], U32));
+        let st = b.param(t_mut_state, NO_ORIGIN);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: fwd_id,
+                    link_name: s_fwd,
+                },
+                function: None,
+                args: vec![st],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    };
+    let mk_item = |name: &str, id: ItemId, sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.to_owned());
+        }
+        let body = Body {
+            item: id,
+            kind: BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: sig,
+        };
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        it.jir.body = Some(body);
+        it.jir.summary = Some(ItemSummary {
+            key: SemanticKey {
+                link_name: name.to_owned(),
+                item: Some(id),
+            },
+            body_hash: None,
+            semantic_hash: Some(hash),
+            availability: Availability::Available,
+            deps: refs.iter().map(|r| (*r).to_owned()).collect(),
+            abi: None,
+            physical,
+            kind: ItemKind::Fn,
+            linkage: it.linkage.clone(),
+            order: None,
+            dts: false,
+            fallback: rcgjs_object::object::BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::AGGREGATE,
+        });
+        it.jir.use_shared_interns(shared.clone());
+        it
+    };
+    let table = BTreeMap::from([
+        (
+            JsName::new("step_state".to_owned()),
+            mk_item("step_state", step_id, step_fn.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::new("fwd_state".to_owned()),
+            mk_item(
+                "fwd_state",
+                fwd_id,
+                fwd_fn.sig.clone(),
+                false,
+                &["step_state"],
+            ),
+        ),
+        (
+            JsName::new("entry".to_owned()),
+            mk_item(
+                "entry",
+                entry_id,
+                entry_fn.sig.clone(),
+                true,
+                &["fwd_state"],
+            ),
+        ),
+    ]);
+    let funcs = BTreeMap::from([
+        (JsName::new("step_state".to_owned()), Ok(step_fn)),
+        (JsName::new("fwd_state".to_owned()), Ok(fwd_fn)),
+        (JsName::new("entry".to_owned()), Ok(entry_fn)),
+    ]);
+    let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        flat_abi: true,
+        ..Opts::default()
+    };
+    let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
+    for (label, id) in [("step_state", step_id), ("fwd_state", fwd_id)] {
+        let sig = plan
+            .call_signature(id)
+            .unwrap_or_else(|| panic!("{label} must flatten with partial written_mask"));
+        let param = sig.params[0].as_ref().expect("flat param 0");
+        assert!(
+            matches!(
+                param.kind,
+                FlatParamKind::Aggregate {
+                    access: ParamAccess::MutRef { written_mask: 0b10 },
+                    ..
+                }
+            ),
+            "{label} expected written_mask = 0b10, got {param:?}"
+        );
+        assert_eq!(
+            sig.spill, 1,
+            "{label} needs only 1 spill for field 1 (field 0 skipped)"
+        );
+    }
+}
+
+#[test]
+fn track_b_tagged_shape_extends_to_six_variants_with_slot_reuse_and_rejects_seven() {
+    use crate::jir::types::VariantDescriptor;
+
+    let mut interns = interns();
+    let mk_enum = |interns: &mut Interns, id: TypeId, variant_count: usize| {
+        let mut variants = Vec::with_capacity(variant_count);
+        for i in 0..variant_count {
+            let vname = interns.intern_str(&format!("V{i}"));
+            let kname = interns.intern_str(&format!("f{i}"));
+            let fields = if i < 4 {
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(kname),
+                    ty: U32,
+                    offset: 4,
+                }]
+            } else {
+                Vec::new()
+            };
+            variants.push(VariantDescriptor {
+                name: vname,
+                fields,
+                logical_discr: i as i128,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants,
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: Some(EnumRepr::IntTag { fieldless: false }),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+    };
+
+    let t_enum6 = TypeId(90);
+    let t_enum7 = TypeId(91);
+    mk_enum(&mut interns, t_enum6, 6);
+    mk_enum(&mut interns, t_enum7, 7);
+
+    let shape6 = super::shapes::tagged_shape(&interns.types, t_enum6)
+        .expect("6-variant enum with disjoint fields must produce TaggedShape");
+    assert_eq!(shape6.lanes.len(), 4);
+    assert!(
+        shape6.has_slot_reuse(),
+        "4 disjoint single-field variants must pack into 1 shared spill slot"
+    );
+    assert_eq!(shape6.payload_lanes, 1);
+    assert_eq!(shape6.fields(), 2);
+
+    assert_eq!(
+        super::shapes::tagged_shape(&interns.types, t_enum7),
+        None,
+        "7-variant enum must fail closed"
+    );
 }

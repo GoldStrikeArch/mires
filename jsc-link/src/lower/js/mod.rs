@@ -134,14 +134,73 @@ pub(super) enum PendingSentinelReturn {
     },
 }
 
+/// Pending `RTerm::Return` payload for a callee returning
+/// [`crate::plan::abi_flat::NicheProductResultShape`].
+pub(super) enum PendingNicheProductReturn {
+    None,
+    Some {
+        expr: Expr,
+        shape: crate::plan::abi_flat::NicheProductResultShape,
+    },
+    Virtual {
+        lanes: Vec<Expr>,
+    },
+    Canonical {
+        value: Expr,
+        shape: crate::plan::abi_flat::NicheProductResultShape,
+    },
+}
+
 /// The return payload parked by the last returning block for the `Region::Return` that follows.
 pub(super) enum PendingReturn {
-    /// Standard (or tagged/recursive flat-ABI) return expression.
+    /// Standard (or tagged/recursive/slice flat-ABI) return expression.
     Value(Expr),
     /// Signed-`Int32` `(lo, hi)` pair for a `flat_abi` `i64_pair` return.
     I64Pair(Expr, Expr),
     /// Payload for a `flat_abi` `SentinelResult` return.
     Sentinel(PendingSentinelReturn),
+    /// Payload for a `flat_abi` `NicheProduct` return.
+    NicheProduct(PendingNicheProductReturn),
+}
+
+/// How a virtual [`crate::plan::abi_flat::NicheProductResultShape`] value is represented in [`JsCx`].
+#[derive(Clone, Debug)]
+pub(super) enum VirtualNicheProductRep {
+    /// Materialized in `k` scalar local variables (`lane_vars[0] === $se` signals `none_variant`,
+    /// and `lane_vars[0..k]` hold the payload lanes when `lane_vars[0] !== $se`).
+    Slot { lane_vars: Vec<String> },
+    /// Inline `Move`/`Copy` alias forwarding lazily to `source`.
+    InlineAlias(ValueId),
+    /// Inline `Aggregate` or `Const(ConstTree::Variant)` emitted directly at `Return` or a
+    /// virtual `Phi` edge copy.
+    InlineConstruct,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VirtualNicheProduct {
+    pub shape: crate::plan::abi_flat::NicheProductResultShape,
+    pub rep: VirtualNicheProductRep,
+}
+
+type NicheCandidateMap = BTreeMap<
+    ValueId,
+    (
+        crate::plan::abi_flat::NicheProductResultShape,
+        SentinelCandKind,
+    ),
+>;
+type NicheCandidateSet = (
+    Option<crate::plan::abi_flat::NicheProductResultShape>,
+    NicheCandidateMap,
+);
+
+fn niche_variant_valid(
+    shape: &crate::plan::abi_flat::NicheProductResultShape,
+    variant: u32,
+    field_count: usize,
+) -> bool {
+    variant == shape.none_variant
+        || (variant == shape.some_variant && (shape.some_field as usize) < field_count)
 }
 
 /// How a virtual [`crate::plan::abi_flat::SentinelResultShape`] value is represented in [`JsCx`].
@@ -364,6 +423,15 @@ pub(super) struct EmitState {
     pub(super) virtual_sentinels: Option<BTreeMap<ValueId, VirtualSentinel>>,
     /// Error-payload companion temps for `CopyOperand::Temp` edge-copy cycles on virtual sentinels.
     pub(super) copy_temp_errs: BTreeMap<u32, String>,
+    /// Virtual `NicheProduct` values kept unboxed across calls, phis, and returns.
+    pub(super) virtual_niche_products: Option<BTreeMap<ValueId, VirtualNicheProduct>>,
+    /// Non-inline `Field(v, some_variant, some_field)` unwraps of `virtual_niche_products` whose
+    /// uses are all unboxed (field/discriminant/slice/flat-arg) and therefore stay in snapshot
+    /// scalar locals via `bind_tagged_expr` without allocating the payload object.
+    pub(super) virtual_niche_payloads: Option<BTreeSet<ValueId>>,
+    /// Companion lane temps (`(temp_index, lane_idx >= 1)`) for `CopyOperand::Temp` edge-copy
+    /// cycles on virtual niche products.
+    pub(super) copy_temp_niche_lanes: BTreeMap<(u32, usize), String>,
     /// Single-use `Cast(&T -> *const T)` values feeding a constant-1 `copy`/`copy_nonoverlapping`
     /// under Tier A without raw allocs; lowered without `__rt.box` (populated lazily on first use).
     pub(super) direct_ref_copy_casts: Option<BTreeSet<ValueId>>,
@@ -915,6 +983,169 @@ impl<'a> LowerEnv<'a> {
         self.abi?.call_signature(*item)?.result.as_ref()?.sentinel()
     }
 
+    /// Returns the `NicheProductResultShape` if `op` is a direct call to a `NicheProduct` callee.
+    pub(super) fn niche_product_call_shape(
+        &self,
+        op: &Op,
+    ) -> Option<crate::plan::abi_flat::NicheProductResultShape> {
+        let OpKind::Call {
+            callee: rcgjs_object::jir::semantic::Callee::Direct { item, .. },
+            host: None,
+            ..
+        } = &op.kind
+        else {
+            return None;
+        };
+        self.abi?
+            .call_signature(*item)?
+            .result
+            .as_ref()?
+            .niche_product()
+            .cloned()
+    }
+
+    /// Whether a Phase-C `Recursive` or `Slice` direct-call result `value` is consumed without
+    /// escaping in this function (so it may stay virtual via `Lowered::Virtual` instead of
+    /// materializing once via `Lowered::Value`).
+    pub(super) fn is_flat_result_unboxed_at_site(&self, value: ValueId, is_slice: bool) -> bool {
+        use rcgjs_object::jir::repr::{Proj, RTerm};
+        use rcgjs_object::jir::semantic::{Callee, CastKind, DropGlue, UnaryOp};
+
+        let Some(def) = self.func.values.get(value) else {
+            return false;
+        };
+        let root_ty = def.ty;
+        let mut aliases = BTreeSet::from([value]);
+        loop {
+            let before = aliases.len();
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    let propagates = matches!(
+                        &op.kind,
+                        OpKind::Move(src) | OpKind::Copy(src) if aliases.contains(src)
+                    );
+                    if propagates {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        aliases.insert(res);
+                    }
+                }
+            }
+            if aliases.len() == before {
+                break;
+            }
+        }
+        let target_matches_return = self
+            .target_abi
+            .and_then(|sig| sig.result.as_ref())
+            .is_some_and(|res| {
+                res.ty == root_ty
+                    && ((is_slice && res.is_slice()) || (!is_slice && res.recursive().is_some()))
+            });
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                if !op.kind.uses().into_iter().any(|u| aliases.contains(&u)) {
+                    continue;
+                }
+                let ok = match &op.kind {
+                    OpKind::Move(src) | OpKind::Copy(src) if aliases.contains(src) => true,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if aliases.contains(r) && path.is_empty() => true,
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        ..
+                    } if !is_slice && aliases.contains(base) => true,
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v,
+                        ..
+                    } if is_slice && aliases.contains(v) => true,
+                    OpKind::BorrowView {
+                        root: Root::Value(root),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(root),
+                        path,
+                        ..
+                    } if is_slice
+                        && aliases.contains(root)
+                        && crate::analysis::param_use::slice_path(path)
+                        && !path.iter().any(|p| matches!(p, Proj::Subslice { .. }))
+                        && path.len() > 1 =>
+                    {
+                        true
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        v,
+                        to,
+                        ..
+                    } if is_slice
+                        && aliases.contains(v)
+                        && crate::analysis::param_use::is_sized_ptr_ty(self.table, *to) =>
+                    {
+                        true
+                    }
+                    OpKind::Call {
+                        callee: Callee::Direct { item, .. },
+                        args,
+                        host: None,
+                        ..
+                    } => {
+                        let Some(sig) = self.abi.and_then(|abi| abi.call_signature(*item)) else {
+                            return false;
+                        };
+                        let positions: Vec<(usize, &crate::plan::abi_flat::FlatParam)> =
+                            sig.jir_param_positions().collect();
+                        let mut forwarded = false;
+                        for (pos, arg) in args.iter().enumerate() {
+                            if !aliases.contains(arg) {
+                                continue;
+                            }
+                            let Some((_, param)) = positions.iter().find(|(p, _)| *p == pos) else {
+                                return false;
+                            };
+                            let matches = if is_slice {
+                                param.is_slice()
+                            } else {
+                                param.recursive().is_some()
+                            };
+                            if !matches {
+                                return false;
+                            }
+                            forwarded = true;
+                        }
+                        forwarded
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            match &block.term {
+                RTerm::Return(Some(v)) if aliases.contains(v) => {
+                    if !target_matches_return {
+                        return false;
+                    }
+                }
+                _ => {
+                    if block.term.uses().into_iter().any(|u| aliases.contains(&u)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// The source fact of an origin, when it has one.
     pub fn fact_of(&self, origin: OriginId) -> Option<&'a SourceFact> {
         let origin = self.origins?.origin(origin)?;
@@ -1302,6 +1533,579 @@ impl<'a> LowerEnv<'a> {
                 }
             };
             out.insert(v, VirtualSentinel { shape, rep });
+        }
+        out
+    }
+
+    fn collect_niche_product_candidates(&self) -> Option<NicheCandidateSet> {
+        use crate::plan::abi_flat::NicheProductResultShape;
+        use rcgjs_object::jir::repr::{Carrier, RBlockId};
+        use rcgjs_object::jir::semantic::ConstTree;
+
+        let target_niche = self
+            .target_abi
+            .and_then(|sig| sig.result.as_ref())
+            .and_then(|result| result.niche_product())
+            .cloned();
+        let mut call_shapes: BTreeMap<ValueId, NicheProductResultShape> = BTreeMap::new();
+        let mut relevant_shapes: BTreeMap<TypeId, NicheProductResultShape> = BTreeMap::new();
+        if let Some(ref shape) = target_niche {
+            relevant_shapes.insert(shape.ty, shape.clone());
+        }
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                if let Some(shape) = self.niche_product_call_shape(op) {
+                    relevant_shapes.insert(shape.ty, shape.clone());
+                    if let Some(res) = op.result {
+                        call_shapes.insert(res, shape);
+                    }
+                }
+            }
+        }
+        if relevant_shapes.is_empty() {
+            return None;
+        }
+
+        let mut cands: NicheCandidateMap = BTreeMap::new();
+        let has_slot_or_inline = |v: ValueId| self.is_inline(v) || self.name_of(v).is_some();
+
+        for (res, shape) in call_shapes {
+            let Some(def) = self.func.values.get(res) else {
+                continue;
+            };
+            if def.ty == shape.ty && def.carrier == Carrier::Baseline && has_slot_or_inline(res) {
+                cands.insert(res, (shape, SentinelCandKind::Call));
+            }
+        }
+        for block in &self.func.blocks {
+            if block.id == RBlockId(0) {
+                continue;
+            }
+            for &param in &block.params {
+                let Some(def) = self.func.values.get(param) else {
+                    continue;
+                };
+                let Some(shape) = relevant_shapes.get(&def.ty) else {
+                    continue;
+                };
+                if def.carrier == Carrier::Baseline
+                    && !self.plan.physical_slices.contains(&param)
+                    && !self.plan.physical_slots.contains(&param)
+                    && self.name_of(param).is_some()
+                {
+                    cands.insert(param, (shape.clone(), SentinelCandKind::Phi));
+                }
+            }
+        }
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if cands.contains_key(&res) || !has_slot_or_inline(res) {
+                    continue;
+                }
+                let Some(def) = self.func.values.get(res) else {
+                    continue;
+                };
+                if def.carrier != Carrier::Baseline {
+                    continue;
+                }
+                let Some(shape) = relevant_shapes.get(&def.ty) else {
+                    continue;
+                };
+                match &op.kind {
+                    OpKind::Aggregate {
+                        ty,
+                        variant,
+                        active_field: None,
+                        fields,
+                    } if *ty == shape.ty && niche_variant_valid(shape, *variant, fields.len()) => {
+                        cands.insert(res, (shape.clone(), SentinelCandKind::Construct));
+                    }
+                    OpKind::Const(ConstTree::Variant { variant, fields })
+                        if niche_variant_valid(shape, *variant, fields.len()) =>
+                    {
+                        cands.insert(res, (shape.clone(), SentinelCandKind::Construct));
+                    }
+                    OpKind::Move(src) => {
+                        cands.insert(res, (shape.clone(), SentinelCandKind::Alias(*src)));
+                    }
+                    OpKind::Copy(src)
+                        if !crate::plan::abi_flat::niche_payload_needs_clone(
+                            self.table,
+                            &shape.payload,
+                        ) =>
+                    {
+                        cands.insert(res, (shape.clone(), SentinelCandKind::Alias(*src)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Some((target_niche, cands))
+    }
+
+    fn resolves_to_inline_niche_construct(
+        &self,
+        mut v: ValueId,
+        cands: &NicheCandidateMap,
+    ) -> bool {
+        for _ in 0..32 {
+            match cands.get(&v) {
+                Some((_, SentinelCandKind::Construct)) => return self.is_inline(v),
+                Some((_, SentinelCandKind::Alias(src))) if self.is_inline(v) => v = *src,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn niche_op_use_allowed(
+        &self,
+        op: &Op,
+        u: ValueId,
+        shape: &crate::plan::abi_flat::NicheProductResultShape,
+        kind: SentinelCandKind,
+        cands: &NicheCandidateMap,
+        construct_used: &mut BTreeSet<ValueId>,
+    ) -> bool {
+        use rcgjs_object::jir::semantic::DropGlue;
+
+        match &op.kind {
+            OpKind::Discriminant(base) if *base == u => {
+                !self.resolves_to_inline_niche_construct(u, cands)
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } if *base == u => {
+                if self.resolves_to_inline_niche_construct(u, cands) {
+                    return false;
+                }
+                let vi = variant.unwrap_or(0);
+                let res_zst = op
+                    .result
+                    .and_then(|r| self.func.ty(r))
+                    .is_some_and(|t| self.table.is_zst(t));
+                (vi == shape.some_variant && (*field == shape.some_field || res_zst))
+                    || (vi == shape.none_variant && res_zst)
+            }
+            OpKind::Move(src) | OpKind::Copy(src) if *src == u => {
+                let ok = op
+                    .result
+                    .is_some_and(|r| cands.get(&r).is_some_and(|(rs, _)| rs == shape));
+                if ok && kind == SentinelCandKind::Construct {
+                    construct_used.insert(u);
+                }
+                ok
+            }
+            OpKind::Drop {
+                root: Root::Value(r),
+                path,
+                glue: DropGlue::None,
+            } if *r == u && path.is_empty() => true,
+            _ => false,
+        }
+    }
+
+    fn propagate_niche_product_aliases(
+        &self,
+        target_niche: Option<&crate::plan::abi_flat::NicheProductResultShape>,
+        cands: &mut NicheCandidateMap,
+    ) {
+        use rcgjs_object::jir::repr::{RBlockId, RTerm};
+
+        let block_index: BTreeMap<RBlockId, RBlockId> = self
+            .func
+            .blocks
+            .iter_enumerated()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut incoming: BTreeMap<RBlockId, Vec<&[ValueId]>> = BTreeMap::new();
+        for block in &self.func.blocks {
+            for (target, args) in block.term.edges() {
+                incoming.entry(target).or_default().push(args);
+            }
+        }
+
+        loop {
+            let mut remove: BTreeSet<ValueId> = BTreeSet::new();
+
+            for block in &self.func.blocks {
+                if block.id == RBlockId(0) {
+                    continue;
+                }
+                let edges = incoming.get(&block.id);
+                for (pos, &param) in block.params.iter().enumerate() {
+                    let Some((shape, SentinelCandKind::Phi)) = cands.get(&param) else {
+                        continue;
+                    };
+                    let Some(edges) = edges.filter(|e| !e.is_empty()) else {
+                        remove.insert(param);
+                        continue;
+                    };
+                    let all_ok = edges.iter().all(|args| {
+                        args.get(pos)
+                            .and_then(|arg| cands.get(arg))
+                            .is_some_and(|(s, _)| s == shape)
+                    });
+                    if !all_ok {
+                        remove.insert(param);
+                    }
+                }
+            }
+
+            for (&v, (shape, kind)) in cands.iter() {
+                if let SentinelCandKind::Alias(src) = *kind {
+                    if !cands.get(&src).is_some_and(|(s, _)| s == shape) {
+                        remove.insert(v);
+                    }
+                }
+            }
+
+            let mut construct_used: BTreeSet<ValueId> = BTreeSet::new();
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    for u in op.kind.uses() {
+                        let Some((shape, kind)) = cands.get(&u) else {
+                            continue;
+                        };
+                        if !self.niche_op_use_allowed(
+                            op,
+                            u,
+                            shape,
+                            *kind,
+                            cands,
+                            &mut construct_used,
+                        ) {
+                            remove.insert(u);
+                        }
+                    }
+                }
+                match &block.term {
+                    RTerm::Return(Some(u)) => {
+                        if let Some((shape, kind)) = cands.get(u) {
+                            if target_niche != Some(shape) {
+                                remove.insert(*u);
+                            } else if *kind == SentinelCandKind::Construct {
+                                construct_used.insert(*u);
+                            }
+                        }
+                    }
+                    RTerm::Switch { scrut, .. } if cands.contains_key(scrut) => {
+                        remove.insert(*scrut);
+                    }
+                    RTerm::Throw(Some(u)) if cands.contains_key(u) => {
+                        remove.insert(*u);
+                    }
+                    _ => {}
+                }
+                for (target, args) in block.term.edges() {
+                    let target_params = block_index
+                        .get(&target)
+                        .map(|&bi| self.func.blocks[bi].params.as_slice());
+                    for (pos, arg) in args.iter().enumerate() {
+                        let Some((shape, kind)) = cands.get(arg) else {
+                            continue;
+                        };
+                        let ok = target != RBlockId(0)
+                            && target_params
+                                .and_then(|ps| ps.get(pos))
+                                .and_then(|p| cands.get(p))
+                                .is_some_and(|(ps, _)| ps == shape);
+                        if !ok {
+                            remove.insert(*arg);
+                        } else if *kind == SentinelCandKind::Construct {
+                            construct_used.insert(*arg);
+                        }
+                    }
+                }
+            }
+
+            for (&v, (_, kind)) in cands.iter() {
+                if *kind == SentinelCandKind::Construct && !construct_used.contains(&v) {
+                    remove.insert(v);
+                }
+            }
+
+            if remove.is_empty() {
+                break;
+            }
+            for v in remove {
+                cands.remove(&v);
+            }
+        }
+    }
+
+    fn build_virtual_niche_products(
+        &self,
+        cands: NicheCandidateMap,
+        state: &mut EmitState,
+    ) -> BTreeMap<ValueId, VirtualNicheProduct> {
+        let mut out = BTreeMap::new();
+        for (v, (shape, kind)) in cands {
+            let lane_count = shape.fields() as usize;
+            let alloc_slot = |primary: String, state: &mut EmitState| -> VirtualNicheProductRep {
+                let mut lane_vars = Vec::with_capacity(lane_count);
+                lane_vars.push(primary);
+                for _ in 1..lane_count {
+                    lane_vars.push(state.alloc_temp(&self.plan.globals));
+                }
+                VirtualNicheProductRep::Slot { lane_vars }
+            };
+            let rep = match kind {
+                SentinelCandKind::Call => {
+                    let primary = if self.is_inline(v) {
+                        state.alloc_temp(&self.plan.globals)
+                    } else {
+                        self.name_of(v).expect("checked name").to_owned()
+                    };
+                    alloc_slot(primary, state)
+                }
+                SentinelCandKind::Phi => {
+                    let primary = self.name_of(v).expect("checked name").to_owned();
+                    alloc_slot(primary, state)
+                }
+                SentinelCandKind::Construct => {
+                    if self.is_inline(v) {
+                        VirtualNicheProductRep::InlineConstruct
+                    } else {
+                        let primary = self.name_of(v).expect("checked name").to_owned();
+                        alloc_slot(primary, state)
+                    }
+                }
+                SentinelCandKind::Alias(src) => {
+                    if self.is_inline(v) {
+                        VirtualNicheProductRep::InlineAlias(src)
+                    } else {
+                        let primary = self.name_of(v).expect("checked name").to_owned();
+                        alloc_slot(primary, state)
+                    }
+                }
+            };
+            out.insert(v, VirtualNicheProduct { shape, rep });
+        }
+        out
+    }
+
+    fn compute_virtual_niche_payloads(
+        &self,
+        virtuals: &BTreeMap<ValueId, VirtualNicheProduct>,
+    ) -> BTreeSet<ValueId> {
+        use crate::plan::abi_flat::{LaneComponent, NichePayloadShape, ProductNode};
+        use rcgjs_object::jir::repr::{Proj, RTerm};
+        use rcgjs_object::jir::semantic::{Callee, CastKind, DropGlue, UnaryOp};
+
+        let mut out = BTreeSet::new();
+        if virtuals.is_empty() {
+            return out;
+        }
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                let Some(x) = op.result else { continue };
+                let OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } = &op.kind
+                else {
+                    continue;
+                };
+                if self.is_inline(x)
+                    || self.plan.physical_slices.contains(&x)
+                    || self.plan.physical_slots.contains(&x)
+                    || self.name_of(x).is_none()
+                {
+                    continue;
+                }
+                let Some(vnp) = virtuals.get(base) else {
+                    continue;
+                };
+                if variant.unwrap_or(0) != vnp.shape.some_variant || *field != vnp.shape.some_field
+                {
+                    continue;
+                }
+                let needs_clone = crate::plan::abi_flat::niche_payload_needs_clone(
+                    self.table,
+                    &vnp.shape.payload,
+                );
+                let is_tagged = matches!(vnp.shape.payload, NichePayloadShape::Tagged(_));
+                let is_slice = matches!(
+                    &vnp.shape.payload,
+                    NichePayloadShape::Product(ProductNode::Leaf { components, .. })
+                        if components.as_slice()
+                            == [
+                                LaneComponent::Buffer,
+                                LaneComponent::Offset,
+                                LaneComponent::Length,
+                            ]
+                );
+                let is_product = matches!(
+                    &vnp.shape.payload,
+                    NichePayloadShape::Product(ProductNode::Product { .. })
+                );
+                if !is_tagged && !is_slice && !is_product {
+                    continue;
+                }
+                let x_ty = self.func.values[x].ty;
+                let mut aliases = BTreeSet::from([x]);
+                let mut ok = true;
+                loop {
+                    let before = aliases.len();
+                    for b in &self.func.blocks {
+                        for use_op in b.all_ops() {
+                            let propagates = match &use_op.kind {
+                                OpKind::Move(src) if aliases.contains(src) => true,
+                                OpKind::Copy(src) if !needs_clone && aliases.contains(src) => true,
+                                _ => false,
+                            };
+                            if propagates {
+                                if let Some(res) = use_op.result {
+                                    aliases.insert(res);
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if !ok || aliases.len() == before {
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let target_matches_return = self
+                    .target_abi
+                    .and_then(|sig| sig.result.as_ref())
+                    .is_some_and(|res| {
+                        res.ty == x_ty
+                            && ((is_slice && res.is_slice())
+                                || (is_tagged && res.tagged().is_some())
+                                || (is_product && res.recursive().is_some()))
+                    });
+                for b in &self.func.blocks {
+                    for use_op in b.all_ops() {
+                        if !use_op.kind.uses().into_iter().any(|u| aliases.contains(&u)) {
+                            continue;
+                        }
+                        let allowed = match &use_op.kind {
+                            OpKind::Move(src) if aliases.contains(src) => true,
+                            OpKind::Copy(src) if !needs_clone && aliases.contains(src) => true,
+                            OpKind::Drop {
+                                root: Root::Value(r),
+                                path,
+                                glue: DropGlue::None,
+                            } if aliases.contains(r) && path.is_empty() => true,
+                            OpKind::Field { base, variant, .. } if aliases.contains(base) => {
+                                if is_product {
+                                    variant.is_none()
+                                } else {
+                                    is_tagged
+                                }
+                            }
+                            OpKind::Discriminant(base) if is_tagged && aliases.contains(base) => {
+                                true
+                            }
+                            OpKind::Unary {
+                                op: UnaryOp::PtrMetadata,
+                                v,
+                                ..
+                            } if is_slice && aliases.contains(v) => true,
+                            OpKind::BorrowView {
+                                root: Root::Value(root),
+                                path,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Value(root),
+                                path,
+                                ..
+                            } if is_slice
+                                && aliases.contains(root)
+                                && crate::analysis::param_use::slice_path(path)
+                                && !path.iter().any(|p| matches!(p, Proj::Subslice { .. }))
+                                && path.len() > 1 =>
+                            {
+                                true
+                            }
+                            OpKind::Cast {
+                                kind:
+                                    CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                                v,
+                                to,
+                                ..
+                            } if is_slice
+                                && aliases.contains(v)
+                                && crate::analysis::param_use::is_sized_ptr_ty(self.table, *to) =>
+                            {
+                                true
+                            }
+                            OpKind::Call {
+                                callee: Callee::Direct { item, .. },
+                                args,
+                                host: None,
+                                ..
+                            } => {
+                                let Some(sig) = self.abi.and_then(|abi| abi.call_signature(*item))
+                                else {
+                                    ok = false;
+                                    break;
+                                };
+                                let positions: Vec<(usize, &crate::plan::abi_flat::FlatParam)> =
+                                    sig.jir_param_positions().collect();
+                                let mut forwarded = false;
+                                for (pos, arg) in args.iter().enumerate() {
+                                    if !aliases.contains(arg) {
+                                        continue;
+                                    }
+                                    let Some((_, param)) =
+                                        positions.iter().find(|(p, _)| *p == pos)
+                                    else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    let matches = (is_slice && param.is_slice())
+                                        || (is_tagged && param.tagged().is_some())
+                                        || (is_product && param.recursive().is_some());
+                                    if !matches {
+                                        ok = false;
+                                        break;
+                                    }
+                                    forwarded = true;
+                                }
+                                ok && forwarded
+                            }
+                            _ => false,
+                        };
+                        if !allowed {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                    match &b.term {
+                        RTerm::Return(Some(v)) if aliases.contains(v) => {
+                            if !target_matches_return {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            if b.term.uses().into_iter().any(|u| aliases.contains(&u)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    out.insert(x);
+                }
+            }
         }
         out
     }
@@ -1774,6 +2578,84 @@ impl<'a> JsCx<'a> {
         }
         self.state
             .virtual_sentinels
+            .as_ref()
+            .expect("populated above")
+    }
+
+    /// Companion lane temp (`lane_idx >= 1`) for `CopyOperand::Temp(index)` during parallel
+    /// edge-copy cycles on virtual niche products.
+    pub(super) fn copy_temp_niche_lane_var(&mut self, temp_index: u32, lane_idx: usize) -> String {
+        if let Some(existing) = self
+            .state
+            .copy_temp_niche_lanes
+            .get(&(temp_index, lane_idx))
+        {
+            return existing.clone();
+        }
+        let name = self.alloc_temp();
+        self.state
+            .copy_temp_niche_lanes
+            .insert((temp_index, lane_idx), name.clone());
+        name
+    }
+
+    /// Returns virtual `NicheProduct` metadata for `v`, if `v` is kept unboxed in this body.
+    pub(super) fn virtual_niche_product(&mut self, v: ValueId) -> Option<VirtualNicheProduct> {
+        self.ensure_virtual_niche_products().get(&v).cloned()
+    }
+
+    /// Returns the `NicheProductResultShape` of `v`, if `v` is kept unboxed in this body.
+    pub(super) fn virtual_niche_product_shape(
+        &mut self,
+        v: ValueId,
+    ) -> Option<crate::plan::abi_flat::NicheProductResultShape> {
+        self.ensure_virtual_niche_products()
+            .get(&v)
+            .map(|vnp| vnp.shape.clone())
+    }
+
+    /// Whether `x = Field(v, some_variant, some_field)` on a `VirtualNicheProduct` stays unboxed
+    /// in snapshot locals via `bind_tagged_expr`.
+    pub(super) fn is_virtual_niche_payload(&mut self, x: ValueId) -> bool {
+        let _ = self.ensure_virtual_niche_products();
+        self.state
+            .virtual_niche_payloads
+            .as_ref()
+            .is_some_and(|set| set.contains(&x))
+    }
+
+    /// Follows any `InlineAlias` chain to its backing `Slot` or `InlineConstruct` value.
+    pub(super) fn resolve_virtual_niche_product(&mut self, mut v: ValueId) -> ValueId {
+        let map = self.ensure_virtual_niche_products();
+        for _ in 0..32 {
+            match map.get(&v).map(|vnp| &vnp.rep) {
+                Some(VirtualNicheProductRep::InlineAlias(src)) => v = *src,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    fn ensure_virtual_niche_products(&mut self) -> &BTreeMap<ValueId, VirtualNicheProduct> {
+        if self.state.virtual_niche_products.is_none() {
+            let map = if self.env.sentinel_err_expr().is_none() {
+                BTreeMap::new()
+            } else if let Some((target_niche, mut cands)) =
+                self.env.collect_niche_product_candidates()
+            {
+                self.env
+                    .propagate_niche_product_aliases(target_niche.as_ref(), &mut cands);
+                self.env
+                    .build_virtual_niche_products(cands, &mut self.state)
+            } else {
+                BTreeMap::new()
+            };
+            let payloads = self.env.compute_virtual_niche_payloads(&map);
+            self.state.virtual_niche_payloads = Some(payloads);
+            self.state.virtual_niche_products = Some(map);
+        }
+        self.state
+            .virtual_niche_products
             .as_ref()
             .expect("populated above")
     }

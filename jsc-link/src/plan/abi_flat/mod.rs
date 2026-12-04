@@ -58,12 +58,15 @@ pub use rewrite::rewrite_callee;
 #[allow(unused_imports, reason = "re-exported for linker and flat-ABI tests")]
 pub use rewrite::rewrite_calls;
 #[allow(unused_imports, reason = "re-exported for flat-ABI lowering callers")]
-pub(crate) use shapes::sentinel_result_shape;
+pub(crate) use shapes::{
+    niche_payload_needs_clone, niche_product_result_shape, sentinel_result_shape,
+};
 #[allow(
     unused_imports,
     reason = "re-exported flat-ABI shape types for callers and tests"
 )]
 pub use shapes::{
     ByteStrParam, FlatParam, FlatParamKind, FlatResult, FlatResultKind, FlatSig, LaneComponent,
-    ParamAccess, ProductNode, RecursiveShape, SentinelResultShape, TaggedLane, TaggedShape,
+    NichePayloadShape, NicheProductResultShape, ParamAccess, ProductNode, RecursiveShape,
+    SentinelResultShape, TaggedLane, TaggedShape,
 };

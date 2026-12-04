@@ -39,6 +39,13 @@ enum SliceSlot {
     RecursiveField(usize, usize),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RetZeroMode {
+    Disallowed,
+    CheckBody,
+    AlwaysZero,
+}
+
 struct OffZeroBody<'a> {
     item: ItemId,
     trust_own_params: bool,
@@ -53,6 +60,7 @@ struct OffZeroBody<'a> {
     tracked_slices: Vec<ValueId>,
     tracked_ptrs: Vec<ValueId>,
     ret_candidate: bool,
+    always_zero_ret: bool,
     returns: Vec<ValueId>,
 }
 
@@ -73,12 +81,12 @@ pub(super) fn specialize_zero_offset_slices(ctx: ZeroOffsetContext<'_>, plan: &m
     let reachable = compute_reachable_items(&ctx, plan);
     let collected = collect_bodies(&ctx, plan, reachable.as_ref());
     let (mut param_zero, mut ret_zero) = seed_fixpoint_sets(&collected, plan);
-    if param_zero.is_empty() {
+    if param_zero.is_empty() && !(plan.has_slice_result() && !ret_zero.is_empty()) {
         return;
     }
 
     solve_zero_offset_fixpoint(&collected.bodies, &mut param_zero, &mut ret_zero);
-    apply_zero_offset_results(&param_zero, ctx.funcs, plan);
+    apply_zero_offset_results(&collected, &param_zero, &ret_zero, ctx.funcs, plan);
 }
 
 fn compute_reachable_items(
@@ -195,11 +203,10 @@ fn collect_bodies<'a>(
                      name: &JsName,
                      item: ItemId,
                      trust_own_params: bool,
-                     ret_allowed: bool,
+                     ret_mode: RetZeroMode,
                      func: &'a Func,
                      types: &'a TypeTable| {
-        let body =
-            build_off_zero_body(name, item, trust_own_params, ret_allowed, func, types, plan);
+        let body = build_off_zero_body(name, item, trust_own_params, ret_mode, func, types, plan);
         for &(callee, _) in &body.calls {
             collected.callee_has_sites.insert(callee);
         }
@@ -257,15 +264,35 @@ fn collect_bodies<'a>(
             )
             .is_none();
         let trust_own_params = !entry_targeted && (in_place_flat || internal_non_flat);
-        let ret_allowed = !ctx.excluded.contains(&func.item)
-            && matches!(semantic, Some(BodySemantic::Ordinary))
-            && !plan.clones().values().any(|src| src == name);
+        let ret_mode =
+            if ctx.excluded.contains(&func.item) || plan.clones().values().any(|src| src == name) {
+                RetZeroMode::Disallowed
+            } else if matches!(
+                semantic,
+                Some(BodySemantic::Standard(
+                    StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice
+                ))
+            ) {
+                RetZeroMode::AlwaysZero
+            } else if matches!(
+                semantic,
+                Some(
+                    BodySemantic::Ordinary
+                        | BodySemantic::Standard(
+                            StandardOperation::VecAsSlice | StandardOperation::VecAsMutSlice,
+                        )
+                )
+            ) {
+                RetZeroMode::CheckBody
+            } else {
+                RetZeroMode::Disallowed
+            };
         push_body(
             &mut collected,
             name,
             func.item,
             trust_own_params,
-            ret_allowed,
+            ret_mode,
             func,
             types,
         );
@@ -297,12 +324,46 @@ fn collect_bodies<'a>(
             collected.entry_targeted_items.insert(clone_item);
         }
         let trust_own_params = !entry_targeted && plan.target_name(clone_item) == Some(clone_name);
+        let source_semantic = ctx
+            .table
+            .get(source_name)
+            .and_then(|it| it.jir.body.as_ref())
+            .map(|b| b.semantic);
+        let clone_ret_mode = if ctx.excluded.contains(&clone_item)
+            || ctx.excluded.contains(&func.item)
+            || plan.target_name(clone_item) != Some(clone_name)
+            || !plan
+                .flat_map()
+                .get(&clone_item)
+                .is_some_and(|sig| sig.result.as_ref().is_some_and(|r| r.is_slice()))
+        {
+            RetZeroMode::Disallowed
+        } else if matches!(
+            source_semantic,
+            Some(BodySemantic::Standard(
+                StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice
+            ))
+        ) {
+            RetZeroMode::AlwaysZero
+        } else if matches!(
+            source_semantic,
+            Some(
+                BodySemantic::Ordinary
+                    | BodySemantic::Standard(
+                        StandardOperation::VecAsSlice | StandardOperation::VecAsMutSlice,
+                    )
+            )
+        ) {
+            RetZeroMode::CheckBody
+        } else {
+            RetZeroMode::Disallowed
+        };
         push_body(
             &mut collected,
             clone_name,
             clone_item,
             trust_own_params,
-            false,
+            clone_ret_mode,
             func,
             types,
         );
@@ -353,7 +414,7 @@ fn seed_fixpoint_sets(
             }
         }
     }
-    if param_zero.is_empty() {
+    if param_zero.is_empty() && !plan.has_slice_result() {
         return (param_zero, BTreeSet::new());
     }
 
@@ -439,6 +500,7 @@ fn solve_zero_offset_fixpoint(
 
             let mut changed_items: Vec<ItemId> = Vec::new();
             if body.ret_candidate
+                && !body.always_zero_ret
                 && ret_zero.contains(&body.item)
                 && !body.returns.iter().all(|v| slice_zero.contains(v))
             {
@@ -496,7 +558,9 @@ fn solve_zero_offset_fixpoint(
 }
 
 fn apply_zero_offset_results(
+    collected: &CollectedBodies<'_>,
     param_zero: &BTreeSet<(ItemId, SliceSlot)>,
+    ret_zero: &BTreeSet<ItemId>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     plan: &mut AbiPlan,
 ) {
@@ -511,6 +575,21 @@ fn apply_zero_offset_results(
         if changed {
             updated_items.insert(item);
         }
+    }
+    let mut narrowed_result = false;
+    for &item in ret_zero {
+        if collected.untrusted_callees.contains(&item)
+            || collected.entry_targeted_items.contains(&item)
+        {
+            continue;
+        }
+        if plan.mark_zero_offset_slice_result(item) {
+            updated_items.insert(item);
+            narrowed_result = true;
+        }
+    }
+    if narrowed_result {
+        plan.recompute_registers();
     }
     for item in updated_items {
         plan.refresh_decision_for_item(item, funcs);
@@ -554,7 +633,7 @@ fn build_off_zero_body<'a>(
     name: &JsName,
     item: ItemId,
     trust_own_params: bool,
-    ret_allowed: bool,
+    ret_mode: RetZeroMode,
     func: &'a Func,
     types: &'a TypeTable,
     plan: &AbiPlan,
@@ -679,7 +758,7 @@ fn build_off_zero_body<'a>(
         }
     }
 
-    let ret_candidate = ret_allowed
+    let ret_candidate = ret_mode != RetZeroMode::Disallowed
         && !has_void_return
         && !returns.is_empty()
         && slice_element_ty(types, func.sig.result).is_some();
@@ -698,6 +777,7 @@ fn build_off_zero_body<'a>(
         tracked_slices,
         tracked_ptrs,
         ret_candidate,
+        always_zero_ret: ret_candidate && ret_mode == RetZeroMode::AlwaysZero,
         returns,
     }
 }

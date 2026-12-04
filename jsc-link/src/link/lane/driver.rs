@@ -1539,6 +1539,7 @@ impl<'a> LaneDriver<'a> {
                     self.opts,
                     &abi_excluded,
                     self.indexes.fat_str,
+                    Some(&self.indexes.heap),
                 )
             })
         };

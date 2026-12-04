@@ -443,6 +443,8 @@ fn standard_effects(operation: StandardOperation) -> Option<Effects> {
         | StandardOperation::CharToString
         | StandardOperation::StrToLowercase
         | StandardOperation::StrToUppercase
+        | StandardOperation::StrByteAt
+        | StandardOperation::StrSliceUnchecked
         | StandardOperation::FormatArgumentNewDisplay
         | StandardOperation::FormatArgumentNewLowerHex
         | StandardOperation::FormatArgumentNewUpperHex

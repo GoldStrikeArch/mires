@@ -75,7 +75,10 @@ fn decide_local(plan: &AbiPlan, delta: LocalDelta) -> Result<(), &'static str> {
         || plan.has_off_zero_slice()
         || plan.has_i64_pair_abi()
         || plan.has_byte_str_abi()
-        || plan.has_sentinel_result();
+        || plan.has_sentinel_result()
+        || plan.has_niche_product_result()
+        || plan.has_slice_result()
+        || plan.has_recursive_result();
     let alloc_win = delta.delta_loop_alloc < 0 || delta.delta_alloc < 0;
     let size_win = delta.delta_min < 0 && delta.delta_alloc <= 0 && delta.delta_loop_alloc <= 0;
     let exempt_ok = speed_exempt

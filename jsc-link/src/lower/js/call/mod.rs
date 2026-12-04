@@ -306,6 +306,18 @@ impl JsCx<'_> {
         let CallSemantic::Standard(operation) = semantic else {
             return Ok(None);
         };
+        if let Callee::Direct { item, .. } = callee {
+            if self
+                .abi
+                .and_then(|abi| abi.call_signature(*item))
+                .and_then(|sig| sig.result.as_ref())
+                .is_some_and(|result| {
+                    result.sentinel().is_some() || result.niche_product().is_some()
+                })
+            {
+                return Ok(None);
+            }
+        }
 
         // Phase 12D's opt-in exact numeric storage is value-local, so it is intercepted at the
         // prepared caller rather than changing the shared `Vec::with_capacity`/`Vec::push` bodies
@@ -532,61 +544,108 @@ impl JsCx<'_> {
         let tagged = physical
             .and_then(|sig| sig.result.as_ref())
             .and_then(|result| result.tagged());
+        let is_slice_result = physical
+            .and_then(|sig| sig.result.as_ref())
+            .is_some_and(|result| result.is_slice());
         let recursive = physical
             .and_then(|sig| sig.result.as_ref())
-            .and_then(|result| result.recursive());
+            .and_then(|result| {
+                result
+                    .recursive()
+                    .cloned()
+                    .or_else(|| result.slice_as_recursive())
+            });
         let i64_pair = physical
             .and_then(|sig| sig.result.as_ref())
             .is_some_and(|result| result.is_i64_pair());
         if tagged.is_none() && recursive.is_none() && !i64_pair {
             return Ok(Lowered::value(call));
         }
-        if op.result.is_none() {
-            return Ok(Lowered::Done(vec![jsast::expr_stmt(call)]));
-        }
         let spills = self.spills;
         if i64_pair {
+            if op.result.is_none() {
+                return Ok(Lowered::Done(vec![jsast::expr_stmt(call)]));
+            }
             let (bind_lo, lo) = self.temp(call);
             let (bind_hi, hi) = self.temp(jsast::id(emit::spill_name_of(spills, 1)));
             return Ok(Lowered::Pair(vec![bind_lo, bind_hi], (lo, hi)));
         }
-        // The call runs before any spill read, then every lane is copied into a local: another
-        // flattened call may reuse the module-scope registers before this value is consumed. The
-        // ordinary object below is only a virtual semantic description; `emit` caches it, and
-        // member folding erases it on the field-only/forwarded uses whose proof admitted this
-        // result ABI.
-        let (bind, tag) = self.temp(call);
-        let mut prelude = vec![bind];
         let fields = tagged.map_or_else(
-            || recursive.expect("one physical result shape").fields(),
+            || {
+                recursive
+                    .as_ref()
+                    .expect("one physical result shape")
+                    .fields()
+            },
             |tagged| tagged.fields(),
         );
+        let may_hold_obj = match (tagged, recursive.as_ref()) {
+            (Some(tagged), None) => value::tagged_lane_may_hold_object(self.table, tagged),
+            (None, Some(recursive)) => {
+                value::product_node_lane_may_hold_object(self.table, &recursive.root)
+            }
+            _ => Vec::new(),
+        };
+        if op.result.is_none() {
+            let mut stmts = vec![jsast::expr_stmt(call)];
+            for index in 1..fields {
+                if may_hold_obj.get(index as usize).copied().unwrap_or(false) {
+                    stmts.push(jsast::assign_stmt(
+                        jsast::id(emit::spill_name_of(spills, index)),
+                        jsast::undefined(),
+                    ));
+                }
+            }
+            return Ok(Lowered::Done(stmts));
+        }
+        // The call runs before any spill read, then every lane is copied into a local: another
+        // flattened call may reuse the module-scope registers before this value is consumed.
+        // Object-holding spill registers are cleared to `undefined` right after capture so GC
+        // does not retain dead references across calls. Unboxed callers keep the result as a
+        // virtual semantic description (`Lowered::Virtual`); escaping `Recursive`/`Slice` callers
+        // materialize the canonical object once (`Lowered::Value`).
+        let (bind, tag) = self.temp(call);
+        let mut prelude = vec![bind];
         let payloads: Vec<Expr> = (1..fields)
             .map(|index| {
-                let (bind, payload) = self.temp(jsast::id(emit::spill_name_of(spills, index)));
+                let spill = jsast::id(emit::spill_name_of(spills, index));
+                let (bind, payload) = self.temp(spill.clone());
                 prelude.push(bind);
+                if may_hold_obj.get(index as usize).copied().unwrap_or(false) {
+                    prelude.push(jsast::assign_stmt(spill, jsast::undefined()));
+                }
                 payload
             })
             .collect();
-        let value = match (tagged, recursive) {
-            (Some(tagged), None) => {
+        let op_result = op.result.expect("checked above");
+        if let Some(tagged) = tagged {
+            let Some(value) =
                 value::tagged_product_value(self.table, self.interns, tagged, tag, payloads)
-            }
-            (None, Some(recursive)) => {
-                let mut lanes = Vec::with_capacity(fields as usize);
-                lanes.push(tag);
-                lanes.extend(payloads);
-                value::recursive_product_value(self.table, self.interns, recursive, lanes)
-            }
-            _ => None,
-        };
-        let Some(value) = value else {
+            else {
+                return Err(decline(
+                    OpClass::Call,
+                    "physical result has an unprintable product shape",
+                ));
+            };
+            return Ok(Lowered::Virtual(prelude, value));
+        }
+        let recursive = recursive.expect("checked above");
+        let mut lanes = Vec::with_capacity(fields as usize);
+        lanes.push(tag);
+        lanes.extend(payloads);
+        let Some(value) =
+            value::recursive_product_value(self.table, self.interns, &recursive, lanes)
+        else {
             return Err(decline(
                 OpClass::Call,
                 "physical result has an unprintable product shape",
             ));
         };
-        Ok(Lowered::Virtual(prelude, value))
+        if self.is_flat_result_unboxed_at_site(op_result, is_slice_result) {
+            Ok(Lowered::Virtual(prelude, value))
+        } else {
+            Ok(Lowered::Value(prelude, value))
+        }
     }
 
     fn emit_runtime_call(

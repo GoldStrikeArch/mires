@@ -16,7 +16,9 @@ use rcgjs_object::jir::types::{
 use rcgjs_object::jsast::{self, BinOp, Expr, UnOp};
 
 use crate::item::{JsName, LinkItem};
-use crate::plan::abi_flat::{LaneComponent, ProductNode, RecursiveShape, TaggedShape};
+use crate::plan::abi_flat::{
+    LaneComponent, NichePayloadShape, ProductNode, RecursiveShape, TaggedShape,
+};
 
 /// The key an enum object carries its variant name under (`value.rs:211`).
 pub const TAG: &str = "TAG";
@@ -271,6 +273,27 @@ pub fn tagged_product_keys(
     Some(keys)
 }
 
+fn variants_present_cond(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    tag: &Expr,
+    present_variants: &[u32],
+) -> Option<Expr> {
+    let mut present = present_variants.iter().map(|variant| {
+        Some(jsast::binary(
+            BinOp::StrictEq,
+            tag.clone(),
+            variant_tag(table, interns, ty, *variant)?,
+        ))
+    });
+    let mut condition = present.next()??;
+    for next in present {
+        condition = jsast::binary(BinOp::Or, condition, next?);
+    }
+    Some(condition)
+}
+
 /// A canonical tagged enum value projected to `tag, payload...` expressions.
 pub fn tagged_product_lanes(
     table: &TypeTable,
@@ -279,10 +302,11 @@ pub fn tagged_product_lanes(
     value: Expr,
 ) -> Option<Vec<Expr>> {
     let repr = table.enum_repr(table.peeled(shape.ty))?;
-    let mut lanes = Vec::with_capacity(shape.fields() as usize);
+    let total_variants = enum_variants(table, shape.ty).len();
     let tag = tag_expr(repr, value.clone());
-    lanes.push(tag.clone());
-    for lane in &shape.lanes {
+    let mut slots: Vec<Option<Expr>> = vec![None; shape.payload_lanes as usize];
+
+    for (lane_idx, lane) in shape.lanes.iter().enumerate() {
         let field = table.field(shape.ty, Some(lane.variant), lane.field)?;
         let mut projected = Vec::with_capacity(lane.node.fields() as usize);
         project_product_node(
@@ -292,30 +316,62 @@ pub fn tagged_product_lanes(
             field_expr(interns, value.clone(), field.key),
             &mut projected,
         )?;
-        // A fieldless variant has no payload property. Scalar reads of that absent property are
-        // harmless `undefined`, but a nested payload would otherwise evaluate
-        // `undefined.field` before its tag can be inspected. Guard the whole projection lazily;
-        // keys present with the same shape in both variants need no guard.
-        if lane.present_variants.len() < enum_variants(table, shape.ty).len() {
-            let mut present = lane.present_variants.iter().map(|variant| {
-                Some(jsast::binary(
-                    BinOp::StrictEq,
-                    tag.clone(),
-                    variant_tag(table, interns, shape.ty, *variant)?,
-                ))
-            });
-            let mut condition = present.next()??;
-            for next in present {
-                condition = jsast::binary(BinOp::Or, condition, next?);
-            }
-            lanes.extend(
-                projected
-                    .into_iter()
-                    .map(|value| jsast::cond(condition.clone(), value, jsast::undefined())),
-            );
-        } else {
-            lanes.extend(projected);
+        let start = lane.slot_offset as usize;
+        let end = start + projected.len();
+        if end > slots.len() {
+            return None;
         }
+        let shares_slot = shape.lanes.iter().enumerate().any(|(other_idx, other)| {
+            if other_idx == lane_idx {
+                return false;
+            }
+            let ostart = other.slot_offset as usize;
+            let oend = ostart + other.node.fields() as usize;
+            start < oend && ostart < end
+        });
+        let partial = lane.present_variants.len() < total_variants;
+        let cond = if partial {
+            Some(variants_present_cond(
+                table,
+                interns,
+                shape.ty,
+                &tag,
+                &lane.present_variants,
+            )?)
+        } else {
+            None
+        };
+        for (k, expr) in projected.into_iter().enumerate() {
+            let slot = &mut slots[start + k];
+            *slot = match slot.take() {
+                None => {
+                    if let Some(ref cond) = cond {
+                        let simple_value_leaf = matches!(
+                            &lane.node,
+                            ProductNode::Leaf { components, .. }
+                                if components.as_slice() == [LaneComponent::Value]
+                        );
+                        if shares_slot || !simple_value_leaf {
+                            Some(jsast::cond(cond.clone(), expr, jsast::undefined()))
+                        } else {
+                            Some(expr)
+                        }
+                    } else {
+                        Some(expr)
+                    }
+                }
+                Some(prev) => {
+                    let cond = cond.clone()?;
+                    Some(jsast::cond(cond, expr, prev))
+                }
+            };
+        }
+    }
+
+    let mut lanes = Vec::with_capacity(1 + slots.len());
+    lanes.push(tag);
+    for slot in slots {
+        lanes.push(slot.unwrap_or_else(jsast::undefined));
     }
     Some(lanes)
 }
@@ -331,22 +387,219 @@ pub fn tagged_product_value(
     tag: Expr,
     payloads: Vec<Expr>,
 ) -> Option<Expr> {
-    if payloads.len() + 1 != shape.fields() as usize {
+    if payloads.len() != shape.payload_lanes as usize {
         return None;
     }
-    let mut payloads = payloads.into_iter();
     let mut entries = Vec::with_capacity(shape.lanes.len() + 1);
     entries.push((TAG.to_owned(), tag));
     for lane in &shape.lanes {
         let field = table.field(shape.ty, Some(lane.variant), lane.field)?;
         let key = field_key_name(interns, field.key)?;
-        let value = rebuild_product_node(table, interns, &lane.node, &mut payloads)?;
+        let start = lane.slot_offset as usize;
+        let end = start + lane.node.fields() as usize;
+        let slice = payloads.get(start..end)?;
+        let mut iter = slice.iter().cloned();
+        let value = rebuild_product_node(table, interns, &lane.node, &mut iter)?;
+        if iter.next().is_some() {
+            return None;
+        }
         entries.push((key, value));
     }
-    if payloads.next().is_some() {
+    Some(jsast::object(entries))
+}
+
+/// Rebuilds a canonical JS enum object from physical `(tag, payloads...)` at an escaping call
+/// site (e.g. an escaping caller of `NicheProduct(Tagged)`), guarding any shared-slot inactive
+/// fields to `undefined` and normalizing uniform `IntTag` shapes when `optimized`.
+pub fn tagged_product_canonical_value(
+    table: &TypeTable,
+    interns: &Interns,
+    shape: &TaggedShape,
+    tag: Expr,
+    payloads: Vec<Expr>,
+    optimized: bool,
+) -> Option<Expr> {
+    if payloads.len() != shape.payload_lanes as usize {
         return None;
     }
-    Some(jsast::object(entries))
+    let total_variants = enum_variants(table, shape.ty).len();
+    let has_reuse = shape.has_slot_reuse();
+    let mut entries = Vec::with_capacity(shape.lanes.len() + 1);
+    entries.push((TAG.to_owned(), tag.clone()));
+    for lane in &shape.lanes {
+        let field = table.field(shape.ty, Some(lane.variant), lane.field)?;
+        let key = field_key_name(interns, field.key)?;
+        if key == "__proto__" {
+            return None;
+        }
+        let start = lane.slot_offset as usize;
+        let end = start + lane.node.fields() as usize;
+        let slice = payloads.get(start..end)?;
+        let mut iter = slice.iter().cloned();
+        let mut value = rebuild_product_node(table, interns, &lane.node, &mut iter)?;
+        if iter.next().is_some() {
+            return None;
+        }
+        if has_reuse && lane.present_variants.len() < total_variants {
+            let cond =
+                variants_present_cond(table, interns, shape.ty, &tag, &lane.present_variants)?;
+            value = jsast::cond(cond, value, jsast::undefined());
+        }
+        entries.push((key, value));
+    }
+    let obj = jsast::object(entries);
+    Some(if optimized {
+        pad_uniform_int_tag_expr(table, interns, table.peeled(shape.ty), obj)
+    } else {
+        obj
+    })
+}
+
+/// The top-level keys read by a [`NichePayloadShape`].
+pub fn niche_payload_keys(
+    table: &TypeTable,
+    interns: &Interns,
+    payload: &NichePayloadShape,
+) -> Option<Vec<String>> {
+    match payload {
+        NichePayloadShape::Product(root) => {
+            let shape = RecursiveShape {
+                ty: TypeId(0),
+                root: root.clone(),
+                fields: Vec::new(),
+            };
+            recursive_product_keys(table, interns, &shape)
+        }
+        NichePayloadShape::Tagged(tagged) => tagged_product_keys(table, interns, tagged),
+    }
+}
+
+/// Projects a canonical `Some` payload value of a [`NichePayloadShape`] into its physical lanes.
+pub fn niche_payload_lanes(
+    table: &TypeTable,
+    interns: &Interns,
+    payload: &NichePayloadShape,
+    value: Expr,
+) -> Option<Vec<Expr>> {
+    match payload {
+        NichePayloadShape::Product(root) => {
+            let mut lanes = Vec::with_capacity(root.fields() as usize);
+            project_product_node(table, interns, root, value, &mut lanes)?;
+            Some(lanes)
+        }
+        NichePayloadShape::Tagged(tagged) => tagged_product_lanes(table, interns, tagged, value),
+    }
+}
+
+/// Rebuilds a virtual JS expression for a [`NichePayloadShape`] from its physical lanes.
+pub fn niche_payload_value(
+    table: &TypeTable,
+    interns: &Interns,
+    payload: &NichePayloadShape,
+    mut lanes: Vec<Expr>,
+) -> Option<Expr> {
+    if lanes.len() != payload.fields() as usize {
+        return None;
+    }
+    match payload {
+        NichePayloadShape::Product(root) => {
+            let mut iter = lanes.into_iter();
+            let value = rebuild_product_node(table, interns, root, &mut iter)?;
+            iter.next().is_none().then_some(value)
+        }
+        NichePayloadShape::Tagged(tagged) => {
+            let tag = lanes.remove(0);
+            tagged_product_value(table, interns, tagged, tag, lanes)
+        }
+    }
+}
+
+/// Rebuilds a canonical JS value for a [`NichePayloadShape`] at an escaping call site.
+pub fn niche_payload_canonical_value(
+    table: &TypeTable,
+    interns: &Interns,
+    payload: &NichePayloadShape,
+    mut lanes: Vec<Expr>,
+    optimized: bool,
+) -> Option<Expr> {
+    if lanes.len() != payload.fields() as usize {
+        return None;
+    }
+    match payload {
+        NichePayloadShape::Product(root) => {
+            let mut iter = lanes.into_iter();
+            let value = rebuild_product_node(table, interns, root, &mut iter)?;
+            iter.next().is_none().then_some(value)
+        }
+        NichePayloadShape::Tagged(tagged) => {
+            let tag = lanes.remove(0);
+            tagged_product_canonical_value(table, interns, tagged, tag, lanes, optimized)
+        }
+    }
+}
+
+fn is_gc_free_js_primitive(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = table.get(table.peeled(ty)) else {
+        return false;
+    };
+    matches!(
+        desc.kind,
+        TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float { .. }
+    ) || desc.js.is_primitive_enum
+}
+
+/// Per-lane flags indicating whether each physical lane of `node` may hold a JS heap object
+/// (buffer, array, object, string) that should be cleared (`$rK = undefined`) from spill globals.
+pub fn product_node_lane_may_hold_object(table: &TypeTable, node: &ProductNode) -> Vec<bool> {
+    fn walk(table: &TypeTable, node: &ProductNode, out: &mut Vec<bool>) {
+        match node {
+            ProductNode::Zst { .. } => {}
+            ProductNode::Leaf { ty, components } => {
+                for comp in components {
+                    out.push(match comp {
+                        LaneComponent::Offset | LaneComponent::Length => false,
+                        LaneComponent::Buffer => true,
+                        LaneComponent::Value => !is_gc_free_js_primitive(table, *ty),
+                    });
+                }
+            }
+            ProductNode::Product { fields, .. } => {
+                for child in fields {
+                    walk(table, child, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(node.fields() as usize);
+    walk(table, node, &mut out);
+    out
+}
+
+/// Per-lane flags (tag lane 0 first, then payload slots) indicating whether each physical lane of
+/// `shape` may hold a JS heap object.
+pub fn tagged_lane_may_hold_object(table: &TypeTable, shape: &TaggedShape) -> Vec<bool> {
+    let mut out = vec![false; shape.fields() as usize];
+    for lane in &shape.lanes {
+        let sub = product_node_lane_may_hold_object(table, &lane.node);
+        let start = 1 + lane.slot_offset as usize;
+        for (k, may_hold) in sub.into_iter().enumerate() {
+            if let Some(slot) = out.get_mut(start + k) {
+                *slot |= may_hold;
+            }
+        }
+    }
+    out
+}
+
+/// Per-lane flags indicating whether each physical lane of `payload` may hold a JS heap object.
+pub fn niche_payload_lane_may_hold_object(
+    table: &TypeTable,
+    payload: &NichePayloadShape,
+) -> Vec<bool> {
+    match payload {
+        NichePayloadShape::Product(node) => product_node_lane_may_hold_object(table, node),
+        NichePayloadShape::Tagged(tagged) => tagged_lane_may_hold_object(table, tagged),
+    }
 }
 
 /// The top-level keys a recursive product reads, one per physical lane.
@@ -484,7 +737,11 @@ fn rebuild_product_node(
                         .enumerate()
                         .map(|(field, value)| {
                             let key = product_field_key(table, *ty, field as u32)?;
-                            Some((field_key_name(interns, key)?, value))
+                            let name = field_key_name(interns, key)?;
+                            if name == "__proto__" {
+                                return None;
+                            }
+                            Some((name, value))
                         })
                         .collect::<Option<Vec<_>>>()?;
                     Some(jsast::object(entries))
@@ -819,7 +1076,22 @@ pub fn pad_uniform_int_tag_expr(
 pub fn field_expr(interns: &Interns, base: Expr, key: FieldKey) -> Expr {
     match key {
         FieldKey::Name(id) => jsast::member(base, interns.str(id).unwrap_or("")),
-        FieldKey::Index(i) => jsast::index(base, jsast::num(i as f64)),
+        FieldKey::Index(i) => {
+            if let Expr::Array(ref items) = base {
+                let idx = i as usize;
+                if idx < items.len()
+                    && items
+                        .iter()
+                        .enumerate()
+                        .all(|(j, item)| j == idx || jsast::is_droppable(item))
+                {
+                    if let Expr::Array(mut items) = base {
+                        return items.swap_remove(idx);
+                    }
+                }
+            }
+            jsast::index(base, jsast::num(i as f64))
+        }
         FieldKey::Transparent => base,
     }
 }
