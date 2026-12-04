@@ -26,6 +26,7 @@
 #     Pass `--skip-known-bugs` to skip only cells documented in `examples/apps/discovered-bugs.json`.
 
 set -euo pipefail
+unset CARGO_INCREMENTAL
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
@@ -256,7 +257,11 @@ for app in "${APPS[@]}"; do
 			check_npm_dir="$out_dir"
 		fi
 
-		echo "==> [$app] 3.${profile} Building with cargo mires build --profile $profile (RCGJS_WITNESS_CHECK=1${extra_flags[0]+ ${extra_flags[*]}})"
+		flags_label="RCGJS_WITNESS_CHECK=1"
+		if [ "${#extra_flags[@]}" -gt 0 ]; then
+			flags_label="${flags_label} ${extra_flags[*]}"
+		fi
+		echo "==> [$app] 3.${profile} Building with cargo mires build --profile $profile (${flags_label})"
 		build_json_file="$tmp/build-$app-$profile.json"
 		build_err_file="$tmp/build-$app-$profile.err"
 

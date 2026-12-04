@@ -359,15 +359,58 @@ fn check_bounds_numeric(
         });
     };
     if idx_iv.hi <= index_hi && len_iv.lo >= length_lo {
-        Ok(())
-    } else {
-        Err(WitnessError::NumericBoundUnproven {
-            claimed_index_hi: index_hi,
-            claimed_length_lo: length_lo,
-            derived_index_hi: Some(idx_iv.hi),
-            derived_length_lo: Some(len_iv.lo),
-        })
+        return Ok(());
     }
+    // Same-block shared-`cond` fallback (mirroring `check_bounds_dominating`): when a constant
+    // length causes `range::prove` to emit `BoundsFact::Numeric` for a second bounds check in
+    // `site.block` that shared `cond = Lt(site.index, site.length)` with an earlier surviving
+    // `Assert(cond)` in the same block, `estimate_site_pos` falls back to `cond`'s `Lt` before
+    // the surviving assert. Re-locate strictly after the surviving assert only when
+    // `same_block_shared_cond_site_pos` proves no orphaned `Lt` and no pre-assert indexing use.
+    for (assert_pos, op) in cx.func.blocks[site.block].all_ops().enumerate() {
+        let OpKind::Assert {
+            cond,
+            expected: true,
+            msg: rcgjs_object::jir::repr::RAssertMessage::BoundsCheck { .. },
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if site_pos.is_some_and(|p| assert_pos < p) {
+            continue;
+        }
+        let cond_matches_site = matches!(
+            cx.def_kind(intervals.canon(*cond)),
+            Some(OpKind::Binary {
+                op: BinaryOp::Lt,
+                l,
+                r,
+                ..
+            }) if intervals.same_term(*l, site.index) && intervals.same_term(*r, site.length)
+        );
+        if !cond_matches_site {
+            continue;
+        }
+        if let Some(refined) =
+            same_block_shared_cond_site_pos(cx.func, intervals, site, *cond, assert_pos)
+        {
+            if let (Some(r_idx), Some(r_len)) = (
+                intervals.interval_at_site(site.index, site.block, Some(refined)),
+                intervals.interval_at_site(site.length, site.block, Some(refined)),
+            ) {
+                if r_idx.hi <= index_hi && r_len.lo >= length_lo {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(WitnessError::NumericBoundUnproven {
+        claimed_index_hi: index_hi,
+        claimed_length_lo: length_lo,
+        derived_index_hi: Some(idx_iv.hi),
+        derived_length_lo: Some(len_iv.lo),
+    })
 }
 
 #[allow(

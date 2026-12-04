@@ -3759,7 +3759,7 @@ mod tests {
             js: mk_js(REF_U32, false),
         });
 
-        let build = |use_between_lt_and_assert: bool| {
+        let build = |use_between_lt_and_assert: bool, const_len: Option<u128>| {
             let mut b = FuncBuilder::new(
                 ItemId {
                     definition: DefinitionId {
@@ -3770,14 +3770,26 @@ mod tests {
                 },
                 Signature {
                     abi: AbiSignature::default(),
-                    arguments: vec![REF_SLICE, U32, U32],
+                    arguments: if const_len.is_some() {
+                        vec![REF_SLICE, U32]
+                    } else {
+                        vec![REF_SLICE, U32, U32]
+                    },
                     result: U32,
                 },
             );
             let entry = FuncBuilder::ENTRY;
             let slice = b.param(REF_SLICE, OriginId(0));
             let idx = b.param(U32, OriginId(0));
-            let len = b.param(U32, OriginId(0));
+            let len = match const_len {
+                Some(c) => b.op(
+                    entry,
+                    OpKind::Const(ConstTree::Scalar { bits: c, bytes: 4 }),
+                    U32,
+                    OriginId(0),
+                ),
+                None => b.param(U32, OriginId(0)),
+            };
             let cond = b.op(
                 entry,
                 OpKind::Binary {
@@ -3838,7 +3850,7 @@ mod tests {
             (b.finish(), entry, idx, len, cond)
         };
 
-        let (ok_func, entry, idx, len, cond) = build(false);
+        let (ok_func, entry, idx, len, cond) = build(false, None);
         let ok_w = [Witness::BoundsRemoved {
             block: entry,
             index: idx,
@@ -3857,7 +3869,7 @@ mod tests {
             "shared-cond same-block duplicate bounds check after Assert must verify: {ok_res:?}"
         );
 
-        let (bad_func, entry_b, idx_b, len_b, cond_b) = build(true);
+        let (bad_func, entry_b, idx_b, len_b, cond_b) = build(true, None);
         let bad_w = [Witness::BoundsRemoved {
             block: entry_b,
             index: idx_b,
@@ -3873,6 +3885,39 @@ mod tests {
         assert!(
             check_all(&bad_w, &bad_func, &tbl).is_err(),
             "indexing use between Lt and surviving Assert must fail closed"
+        );
+
+        // Constant length (`2`) produces `BoundsFact::Numeric` instead of `BoundsFact::Dominating`
+        // (`lyon_tessellation` under `RCGJS_WITNESS_STRICT=1`).
+        let (ok_num_func, entry_n, idx_n, len_n, _) = build(false, Some(2));
+        let ok_num_w = [Witness::BoundsRemoved {
+            block: entry_n,
+            index: idx_n,
+            length: len_n,
+            fact: BoundsFact::Numeric {
+                index_hi: 1,
+                length_lo: 2,
+            },
+        }];
+        let ok_num_res = check_all(&ok_num_w, &ok_num_func, &tbl);
+        assert!(
+            ok_num_res.is_ok(),
+            "shared-cond same-block constant-length Numeric witness must verify: {ok_num_res:?}"
+        );
+
+        let (bad_num_func, entry_nb, idx_nb, len_nb, _) = build(true, Some(2));
+        let bad_num_w = [Witness::BoundsRemoved {
+            block: entry_nb,
+            index: idx_nb,
+            length: len_nb,
+            fact: BoundsFact::Numeric {
+                index_hi: 1,
+                length_lo: 2,
+            },
+        }];
+        assert!(
+            check_all(&bad_num_w, &bad_num_func, &tbl).is_err(),
+            "indexing use between Lt and surviving Assert must fail closed for Numeric witness too"
         );
     }
 }

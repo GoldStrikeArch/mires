@@ -34,8 +34,8 @@ jobs:
       - name: Lint shell scripts
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
-          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
+          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
+          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
 
   deny:
     runs-on: ubuntu-latest
@@ -229,6 +229,10 @@ jobs:
         run: bash scripts/metamorphic-test.sh --fast --skip-build -j 4
       - name: Differential fuzz smoke check (Node)
         run: bash scripts/fuzz/run.sh --ci-smoke --no-shrink -j 4
+      - name: Grammar-directed no_std AST differential fuzz smoke (Node)
+        run: bash scripts/fuzz/run.sh 12 --ast --all-profiles --no-shrink -j 4
+      - name: Grammar-directed std AST differential fuzz smoke (Node)
+        run: bash scripts/fuzz/run.sh 8 --std-ast --all-profiles --no-shrink -j 4
       - name: Bun (JSC) differential fuzz smoke check
         run: bash scripts/fuzz/run.sh --fast-smoke --engine bun -j 4
       - name: Upload failure logs on failure
@@ -245,7 +249,7 @@ jobs:
   compiler-oracles:
     needs: compiler-build
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -269,11 +273,15 @@ jobs:
         run: node oracle/run-js-ffi.mjs --tier fast --require-tsc
       - name: Run unmodified upstream crates.io differential oracle (fast tier)
         run: node oracle/run-upstream-crates.mjs --tier fast
+      - name: Run adversarial safe-Rust & polluted-prototype differential suite (Node)
+        run: node oracle/run-adversarial-safe.mjs --profiles dev,release-speed --engines node
+      - name: Run upstream rustc/tests/ui & miri/tests/pass differential oracle (fast tier)
+        run: node oracle/run-rustc-ui-upstream.mjs --tier fast
 
   compiler-e2e:
     needs: compiler-build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -304,6 +312,12 @@ jobs:
       - run: bash scripts/wave5a-e2e.sh
       - run: bash scripts/panic-fmt-e2e.sh
       - run: bash scripts/web-codec-e2e.sh
+      - name: Run multi-crate stress apps E2E (dev + release-speed)
+        env:
+          APPS_E2E_PROFILES: "dev release-speed"
+        run: bash scripts/apps-e2e.sh
+      - name: Run deterministic perf, bundle-size, fat_str & hygiene gate
+        run: node scripts/perf-size-gate.mjs
       - run: cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml
 
   compiler-e2e-dx:

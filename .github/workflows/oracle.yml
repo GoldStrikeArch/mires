@@ -150,3 +150,82 @@ jobs:
             build/oracle/upstream-crates-receipt.json
           if-no-files-found: warn
           retention-days: 30
+
+  adversarial-ui-and-apps-oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RCGJS_WITNESS_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: denoland/setup-deno@v2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mires-oracle
+
+      - name: Print toolchain and JS engine versions
+        run: |
+          rustc --version --verbose
+          node --version
+          bun --version
+          deno --version
+
+      - name: Build Mires compiler backend and cargo-mires
+        run: |
+          unset CARGO_INCREMENTAL
+          bash scripts/build.sh --locked
+          cargo build --release --locked -p cargo-mires
+
+      - name: Run adversarial safe-Rust & polluted-prototype suite (all profiles, Node + Bun + Deno)
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-adversarial-safe.mjs --profiles dev,release-size,release-speed --engines node,bun,deno --require-engines node,bun,deno
+
+      - name: Run upstream rustc/tests/ui & miri/tests/pass differential oracle
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-rustc-ui-upstream.mjs --tier "${{ inputs.tier || 'full' }}"
+
+      - name: Run Phase 4C multi-crate composed stress apps E2E (all profiles, Node + Bun)
+        run: |
+          unset CARGO_INCREMENTAL
+          bash scripts/apps-e2e.sh
+
+      - name: Run deterministic perf, bundle-size, fat_str & hygiene gate
+        run: |
+          unset CARGO_INCREMENTAL
+          node scripts/perf-size-gate.mjs
+
+      - name: Publish scorecards to job summary
+        if: always()
+        run: |
+          for card in build/oracle/adversarial-safe-scorecard.md build/oracle/rustc-ui-upstream-scorecard.md build/oracle/perf-size-gate.md; do
+            if [ -f "$card" ]; then
+              cat "$card" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload scorecards and JSON receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mires-adversarial-ui-apps-oracle-${{ inputs.tier || 'full' }}
+          path: |
+            build/oracle/adversarial-safe-scorecard.md
+            build/oracle/adversarial-safe-receipt.json
+            build/oracle/rustc-ui-upstream-scorecard.md
+            build/oracle/rustc-ui-upstream-receipt.json
+            build/oracle/perf-size-gate.md
+            build/oracle/perf-size-gate.json
+          if-no-files-found: warn
+          retention-days: 30

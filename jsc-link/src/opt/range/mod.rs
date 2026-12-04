@@ -211,13 +211,13 @@ fn run_impl(
         effects,
     };
     let mut deleted: BTreeSet<(u32, usize)> = BTreeSet::new();
-    let mut candidates: Vec<(RBlockId, usize, ValueId, ValueId, ValueId)> = Vec::new();
+    let mut candidates: Vec<(RBlockId, usize, ValueId)> = Vec::new();
     for &block in &analysis.doms.rpo {
         for (index, op) in func.blocks[block].all_ops().enumerate() {
             let OpKind::Assert {
                 cond,
                 expected: true,
-                msg: RAssertMessage::BoundsCheck { length, index: idx },
+                msg: RAssertMessage::BoundsCheck { .. },
                 ..
             } = &op.kind
             else {
@@ -225,7 +225,7 @@ fn run_impl(
             };
             if analysis.prove(ctx, *cond, block, index, &deleted).is_some() {
                 deleted.insert((block.0, index));
-                candidates.push((block, index, *cond, *idx, *length));
+                candidates.push((block, index, *cond));
             }
         }
     }
@@ -241,16 +241,18 @@ fn run_impl(
         analysis.recompute_facts_without(ctx, &deleted);
         let mut kept: BTreeSet<(u32, usize)> = BTreeSet::new();
         verified_witnesses.clear();
-        for &(block, index, cond, idx, length) in &candidates {
+        for &(block, index, cond) in &candidates {
             if !deleted.contains(&(block.0, index)) {
                 continue;
             }
-            if let Some(fact) = analysis.prove(ctx, cond, block, index, &deleted) {
+            if let Some((cond_idx, cond_len, fact)) =
+                analysis.prove(ctx, cond, block, index, &deleted)
+            {
                 kept.insert((block.0, index));
                 verified_witnesses.push(Witness::BoundsRemoved {
                     block,
-                    index: idx,
-                    length,
+                    index: cond_idx,
+                    length: cond_len,
                     fact,
                 });
             }

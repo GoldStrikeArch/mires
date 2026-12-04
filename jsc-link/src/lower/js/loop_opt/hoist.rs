@@ -487,7 +487,10 @@ fn analyze_loop_hoist_candidates(
                     Some(lp.body)
                 } else {
                     match lp.body {
-                        [Stmt::If(_, then_b, _)] | [_, Stmt::If(_, then_b, _)] => {
+                        [Stmt::If(_, then_b, Some(else_b))]
+                        | [_, Stmt::If(_, then_b, Some(else_b))]
+                            if stmts_definitely_exit_loop(else_b, lp.label) =>
+                        {
                             Some(then_b.as_slice())
                         }
                         _ => None,
@@ -1262,12 +1265,15 @@ fn extract_iter0_guard_and_bases(stmt: &Stmt) -> Option<(Expr, HashSet<String>)>
         (c.clone(), lp.body)
     } else {
         match lp.body {
-            [Stmt::If(c, then_b, Some(_))] if !expr_has_side_effect(c) => {
+            [Stmt::If(c, then_b, Some(else_b))]
+                if !expr_has_side_effect(c) && stmts_definitely_exit_loop(else_b, lp.label) =>
+            {
                 (c.clone(), then_b.as_slice())
             }
-            [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), then_b, Some(_))]
+            [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), then_b, Some(else_b))]
                 if matches!(fl.as_ref(), Expr::Ident(fn_) if fn_ == fu)
-                    && !expr_has_side_effect(fr) =>
+                    && !expr_has_side_effect(fr)
+                    && stmts_definitely_exit_loop(else_b, lp.label) =>
             {
                 (fr.as_ref().clone(), then_b.as_slice())
             }
@@ -3274,6 +3280,58 @@ mod v6_2d_tests {
         assert!(
             !js.contains("$hp_") && !js.contains("$hb_"),
             "mutated i[\"label\"] must NOT be hoisted:\n{js}"
+        );
+    }
+
+    /// Regression test (std-ast seed 1015): in `for (;;) { if (d === g) { k = b.$b[b.$o]; return k; } else { d = d + 1 >>> 0; } }`,
+    /// the `else` branch continues the loop (mutating `d`) rather than exiting it, so `d === g`
+    /// can be false on iteration 0 and become true on a later iteration. Hoisting `b.$b` / `b.$o`
+    /// under a pre-loop `if (d === g)` leaves the hoisted temps `undefined` when `d === g` finally
+    /// fires!
+    #[test]
+    fn non_exiting_else_blocks_iter0_guarded_licm() {
+        let mut body = vec![
+            jsast::assign_stmt(
+                jsast::id("g"),
+                jsast::member(jsast::id("a"), rcgjs_object::ptr::LEN),
+            ),
+            jsast::assign_stmt(jsast::id("d"), Expr::Num(0.0)),
+            Stmt::LoopForever(
+                None,
+                vec![Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("d"), jsast::id("g")),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::id("k"),
+                            Expr::Index(
+                                Box::new(jsast::member(jsast::id("b"), rcgjs_object::ptr::BUF)),
+                                Box::new(jsast::member(jsast::id("b"), rcgjs_object::ptr::OFF)),
+                            ),
+                        ),
+                        Stmt::Return(Some(jsast::id("k"))),
+                    ],
+                    Some(vec![jsast::assign_stmt(
+                        jsast::id("d"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("d"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    )]),
+                )],
+            ),
+        ];
+        let mut locals: HashSet<String> = ["g", "d", "k"].into_iter().map(str::to_owned).collect();
+        let mut extra_decls = Vec::new();
+        hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+        let js = jsast::stmt_to_string(&jsast::function(
+            "exit_in_then",
+            vec!["a".into(), "b".into()],
+            body,
+        ));
+        assert!(
+            !js.contains("$hb_") && !js.contains("$ho_"),
+            "must NOT hoist b.$b/b.$o under pre-loop `if (d === g)` when else does not exit:\n{js}"
         );
     }
 }

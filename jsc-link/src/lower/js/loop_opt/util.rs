@@ -289,15 +289,29 @@ pub(super) fn extract_iter0_then_body_mut(stmt: &mut Stmt) -> Option<&mut [Stmt]
         return Some(lp.body.as_mut_slice());
     }
     let loop_label = lp.label;
-    match lp.body.as_mut_slice() {
-        [Stmt::If(_, then_b, Some(_))] | [_, Stmt::If(_, then_b, Some(_))] => {
-            Some(then_b.as_mut_slice())
-        }
-        [Stmt::If(_, exit_b, None), rest @ ..]
-            if !rest.is_empty() && stmts_definitely_exit_loop(exit_b, loop_label) =>
-        {
-            Some(rest)
-        }
-        _ => None,
+    let is_else_exit = matches!(
+        lp.body.as_slice(),
+        [Stmt::If(_, _, Some(else_b))] | [_, Stmt::If(_, _, Some(else_b))]
+            if stmts_definitely_exit_loop(else_b, loop_label)
+    );
+    if is_else_exit {
+        return match lp.body.as_mut_slice() {
+            [Stmt::If(_, then_b, Some(_))] | [_, Stmt::If(_, then_b, Some(_))] => {
+                Some(then_b.as_mut_slice())
+            }
+            _ => None,
+        };
     }
+    let is_leading_exit = matches!(
+        lp.body.as_slice(),
+        [Stmt::If(_, exit_b, None), rest @ ..]
+            if !rest.is_empty() && stmts_definitely_exit_loop(exit_b, loop_label)
+    );
+    if is_leading_exit {
+        return match lp.body.as_mut_slice() {
+            [Stmt::If(_, _, None), rest @ ..] => Some(rest),
+            _ => None,
+        };
+    }
+    None
 }

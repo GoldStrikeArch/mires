@@ -2414,3 +2414,83 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
     rcgjs_interp::compare_funcs(&before, &after, &interns.types, &interns, &hooks, &cases)
         .expect("range elimination with ProgramBoundsFacts must preserve observable semantics");
 }
+
+/// Regression test (`lyon_tessellation` under `RCGJS_WITNESS_STRICT=1`): when MIR GVN reuses a
+/// dominating `cond = (0 < cell_load_1)` boolean across blocks while the second `Assert`'s
+/// diagnostic `BoundsCheck { length: cell_load_2, index: 0 }` payload holds a fresh `CellLoad`,
+/// the removed-assert witness must record `cond`'s actual proven operands `(0, cell_load_1)`
+/// rather than the unrelated diagnostic payload `cell_load_2`.
+#[test]
+fn witness_records_cond_operands_when_msg_payload_reloads_cell() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let init_len = b.param(U32, NO_ORIGIN);
+    let len_cell = b.cell(U32, false, NO_ORIGIN);
+    b.effect(
+        entry,
+        OpKind::CellStore {
+            cell: len_cell,
+            v: init_len,
+        },
+        NO_ORIGIN,
+    );
+    let zero1 = constant(&mut b, entry, 0);
+    let len1 = b.op(entry, OpKind::CellLoad(len_cell), U32, NO_ORIGIN);
+    let cond = compare(&mut b, entry, BinaryOp::Lt, zero1, len1);
+    b.effect(
+        entry,
+        OpKind::Assert {
+            cond,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len1,
+                index: zero1,
+            },
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+
+    let next = b.block();
+    b.terminate(entry, RTerm::Goto(next, vec![]));
+
+    // Dominated block reuses `cond` (`zero1 < len1`), while `BoundsCheck` message carries fresh
+    // `len2 = CellLoad(len_cell)` and `zero2 = 0`.
+    let len2 = b.op(next, OpKind::CellLoad(len_cell), U32, NO_ORIGIN);
+    let zero2 = constant(&mut b, next, 0);
+    b.effect(
+        next,
+        OpKind::Assert {
+            cond,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len2,
+                index: zero2,
+            },
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+    b.terminate(next, RTerm::Return(Some(len2)));
+
+    let mut func = finished(b);
+    let tbl = table();
+    let mut witnesses = Vec::new();
+    let stats = run(&mut func, &tbl, &mut witnesses);
+    assert_eq!(stats.asserts_removed, 1);
+    assert_eq!(asserts(&func), 1);
+    assert!(matches!(
+        witnesses.as_slice(),
+        [Witness::BoundsRemoved {
+            block,
+            index,
+            length,
+            fact: BoundsFact::Numeric {
+                index_hi: 0,
+                length_lo: 1,
+            },
+        }] if *block == next && *index == zero1 && *length == len1
+    ));
+    super::super::witness::check_all(&witnesses, &func, &tbl)
+        .expect("witness must verify against cond's operands");
+}

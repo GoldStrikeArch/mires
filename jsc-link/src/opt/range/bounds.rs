@@ -19,6 +19,11 @@ use super::{
 impl Analysis {
     /// Tries to prove the assert at `(block, index)` with condition `cond`; `deleted` names the
     /// asserts already removed, whose fact sites are no longer usable evidence.
+    ///
+    /// Returns the proven comparison operands `(cond_idx, cond_len)` alongside the [`BoundsFact`]
+    /// so the witness records the exact `Lt(cond_idx, cond_len)` condition eliminated by removing
+    /// the assert (even when MIR GVN reused a dominating comparison `cond` while the diagnostic
+    /// `BoundsCheck` payload still refers to a separate `CellLoad` of the length).
     pub(super) fn prove(
         &self,
         ctx: RangeInputs<'_>,
@@ -26,7 +31,7 @@ impl Analysis {
         block: RBlockId,
         index: usize,
         deleted: &BTreeSet<(u32, usize)>,
-    ) -> Option<BoundsFact> {
+    ) -> Option<(ValueId, ValueId, BoundsFact)> {
         let func = ctx.func;
         let table = ctx.table;
         let Some(OpKind::Binary {
@@ -97,10 +102,14 @@ impl Analysis {
             self.interval_under(*len, &active_facts, &active_ne),
         ) {
             if iv_idx.hi < iv_len.lo {
-                return Some(BoundsFact::Numeric {
-                    index_hi: iv_idx.hi,
-                    length_lo: iv_len.lo,
-                });
+                return Some((
+                    *idx,
+                    *len,
+                    BoundsFact::Numeric {
+                        index_hi: iv_idx.hi,
+                        length_lo: iv_len.lo,
+                    },
+                ));
             }
         }
 
@@ -178,13 +187,17 @@ impl Analysis {
                 Site::Edge { target, cond } => (target, cond),
                 Site::Assert { block, cond, .. } => (block, cond),
             };
-            return Some(BoundsFact::Dominating {
-                block: fact_block,
-                cond: fact_cond,
-                offset_index,
-                offset_fact,
-                strict: fact.rel == Rel::Lt,
-            });
+            return Some((
+                *idx,
+                *len,
+                BoundsFact::Dominating {
+                    block: fact_block,
+                    cond: fact_cond,
+                    offset_index,
+                    offset_fact,
+                    strict: fact.rel == Rel::Lt,
+                },
+            ));
         }
 
         // 2b. Downward-monotone loop parameter bound (`base` is a downward-monotone param <= or <
@@ -242,14 +255,18 @@ impl Analysis {
             };
             if let Some((fb, fc)) = witness_site {
                 if let Ok(sub_offset) = u128::try_from(-k_index) {
-                    return Some(BoundsFact::DownwardLoop {
-                        header: db.header,
-                        param: db.param,
-                        guard_block: fb,
-                        guard_cond: fc,
-                        sub_offset,
-                        strict: db.strict,
-                    });
+                    return Some((
+                        *idx,
+                        *len,
+                        BoundsFact::DownwardLoop {
+                            header: db.header,
+                            param: db.param,
+                            guard_block: fb,
+                            guard_cond: fc,
+                            sub_offset,
+                            strict: db.strict,
+                        },
+                    ));
                 }
             }
         }
@@ -257,7 +274,7 @@ impl Analysis {
         // 3. Symbolic bitmask bound: `idx = x & mask`, where `mask == len - 1` (and `len >= 1`),
         // or `mask == (1 << k) - 1` and `len` has exact `vec_one_shl_len == (k, _)`.
         if let Some(bm) = self.prove_bitmask(func, table, *idx, *len, &active_facts, &active_ne) {
-            return Some(bm);
+            return Some((*idx, *len, bm));
         }
 
         // 4. Local non-escaping bounded-element `Vec` (`LocalBoundedVec`, e.g. `earcut::refine`,
@@ -265,13 +282,13 @@ impl Analysis {
         if let Some(lbv) =
             self.prove_local_bounded_vec(func, table, *idx, length_term, &active_facts, &active_ne)
         {
-            return Some(lbv);
+            return Some((*idx, *len, lbv));
         }
 
         // 5. Whole-program monotone-arena & `ReturnVecElemBound` invariant (`MonotoneArena`).
         if ctx.arena_facts.is_some() {
             if let Some(ma) = self.prove_monotone_arena(*idx, length_term, &active_ne) {
-                return Some(ma);
+                return Some((*idx, *len, ma));
             }
         }
 
