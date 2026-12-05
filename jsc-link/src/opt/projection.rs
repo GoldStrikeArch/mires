@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Carrier, Func, Op, OpKind, RBlockId, ValueId};
+use crate::jir::repr::{Carrier, Func, Op, OpKind, RBlockId, ValueId, VerifiedFunc};
 use crate::jir::semantic::{CallSemantic, Callee, TypeId};
 use crate::lower::fuse::{op_purity, Purity};
 
@@ -34,8 +34,8 @@ struct Contract {
 }
 
 /// Rebuilds eligible call-result copies in every caller, transactionally per function.
-pub fn run(
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+pub fn run<S>(
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     interns: &BTreeMap<JsName, &Interns>,
 ) -> ProjectionStats {
     let contracts: BTreeMap<JsName, Contract> = funcs
@@ -59,7 +59,7 @@ pub fn run(
         let Some(Ok(func)) = funcs.get(&name) else {
             continue;
         };
-        match try_rewrite_func(
+        match try_rewrite_func::<_, S>(
             func,
             &table.types,
             |rewritten| {
@@ -616,11 +616,23 @@ mod tests {
         caller.terminate(entry, RTerm::Return(Some(copied)));
 
         let mut funcs = BTreeMap::from([
-            (callee_name.clone(), Ok(callee.finish())),
-            (caller_name.clone(), Ok(caller.finish())),
+            (
+                callee_name.clone(),
+                Ok(callee
+                    .finish()
+                    .into_verified::<crate::jir::repr::PreAbi>(&interns.types)
+                    .expect("callee verifies")),
+            ),
+            (
+                caller_name.clone(),
+                Ok(caller
+                    .finish()
+                    .into_verified::<crate::jir::repr::PreAbi>(&interns.types)
+                    .expect("caller verifies")),
+            ),
         ]);
-        let before_caller = funcs[&caller_name].as_ref().unwrap().clone();
-        let callee_func = funcs[&callee_name].as_ref().unwrap().clone();
+        let before_caller = funcs[&caller_name].as_ref().unwrap().as_func().clone();
+        let callee_func = funcs[&callee_name].as_ref().unwrap().as_func().clone();
         let interns_map = BTreeMap::from([
             (callee_name.clone(), &interns),
             (caller_name.clone(), &interns),
@@ -628,7 +640,7 @@ mod tests {
 
         let stats = run(&mut funcs, &interns_map);
         assert!(stats.items.contains(&caller_name));
-        let after_caller = funcs[&caller_name].as_ref().unwrap().clone();
+        let after_caller = funcs[&caller_name].as_ref().unwrap().as_func().clone();
 
         let callees = BTreeMap::from([(link_name, &callee_func)]);
         let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {

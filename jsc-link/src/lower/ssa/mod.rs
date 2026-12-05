@@ -53,7 +53,8 @@ use crate::jir::decline::{Decline, LowerDecline, OpClass};
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::{CallerLocation, OriginId, OriginTable};
 use crate::jir::repr::{
-    CellId, Func, FuncBuilder, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
+    CellId, Func, FuncBuilder, Op, OpKind, PreAbi, Proj, RAssertMessage, RBlockId, RTerm, Root,
+    ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     AggregateKind, AssertMessage, BlockId, BlockTable, Body, BodyKind, BorrowKind, Call, Callee,
@@ -75,7 +76,7 @@ pub fn build(
     origins: Option<&OriginTable>,
     table: &TypeTable,
     interns: &Interns,
-) -> Result<Func, Decline> {
+) -> Result<VerifiedFunc<PreAbi>, Decline> {
     build_with(body, origins, table, interns, false)
 }
 
@@ -91,7 +92,7 @@ pub fn build_with(
     table: &TypeTable,
     interns: &Interns,
     fold_runtime_checks: bool,
-) -> Result<Func, Decline> {
+) -> Result<VerifiedFunc<PreAbi>, Decline> {
     let Some((locals, blocks)) = body.as_function() else {
         // Named by what the body IS, so a report groups the two non-function kinds apart: they
         // have their own lowerings (`js::function::lower_static`, `lower_vtable`) and reaching
@@ -140,9 +141,10 @@ pub fn build_with(
             }
             continue;
         }
-        match func.verify_with_interns(interns) {
-            Ok(()) => return Ok(func),
-            Err(err) if moves && err.kind == VerifyErrorKind::UseAfterMove => {
+        match func.try_into_verified_with_interns::<PreAbi>(interns) {
+            Ok(verified) => return Ok(verified),
+            Err(boxed) if moves && boxed.1.kind == VerifyErrorKind::UseAfterMove => {
+                let (func, _) = *boxed;
                 let offending = find_use_after_move_locals(&func, &local_of_value);
                 let mut demoted_any = false;
                 for local in offending {
@@ -155,7 +157,8 @@ pub fn build_with(
                 }
                 continue;
             }
-            Err(err) => {
+            Err(boxed) => {
+                let (_, err) = *boxed;
                 return Err(decline(
                     OpClass::Region,
                     format!("JIR-R does not verify: {err}"),

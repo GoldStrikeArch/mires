@@ -42,7 +42,7 @@ fn sig(args: usize) -> Signature {
 /// A one-object program: one interns table, an `i32` descriptor, and the funcs.
 struct Prog {
     interns: Interns,
-    funcs: BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
 }
 
 impl Prog {
@@ -90,7 +90,12 @@ impl Prog {
     }
 
     fn add(&mut self, name: &str, func: Func) {
-        self.funcs.insert(JsName::new(name.to_owned()), Ok(func));
+        let carriers = observed_carriers(&func);
+        let verified = func
+            .into_verified_carriers::<PreAbi>(&self.interns.types, carriers)
+            .unwrap_or_else(|err| panic!("test fixture `{name}` failed verification: {err}"));
+        self.funcs
+            .insert(JsName::new(name.to_owned()), Ok(verified));
     }
 
     /// Runs the inliner with an op-count size measure and the given budget/referrer knobs.
@@ -100,8 +105,9 @@ impl Prog {
         let interns_map: BTreeMap<JsName, &Interns> =
             funcs.keys().map(|name| (name.clone(), interns)).collect();
         let graph = callgraph::build(funcs, &interns_map);
-        let measure =
-            |_: &JsName, func: &Func, metadata: &Metadata<'_>| Some(measurement(func, metadata));
+        let measure = |_: &JsName, func: &VerifiedFunc<PreAbi>, metadata: &Metadata<'_>| {
+            Some(measurement(func, metadata))
+        };
         let mut metadata = funcs
             .keys()
             .map(|name| {
@@ -583,8 +589,18 @@ fn cross_object_import_preserves_metadata_and_rolls_back_as_one_transaction() {
         let f_name = JsName::new("f".to_owned());
         let g_name = JsName::new("g".to_owned());
         let mut funcs = BTreeMap::from([
-            (f_name.clone(), Ok(f.clone())),
-            (g_name.clone(), Ok(g.clone())),
+            (
+                f_name.clone(),
+                Ok(f.clone()
+                    .into_verified::<PreAbi>(&caller.interns.types)
+                    .expect("f verifies")),
+            ),
+            (
+                g_name.clone(),
+                Ok(g.clone()
+                    .into_verified::<PreAbi>(&provider.interns.types)
+                    .expect("g verifies")),
+            ),
         ]);
         let interns_map = BTreeMap::from([
             (f_name.clone(), &caller.interns),
@@ -617,7 +633,7 @@ fn cross_object_import_preserves_metadata_and_rolls_back_as_one_transaction() {
             (f_name.clone(), measured(&f)),
             (g_name.clone(), measured(&g)),
         ]);
-        let measure = |_: &JsName, func: &Func, metadata: &Metadata<'_>| {
+        let measure = |_: &JsName, func: &VerifiedFunc<PreAbi>, metadata: &Metadata<'_>| {
             let (bytes, refs) = measurement(func, metadata);
             Some((
                 if failure == Some("cost") {
@@ -646,12 +662,12 @@ fn cross_object_import_preserves_metadata_and_rolls_back_as_one_transaction() {
                 str_repr: crate::opts::StrRepr::default(),
             },
         );
-        assert_eq!(funcs[&g_name].as_ref().unwrap(), &g);
+        assert_eq!(funcs[&g_name].as_ref().unwrap().as_func(), &g);
         assert!(matches!(metadata[&g_name].interns, Cow::Borrowed(_)));
         let updated = &metadata[&f_name];
         if let Some(reason) = failure {
             assert_eq!(stats.applied, 0);
-            assert_eq!(funcs[&f_name].as_ref().unwrap(), &f);
+            assert_eq!(funcs[&f_name].as_ref().unwrap().as_func(), &f);
             assert!(matches!(updated.interns, Cow::Borrowed(_)));
             assert_eq!(updated.origins.as_deref(), Some(&caller_origins));
             match reason {
@@ -825,7 +841,19 @@ fn origin_invalid_uses_fallback_origin_on_import() {
 
     let f_name = JsName::new("f".to_owned());
     let g_name = JsName::new("g".to_owned());
-    let mut funcs = BTreeMap::from([(f_name.clone(), Ok(f)), (g_name.clone(), Ok(g.clone()))]);
+    let mut funcs = BTreeMap::from([
+        (
+            f_name.clone(),
+            Ok(f.into_verified::<PreAbi>(&caller_interns.types)
+                .expect("f verifies")),
+        ),
+        (
+            g_name.clone(),
+            Ok(g.clone()
+                .into_verified::<PreAbi>(&provider.types)
+                .expect("g verifies")),
+        ),
+    ]);
     let mut metadata = BTreeMap::from([
         (
             f_name.clone(),
@@ -857,7 +885,9 @@ fn origin_invalid_uses_fallback_origin_on_import() {
         (f_name.clone(), measured(funcs[&f_name].as_ref().unwrap())),
         (g_name, measured(&g)),
     ]);
-    let measure = |_: &JsName, func: &Func, meta: &Metadata<'_>| Some(measurement(func, meta));
+    let measure = |_: &JsName, func: &VerifiedFunc<PreAbi>, meta: &Metadata<'_>| {
+        Some(measurement(func, meta))
+    };
     let stats = run_with_config(
         &mut funcs,
         &mut metadata,
@@ -4304,13 +4334,18 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
     provider_header.crate_name = "provider".to_owned();
 
     let g_name = JsName::new("g".to_owned());
-    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
     let mut interns_map: BTreeMap<JsName, &Interns> = BTreeMap::new();
     let mut metadata: BTreeMap<JsName, Metadata<'_>> = BTreeMap::new();
     let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
     let mut originals: BTreeMap<JsName, Func> = BTreeMap::new();
 
-    funcs.insert(g_name.clone(), Ok(g_func));
+    funcs.insert(
+        g_name.clone(),
+        Ok(g_func
+            .into_verified::<PreAbi>(&provider_prog.interns.types)
+            .expect("g verifies")),
+    );
     interns_map.insert(g_name.clone(), &provider_prog.interns);
     metadata.insert(
         g_name.clone(),
@@ -4328,7 +4363,11 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
         let fname = JsName::new(format!("f_{idx}"));
         let f = build_caller(idx);
         originals.insert(fname.clone(), f.clone());
-        funcs.insert(fname.clone(), Ok(f));
+        funcs.insert(
+            fname.clone(),
+            Ok(f.into_verified::<PreAbi>(&caller_prog.interns.types)
+                .expect("caller verifies")),
+        );
         interns_map.insert(fname.clone(), &caller_prog.interns);
         metadata.insert(
             fname.clone(),
@@ -4426,7 +4465,10 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
     }
     for idx in 2..6u64 {
         let fname = JsName::new(format!("f_{idx}"));
-        assert_eq!(funcs[&fname].as_ref().unwrap(), &originals[&fname]);
+        assert_eq!(
+            funcs[&fname].as_ref().unwrap().as_func(),
+            &originals[&fname]
+        );
         assert_eq!(metadata[&fname].origins.as_deref(), Some(&caller_origins));
     }
 }

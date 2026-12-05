@@ -12,7 +12,9 @@ use crate::analysis::heap::{HeapIncrementalSets, HeapPlan};
 use crate::item::{write_program, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::origin::OriginTable;
-use crate::jir::repr::{Func, OpKind, Proj, RAssertMessage, RTerm};
+use crate::jir::repr::{
+    Func, OpKind, PassResult, PreAbi, Proj, RAssertMessage, RTerm, VerifiedFunc,
+};
 use crate::jir::semantic::{Callee, DefinitionId, TypeId};
 use crate::jir::summary::ItemSummary;
 use crate::jir::types::{TypeDescriptor, TypeKind, TypeTable};
@@ -67,7 +69,7 @@ impl OGroupCache {
         byte_views: ByteViewPlan,
         heap: &HeapPlan,
         table: &BTreeMap<JsName, LinkItem>,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ) {
         if self.byte_views == byte_views && &self.heap == heap {
             return;
@@ -345,7 +347,7 @@ fn func_affected_by_heap_diff(
 /// selects the group's members exactly as it does the per-item passes.
 pub(super) fn o_group(
     table: &mut BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ctx: &Ctx<'_>,
     live: &BTreeSet<JsName>,
     undo: Option<&mut TableUndoLog>,
@@ -474,10 +476,10 @@ impl InlineRoundState {
     fn measure_dirty(
         &mut self,
         table: &BTreeMap<JsName, LinkItem>,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         ctx: &Ctx<'_>,
     ) -> u64 {
-        let mut work: Vec<(&JsName, &Func)> = Vec::new();
+        let mut work: Vec<(&JsName, &VerifiedFunc<PreAbi>)> = Vec::new();
         for (name, func) in funcs {
             let needs_measure = self
                 .dirty_items
@@ -680,17 +682,18 @@ impl InlineRoundState {
                     ))
                 })
                 .collect();
-            let measure_imported = |name: &JsName, func: &Func, metadata: &Metadata<'_>| {
-                let item = table.get(name)?;
-                let mut input = lower_input(name, item, ocx.ctx, &[])?;
-                input.interns = &metadata.interns;
-                input.table = &metadata.interns.types;
-                input.origins = metadata.origins.as_deref();
-                if let Some(summary) = metadata.summary.as_deref() {
-                    input.summary = summary;
-                }
-                crate::plan::cost::measure_inline_item(&input, func, &self.inline_renames)
-            };
+            let measure_imported =
+                |name: &JsName, func: &VerifiedFunc<PreAbi>, metadata: &Metadata<'_>| {
+                    let item = table.get(name)?;
+                    let mut input = lower_input(name, item, ocx.ctx, &[])?;
+                    input.interns = &metadata.interns;
+                    input.table = &metadata.interns.types;
+                    input.origins = metadata.origins.as_deref();
+                    if let Some(summary) = metadata.summary.as_deref() {
+                        input.summary = summary;
+                    }
+                    crate::plan::cost::measure_inline_item(&input, func, &self.inline_renames)
+                };
             let (round_inline, shared_interns) = crate::profile::time("o.inline_run", || {
                 crate::opt::inline::run_with_shared_interns_filtered(
                     funcs,
@@ -765,7 +768,7 @@ impl InlineRoundState {
 /// Mutable tables and accounting targets passed into [`InlineRoundState::run_inline_round`].
 struct InlineRoundTargets<'a> {
     table: &'a mut BTreeMap<JsName, LinkItem>,
-    funcs: &'a mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     group: &'a mut OGroup,
     undo: Option<&'a mut TableUndoLog>,
 }
@@ -788,7 +791,9 @@ fn extract_metadata_updates(metadata: BTreeMap<JsName, Metadata<'_>>) -> Vec<Met
         .collect()
 }
 
-fn invoke_counts(funcs: &BTreeMap<JsName, Result<Func, Decline>>) -> BTreeMap<JsName, usize> {
+fn invoke_counts(
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+) -> BTreeMap<JsName, usize> {
     funcs
         .iter()
         .filter_map(|(name, res)| {
@@ -805,7 +810,7 @@ fn invoke_counts(funcs: &BTreeMap<JsName, Result<Func, Decline>>) -> BTreeMap<Js
 
 fn diff_pruned_invokes(
     before: &BTreeMap<JsName, usize>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     dirty: &mut BTreeSet<JsName>,
 ) {
     for (name, &prev) in before {
@@ -841,7 +846,7 @@ fn func_has_bounds_check(func: &Func) -> bool {
 
 /// Per-function result of parallel pre-`prune_invoke` bounds-check elision and DCE cleanup.
 struct PrePruneRangeOutcome {
-    rewritten: Option<(JsName, Func)>,
+    rewritten: Option<(JsName, VerifiedFunc<PreAbi>)>,
     asserts_removed: u32,
     comparisons_folded: u32,
     witnesses_recorded: u32,
@@ -852,7 +857,7 @@ struct PrePruneRangeOutcome {
 /// and cleanup `dce` on functions containing `BoundsCheck` asserts right before `prune_invoke`, so
 /// proven-safe bounds checks do not force `DirectThrow(UnwindingAssert)` and keep `RTerm::Invoke`.
 fn run_pre_prune_range(
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
     effects: Option<&Summaries>,
     subset: Option<&BTreeSet<JsName>>,
@@ -872,7 +877,7 @@ fn run_pre_prune_range(
                     return None;
                 }
                 let interns = interns_map.get(name).copied()?;
-                let func = res.as_ref().ok()?;
+                let func = res.as_ref().ok()?.as_func();
                 func_has_bounds_check(func).then_some((name, func, interns))
             })
             .collect();
@@ -900,10 +905,9 @@ fn run_pre_prune_range(
                 };
             }
             let mut witnesses_recorded = range_witnesses.len() as u32;
-            let verified = rewritten
-                .verify_carriers(&interns.types, crate::opt::observed_carriers(&rewritten))
-                .is_ok();
-            if !verified {
+            let carriers = crate::opt::observed_carriers(&rewritten);
+            let Ok(verified) = rewritten.into_verified_carriers::<PreAbi>(&interns.types, carriers)
+            else {
                 return PrePruneRangeOutcome {
                     rewritten: None,
                     asserts_removed: 0,
@@ -911,7 +915,7 @@ fn run_pre_prune_range(
                     witnesses_recorded,
                     witnesses_failed: 0,
                 };
-            }
+            };
             // Check `BoundsRemoved` witnesses before cleanup DCE renumbers blocks or values.
             if check_witnesses && !range_witnesses.is_empty() {
                 if let Some(target) = fault {
@@ -919,7 +923,7 @@ fn run_pre_prune_range(
                 }
                 if let Err(err) = crate::opt::witness::check_all_with_effects(
                     &range_witnesses,
-                    &rewritten,
+                    &verified,
                     &interns.types,
                     Some(interns),
                     None,
@@ -943,17 +947,55 @@ fn run_pre_prune_range(
                 pure_call: None,
             };
             let mut cleanup_witnesses = Vec::new();
-            if crate::opt::dce::run_with(
-                &mut rewritten,
+            let verified = match verified.try_pass(
                 &interns.types,
-                &dce_options,
-                &mut cleanup_witnesses,
+                crate::opt::observed_carriers,
+                |raw| {
+                    if crate::opt::dce::run_with(
+                        raw,
+                        &interns.types,
+                        &dce_options,
+                        &mut cleanup_witnesses,
+                    ) {
+                        PassResult::Changed(true)
+                    } else {
+                        PassResult::Unchanged(false)
+                    }
+                },
+                |_| (),
             ) {
-                witnesses_recorded += cleanup_witnesses.len() as u32;
-                let cleanup_verified = rewritten
-                    .verify_carriers(&interns.types, crate::opt::observed_carriers(&rewritten))
-                    .is_ok();
-                if !cleanup_verified {
+                Ok((verified, dce_changed)) => {
+                    if dce_changed {
+                        witnesses_recorded += cleanup_witnesses.len() as u32;
+                        if check_witnesses && !cleanup_witnesses.is_empty() {
+                            if let Some(target) = fault {
+                                crate::opt::pipeline::corrupt_witnesses(
+                                    &mut cleanup_witnesses,
+                                    target,
+                                );
+                            }
+                            if let Err(err) = crate::opt::witness::check_all(
+                                &cleanup_witnesses,
+                                &verified,
+                                &interns.types,
+                            ) {
+                                if crate::opt::witness::strict_zero_failures() {
+                                    eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+                                }
+                                return PrePruneRangeOutcome {
+                                    rewritten: None,
+                                    asserts_removed: 0,
+                                    comparisons_folded: 0,
+                                    witnesses_recorded,
+                                    witnesses_failed: 1,
+                                };
+                            }
+                        }
+                    }
+                    verified
+                }
+                Err(()) => {
+                    witnesses_recorded += cleanup_witnesses.len() as u32;
                     return PrePruneRangeOutcome {
                         rewritten: None,
                         asserts_removed: 0,
@@ -962,30 +1004,9 @@ fn run_pre_prune_range(
                         witnesses_failed: 0,
                     };
                 }
-                if check_witnesses && !cleanup_witnesses.is_empty() {
-                    if let Some(target) = fault {
-                        crate::opt::pipeline::corrupt_witnesses(&mut cleanup_witnesses, target);
-                    }
-                    if let Err(err) = crate::opt::witness::check_all(
-                        &cleanup_witnesses,
-                        &rewritten,
-                        &interns.types,
-                    ) {
-                        if crate::opt::witness::strict_zero_failures() {
-                            eprintln!("[witness] failure ({}): {err:?}", name.as_str());
-                        }
-                        return PrePruneRangeOutcome {
-                            rewritten: None,
-                            asserts_removed: 0,
-                            comparisons_folded: 0,
-                            witnesses_recorded,
-                            witnesses_failed: 1,
-                        };
-                    }
-                }
-            }
+            };
             PrePruneRangeOutcome {
-                rewritten: Some((name.clone(), rewritten)),
+                rewritten: Some((name.clone(), verified)),
                 asserts_removed: range_stats.asserts_removed,
                 comparisons_folded: range_stats.comparisons_folded,
                 witnesses_recorded,
@@ -1012,7 +1033,7 @@ fn run_pre_prune_range(
 /// O-group round, refreshing `graph` when edges change.
 fn run_post_inline_passes(
     table: &mut BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ocx: &OGroupCx<'_>,
     inlined_callers: &BTreeSet<JsName>,
     graph: &mut Callgraph,
@@ -1027,7 +1048,7 @@ fn run_post_inline_passes(
         && OPass::Range.enabled()
         && funcs
             .values()
-            .any(|res| res.as_ref().is_ok_and(Func::has_invoke))
+            .any(|res| res.as_ref().is_ok_and(|f| f.has_invoke()))
     {
         let interns_map = collect_interns_map(table);
         let range_dirty = crate::profile::time("o.post_inline_range", || {
@@ -1097,7 +1118,7 @@ fn run_post_inline_passes(
 
 /// Per-function result of parallel summary-driven pure-call DCE.
 struct SummaryDceOutcome {
-    rewritten: Option<(JsName, Func)>,
+    rewritten: Option<(JsName, VerifiedFunc<PreAbi>)>,
     witnesses_recorded: u32,
     witnesses_failed: u32,
 }
@@ -1106,7 +1127,7 @@ struct SummaryDceOutcome {
 /// non-unwinding, zombie-free callees with unused results are deletable).
 fn run_summary_pure_call_dce(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
     summaries: &Summaries,
     group: &mut OGroup,
@@ -1118,7 +1139,7 @@ fn run_summary_pure_call_dce(
             .iter()
             .filter_map(|(name, res)| {
                 let interns = interns_map.get(name).copied()?;
-                let func = res.as_ref().ok()?;
+                let func = res.as_ref().ok()?.as_func();
                 Some((name, func, interns))
             })
             .collect();
@@ -1154,13 +1175,19 @@ fn run_summary_pure_call_dce(
                 };
             }
             let witnesses_recorded = witnesses.len() as u32;
-            let verified = rewritten
-                .verify_carriers(&interns.types, crate::opt::observed_carriers(&rewritten))
-                .is_ok();
+            let carriers = crate::opt::observed_carriers(&rewritten);
+            let Ok(verified) = rewritten.into_verified_carriers::<PreAbi>(&interns.types, carriers)
+            else {
+                return SummaryDceOutcome {
+                    rewritten: None,
+                    witnesses_recorded,
+                    witnesses_failed: 0,
+                };
+            };
             let checked = if !check_witnesses {
                 true
             } else {
-                match crate::opt::witness::check_all(&witnesses, &rewritten, &interns.types) {
+                match crate::opt::witness::check_all(&witnesses, &verified, &interns.types) {
                     Ok(()) => true,
                     Err(err) => {
                         if crate::opt::witness::strict_zero_failures() {
@@ -1170,15 +1197,15 @@ fn run_summary_pure_call_dce(
                     }
                 }
             };
-            if !verified || !checked {
+            if !checked {
                 return SummaryDceOutcome {
                     rewritten: None,
                     witnesses_recorded,
-                    witnesses_failed: u32::from(verified),
+                    witnesses_failed: 1,
                 };
             }
             SummaryDceOutcome {
-                rewritten: Some((name.clone(), rewritten)),
+                rewritten: Some((name.clone(), verified)),
                 witnesses_recorded,
                 witnesses_failed: 0,
             }
@@ -1207,7 +1234,7 @@ fn collect_interns_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<JsName, &
 #[cfg(test)]
 pub(super) fn o_group_with_mode(
     table: &mut BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ctx: &Ctx<'_>,
     live: &BTreeSet<JsName>,
     allow_std_post_repr: bool,
@@ -1226,7 +1253,7 @@ pub(super) fn o_group_with_mode(
 
 pub(super) fn o_group_with_cache(
     table: &mut BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ctx: &Ctx<'_>,
     live: &BTreeSet<JsName>,
     allow_std_post_repr: bool,
@@ -1365,7 +1392,7 @@ pub(super) fn o_group_with_cache(
             && OPass::Range.enabled()
             && funcs
                 .values()
-                .any(|res| res.as_ref().is_ok_and(Func::has_invoke))
+                .any(|res| res.as_ref().is_ok_and(|f| f.has_invoke()))
         {
             let range_dirty = crate::profile::time("o.pre_prune_range", || {
                 run_pre_prune_range(
@@ -1381,7 +1408,7 @@ pub(super) fn o_group_with_cache(
         }
         if funcs
             .values()
-            .any(|res| res.as_ref().is_ok_and(Func::has_invoke))
+            .any(|res| res.as_ref().is_ok_and(|f| f.has_invoke()))
         {
             let invokes_before = invoke_counts(funcs);
             let pruned = crate::profile::time("o.prune_invoke_post", || {

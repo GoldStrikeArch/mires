@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId, VerifiedFunc};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     BinaryOp, Callee, CastKind, ConstTree, GlobalReference, UnaryOp,
@@ -153,10 +153,10 @@ fn func_mentions_type_id(
 
 /// Fast-path scan: returns `true` only if at least one live function mentions a `TypeId` constant,
 /// intrinsic, or `core` `TypeId` comparison helper.
-fn program_uses_type_id(
+fn program_uses_type_id<S>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
-    funcs: &BTreeMap<JsName, Result<Func, rcgjs_object::jir::decline::Decline>>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, rcgjs_object::jir::decline::Decline>>,
     std_crate_ids: &BTreeSet<u64>,
 ) -> bool {
     let empty_tid = BTreeMap::new();
@@ -826,10 +826,10 @@ fn fold_function(
 }
 
 /// Always-on Stage A pass folding compile-time `TypeId::of` comparisons and pruning dead branches.
-pub(crate) fn fold_const_type_id_branches(
+pub(crate) fn fold_const_type_id_branches<S>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
-    funcs: &mut BTreeMap<JsName, Result<Func, rcgjs_object::jir::decline::Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, rcgjs_object::jir::decline::Decline>>,
 ) {
     let std_crate_ids = crate::analysis::byte_views::collect_std_crate_ids(table);
     if !program_uses_type_id(table, live, funcs, &std_crate_ids) {
@@ -886,26 +886,33 @@ pub(crate) fn fold_const_type_id_branches(
 
         let mut any_fn_changed = false;
         for name in live {
-            let Some(Ok(func)) = funcs.get_mut(name) else {
-                continue;
-            };
             let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
                 continue;
             };
+            let Some(Ok(cur)) = funcs.get(name) else {
+                continue;
+            };
+            let mut candidate = cur.as_func().clone();
             if fold_function(
-                func,
+                &mut candidate,
                 table,
                 interns,
                 &std_crate_ids,
                 &const_type_id_fns,
                 &const_bool_fns,
             ) {
-                if debug {
-                    let path = table.get(name).map_or("", |it| it.debug_path.as_str());
-                    eprintln!("[type_id_fold] r{round} folded {path}");
+                let carriers = crate::opt::observed_carriers(&candidate);
+                if let Ok(verified) =
+                    candidate.into_verified_carriers_with_interns::<S>(interns, carriers)
+                {
+                    if debug {
+                        let path = table.get(name).map_or("", |it| it.debug_path.as_str());
+                        eprintln!("[type_id_fold] r{round} folded {path}");
+                    }
+                    funcs.insert(name.clone(), Ok(verified));
+                    touched_fns.insert(name.clone());
+                    any_fn_changed = true;
                 }
-                touched_fns.insert(name.clone());
-                any_fn_changed = true;
             }
         }
 
@@ -1263,8 +1270,8 @@ mod tests {
                 default: (b_dead, vec![]),
             },
         );
-        let z = cb_fn.op(b_dead, OpKind::Zombie(s_zombie), I32_TY, OriginId(1));
-        cb_fn.terminate(b_dead, RTerm::Return(Some(z)));
+        cb_fn.effect(b_dead, OpKind::Zombie(s_zombie), OriginId(1));
+        cb_fn.terminate(b_dead, RTerm::Unreachable);
         let seven = cb_fn.op(
             b_live,
             OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
@@ -1322,10 +1329,18 @@ mod tests {
 
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
         let mut funcs = BTreeMap::new();
-        funcs.insert(of_a_name, Ok(of_a_b.finish()));
-        funcs.insert(of_b_name, Ok(of_b_b.finish()));
-        funcs.insert(helper_name, Ok(hb.finish()));
-        funcs.insert(caller_name.clone(), Ok(cb_fn.finish()));
+        for (name, func) in [
+            (of_a_name, of_a_b.finish()),
+            (of_b_name, of_b_b.finish()),
+            (helper_name, hb.finish()),
+            (caller_name.clone(), cb_fn.finish()),
+        ] {
+            let interns = table[&name].jir.interns().expect("test interns");
+            let verified = func
+                .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(interns)
+                .expect("test func verifies");
+            funcs.insert(name, Ok(verified));
+        }
 
         fold_const_type_id_branches(&table, &live, &mut funcs);
 

@@ -238,9 +238,9 @@ fn check_identity_free_param(
     true
 }
 
-pub(super) fn compute_identity_free_array_params(
+pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable_jir: &BTreeSet<JsName>,
 ) -> BTreeMap<JsName, u64> {
     let candidates: Vec<&JsName> = reachable_jir
@@ -252,7 +252,7 @@ pub(super) fn compute_identity_free_array_params(
                 && funcs
                     .get(*name)
                     .and_then(|r| r.as_ref().ok())
-                    .is_some_and(|f| !f.params.is_empty())
+                    .is_some_and(|f| !f.borrow().params.is_empty())
         })
         .collect();
     if candidates.is_empty() {
@@ -261,7 +261,7 @@ pub(super) fn compute_identity_free_array_params(
 
     let built: Vec<(JsName, u64, IdFreeFnUses<'_>)> = crate::par::map(&candidates, |&name| {
         let item = &table[name];
-        let func = funcs[name].as_ref().expect("filtered Ok func");
+        let func: &Func = funcs[name].as_ref().expect("filtered Ok func").borrow();
         let interns = item.jir.interns().expect("filtered interns");
         let n_params = func.params.len().min(64);
         let mut val_uses: Vec<Vec<IdFreeUse<'_>>> = vec![Vec::new(); func.values.len()];

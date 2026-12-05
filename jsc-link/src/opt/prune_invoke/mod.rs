@@ -7,6 +7,7 @@
 //! protected operation cannot throw a catchable exception is lowered to `RTerm::Goto` to its normal
 //! edge, and unreachable unwind/cleanup blocks are swept by `dce::run_with`.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::OnceLock;
@@ -19,7 +20,9 @@ use crate::item::AllocatorProvider;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{
+    Carrier, CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
+};
 use crate::jir::semantic::{
     BinaryOp, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, DropGlue, HostPayload,
     ItemId, StandardOperation, UnaryOp, VtableEntry,
@@ -88,9 +91,9 @@ pub(crate) fn type_contains_fn_ptr(
 /// Whether any `PanicImpl` in `table` can unwind via catchable `js_panic_error` (rather than
 /// unconditionally aborting). Used to decide whether `OpKind::Assert` can trigger a catchable
 /// unwind that must preserve `RTerm::Invoke` landing pads.
-pub(crate) fn program_has_unwinding_panic(
+pub(crate) fn program_has_unwinding_panic<F: Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
 ) -> bool {
     table.iter().any(|(name, item)| {
         item.kind == ItemKind::Fn
@@ -108,14 +111,15 @@ pub(crate) fn program_has_unwinding_panic(
 /// When `true`, emitted Rust cleanup landing pads bracket their `Drop` paths with
 /// `__rt.unwind_enter` / `__rt.unwind_exit` so `std::thread::panicking()` and double-panic
 /// detection stay exact across both `catch_unwind` and uncaught JS boundary exits.
-pub(crate) fn program_uses_js_panic_error(
+pub(crate) fn program_uses_js_panic_error<F: Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
 ) -> bool {
     funcs.iter().any(|(name, res)| {
         let Ok(func) = res else {
             return false;
         };
+        let func: &Func = func.borrow();
         let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
             return false;
         };
@@ -138,9 +142,9 @@ pub(crate) fn program_uses_js_panic_error(
     })
 }
 
-fn panic_impl_reaches_js_panic_error(
+fn panic_impl_reaches_js_panic_error<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     start: &str,
 ) -> bool {
     let mut visited: BTreeSet<&str> = BTreeSet::new();
@@ -156,6 +160,7 @@ fn panic_impl_reaches_js_panic_error(
             continue;
         };
         if let (Some(Ok(func)), Some(interns)) = (funcs.get(cur), item.jir.interns()) {
+            let func: &Func = func.borrow();
             for block in &func.blocks {
                 for op in block.all_ops() {
                     let OpKind::Call { callee, .. } = &op.kind else {
@@ -633,19 +638,6 @@ pub(crate) fn is_empty_return_func(func: &Func) -> bool {
         })
 }
 
-/// Prunes `RTerm::Invoke` terminators whose protected operation cannot throw a catchable host
-/// exception, converting them to `RTerm::Goto` and sweeping unreachable cleanup blocks with DCE.
-///
-/// Returns the number of functions modified.
-#[cfg(test)]
-pub(crate) fn run(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
-    live: &BTreeSet<JsName>,
-) -> usize {
-    run_checked(table, funcs, live, &[]).modified
-}
-
 const PRUNE_PAR_FUNC_THRESHOLD: usize = 32;
 const PRUNE_VERIFY_PAR_THRESHOLD: usize = 4;
 const PRUNE_SCAN_CHUNK_SIZE: usize = 128;
@@ -726,9 +718,9 @@ fn merge_ref_scan(dst: &mut RefScan, src: RefScan) {
 }
 
 /// Whole-program scope and monotone throw-reachability solver for `prune_invoke`.
-pub(crate) struct ThrowAnalysis<'a> {
+pub(crate) struct ThrowAnalysis<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     live: &'a BTreeSet<JsName>,
     extra_roots: &'a [String],
     table_map: HashMap<&'a str, &'a LinkItem>,
@@ -743,10 +735,10 @@ pub(crate) struct ThrowAnalysis<'a> {
     indirect_scope: OnceLock<IndirectScope<'a>>,
 }
 
-impl<'a> ThrowAnalysis<'a> {
+impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
     pub(crate) fn new(
         table: &'a BTreeMap<JsName, LinkItem>,
-        funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
         live: &'a BTreeSet<JsName>,
         extra_roots: &'a [String],
     ) -> Self {
@@ -788,6 +780,7 @@ impl<'a> ThrowAnalysis<'a> {
         let mut noop_funcs: HashSet<&'a str> = HashSet::new();
         for (name, res) in funcs {
             let Ok(func) = res else { continue };
+            let func: &'a Func = func.borrow();
             let id = u32::try_from(ok_entries.len()).expect("function count exceeds u32");
             let interns = table_map
                 .get(name.as_str())
@@ -1297,10 +1290,10 @@ impl<'a> ThrowAnalysis<'a> {
         pruned_sites
     }
 
-    fn plan_and_verify_prunes(
+    fn plan_and_verify_prunes<S>(
         &self,
         solved: &SolvedMayThrow,
-    ) -> (Vec<(JsName, Func)>, PruneInvokeStats) {
+    ) -> (Vec<(JsName, VerifiedFunc<S>)>, PruneInvokeStats) {
         let plan_one = |&fid: &u32| -> Option<(u32, Vec<InvokePrunedSite>)> {
             let (_, pre_func, interns) = self.ok_entries[fid as usize];
             let interns = interns.expect("invoke_candidates all have interns");
@@ -1348,7 +1341,7 @@ impl<'a> ThrowAnalysis<'a> {
             let (fid, pruned_sites) = &planned[plan_idx];
             let (name, pre_func, interns) = self.ok_entries[*fid as usize];
             let interns = interns.expect("invoke_candidates all have interns");
-            let outcome = super::tx::try_rewrite_func(
+            let outcome = super::tx::try_rewrite_func::<_, S>(
                 pre_func,
                 &interns.types,
                 |rewritten| {
@@ -1399,8 +1392,8 @@ impl<'a> ThrowAnalysis<'a> {
     }
 }
 
-struct ThrowSolver<'a, 'b> {
-    analysis: &'b ThrowAnalysis<'a>,
+struct ThrowSolver<'a, 'b, F> {
+    analysis: &'b ThrowAnalysis<'a, F>,
     node_throws: Vec<bool>,
     listeners: Vec<Vec<ThrowListener>>,
     queue: Vec<u32>,
@@ -1411,7 +1404,7 @@ struct ThrowSolver<'a, 'b> {
     indirect_sig_nodes: HashMap<TypeId, u32>,
 }
 
-impl ThrowSolver<'_, '_> {
+impl<F: Borrow<Func> + Sync> ThrowSolver<'_, '_, F> {
     fn alloc_node(&mut self) -> u32 {
         let id = u32::try_from(self.node_throws.len()).expect("throw graph node count exceeds u32");
         self.node_throws.push(false);
@@ -1666,15 +1659,15 @@ fn apply_pruned_invokes_and_dce(
 }
 
 /// Prunes `RTerm::Invoke` terminators with independent witness checking and per-function rollback.
-pub(crate) fn run_checked(
+pub(crate) fn run_checked<S>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     live: &BTreeSet<JsName>,
     extra_roots: &[String],
 ) -> PruneInvokeStats {
     if !funcs
         .values()
-        .any(|res| res.as_ref().is_ok_and(Func::has_invoke))
+        .any(|res| res.as_ref().is_ok_and(|f| f.has_invoke()))
     {
         return PruneInvokeStats::default();
     }
@@ -1684,7 +1677,7 @@ pub(crate) fn run_checked(
             return PruneInvokeStats::default();
         }
         let solved = analysis.solve_may_throw();
-        analysis.plan_and_verify_prunes(&solved)
+        analysis.plan_and_verify_prunes::<S>(&solved)
     };
     for (name, rewritten) in approved {
         funcs.insert(name, Ok(rewritten));

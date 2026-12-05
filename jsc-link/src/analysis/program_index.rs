@@ -4,6 +4,7 @@
 //! [`IndexVec`] and an O(1) `HashMap<&str, FuncIdx>` lookup table. Iteration preserves the
 //! deterministic `JsName` ordering with zero `JsName` cloning during fixpoint passes.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 
 use rcgjs_object::index_vec::{Idx, IndexVec};
@@ -35,12 +36,12 @@ pub struct ProgramIndex<'a> {
 
 impl<'a> ProgramIndex<'a> {
     /// Indexes every `Ok` function from a lane map in deterministic `JsName` order.
-    pub fn from_results(funcs: &'a BTreeMap<JsName, Result<Func, Decline>>) -> Self {
+    pub fn from_results<F: Borrow<Func>>(funcs: &'a BTreeMap<JsName, Result<F, Decline>>) -> Self {
         let mut entries = IndexVec::with_capacity(funcs.len());
         let mut by_name = HashMap::with_capacity(funcs.len());
         for (name, res) in funcs {
             let Ok(func) = res else { continue };
-            let idx = entries.push((name, func));
+            let idx = entries.push((name, func.borrow()));
             by_name.insert(name.as_str(), idx);
         }
         Self { entries, by_name }

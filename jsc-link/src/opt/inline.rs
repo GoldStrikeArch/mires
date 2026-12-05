@@ -44,7 +44,8 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId, SourceFactId};
 use crate::jir::repr::{
-    CellId, Func, Op, OpKind, RAssertMessage, RBlock, RBlockId, RTerm, ValueId,
+    CellId, Func, Op, OpKind, PassResult, PreAbi, RAssertMessage, RBlock, RBlockId, RTerm, ValueId,
+    VerifiedFunc,
 };
 use crate::jir::semantic::{
     CallSemantic, Callee, ConstTree, DropGlue, GlobalReference, HostPayload, TypeId,
@@ -393,11 +394,15 @@ fn debug_func_filter() -> Option<&'static str> {
         .as_deref()
 }
 
+/// Cost measurement callback used by [`InlineConfig`].
+pub(crate) type MeasureFn<'a> =
+    &'a (dyn Fn(&JsName, &VerifiedFunc<PreAbi>, &Metadata<'_>) -> Option<Measurement> + Sync);
+
 /// Inputs and policy configuration for one run of the cost-guided inliner.
 pub(crate) struct InlineConfig<'a> {
     pub graph: &'a Callgraph,
     pub items: &'a ItemIndex,
-    pub measure: &'a (dyn Fn(&JsName, &Func, &Metadata<'_>) -> Option<Measurement> + Sync),
+    pub measure: MeasureFn<'a>,
     pub sole_referrer: &'a (dyn Fn(&JsName, &JsName) -> bool + Sync),
     pub zombie_free: &'a (dyn Fn(&JsName) -> bool + Sync),
     pub program_bytes: u64,
@@ -418,7 +423,7 @@ pub(crate) struct InlineConfig<'a> {
     )
 )]
 pub(crate) fn run_with_config(
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     metadata: &mut BTreeMap<JsName, Metadata<'_>>,
     config: InlineConfig<'_>,
 ) -> InlineStats {
@@ -435,7 +440,7 @@ pub(crate) fn run_with_config(
     )
 )]
 pub(crate) fn run_with_shared_interns(
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     metadata: &mut BTreeMap<JsName, Metadata<'_>>,
     config: InlineConfig<'_>,
 ) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
@@ -446,7 +451,7 @@ pub(crate) fn run_with_shared_interns(
 /// `eligible_callers` when `Some` (and dynamically propagating eligibility upward to callers of
 /// any function modified during this round).
 pub(crate) fn run_with_shared_interns_filtered(
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     metadata: &mut BTreeMap<JsName, Metadata<'_>>,
     config: InlineConfig<'_>,
     eligible_callers: Option<BTreeSet<JsName>>,
@@ -660,7 +665,7 @@ impl CostModel {
 /// Read-only view of the function and metadata tables shared across site collection and splicing.
 #[derive(Clone, Copy)]
 struct SiteLookup<'a, 'm> {
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     metadata: &'a BTreeMap<JsName, Metadata<'m>>,
 }
 
@@ -683,7 +688,7 @@ struct CallerState<'a, 'm> {
     looping: Vec<bool>,
     applied_here: u32,
     probes: u32,
-    accepted: Option<Func>,
+    accepted: Option<VerifiedFunc<PreAbi>>,
     accepted_refs: BTreeSet<JsName>,
     used_pool_interns: bool,
     used_budget_check: bool,
@@ -705,7 +710,7 @@ impl CallerState<'_, '_> {
 
 /// Verified result of atomically inlining every remaining call site to a sole-caller callee.
 struct InlinedBatch<'m> {
-    candidate: Func,
+    candidate: VerifiedFunc<PreAbi>,
     metadata: Metadata<'m>,
     after_bytes: u64,
     refs: BTreeSet<JsName>,
@@ -757,7 +762,7 @@ impl ImportBackend<'_> {
 }
 
 struct AcceptedCaller<'m> {
-    func: Func,
+    func: VerifiedFunc<PreAbi>,
     metadata: Metadata<'m>,
     bytes: u64,
     refs: BTreeSet<JsName>,
@@ -923,7 +928,7 @@ impl<'a> InlineCx<'a> {
         caller: &JsName,
         nodes: &[JsName],
         node_idx: &HashMap<&str, usize>,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &BTreeMap<JsName, Metadata<'_>>,
     ) -> Vec<usize> {
         let (Some(Ok(func)), Some(caller_meta)) = (funcs.get(caller), metadata.get(caller)) else {
@@ -1078,7 +1083,7 @@ impl<'a> InlineCx<'a> {
     /// standard ops, and large shared callees.
     fn build_inline_wavefronts(
         &mut self,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &BTreeMap<JsName, Metadata<'_>>,
     ) -> (Vec<JsName>, Vec<Vec<usize>>, Vec<Vec<usize>>) {
         let nodes: Vec<JsName> = self
@@ -1134,7 +1139,7 @@ impl<'a> InlineCx<'a> {
     fn run_caller_fixup<'m>(
         &mut self,
         caller: &JsName,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) {
         if self.inlined_mutual_callees.contains(caller)
@@ -1161,7 +1166,7 @@ impl<'a> InlineCx<'a> {
 
     fn run<'m>(
         mut self,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
         let graph = self.config.graph;
@@ -1254,7 +1259,7 @@ impl<'a> InlineCx<'a> {
     fn run_singleton_wave<'m>(
         &mut self,
         singletons: &[&JsName],
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) {
         let filtered: Vec<&JsName>;
@@ -1498,7 +1503,7 @@ impl<'a> InlineCx<'a> {
     fn run_cyclic_scc<'m>(
         &mut self,
         scc: &[JsName],
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) {
         if let Some(eligible) = &self.active_eligible {
@@ -1588,7 +1593,7 @@ impl<'a> InlineCx<'a> {
     fn run_caller_sequential<'m>(
         &mut self,
         caller: &JsName,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) {
         if self.inlined_mutual_callees.contains(caller)
@@ -1618,7 +1623,7 @@ impl<'a> InlineCx<'a> {
         caller: &JsName,
         sites: &[Site],
         preimported: Option<&PreImportMap>,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) {
         let Some(current_metadata) = metadata.get(caller).cloned() else {
@@ -1661,7 +1666,7 @@ impl<'a> InlineCx<'a> {
         &mut self,
         caller: &JsName,
         res: CallerWorkResult<'m>,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) {
         self.cost.growth += res.net_growth_charged;
@@ -1734,7 +1739,7 @@ impl CallerWorker<'_, '_> {
     fn measure_with_pool(
         &self,
         name: &JsName,
-        func: &Func,
+        func: &VerifiedFunc<PreAbi>,
         meta: &Metadata<'_>,
     ) -> Option<Measurement> {
         let view = Metadata {
@@ -1768,7 +1773,7 @@ impl CallerWorker<'_, '_> {
     fn process_caller<'m>(
         mut self,
         caller: &JsName,
-        func: &Func,
+        func: &VerifiedFunc<PreAbi>,
         current_metadata: Metadata<'m>,
         sites: &[Site],
         lookup: SiteLookup<'_, 'm>,
@@ -1824,7 +1829,7 @@ impl CallerWorker<'_, '_> {
                 }
             },
         };
-        let current = func.clone();
+        let current = func.as_func().clone();
         let mut state = CallerState {
             caller,
             current,
@@ -2025,7 +2030,7 @@ impl CallerWorker<'_, '_> {
             return;
         }
         if let Some(clean) = state.accepted.as_ref() {
-            state.current = clean.clone();
+            state.current = clean.as_func().clone();
         }
         for callee in batch_callees {
             if state.bytes > sole_batch_limit || state.probe_budget_exhausted() {
@@ -2063,7 +2068,7 @@ impl CallerWorker<'_, '_> {
                     self.stats.cross_object_applied += batch.cross_object;
                     state.used_pool_interns |= batch.used_pool_interns;
                     state.metadata = batch.metadata;
-                    state.current = batch.candidate.clone();
+                    state.current = batch.candidate.as_func().clone();
                     state.accepted = Some(batch.candidate);
                     state.accepted_refs = batch.refs;
                     if !callee_is_inline_leaf(callee_func) {
@@ -2551,14 +2556,11 @@ impl CallerWorker<'_, '_> {
         }) {
             return SpeedBatchOutcome::Failed;
         }
-        let mut candidate = trial_spliced.clone();
-        if crate::profile::time("inline.clean_candidate", || {
-            clean_candidate(&mut candidate, table, sentinel_origin)
-        })
-        .is_err()
-        {
+        let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
+            clean_candidate(trial_spliced.clone(), table, sentinel_origin)
+        }) else {
             return SpeedBatchOutcome::Failed;
-        }
+        };
         state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
             self.measure_with_pool(state.caller, &candidate, &trial_meta)
@@ -2748,15 +2750,12 @@ impl CallerWorker<'_, '_> {
             batch_failed_callees.insert(callee.clone());
             return false;
         }
-        let mut candidate = trial_spliced.clone();
-        if crate::profile::time("inline.clean_candidate", || {
-            clean_candidate(&mut candidate, table, sentinel_origin)
-        })
-        .is_err()
-        {
+        let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
+            clean_candidate(trial_spliced.clone(), table, sentinel_origin)
+        }) else {
             batch_failed_callees.insert(callee.clone());
             return false;
-        }
+        };
         state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
             self.measure_with_pool(state.caller, &candidate, &trial_meta)
@@ -3021,13 +3020,15 @@ impl CallerWorker<'_, '_> {
         }
         // Clean a clone so the remaining collected sites keep their block/op positions.
         // Price and retain the same verified shape, including merges, cell unboxing, and DCE cleanup.
-        let mut candidate = spliced.clone();
-        if let Err(reason) = crate::profile::time("inline.clean_candidate", || {
-            clean_candidate(&mut candidate, table, sentinel_assert_origin)
+        let candidate = match crate::profile::time("inline.clean_candidate", || {
+            clean_candidate(spliced.clone(), table, sentinel_assert_origin)
         }) {
-            self.stats.decline(reason);
-            return;
-        }
+            Ok(candidate) => candidate,
+            Err(reason) => {
+                self.stats.decline(reason);
+                return;
+            }
+        };
         state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
             self.measure_with_pool(state.caller, &candidate, &imported)
@@ -3151,9 +3152,8 @@ impl CallerWorker<'_, '_> {
             return Err(InlineDecline::SpliceInvalid);
         }
 
-        let mut candidate = trial_func;
-        clean_candidate(
-            &mut candidate,
+        let candidate = clean_candidate(
+            trial_func,
             &self.backend.interns_of(&trial_meta).types,
             sentinel_origin,
         )?;
@@ -3272,7 +3272,7 @@ impl CallerWorker<'_, '_> {
         metadata: &Metadata<'_>,
         looping: &[bool],
         site: &Site,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ) -> Option<Criterion> {
         let callee = &site.callee;
         let table = &self.backend.interns_of(metadata).types;
@@ -3342,7 +3342,7 @@ impl CallerWorker<'_, '_> {
             || funcs
                 .get(callee)
                 .and_then(|res| res.as_ref().ok())
-                .is_some_and(trivial_pure_leaf)
+                .is_some_and(|f| trivial_pure_leaf(f))
         {
             return Some(Criterion::SmallCallee);
         }
@@ -3359,7 +3359,7 @@ impl CallerWorker<'_, '_> {
             && funcs
                 .get(callee)
                 .and_then(|res| res.as_ref().ok())
-                .is_some_and(callee_is_inline_leaf)
+                .is_some_and(|f| callee_is_inline_leaf(f))
             && site_has_str_derived_byte_slice_arg(func, table, site)
         {
             return Some(Criterion::InlineHint);
@@ -4141,14 +4141,23 @@ fn try_import_assert_panic_dep(
 }
 
 fn clean_candidate(
-    candidate: &mut Func,
+    mut candidate: Func,
     table: &TypeTable,
     sentinel_assert_origin: Option<OriginId>,
-) -> Result<(), InlineDecline> {
-    crate::profile::time("clean.collapse", || collapse_forwarders(candidate));
+) -> Result<VerifiedFunc<PreAbi>, InlineDecline> {
+    let has_sentinel_assert = |func: &Func| {
+        sentinel_assert_origin.is_some_and(|sentinel| {
+            func.blocks.iter().any(|block| {
+                block
+                    .all_ops()
+                    .any(|op| matches!(op.kind, OpKind::Assert { .. }) && op.origin == sentinel)
+            })
+        })
+    };
+    crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
     if !candidate.cells.is_empty() {
         crate::profile::time("clean.promote_cell", || {
-            super::partial_escape::promote_cell_borrows(candidate, table)
+            super::partial_escape::promote_cell_borrows(&mut candidate, table)
         });
     }
     let dce_opts = crate::opt::dce::Options {
@@ -4157,39 +4166,53 @@ fn clean_candidate(
         pure_call: None,
     };
     let mut candidate_dce = candidate.clone();
-    let mut dce_verified = false;
-    if crate::profile::time("clean.dce", || {
+    let verified_dce = if crate::profile::time("clean.dce", || {
         crate::opt::dce::run_with(&mut candidate_dce, table, &dce_opts, &mut Vec::new())
-    }) && crate::profile::time("clean.verify", || {
-        candidate_dce
-            .verify_carriers(table, observed_carriers(&candidate_dce))
-            .is_ok()
     }) {
-        *candidate = candidate_dce;
-        dce_verified = true;
-    }
-    let unboxed = if !candidate.cells.is_empty() {
-        crate::profile::time("clean.unbox", || {
-            super::partial_escape::unbox_cells(candidate, table)
+        let carriers = observed_carriers(&candidate_dce);
+        crate::profile::time("clean.verify", || {
+            candidate_dce.into_verified_carriers::<PreAbi>(table, carriers)
         })
+        .ok()
     } else {
-        false
+        None
     };
-    if let Some(sentinel) = sentinel_assert_origin {
-        if candidate.blocks.iter().any(|block| {
-            block
-                .all_ops()
-                .any(|op| matches!(op.kind, OpKind::Assert { .. }) && op.origin == sentinel)
-        }) {
+    if let Some(verified) = verified_dce {
+        if has_sentinel_assert(&verified) {
             return Err(InlineDecline::TrackCallerUnavailable);
         }
+        if verified.cells.is_empty() {
+            return Ok(verified);
+        }
+        let (verified, ()) = verified.try_pass(
+            table,
+            observed_carriers,
+            |raw| {
+                let unboxed = crate::profile::time("clean.unbox", || {
+                    super::partial_escape::unbox_cells(raw, table)
+                });
+                if unboxed {
+                    PassResult::Changed(())
+                } else {
+                    PassResult::Unchanged(())
+                }
+            },
+            |_| InlineDecline::CleanupInvalid,
+        )?;
+        return Ok(verified);
     }
-    if dce_verified && !unboxed {
-        return Ok(());
+    if has_sentinel_assert(&candidate) {
+        return Err(InlineDecline::TrackCallerUnavailable);
     }
+    if !candidate.cells.is_empty() {
+        crate::profile::time("clean.unbox", || {
+            super::partial_escape::unbox_cells(&mut candidate, table)
+        });
+    }
+    let carriers = observed_carriers(&candidate);
     crate::profile::time("clean.verify", || {
         candidate
-            .verify_carriers(table, observed_carriers(candidate))
+            .into_verified_carriers::<PreAbi>(table, carriers)
             .map_err(|_| InlineDecline::CleanupInvalid)
     })
 }

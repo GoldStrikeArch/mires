@@ -191,9 +191,9 @@ impl LiveProgram<'_> {
 
 /// Runs the whole-program arena, exact-length, and immutable-static-array analyses over all
 /// `live` items in `table`.
-pub fn analyze(
+pub fn analyze<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     live: &BTreeSet<JsName>,
     opts: &Opts,
@@ -225,9 +225,9 @@ pub fn analyze(
     facts
 }
 
-fn filter_live_items(
+fn filter_live_items<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     opts: &Opts,
     heap: &HeapPlan,
@@ -249,9 +249,9 @@ fn is_synthesized_item(item: &LinkItem) -> bool {
         )
 }
 
-fn gather_live_program<'a>(
+fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     filtered_live: &BTreeSet<JsName>,
     opts: &Opts,
@@ -340,6 +340,7 @@ fn gather_live_program<'a>(
             }
             continue;
         };
+        let func: &Func = func.borrow();
 
         if is_root {
             root_or_exported.insert(func.item);
@@ -511,13 +512,13 @@ fn prune_trusted_std_only_helpers<'a>(
     }
 }
 
-struct PruneVecDropPolicy<'a> {
+struct PruneVecDropPolicy<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     live: &'a BTreeSet<JsName>,
 }
 
-impl ReachPolicy<JsName> for PruneVecDropPolicy<'_> {
+impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for PruneVecDropPolicy<'_, F> {
     fn expand(&mut self, name: &JsName, enqueue: &mut dyn FnMut(JsName)) {
         let Some(item) = self.table.get(name) else {
             return;
@@ -548,6 +549,7 @@ impl ReachPolicy<JsName> for PruneVecDropPolicy<'_> {
             return;
         }
         if let (Some(Ok(func)), Some(interns)) = (self.funcs.get(name), item.jir.interns()) {
+            let func: &Func = func.borrow();
             for block in &func.blocks {
                 for op in block.all_ops() {
                     if let OpKind::Call {
@@ -583,9 +585,9 @@ impl ReachPolicy<JsName> for PruneVecDropPolicy<'_> {
     }
 }
 
-fn prune_dead_native_vec_drop_helpers(
+fn prune_dead_native_vec_drop_helpers<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     opts: &Opts,
 ) -> BTreeSet<JsName> {

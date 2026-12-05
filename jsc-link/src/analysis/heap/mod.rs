@@ -401,15 +401,15 @@ impl HeapPlan {
     }
 }
 
-struct FilterReprPolicy<'a> {
+struct FilterReprPolicy<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     live: &'a BTreeSet<JsName>,
     heap: &'a HeapPlan,
     op_policy: InterceptedOpPolicy,
 }
 
-impl ReachPolicy<JsName> for FilterReprPolicy<'_> {
+impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, F> {
     fn expand(&mut self, name: &JsName, enqueue: &mut dyn FnMut(JsName)) {
         let Some(item) = self.table.get(name) else {
             return;
@@ -419,7 +419,11 @@ impl ReachPolicy<JsName> for FilterReprPolicy<'_> {
         {
             return;
         }
-        let func_opt = self.funcs.get(name).and_then(|r| r.as_ref().ok());
+        let func_opt = self
+            .funcs
+            .get(name)
+            .and_then(|r| r.as_ref().ok())
+            .map(std::borrow::Borrow::borrow);
         if let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) {
             for callee in jir_callees(func, interns, self.op_policy) {
                 let target_item = self.table.get(callee);
@@ -468,9 +472,9 @@ impl ReachPolicy<JsName> for FilterReprPolicy<'_> {
 /// Filters `live` down to items reachable when intercepted Tier A typed-heap / native-`String` /
 /// fast-`str` fallback hooks are excluded, so dead hook bodies (e.g. `rcgjs_str_push` calling
 /// `Vec<u8>::push`) do not pin `RawVec` alive in the representation planner's dependency graph.
-pub fn filter_live_for_repr(
+pub fn filter_live_for_repr<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     opts: &Opts,
     heap: &HeapPlan,
@@ -517,9 +521,9 @@ pub fn filter_live_for_repr(
 
 /// Computes the conservative whole-program [`HeapPlan`] over items reachable from program roots.
 #[cfg(test)]
-pub fn analyze_reachable(
+pub fn analyze_reachable<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
     byte_views: ByteViewPlan,
@@ -532,9 +536,9 @@ pub fn analyze_reachable(
 /// provenance observation whenever `fat_str` is set).
 #[cfg(test)]
 #[allow(dead_code, reason = "convenience wrapper for unit tests")]
-pub fn analyze_reachable_with_fat_str(
+pub fn analyze_reachable_with_fat_str<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
     byte_views: ByteViewPlan,
@@ -565,9 +569,9 @@ pub struct HeapAnalysis {
 /// whenever `&str` provenance analysis proves owned `String` pointer identity is unobserved
 /// (`!string_provenance_observed`).
 #[cfg(test)]
-pub fn analyze_reachable_with_str_prov(
+pub fn analyze_reachable_with_str_prov<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
     byte_views: ByteViewPlan,
@@ -589,9 +593,9 @@ pub fn analyze_reachable_with_str_prov(
 /// Computes the whole-program [`HeapAnalysis`]: the [`HeapPlan`] consumed by JIR lowering plus
 /// whether every remaining `__rt.box(x)` call in the reachable program can safely lower to
 /// `{ $b: [x], $o: 0 }`.
-pub fn analyze_reachable_with_str_prov_ex(
+pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
     byte_views: ByteViewPlan,
@@ -749,9 +753,9 @@ impl TwoColorBfs {
     }
 }
 
-struct HeapReachState<'a> {
+struct HeapReachState<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &'a BTreeMap<JsName, NativeBody>,
     vtables: BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
     byte_views: ByteViewPlan,
@@ -855,7 +859,7 @@ struct ItemReachRole {
     in_alloc_global_impl: bool,
 }
 
-impl<'a> HeapReachState<'a> {
+impl<'a, F> HeapReachState<'a, F> {
     fn visit_native_body(&mut self, body: &NativeBody, from_non_rc: bool) {
         for ident in reach::native_body_idents(body) {
             if let Some((key, _)) = self.table.get_key_value(ident.as_str()) {
@@ -1144,9 +1148,9 @@ impl ReachMode {
     }
 }
 
-fn run_reachability(
+fn run_reachability<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
     byte_views: ByteViewPlan,
@@ -1224,7 +1228,11 @@ fn run_reachability(
             true
         };
 
-        let func_opt = state.funcs.get(&name).and_then(|r| r.as_ref().ok());
+        let func_opt = state
+            .funcs
+            .get(&name)
+            .and_then(|r| r.as_ref().ok())
+            .map(std::borrow::Borrow::borrow);
         if let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) {
             state.visit_jir_item(
                 &name,
@@ -1251,7 +1259,7 @@ fn run_reachability(
             .iter()
             .filter_map(|name| {
                 let item = table.get(name)?;
-                let func = funcs.get(name)?.as_ref().ok()?;
+                let func: &Func = funcs.get(name)?.as_ref().ok()?.borrow();
                 let interns = item.jir.interns()?;
                 Some((name, item, func, interns))
             })

@@ -1327,7 +1327,24 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
     let mut link_table = BTreeMap::new();
     link_table.insert(n_fmt.clone(), make_link_item("fmt_all", &func_fmt));
     link_table.insert(n_wr.clone(), make_link_item("write_int_tag", &func_wr));
-    let mut funcs = BTreeMap::from([(n_fmt.clone(), Ok(func_fmt)), (n_wr.clone(), Ok(func_wr))]);
+    let mut funcs = BTreeMap::from([
+        (
+            n_fmt.clone(),
+            Ok(func_fmt
+                .into_verified::<crate::jir::repr::PreAbi>(
+                    &link_table[&n_fmt].jir.interns().unwrap().types,
+                )
+                .expect("pre-func fmt_all valid")),
+        ),
+        (
+            n_wr.clone(),
+            Ok(func_wr
+                .into_verified::<crate::jir::repr::PreAbi>(
+                    &link_table[&n_wr].jir.interns().unwrap().types,
+                )
+                .expect("pre-func write_int_tag valid")),
+        ),
+    ]);
     let live: BTreeSet<JsName> = [n_fmt.clone(), n_wr.clone()].into_iter().collect();
     let skip = BTreeSet::new();
 
@@ -2549,7 +2566,7 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         make_link_item("fmt_from_str", "app::fmt_from_str", Some(&func_from_str)),
     );
 
-    let mut funcs = BTreeMap::from([
+    let funcs = BTreeMap::from([
         (n_label.clone(), Ok(func_label)),
         (n_multi.clone(), Ok(func_multi)),
         (n_debug.clone(), Ok(func_debug)),
@@ -2567,11 +2584,21 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
     .collect();
     let skip = BTreeSet::new();
 
-    for (name, res) in &funcs {
-        let f = res.as_ref().unwrap();
-        f.verify(&link_table[name].jir.interns().unwrap().types)
-            .unwrap_or_else(|e| panic!("pre-func `{name}` invalid: {e}"));
-    }
+    let mut funcs: BTreeMap<
+        JsName,
+        Result<crate::jir::repr::VerifiedFunc<crate::jir::repr::PreAbi>, _>,
+    > = funcs
+        .into_iter()
+        .map(|(name, res)| {
+            let res = res.map(|f| {
+                f.into_verified::<crate::jir::repr::PreAbi>(
+                    &link_table[&name].jir.interns().unwrap().types,
+                )
+                .unwrap_or_else(|e| panic!("pre-func `{name}` invalid: {e}"))
+            });
+            (name, res)
+        })
+        .collect();
     let touched = crate::lower::semantic_ops::fmt_kernel::commit_universal_native_string_sites(
         &link_table,
         &mut funcs,

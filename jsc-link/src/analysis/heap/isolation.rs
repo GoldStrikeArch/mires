@@ -1239,10 +1239,10 @@ fn cast_result_only_non_mutating_dealloc(
     clippy::too_many_arguments,
     reason = "whole-program write/alias/cast integrity audit for isolated raw-alloc ADT fields"
 )]
-fn audit_isolated_raw_fields(
+fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
     initial_fields: &BTreeSet<AdtField>,
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     mode: ReachMode,
     prov_info_map: &BTreeMap<JsName, FnProvInfo>,
     val_prov_map: &BTreeMap<JsName, Vec<PtrProv>>,
@@ -1268,6 +1268,7 @@ fn audit_isolated_raw_fields(
             let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) else {
                 continue;
             };
+            let func: &Func = func.borrow();
             for &p in &func.params {
                 if let Some(ty) = func.ty(p) {
                     for &def in &required_defs {
@@ -1289,6 +1290,7 @@ fn audit_isolated_raw_fields(
             ) else {
                 continue;
             };
+            let func: &Func = func.borrow();
             let types = &interns.types;
             let val_prov = &val_prov_map[name];
             let caller_ext = is_external(name);
@@ -1648,9 +1650,9 @@ fn audit_isolated_raw_fields(
     clippy::too_many_lines,
     reason = "cohesive inter-procedural Tier-A isolation verifier"
 )]
-pub(super) fn verify_tier_a_isolation(
+pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     opts: &Opts,
     byte_views: ByteViewPlan,
     mode: ReachMode,
@@ -1695,6 +1697,7 @@ pub(super) fn verify_tier_a_isolation(
         ) else {
             continue;
         };
+        let func: &Func = func.borrow();
         for b_id in reachable_blocks(func, &interns.types) {
             let Some(block) = func.blocks.get(b_id) else {
                 continue;
@@ -1733,6 +1736,7 @@ pub(super) fn verify_tier_a_isolation(
         ) else {
             continue;
         };
+        let func: &Func = func.borrow();
         prov_info_map.insert(name.clone(), FnProvInfo::build(func, &interns.types));
     }
 
@@ -1748,6 +1752,7 @@ pub(super) fn verify_tier_a_isolation(
             ) else {
                 continue;
             };
+            let func: &Func = func.borrow();
             let (vprov, rprov) =
                 compute_func_ptr_prov(func, interns, prov_info, table, mode, &func_ret_prov);
             val_prov_map.insert(name.clone(), vprov);
@@ -1789,6 +1794,7 @@ pub(super) fn verify_tier_a_isolation(
         ) else {
             continue;
         };
+        let func: &Func = func.borrow();
         let caller_ext = is_external(name);
         for &b_id in &prov_info.rpo_blocks {
             let Some(block) = func.blocks.get(b_id) else {
@@ -1867,6 +1873,7 @@ pub(super) fn verify_tier_a_isolation(
             ) else {
                 continue;
             };
+            let func: &Func = func.borrow();
             let caller_ext = is_external(name);
             for &b_id in &prov_info.rpo_blocks {
                 let Some(block) = func.blocks.get(b_id) else {

@@ -19,9 +19,9 @@ use super::plan::{refuses, type_table, AbiPlan};
 use super::shapes::{FlatParamKind, LaneComponent, ProductNode};
 
 /// Read-only program context passed into [`specialize_zero_offset_slices`].
-pub(super) struct ZeroOffsetContext<'a> {
+pub(super) struct ZeroOffsetContext<'a, F> {
     pub table: &'a BTreeMap<JsName, LinkItem>,
-    pub funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    pub funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     pub excluded: &'a BTreeSet<ItemId>,
     pub non_call_named: &'a BTreeSet<ItemId>,
     pub ineligible: &'a BTreeSet<ItemId>,
@@ -75,7 +75,10 @@ struct CollectedBodies<'a> {
 
 /// Whole-program greatest fixpoint proving which flattened slice parameters (and direct slice
 /// leaves inside `RecursiveShape` parameters) are provably called exclusively with `off === 0`.
-pub(super) fn specialize_zero_offset_slices(ctx: ZeroOffsetContext<'_>, plan: &mut AbiPlan) {
+pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
+    ctx: ZeroOffsetContext<'_, F>,
+    plan: &mut AbiPlan,
+) {
     if plan.is_empty() {
         return;
     }
@@ -91,8 +94,8 @@ pub(super) fn specialize_zero_offset_slices(ctx: ZeroOffsetContext<'_>, plan: &m
     apply_zero_offset_results(&collected, &param_zero, &ret_zero, ctx.funcs, plan);
 }
 
-fn compute_reachable_items(
-    ctx: &ZeroOffsetContext<'_>,
+fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
+    ctx: &ZeroOffsetContext<'_, F>,
     plan: &AbiPlan,
 ) -> Option<BTreeSet<ItemId>> {
     if ctx.chunked {
@@ -102,6 +105,7 @@ fn compute_reachable_items(
     let mut edges: BTreeMap<ItemId, Vec<ItemId>> = BTreeMap::new();
     for (name, entry) in ctx.funcs {
         let Ok(func) = entry else { continue };
+        let func: &Func = func.borrow();
         let link_item = ctx.table.get(name);
         let semantic = link_item
             .and_then(|it| it.jir.body.as_ref())
@@ -161,6 +165,7 @@ fn compute_reachable_items(
         let Some(Ok(func)) = ctx.funcs.get(source_name) else {
             continue;
         };
+        let func: &Func = func.borrow();
         let clone_item = plan
             .synthetic_items
             .get(clone_name)
@@ -189,8 +194,8 @@ fn compute_reachable_items(
     Some(seen)
 }
 
-fn collect_bodies<'a>(
-    ctx: &ZeroOffsetContext<'a>,
+fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
+    ctx: &ZeroOffsetContext<'a, F>,
     plan: &AbiPlan,
     reachable: Option<&BTreeSet<ItemId>>,
 ) -> CollectedBodies<'a> {
@@ -227,6 +232,7 @@ fn collect_bodies<'a>(
     // Canonical / in-place bodies.
     for (name, entry) in ctx.funcs {
         let Ok(func) = entry else { continue };
+        let func: &'a Func = func.borrow();
         if reachable.is_some_and(|reach| !reach.contains(&func.item)) {
             continue;
         }
@@ -318,6 +324,7 @@ fn collect_bodies<'a>(
         let Some(Ok(func)) = ctx.funcs.get(source_name) else {
             continue;
         };
+        let func: &'a Func = func.borrow();
         let Some(types) = type_table(ctx.table, source_name) else {
             continue;
         };
@@ -576,11 +583,11 @@ fn solve_zero_offset_fixpoint(
     }
 }
 
-fn apply_zero_offset_results(
+fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
     collected: &CollectedBodies<'_>,
     param_zero: &BTreeSet<(ItemId, SliceSlot)>,
     ret_zero: &BTreeSet<ItemId>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     plan: &mut AbiPlan,
 ) {
     let mut updated_items: BTreeSet<ItemId> = BTreeSet::new();

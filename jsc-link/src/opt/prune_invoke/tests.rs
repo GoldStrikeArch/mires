@@ -7,11 +7,55 @@ use super::*;
 use crate::item::{LinkJir, Linkage};
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
-use crate::jir::repr::FuncBuilder;
+use crate::jir::repr::{FuncBuilder, PreAbi, VerifiedFunc};
 use crate::jir::semantic::{AbiSignature, DefinitionId, Signature, TypeId};
 use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
 use crate::jir::OriginId;
 use crate::sourcemap::item_map;
+
+fn run_checked(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    live: &BTreeSet<JsName>,
+    extra_roots: &[String],
+) -> PruneInvokeStats {
+    let mut verified: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> =
+        std::mem::take(funcs)
+            .into_iter()
+            .map(|(name, res)| {
+                let entry = match res {
+                    Ok(func) => {
+                        let interns = table
+                            .get(&name)
+                            .and_then(|item| item.jir.interns())
+                            .unwrap_or_else(|| panic!("test item `{name}` missing interns"));
+                        let carriers = crate::opt::observed_carriers(&func);
+                        Ok(func
+                            .into_verified_carriers_with_interns::<PreAbi>(interns, carriers)
+                            .unwrap_or_else(|err| {
+                                panic!("test fixture `{name}` failed verification: {err}")
+                            }))
+                    }
+                    Err(decline) => Err(decline),
+                };
+                (name, entry)
+            })
+            .collect();
+    let stats = super::run_checked(table, &mut verified, live, extra_roots);
+    *funcs = verified
+        .into_iter()
+        .map(|(name, res)| (name, res.map(VerifiedFunc::into_inner)))
+        .collect();
+    stats
+}
+
+fn run(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    live: &BTreeSet<JsName>,
+) -> usize {
+    run_checked(table, funcs, live, &[]).modified
+}
 
 const O: OriginId = OriginId(0);
 const UNIT: TypeId = TypeId(0);
@@ -916,7 +960,17 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
     };
 
     let mut cb = FuncBuilder::new(item_id(1), sig(UNIT));
+    let unit_cell = cb.cell(UNIT, false, O);
+    cb.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(unit_cell), O);
     let unit_val = cb.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), UNIT, O);
+    cb.effect(
+        FuncBuilder::ENTRY,
+        OpKind::CellStore {
+            cell: unit_cell,
+            v: unit_val,
+        },
+        O,
+    );
     let b1 = cb.block();
     let b2 = cb.block();
     let b_done = cb.block();
@@ -937,11 +991,11 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
         (u1_a, Vec::new()),
     );
     let copied = cb.op(u1_a, OpKind::Copy(unit_val), UNIT, O);
-    let moved = cb.op(u1_a, OpKind::Move(copied), UNIT, O);
+    let _moved = cb.op(u1_a, OpKind::Move(copied), UNIT, O);
     cb.effect(
         u1_a,
         OpKind::Drop {
-            root: Root::Value(moved),
+            root: Root::Cell(unit_cell),
             path: Vec::new(),
             glue: DropGlue::None,
         },
@@ -951,7 +1005,7 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
     cb.effect(
         u1_b,
         OpKind::Drop {
-            root: Root::Value(unit_val),
+            root: Root::Cell(unit_cell),
             path: Vec::new(),
             glue: DropGlue::Direct {
                 item: item_id(10),
@@ -1047,10 +1101,11 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
 
     let caller = cb.finish();
     let mut table = BTreeMap::new();
-    table.insert(
-        JsName::new("noop_drop".to_owned()),
-        test_item("noop_drop", Interns::new()),
-    );
+    table.insert(JsName::new("noop_drop".to_owned()), {
+        let mut noop_interns = Interns::new();
+        unit_types(&mut noop_interns);
+        test_item("noop_drop", noop_interns)
+    });
     table.insert(
         JsName::new("side_effect".to_owned()),
         test_item("side_effect", non_noop_interns),
@@ -1086,7 +1141,6 @@ fn build_caller_with_cleanup_drop(
     drop_name: &str,
 ) -> Func {
     use crate::jir::repr::Root;
-    use crate::jir::semantic::ConstTree;
 
     let drop_str = caller_interns.intern_str(drop_name);
     let mut cb = FuncBuilder::new(
@@ -1097,7 +1151,8 @@ fn build_caller_with_cleanup_drop(
             abi: AbiSignature::default(),
         },
     );
-    let unit_val = cb.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), unit, O);
+    let drop_cell = cb.cell(unit, false, O);
+    cb.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(drop_cell), O);
     let b0 = FuncBuilder::ENTRY;
     let b_norm = cb.block();
     let b_unw = cb.block();
@@ -1119,7 +1174,7 @@ fn build_caller_with_cleanup_drop(
     cb.effect(
         b_unw,
         OpKind::Drop {
-            root: Root::Value(unit_val),
+            root: Root::Cell(drop_cell),
             path: Vec::new(),
             glue: DropGlue::Direct {
                 item: item_id(102),
@@ -1655,7 +1710,6 @@ fn negative_witness_rejects_false_claims_and_fault_injection_rolls_back() {
 #[test]
 fn preserves_raw_parts_semantic_when_callee_throws_and_witness_rejects() {
     use crate::jir::repr::Root;
-    use crate::jir::semantic::ConstTree;
 
     let mut drop_interns = Interns::new();
     let unit_d = unit_types(&mut drop_interns);
@@ -1673,12 +1727,8 @@ fn preserves_raw_parts_semantic_when_callee_throws_and_witness_rejects() {
             abi: AbiSignature::default(),
         },
     );
-    let unit_val = cb.op(
-        FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Unit),
-        unit_c,
-        O,
-    );
+    let drop_cell = cb.cell(unit_c, false, O);
+    cb.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(drop_cell), O);
     let b0 = FuncBuilder::ENTRY;
     let b_norm = cb.block();
     let b_unw = cb.block();
@@ -1703,7 +1753,7 @@ fn preserves_raw_parts_semantic_when_callee_throws_and_witness_rejects() {
     cb.effect(
         b_unw,
         OpKind::Drop {
-            root: Root::Value(unit_val),
+            root: Root::Cell(drop_cell),
             path: Vec::new(),
             glue: DropGlue::Direct {
                 item: item_id(102),
@@ -1911,6 +1961,8 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
             fn_ptr,
             O,
         );
+        let drop_cell = cb.cell(pure_fndef, false, O);
+        cb.effect(b0, OpKind::CellAlloc(drop_cell), O);
         cb.invoke_effect(
             b0,
             OpKind::Call {
@@ -1929,7 +1981,7 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
         cb.effect(
             b_unw,
             OpKind::Drop {
-                root: crate::jir::repr::Root::Value(pure_val),
+                root: crate::jir::repr::Root::Cell(drop_cell),
                 path: Vec::new(),
                 glue: DropGlue::Direct {
                     item: item_id(102),
@@ -2051,6 +2103,8 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
             fn_ptr,
             O,
         );
+        let drop_cell = cb.cell(pure_fndef, false, O);
+        cb.effect(b0, OpKind::CellAlloc(drop_cell), O);
         cb.terminate(b0, RTerm::Goto(b1, Vec::new()));
         cb.invoke_effect(
             b1,
@@ -2070,7 +2124,7 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
         cb.effect(
             b_unw,
             OpKind::Drop {
-                root: crate::jir::repr::Root::Value(pure_val),
+                root: crate::jir::repr::Root::Cell(drop_cell),
                 path: Vec::new(),
                 glue: DropGlue::Direct {
                     item: item_id(102),
@@ -2268,10 +2322,12 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
             (b_unw, Vec::new()),
         );
         cb.terminate(b_done, RTerm::Return(None));
+        let drop_cell = cb.cell(unit_c, false, O);
+        cb.effect(b_unw, OpKind::CellAlloc(drop_cell), O);
         cb.effect(
             b_unw,
             OpKind::Drop {
-                root: crate::jir::repr::Root::Value(unit_val),
+                root: crate::jir::repr::Root::Cell(drop_cell),
                 path: Vec::new(),
                 glue: DropGlue::Direct {
                     item: item_id(102),
@@ -2726,16 +2782,12 @@ fn prunes_map_markers_and_abort_host_op_and_rejects_unknown_map_marker() {
             (unwind, Vec::new()),
         );
         cb.terminate(normal, RTerm::Return(None));
-        let val = cb.op(
-            unwind,
-            OpKind::Const(crate::jir::semantic::ConstTree::Aggregate(Vec::new())),
-            unit_c,
-            O,
-        );
+        let drop_cell = cb.cell(unit_c, false, O);
+        cb.effect(unwind, OpKind::CellAlloc(drop_cell), O);
         cb.effect(
             unwind,
             OpKind::Drop {
-                root: crate::jir::repr::Root::Value(val),
+                root: crate::jir::repr::Root::Cell(drop_cell),
                 path: Vec::new(),
                 glue: DropGlue::Direct {
                     item: item_id(212),
@@ -3053,6 +3105,8 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
 
     let mut cb = FuncBuilder::new(item_id(21), sig(unit_ty));
     let flag_cell = cb.cell(bool_ty, false, O);
+    let unit_cell = cb.cell(unit_ty, false, O);
+    cb.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(unit_cell), O);
     let unit_val = cb.op(
         FuncBuilder::ENTRY,
         OpKind::Const(ConstTree::Unit),
@@ -3149,7 +3203,7 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     let _view = cb.op(
         u_entry,
         OpKind::BorrowView {
-            root: Root::Value(unit_val),
+            root: Root::Cell(unit_cell),
             path: Vec::new(),
             mutable: false,
         },
@@ -3181,7 +3235,7 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     cb.effect(
         u_left,
         OpKind::Drop {
-            root: Root::Value(unit_val),
+            root: Root::Cell(unit_cell),
             path: Vec::new(),
             glue: DropGlue::None,
         },
@@ -3205,7 +3259,7 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     cb.effect(
         u_right,
         OpKind::Drop {
-            root: Root::Value(unit_val),
+            root: Root::Cell(unit_cell),
             path: Vec::new(),
             glue: DropGlue::Direct {
                 item: item_id(20),
@@ -3221,10 +3275,11 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     let caller = cb.finish();
 
     let mut table = BTreeMap::new();
-    table.insert(
-        JsName::new("noop_drop".to_owned()),
-        test_item("noop_drop", Interns::new()),
-    );
+    table.insert(JsName::new("noop_drop".to_owned()), {
+        let mut noop_interns = Interns::new();
+        unit_types(&mut noop_interns);
+        test_item("noop_drop", noop_interns)
+    });
     table.insert(
         JsName::new("caller".to_owned()),
         test_item("caller", interns),
@@ -3353,7 +3408,7 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                 abi: AbiSignature::default(),
             },
         );
-        let unit_val = cb.op(
+        let _unit_val = cb.op(
             FuncBuilder::ENTRY,
             OpKind::Const(ConstTree::Unit),
             unit_ty,
@@ -3432,10 +3487,12 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                         default: (u2, Vec::new()),
                     },
                 );
+                let drop_cell = cb.cell(unit_ty, false, O);
+                cb.effect(u1, OpKind::CellAlloc(drop_cell), O);
                 cb.effect(
                     u1,
                     OpKind::Drop {
-                        root: Root::Value(unit_val),
+                        root: Root::Cell(drop_cell),
                         path: Vec::new(),
                         glue: DropGlue::Direct {
                             item: item_id(99),

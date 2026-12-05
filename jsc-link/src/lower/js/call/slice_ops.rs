@@ -895,7 +895,10 @@ mod tests {
                 sig: Signature {
                     arguments: vec![ptr_ty, ptr_ty, t_usize],
                     result: t_unit,
-                    abi: AbiSignature::default(),
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
                 },
                 params: vec![ValueId(0), ValueId(1), ValueId(2)],
                 cells: IndexVec::new(),
@@ -1016,7 +1019,15 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, &func).expect("lower").decl)
+            let carriers = crate::opt::observed_carriers(&func);
+            let verified = func
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(input.table, carriers)
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
         };
 
         let clean_bv = ByteViewPlan {
@@ -1330,7 +1341,18 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+            let verified = func
+                .clone()
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                    input.table,
+                    crate::opt::observed_carriers(func),
+                )
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
         };
 
         // 1. `&mut [u16]` revswap (nightly signature) lowers inline and executes accurately.
@@ -1352,7 +1374,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![t_mut_u16, t_mut_u16, t_usize],
                 result: t_unit,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
             cells: IndexVec::new(),
@@ -1427,7 +1452,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![slice_ty, slice_ty],
                 result: t_ord,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::new(),

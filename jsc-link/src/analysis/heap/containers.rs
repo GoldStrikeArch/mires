@@ -68,9 +68,9 @@ pub fn view_final_struct_field(
 /// Post-SSA defense-in-depth filter for `smi_u32_fields`: removes any `(struct_ty, field)` whose
 /// `BorrowView`/`RawView` in any live SSA `Func` ever escapes to a use other than direct
 /// `OpKind::Deref` / `OpKind::StoreThrough { ptr, .. }` / no-op `OpKind::Drop`.
-pub fn filter_smi_u32_fields_post_ssa(
+pub fn filter_smi_u32_fields_post_ssa<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     candidates: &BTreeSet<(TypeId, u32)>,
 ) -> BTreeSet<(TypeId, u32)> {
     if candidates.is_empty() {
@@ -79,7 +79,7 @@ pub fn filter_smi_u32_fields_post_ssa(
     let work: Vec<(&Func, &TypeTable)> = funcs
         .iter()
         .filter_map(|(name, res)| {
-            let func = res.as_ref().ok()?;
+            let func = res.as_ref().ok()?.borrow();
             let interns = table.get(name)?.jir.interns()?;
             Some((func, &interns.types))
         })

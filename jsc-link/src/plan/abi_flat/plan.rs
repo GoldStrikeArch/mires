@@ -1,5 +1,6 @@
 //! Whole-program flat direct-call ABI planning ([`AbiPlan`], [`plan_excluding`]).
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -9,7 +10,9 @@ use crate::analysis::reach::InterceptedOpPolicy;
 use crate::analysis::refs::{self, RefScan};
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::{BoundaryDecline, Decline, LowerDecline, OpClass};
-use crate::jir::repr::{Carrier, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{
+    AbiRewritten, Carrier, Func, OpKind, PreAbi, Proj, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
+};
 use crate::jir::semantic::{
     BodySemantic, CallSemantic, Callee, CastKind, DropGlue, ItemId, TypeId, UnaryOp,
 };
@@ -335,10 +338,10 @@ impl AbiPlan {
 
     /// Refreshes the sidecar decision shape for `item` after a post-pass signature update (e.g.
     /// zero-offset slice narrowing).
-    pub(super) fn refresh_decision_for_item(
+    pub(super) fn refresh_decision_for_item<F: Borrow<Func>>(
         &mut self,
         item: ItemId,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
     ) {
         let Some(target) = self.names.get(&item) else {
             return;
@@ -349,7 +352,7 @@ impl AbiPlan {
             && funcs
                 .get(&source)
                 .and_then(|r| r.as_ref().ok())
-                .is_some_and(|f| self.flat.contains_key(&f.item));
+                .is_some_and(|f| self.flat.contains_key(&f.borrow().item));
         if skip_decision {
             return;
         }
@@ -733,11 +736,11 @@ impl AbiPlan {
         &self.clones
     }
 
-    /// Adds the non-emitting placeholders and JIR functions for private flat clones.
-    pub(crate) fn install_clones(
+    /// Adds the non-emitting placeholders and verified JIR functions for private flat clones.
+    pub(crate) fn install_clones<S>(
         &self,
         table: &mut BTreeMap<JsName, LinkItem>,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     ) {
         for (clone, source) in &self.clones {
             let Some(item) = table.get(source).cloned() else {
@@ -750,12 +753,13 @@ impl AbiPlan {
                 }
             }
             table.insert(clone.clone(), cloned_item);
-            let Some(mut func) = funcs.get(source).cloned() else {
+            let Some(func) = funcs.get(source).cloned() else {
                 continue;
             };
-            if let (Ok(f), Some(&synth_id)) = (&mut func, self.synthetic_items.get(clone)) {
-                f.item = synth_id;
-            }
+            let func = match (func, self.synthetic_items.get(clone)) {
+                (Ok(f), Some(&synth_id)) => Ok(f.with_item(synth_id)),
+                (other, _) => other,
+            };
             funcs.insert(clone.clone(), func);
         }
     }
@@ -839,12 +843,12 @@ impl AbiPlan {
 
     /// Materializes this plan's private flat clones into `clone_items` and `funcs` without cloning
     /// untouched entries of `source_table` or `source_funcs`.
-    pub(crate) fn install_clones_into(
+    pub(crate) fn install_clones_into<S>(
         &self,
         source_table: &BTreeMap<JsName, LinkItem>,
-        source_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        source_funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         clone_items: &mut BTreeMap<JsName, LinkItem>,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     ) {
         for (clone, source) in &self.clones {
             let Some(item) = source_table.get(source).cloned() else {
@@ -857,144 +861,121 @@ impl AbiPlan {
                 }
             }
             clone_items.insert(clone.clone(), cloned_item);
-            let Some(mut func) = source_funcs.get(source).cloned() else {
+            let Some(func) = source_funcs.get(source).cloned() else {
                 continue;
             };
-            if let (Ok(f), Some(&synth_id)) = (&mut func, self.synthetic_items.get(clone)) {
-                f.item = synth_id;
-            }
+            let func = match (func, self.synthetic_items.get(clone)) {
+                (Ok(f), Some(&synth_id)) => Ok(f.with_item(synth_id)),
+                (other, _) => other,
+            };
             funcs.insert(clone.clone(), func);
         }
     }
 
-    /// Rewrites every flat callee and caller present in `funcs`, resolving type tables from
-    /// `clone_items` first and `source_table` otherwise.
-    pub(crate) fn rewrite_subset(
+    fn rewrite_entries<'a>(
         &self,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        lookup_types: impl Fn(&JsName) -> Option<&'a TypeTable>,
+    ) -> BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> {
+        if self.flat.is_empty() {
+            return funcs
+                .into_iter()
+                .map(|(name, entry)| (name, entry.map(VerifiedFunc::into_abi_rewritten_unchanged)))
+                .collect();
+        }
+        funcs
+            .into_iter()
+            .map(|(name, entry)| {
+                let vf = match entry {
+                    Ok(vf) => vf,
+                    Err(decline) => return (name, Err(decline)),
+                };
+                let sites = self.site_retargets.get(&name);
+                let callee_sig = (self.names.get(&vf.item) == Some(&name))
+                    .then(|| self.flat.get(&vf.item))
+                    .flatten();
+                let is_touched = self.touched.contains(&name);
+                if sites.is_none() && callee_sig.is_none() && !is_touched {
+                    return (name, Ok(vf.into_abi_rewritten_unchanged()));
+                }
+                let mut func = vf.into_inner();
+                // Apply per-call-site retargets (mixed-caller ByteStr clones) BEFORE
+                // `rewrite_callee_with` prepends entry ops into block 0, so `(block_id, op_idx)`
+                // indices match `plan_excluding` 1-to-1.
+                if let Some(sites) = sites {
+                    for block in &mut func.blocks {
+                        let block_id = block.id;
+                        for (op_idx, op) in block.all_ops_mut().enumerate() {
+                            if let Some(&target_item) = sites.get(&(block_id, op_idx)) {
+                                if let OpKind::Call {
+                                    callee: Callee::Direct { item, .. },
+                                    ..
+                                } = &mut op.kind
+                                {
+                                    *item = target_item;
+                                }
+                            }
+                        }
+                    }
+                }
+                let types = lookup_types(&name);
+                if let Some(sig) = callee_sig {
+                    rewrite_callee_with(&mut func, sig, types);
+                }
+                if is_touched {
+                    rewrite_calls(&mut func, self, types);
+                    if let Some(types) = types {
+                        unbox_scalar_ref_cells(&mut func, types);
+                    }
+                }
+                let verified = match types {
+                    Some(types) => {
+                        let carriers = crate::opt::observed_carriers(&func);
+                        func.into_verified_carriers::<AbiRewritten>(types, carriers)
+                            .map_err(|err| {
+                                Decline::Lower(LowerDecline::Other {
+                                    op: OpClass::Region,
+                                    detail: format!("plan/abi_flat: {err}"),
+                                })
+                            })
+                    }
+                    None => Err(Decline::Lower(LowerDecline::Other {
+                        op: OpClass::Region,
+                        detail: "plan/abi_flat: missing type table for rewritten function"
+                            .to_owned(),
+                    })),
+                };
+                (name, verified)
+            })
+            .collect()
+    }
+
+    /// Rewrites every flat callee and caller present in `funcs`, resolving type tables from
+    /// `clone_items` first and `source_table` otherwise, advancing [`PreAbi`] to [`AbiRewritten`].
+    pub(crate) fn rewrite_subset_verified(
+        &self,
+        funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         source_table: &BTreeMap<JsName, LinkItem>,
         clone_items: &BTreeMap<JsName, LinkItem>,
-    ) {
-        if self.flat.is_empty() {
-            return;
-        }
-        let lookup_types = |name: &JsName| {
+    ) -> BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> {
+        self.rewrite_entries(funcs, |name| {
             clone_items
                 .get(name)
                 .or_else(|| source_table.get(name))
                 .and_then(|item| item.jir.interns())
                 .map(|interns| &interns.types)
-        };
-        if !self.site_retargets.is_empty() {
-            for (name, entry) in funcs.iter_mut() {
-                let Some(sites) = self.site_retargets.get(name) else {
-                    continue;
-                };
-                let Ok(func) = entry else { continue };
-                for block in &mut func.blocks {
-                    let block_id = block.id;
-                    for (op_idx, op) in block.all_ops_mut().enumerate() {
-                        if let Some(&target_item) = sites.get(&(block_id, op_idx)) {
-                            if let OpKind::Call {
-                                callee: Callee::Direct { item, .. },
-                                ..
-                            } = &mut op.kind
-                            {
-                                *item = target_item;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for (name, entry) in funcs.iter_mut() {
-            let Ok(func) = entry else { continue };
-            if self.names.get(&func.item) == Some(name) {
-                if let Some(sig) = self.flat.get(&func.item) {
-                    rewrite_callee_with(func, sig, lookup_types(name));
-                }
-            }
-        }
-        for (name, entry) in funcs.iter_mut() {
-            if !self.touched.contains(name) {
-                continue;
-            }
-            let Ok(func) = entry else { continue };
-            let types = lookup_types(name);
-            rewrite_calls(func, self, types);
-            let Some(types) = types else {
-                continue;
-            };
-            unbox_scalar_ref_cells(func, types);
-            if let Err(err) = func.verify_carriers(types, crate::opt::observed_carriers(func)) {
-                *entry = Err(Decline::Lower(LowerDecline::Other {
-                    op: OpClass::Region,
-                    detail: format!("plan/abi_flat: {err}"),
-                }));
-            }
-        }
+        })
     }
 
-    /// Rewrites every flat callee's signature and then every caller's calls, in place.
-    pub fn rewrite(
+    /// Rewrites every flat callee's signature and every caller's calls, advancing every verified
+    /// function from [`PreAbi`] to [`AbiRewritten`] so physical ABI rewriting can never run twice
+    /// and Phase C can never lower an un-rewritten function.
+    pub fn rewrite_verified(
         &self,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         table: &BTreeMap<JsName, LinkItem>,
-    ) {
-        if self.flat.is_empty() {
-            return;
-        }
-        // Apply per-call-site retargets (mixed-caller ByteStr clones) BEFORE `rewrite_callee_with`
-        // prepends entry ops into block 0, so `(block_id, op_idx)` indices match `plan_excluding`
-        // 1-to-1.
-        if !self.site_retargets.is_empty() {
-            for (name, entry) in funcs.iter_mut() {
-                let Some(sites) = self.site_retargets.get(name) else {
-                    continue;
-                };
-                let Ok(func) = entry else { continue };
-                for block in &mut func.blocks {
-                    let block_id = block.id;
-                    for (op_idx, op) in block.all_ops_mut().enumerate() {
-                        if let Some(&target_item) = sites.get(&(block_id, op_idx)) {
-                            if let OpKind::Call {
-                                callee: Callee::Direct { item, .. },
-                                ..
-                            } = &mut op.kind
-                            {
-                                *item = target_item;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for (name, entry) in funcs.iter_mut() {
-            let Ok(func) = entry else { continue };
-            if self.names.get(&func.item) == Some(name) {
-                if let Some(sig) = self.flat.get(&func.item) {
-                    rewrite_callee_with(func, sig, type_table(table, name));
-                }
-            }
-        }
-        for (name, entry) in funcs.iter_mut() {
-            if !self.touched.contains(name) {
-                continue;
-            }
-            let Ok(func) = entry else { continue };
-            let types = type_table(table, name);
-            rewrite_calls(func, self, types);
-            let Some(types) = types else {
-                continue;
-            };
-            unbox_scalar_ref_cells(func, types);
-            if let Err(err) = func.verify_carriers(types, crate::opt::observed_carriers(func)) {
-                *entry = Err(Decline::Lower(LowerDecline::Other {
-                    op: OpClass::Region,
-                    detail: format!("plan/abi_flat: {err}"),
-                }));
-            }
-        }
+    ) -> BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> {
+        self.rewrite_entries(funcs, |name| type_table(table, name))
     }
 }
 
@@ -1059,9 +1040,9 @@ struct ProgramCallScan {
 
 /// Plans the flat ABI while retaining the baseline signature of `excluded` items.
 #[cfg(test)]
-pub fn plan_excluding(
+pub fn plan_excluding<F: Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     opts: &Opts,
     excluded: &BTreeSet<ItemId>,
 ) -> AbiPlan {
@@ -1072,9 +1053,9 @@ pub fn plan_excluding(
 /// selective fat-slice `&str` promotion (`fat_str`), active native heap lowering (`heap`), and
 /// committed opaque native types (`opaque_types`, e.g. native maps and their iterators).
 #[cfg(test)]
-pub fn plan_excluding_with_fat_str(
+pub fn plan_excluding_with_fat_str<F: Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     opts: &Opts,
     excluded: &BTreeSet<ItemId>,
     fat_str: bool,
@@ -1094,9 +1075,9 @@ pub fn plan_excluding_with_fat_str(
 impl AbiPlan {
     /// Plans the flat ABI, reusing precomputed whole-program `effects` summaries from Phase O when
     /// available instead of recomputing callgraph + effects from scratch.
-    pub(crate) fn plan_with_effects(
+    pub(crate) fn plan_with_effects<F: Borrow<Func> + Sync>(
         table: &BTreeMap<JsName, LinkItem>,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
         opts: &Opts,
         excluded: &BTreeSet<ItemId>,
         op_policy: InterceptedOpPolicy,
@@ -1204,9 +1185,9 @@ impl AbiPlan {
     }
 }
 
-fn record_physical_summaries(
+fn record_physical_summaries<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     allow_sentinel: bool,
     op_policy: InterceptedOpPolicy,
     opaque_types: Option<&BTreeSet<TypeId>>,
@@ -1225,6 +1206,7 @@ fn record_physical_summaries(
             Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
         );
         let aggregate_signature = func.as_ref().ok().is_some_and(|func| {
+            let func: &Func = func.borrow();
             type_table(table, name).is_some_and(|types| {
                 func.params.iter().any(|param| {
                     let ty = func.values[*param].ty;
@@ -1257,15 +1239,15 @@ fn record_physical_summaries(
     }
 }
 
-fn scan_program_refs_and_callers(
+fn scan_program_refs_and_callers<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     excluded: &mut BTreeSet<ItemId>,
     plan: &mut AbiPlan,
 ) -> ProgramCallScan {
     let lowered: BTreeMap<ItemId, &JsName> = funcs
         .iter()
-        .filter_map(|(name, func)| Some((func.as_ref().ok()?.item, name)))
+        .filter_map(|(name, func)| Some((func.as_ref().ok()?.borrow().item, name)))
         .collect();
     let by_name: BTreeMap<&str, ItemId> = lowered
         .iter()
@@ -1282,6 +1264,7 @@ fn scan_program_refs_and_callers(
 
     for (name, func) in funcs {
         let Ok(func) = func else { continue };
+        let func: &Func = func.borrow();
         let types = type_table(table, name);
         for block in &func.blocks {
             for (op_index, op) in block.all_ops().enumerate() {
@@ -1357,15 +1340,15 @@ fn scan_program_refs_and_callers(
     }
 }
 
-fn build_potential_params(
+fn build_potential_params<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> BTreeMap<ItemId, Vec<Option<FlatParam>>> {
     funcs
         .iter()
         .filter_map(|(name, func)| {
-            let func = func.as_ref().ok()?;
+            let func: &Func = func.as_ref().ok()?.borrow();
             let types = type_table(table, name)?;
             let shapes = func
                 .params
@@ -1385,9 +1368,9 @@ fn build_potential_params(
         .collect()
 }
 
-fn compute_program_effects(
+fn compute_program_effects<F: Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
 ) -> Summaries {
     let interns = table
         .iter()
@@ -1406,9 +1389,9 @@ struct EvaluatedResult {
     reason: Option<&'static str>,
 }
 
-struct CandidateBuildCx<'a> {
+struct CandidateBuildCx<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     opts: &'a Opts,
     excluded: &'a BTreeSet<ItemId>,
     allow_sentinel: bool,
@@ -1419,8 +1402,8 @@ struct CandidateBuildCx<'a> {
     effects: &'a Summaries,
 }
 
-fn evaluate_result_candidate(
-    cx: &CandidateBuildCx<'_>,
+fn evaluate_result_candidate<F: Borrow<Func>>(
+    cx: &CandidateBuildCx<'_, F>,
     func: &Func,
     types: &TypeTable,
     allow_sentinel: bool,
@@ -1502,7 +1485,10 @@ fn evaluate_result_candidate(
     out
 }
 
-fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<ItemId, Candidate> {
+fn build_candidates<F: Borrow<Func>>(
+    cx: &CandidateBuildCx<'_, F>,
+    plan: &mut AbiPlan,
+) -> BTreeMap<ItemId, Candidate> {
     let CandidateBuildCx {
         table,
         funcs,
@@ -1519,6 +1505,7 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
     let mut candidates: BTreeMap<ItemId, Candidate> = BTreeMap::new();
     for (name, func) in funcs {
         let Ok(func) = func else { continue };
+        let func: &Func = func.borrow();
         if !plan.summary_validated(name) {
             continue;
         }
@@ -2381,9 +2368,9 @@ enum CallerResultStatus {
 }
 
 /// Whether `caller` can rebuild this result and every use of a result from `callee` is field-only.
-fn caller_accepts_result(
+fn caller_accepts_result<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     caller: &JsName,
     callee: ItemId,
     result: &FlatResult,
@@ -2396,6 +2383,7 @@ fn caller_accepts_result(
     let Some(Ok(func)) = funcs.get(caller) else {
         return CallerResultStatus::Incompatible;
     };
+    let func: &Func = func.borrow();
     match &result.kind {
         FlatResultKind::I64Pair => {
             if !crate::lower::js::i64_pair::is_i64(types, result.ty) {

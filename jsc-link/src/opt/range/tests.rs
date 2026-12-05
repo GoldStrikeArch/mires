@@ -1973,7 +1973,7 @@ mod corpus {
                 continue;
             };
             counts.functions += 1;
-            let mut after = before.clone();
+            let mut after = before.as_func().clone();
             let range = super::run(&mut after, table, &mut Vec::new());
             if !range.changed() {
                 continue;

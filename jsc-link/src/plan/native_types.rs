@@ -292,9 +292,9 @@ fn log_disqualify(
     clippy::too_many_lines,
     reason = "top-level whole-type native container planner coordinating helper resolution, fixpoint, and commit"
 )]
-pub(crate) fn plan_and_commit(
+pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
 ) -> ReprOutcome {
@@ -1144,9 +1144,9 @@ fn deref_iter_map(
 /// collection `TypeId` is still in `active_maps` as an opaque terminal (since replacing its body
 /// with a JS `Map` / `Set` operation drops its internal Rust implementation callees), while still
 /// traversing any resolved element `DropGlue(V)` that replaced `clear`/`drop` bodies call.
-fn user_reachable_excluding_maps(
+fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
@@ -1249,6 +1249,7 @@ fn user_reachable_excluding_maps(
         // never calls, unless `func` also references the same symbol directly.
         let mut dead_inline_intrinsic_fallbacks: BTreeSet<&str> = BTreeSet::new();
         if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
+            let func: &Func = func.borrow();
             let mut live_in_func: BTreeSet<&str> = BTreeSet::new();
             for block in &func.blocks {
                 for op in block.all_ops() {
@@ -1319,6 +1320,7 @@ fn user_reachable_excluding_maps(
         }
         // Also follow direct calls / drop glues spliced in by pre-B1 inlining.
         if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
+            let func: &Func = func.borrow();
             for block in &func.blocks {
                 for op in block.all_ops() {
                     let direct_name = match &op.kind {
@@ -1355,10 +1357,10 @@ fn user_reachable_excluding_maps(
     clippy::too_many_arguments,
     reason = "vtable audit checks reachable items, funcs, heap hooks, and active maps"
 )]
-fn item_is_audited_callable(
+fn item_is_audited_callable<F>(
     target_str: &str,
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable: &BTreeSet<JsName>,
     heap: &crate::analysis::heap::HeapPlan,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
@@ -1386,10 +1388,10 @@ fn item_is_audited_callable(
     clippy::too_many_arguments,
     reason = "recursive vtable verification walks supertrait vtables within reachable items"
 )]
-fn vtable_is_audited(
+fn vtable_is_audited<F>(
     vtable_name: &JsName,
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable: &BTreeSet<JsName>,
     heap: &crate::analysis::heap::HeapPlan,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
@@ -1464,9 +1466,9 @@ fn vtable_is_audited(
     true
 }
 
-fn audit_reachable_items(
+fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable: &BTreeSet<JsName>,
     heap: &crate::analysis::heap::HeapPlan,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
@@ -1587,8 +1589,8 @@ fn audit_reachable_items(
         // Unlowered/declined functions, statics, and unaudited vtables disqualify any collection /
         // iterator they touch — EXCEPT immutable statics whose `ConstTree` initializer carries no
         // runtime map/iter values (e.g. a fieldless enum variant or `Option::<BTreeMap>::None`).
-        let func = match funcs.get(name) {
-            Some(Ok(func)) => func,
+        let func: &Func = match funcs.get(name) {
+            Some(Ok(func)) => func.borrow(),
             _ => {
                 if let Some(body) = &item.jir.body {
                     if let BodyKind::Static {

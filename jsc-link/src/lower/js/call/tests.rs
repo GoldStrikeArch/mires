@@ -140,7 +140,18 @@ fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
         fat_str: false,
         track_panic_unwind: false,
     };
-    jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+    let verified = func
+        .clone()
+        .into_verified_carriers::<crate::jir::repr::AnyStage>(
+            input.table,
+            crate::opt::observed_carriers(func),
+        )
+        .expect("valid test func");
+    jsast::stmt_to_string(
+        &crate::lower::lower_func(&input, &verified)
+            .expect("lower")
+            .decl,
+    )
 }
 
 #[test]
@@ -351,7 +362,10 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         sig: Signature {
             arguments: vec![ref_vec_u8, usize_ty, u8_ty],
             result: unit,
-            abi: AbiSignature::default(),
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
         },
         params: vec![ValueId(0), ValueId(1), ValueId(2)],
         cells: IndexVec::new(),
@@ -437,7 +451,10 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         sig: Signature {
             arguments: vec![ref_vec_obj, obj_ty, usize_ty],
             result: opt_obj,
-            abi: AbiSignature::default(),
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
         },
         params: vec![ValueId(0), ValueId(1), ValueId(2)],
         cells: IndexVec::new(),
@@ -569,7 +586,10 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         sig: Signature {
             arguments: vec![ref_vec_obj, usize_ty, obj_ty],
             result: unit,
-            abi: AbiSignature::default(),
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
         },
         params: vec![ValueId(0), ValueId(1), ValueId(2)],
         cells: IndexVec::new(),
@@ -686,8 +706,15 @@ fn lower_func_bstr(
         track_panic_unwind: false,
     };
     let func_ascii = ascii.map(|a| a.for_item(&js_name));
+    let verified = func
+        .clone()
+        .into_verified_carriers::<crate::jir::repr::AnyStage>(
+            input.table,
+            crate::opt::observed_carriers(func),
+        )
+        .expect("valid test func");
     jsast::stmt_to_string(
-        &crate::lower::lower_func_with_ascii(&input, func, func_ascii)
+        &crate::lower::lower_func_with_ascii(&input, &verified, func_ascii)
             .expect("lower")
             .decl,
     )
@@ -1026,7 +1053,10 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
         sig: Signature {
             arguments: vec![ref_str_ty, ref_str_ty, usize_ty, range_from_ty],
             result: unit,
-            abi: AbiSignature::default(),
+            abi: AbiSignature {
+                parameters: 4,
+                ..AbiSignature::default()
+            },
         },
         params: vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3)],
         cells: IndexVec::new(),
@@ -1251,7 +1281,10 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
         sig: Signature {
             arguments: vec![slice_ty],
             result: unit,
-            abi: AbiSignature::default(),
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
         },
         params: vec![ValueId(0)],
         cells: IndexVec::new(),
@@ -1379,7 +1412,10 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
         sig: Signature {
             arguments: vec![ref_slice_u8_ty, ref_slice_u8_ty],
             result: bool_ty,
-            abi: AbiSignature::default(),
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
         },
         params: vec![ValueId(0), ValueId(1)],
         cells: IndexVec::new(),

@@ -1598,9 +1598,9 @@ fn sweep_dead_spine_ops(
 /// before installation.
 ///
 /// Returns the names of every modified function.
-pub(crate) fn commit_universal_native_string_sites(
+pub(crate) fn commit_universal_native_string_sites<S>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<crate::jir::repr::VerifiedFunc<S>, Decline>>,
     live: &BTreeSet<JsName>,
     skip: &BTreeSet<JsName>,
     items: &crate::lower::js::host::ItemIndex,
@@ -1629,7 +1629,7 @@ pub(crate) fn commit_universal_native_string_sites(
         if sites.is_empty() {
             continue;
         }
-        let mut candidate = func.clone();
+        let mut candidate = func.as_func().clone();
         let mut applied_any = false;
         let mut prune_roots = Vec::new();
         let mut dead_derefs = BTreeSet::new();
@@ -1746,11 +1746,9 @@ pub(crate) fn commit_universal_native_string_sites(
             &dead_derefs,
             &dead_block_params,
         );
-        if candidate
-            .verify_carriers(&interns.types, crate::opt::observed_carriers(&candidate))
-            .is_ok()
-        {
-            *func = candidate;
+        let carriers = crate::opt::observed_carriers(&candidate);
+        if let Ok(verified) = candidate.into_verified_carriers::<S>(&interns.types, carriers) {
+            *func = verified;
             touched.insert(name.clone());
         }
     }
@@ -3621,11 +3619,11 @@ mod tests {
             1,
             "func_b analyze_universal sites: {sites_b:?}"
         );
-        func_a
-            .verify(&interns.types)
+        let func_a = func_a
+            .into_verified::<crate::jir::repr::PreAbi>(&interns.types)
             .expect("func_a pre-commit verify");
-        func_b
-            .verify(&interns.types)
+        let func_b = func_b
+            .into_verified::<crate::jir::repr::PreAbi>(&interns.types)
             .expect("func_b pre-commit verify");
         funcs.insert(name_a.clone(), Ok(func_a));
         funcs.insert(name_b.clone(), Ok(func_b));

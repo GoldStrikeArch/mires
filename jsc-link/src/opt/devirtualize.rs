@@ -27,7 +27,9 @@ use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::CallerLocation;
-use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{
+    Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
+};
 use crate::jir::semantic::{
     BodySemantic, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, GlobalReference, ItemId,
     TypeId, VtableEntry,
@@ -97,9 +99,9 @@ struct ChaIndex {
 }
 
 impl ChaIndex {
-    fn build(
+    fn build<S>(
         items: &BTreeMap<JsName, LinkItem>,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         live: &BTreeSet<JsName>,
     ) -> Self {
         if live.is_empty() {
@@ -178,11 +180,11 @@ fn collect_dyn_principals(ty: TypeId, types: &TypeTable, out: &mut BTreeSet<Defi
     complete
 }
 
-fn scan_live_item_for_cha(
+fn scan_live_item_for_cha<S>(
     name: &JsName,
     item: &LinkItem,
     items: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     by_principal: &mut BTreeMap<DefinitionId, Vec<(JsName, TypeId)>>,
     disqualified: &mut BTreeSet<DefinitionId>,
 ) -> bool {
@@ -396,8 +398,8 @@ fn scan_func_for_cha(
 
 /// Runs the pass over every `Ok` func, in place, interning any newly referenced cross-crate target
 /// names into the caller's shared [`Interns`] universe.
-pub fn run(
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+pub fn run<S>(
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     items: &mut BTreeMap<JsName, LinkItem>,
     vtables: &VtableIndex,
     live: &BTreeSet<JsName>,
@@ -460,7 +462,7 @@ pub fn run(
 
     // 3. Apply and verify each caller transactionally.
     let mut committed_universes: BTreeSet<usize> = BTreeSet::new();
-    let mut committed_funcs: Vec<(JsName, Func, u32)> = Vec::new();
+    let mut committed_funcs: Vec<(JsName, VerifiedFunc<S>, u32)> = Vec::new();
     for (name, universe_key, needed_intern, rewrites) in resolved_by_caller {
         let Some(Ok(func)) = funcs.get(&name) else {
             continue;
@@ -472,7 +474,7 @@ pub fn run(
         else {
             continue;
         };
-        match try_rewrite_func(
+        match try_rewrite_func::<_, S>(
             func,
             table,
             |rewritten| apply_rewrites(rewritten, &rewrites),
@@ -598,10 +600,10 @@ fn apply_rewrites(rewritten: &mut Func, rewrites: &[ResolvedRewrite]) -> Option<
 }
 
 /// Per-function context shared while planning devirtualization rewrites.
-struct PlanCx<'a> {
+struct PlanCx<'a, S> {
     func: &'a Func,
     caller_interns: &'a Interns,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     items: &'a BTreeMap<JsName, LinkItem>,
     vtables: &'a VtableIndex,
     cha: &'a ChaIndex,
@@ -609,11 +611,11 @@ struct PlanCx<'a> {
     forwarded: BTreeMap<u32, ValueId>,
 }
 
-impl<'a> PlanCx<'a> {
+impl<'a, S> PlanCx<'a, S> {
     fn new(
         func: &'a Func,
         caller_interns: &'a Interns,
-        funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         items: &'a BTreeMap<JsName, LinkItem>,
         vtables: &'a VtableIndex,
         cha: &'a ChaIndex,
@@ -741,7 +743,7 @@ impl<'a> PlanCx<'a> {
     /// Whether the target named `name` is a body the lane built whose parameters align
     /// positionally with `args` arguments and that takes no trailing `Location`.
     fn aligned_by_name(&self, name: &str, args: usize) -> Option<&'a Func> {
-        let target = self.funcs.get(name)?.as_ref().ok()?;
+        let target = self.funcs.get(name)?.as_ref().ok()?.as_func();
         (!target.sig.abi.caller_location
             && target.sig.abi.spread.is_none()
             && target.params.len() == args)
@@ -920,10 +922,10 @@ impl<'a> PlanCx<'a> {
 }
 
 /// The rewrites one function admits, in block-and-op order.
-fn plan(
+fn plan<S>(
     func: &Func,
     caller_interns: &Interns,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     items: &BTreeMap<JsName, LinkItem>,
     vtables: &VtableIndex,
     cha: &ChaIndex,
@@ -985,6 +987,7 @@ mod tests {
 
     const O: OriginId = OriginId(0);
     const I32: TypeId = TypeId(1);
+    const FN_PTR: TypeId = TypeId(10);
     const REF_I32: TypeId = TypeId(2);
     const DYN_TRAIT: TypeId = TypeId(3);
     const REF_DYN_TRAIT: TypeId = TypeId(4);
@@ -1048,6 +1051,32 @@ mod tests {
                 fields: Vec::new(),
             },
         });
+        interns.intern_type(TypeDescriptor {
+            id: FN_PTR,
+            name: None,
+            kind: TypeKind::FnPtr {
+                sig: crate::jir::SigId(0),
+            },
+            layout: LayoutFacts {
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: FN_PTR,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
         interns
     }
 
@@ -1062,9 +1091,19 @@ mod tests {
     /// `fn f(p) { return (CONST g)(p); }` — or, with `constant` false, through its own
     /// parameter, whose target no trace can name.
     fn calls_through_pointer(g: StrId, constant: bool) -> Func {
-        let mut b = FuncBuilder::new(item(1), sig(2));
+        let mut b = FuncBuilder::new(
+            item(1),
+            Signature {
+                arguments: vec![I32, FN_PTR],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
         let p = b.param(I32, O);
-        let fnptr = b.param(I32, O);
+        let fnptr = b.param(FN_PTR, O);
         let function = if constant {
             b.op(
                 FuncBuilder::ENTRY,
@@ -1075,7 +1114,7 @@ mod tests {
                     },
                     offset: 0,
                 }),
-                I32,
+                FN_PTR,
                 O,
             )
         } else {
@@ -1084,7 +1123,7 @@ mod tests {
         let r = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Indirect { signature: I32 },
+                callee: Callee::Indirect { signature: FN_PTR },
                 function: Some(function),
                 args: vec![p],
                 track_caller: CallerLocation::None,
@@ -1098,14 +1137,27 @@ mod tests {
         b.finish()
     }
 
-    fn setup(constant: bool) -> (Interns, BTreeMap<JsName, Result<Func, Decline>>) {
+    fn setup(
+        constant: bool,
+    ) -> (
+        Interns,
+        BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>>,
+    ) {
         let mut interns = interns();
         let g = interns.intern_str("g");
-        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
-        funcs.insert(JsName::new("g".to_owned()), Ok(identity()));
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>> =
+            BTreeMap::new();
+        funcs.insert(
+            JsName::new("g".to_owned()),
+            Ok(identity()
+                .into_verified(&interns.types)
+                .expect("g verifies")),
+        );
         funcs.insert(
             JsName::new("f".to_owned()),
-            Ok(calls_through_pointer(g, constant)),
+            Ok(calls_through_pointer(g, constant)
+                .into_verified(&interns.types)
+                .expect("f verifies")),
         );
         (interns, funcs)
     }
@@ -1133,7 +1185,7 @@ mod tests {
 
     fn devirt(
         interns: &Interns,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>>,
     ) -> DevirtStats {
         let shared = Arc::new(interns.clone());
         let mut items: BTreeMap<JsName, LinkItem> = funcs
@@ -1204,13 +1256,13 @@ mod tests {
                 },
                 offset: 0,
             }),
-            I32,
+            FN_PTR,
             O,
         );
         let r = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Indirect { signature: I32 },
+                callee: Callee::Indirect { signature: FN_PTR },
                 function: Some(function),
                 args: vec![p, q],
                 track_caller: CallerLocation::None,
@@ -1221,9 +1273,20 @@ mod tests {
             O,
         );
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
-        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
-        funcs.insert(JsName::new("g".to_owned()), Ok(identity()));
-        funcs.insert(JsName::new("f".to_owned()), Ok(b.finish()));
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>> =
+            BTreeMap::new();
+        funcs.insert(
+            JsName::new("g".to_owned()),
+            Ok(identity()
+                .into_verified(&interns.types)
+                .expect("g verifies")),
+        );
+        funcs.insert(
+            JsName::new("f".to_owned()),
+            Ok(b.finish()
+                .into_verified(&interns.types)
+                .expect("f verifies")),
+        );
         let stats = devirt(&interns, &mut funcs);
         assert_eq!(stats.applied, 0);
     }
@@ -1250,7 +1313,7 @@ mod tests {
             .clone();
 
         let g_str = interns.str_id("g").unwrap();
-        let callees = BTreeMap::from([(g_str, &g_func)]);
+        let callees = BTreeMap::from([(g_str, g_func.as_func())]);
         let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
             Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
         };
@@ -1464,11 +1527,19 @@ mod tests {
         );
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
 
-        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
-        funcs.insert(JsName::new("caller".to_owned()), Ok(b.finish()));
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>> =
+            BTreeMap::new();
+        funcs.insert(
+            JsName::new("caller".to_owned()),
+            Ok(b.finish()
+                .into_verified(&caller_interns.types)
+                .expect("caller verifies")),
+        );
         funcs.insert(
             JsName::new("concrete_method".to_owned()),
-            Ok(concrete_method_func()),
+            Ok(concrete_method_func()
+                .into_verified(&dyn_interns().types)
+                .expect("concrete_method verifies")),
         );
 
         let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
@@ -1548,11 +1619,23 @@ mod tests {
         let cha_caller = b.finish();
 
         let run_case = |extra_vtable: bool, export_caller: bool| -> (DevirtStats, Func, Interns) {
-            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
-            funcs.insert(JsName::new("caller".to_owned()), Ok(cha_caller.clone()));
+            let mut funcs: BTreeMap<
+                JsName,
+                Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>,
+            > = BTreeMap::new();
+            let base_interns = dyn_interns();
+            funcs.insert(
+                JsName::new("caller".to_owned()),
+                Ok(cha_caller
+                    .clone()
+                    .into_verified(&base_interns.types)
+                    .expect("cha_caller verifies")),
+            );
             funcs.insert(
                 JsName::new("concrete_method".to_owned()),
-                Ok(concrete_method_func()),
+                Ok(concrete_method_func()
+                    .into_verified(&base_interns.types)
+                    .expect("concrete_method verifies")),
             );
 
             let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
@@ -1576,7 +1659,7 @@ mod tests {
             let vtables = VtableIndex::new();
             let live: BTreeSet<JsName> = items.keys().cloned().collect();
             let stats = run(&mut funcs, &mut items, &vtables, &live);
-            let out_func = funcs.remove("caller").unwrap().unwrap();
+            let out_func = funcs.remove("caller").unwrap().unwrap().into_inner();
             let out_interns = items.get("caller").unwrap().jir.interns().unwrap().clone();
             (stats, out_func, out_interns)
         };

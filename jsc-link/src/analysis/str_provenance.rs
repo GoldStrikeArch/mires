@@ -137,9 +137,9 @@ pub struct FatStrRegion {
 /// Computes whether the reachable program requires fat-slice `{ $b, $o, $l }` `&str` provenance.
 #[cfg(test)]
 #[allow(dead_code, reason = "convenience wrapper for unit tests")]
-pub fn analyze_reachable(
+pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     extra_roots: &[String],
 ) -> bool {
@@ -148,9 +148,9 @@ pub fn analyze_reachable(
 
 /// Same as [`analyze_reachable`] with an explicit [`StrProvenanceMode`] (used by tests).
 #[cfg(test)]
-pub fn analyze_reachable_with_mode(
+pub fn analyze_reachable_with_mode<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     extra_roots: &[String],
     mode: StrProvenanceMode,
@@ -160,9 +160,9 @@ pub fn analyze_reachable_with_mode(
 
 /// Computes the whole-program `&str` provenance plan (fat-slice demand + `String` provenance
 /// observation) over reachable functions.
-pub fn analyze_plan(
+pub fn analyze_plan<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     extra_roots: &[String],
 ) -> StrProvenancePlan {
@@ -170,9 +170,9 @@ pub fn analyze_plan(
 }
 
 /// Same as [`analyze_plan`] with an explicit [`StrProvenanceMode`] (used by tests).
-pub fn analyze_plan_with_mode(
+pub fn analyze_plan_with_mode<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     extra_roots: &[String],
     mode: StrProvenanceMode,
@@ -191,9 +191,9 @@ struct AnalysisState<'a> {
     summaries: SummaryTable<'a>,
 }
 
-fn analyze_plan_with_state<'a>(
+fn analyze_plan_with_state<'a, F: std::borrow::Borrow<Func>>(
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     extra_roots: &[String],
     mode: StrProvenanceMode,
@@ -317,9 +317,9 @@ fn analyze_plan_with_state<'a>(
     }
 }
 
-fn build_active_funcs<'a>(
+fn build_active_funcs<'a, F: std::borrow::Borrow<Func>>(
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     reachable_items: &BTreeSet<JsName>,
     std_crate_ids: &BTreeSet<u64>,
@@ -344,7 +344,7 @@ fn build_active_funcs<'a>(
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        work.push((key, item, func, interns, host_delegated));
+        work.push((key, item, func.borrow(), interns, host_delegated));
     }
 
     let built = crate::par::map(&work, |&(name, item, func, interns, host_delegated)| {
@@ -3097,9 +3097,9 @@ fn any_const_or_static_str_in_demands(
     clippy::too_many_lines,
     reason = "single end-to-end sound region closure + fail-closed invariant checker"
 )]
-pub fn compute_fat_region(
+pub fn compute_fat_region<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     vtables_index: &crate::lower::js::unsize::VtableIndex,
     extra_roots: &[String],
@@ -3215,9 +3215,9 @@ fn collect_func_region_refs<'a, 'n>(
     clippy::too_many_lines,
     reason = "explicit mode parameter for unit testing region soundness"
 )]
-pub fn compute_fat_region_with_mode(
+pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     vtables_index: &crate::lower::js::unsize::VtableIndex,
     extra_roots: &[String],
@@ -4080,7 +4080,7 @@ pub fn compute_fat_region_with_mode(
                 let blks = funcs
                     .get(sc)
                     .and_then(|r| r.as_ref().ok())
-                    .map_or(0, |f| f.blocks.len());
+                    .map_or(0, |f| f.borrow().blocks.len());
                 eprintln!(
                     "[str-prov.region]   shared_clone: {} ({blks} blocks)",
                     sc.as_str()
@@ -4090,7 +4090,7 @@ pub fn compute_fat_region_with_mode(
                 let blks = funcs
                     .get(ex)
                     .and_then(|r| r.as_ref().ok())
-                    .map_or(0, |f| f.blocks.len());
+                    .map_or(0, |f| f.borrow().blocks.len());
                 eprintln!(
                     "[str-prov.region]   exit_adapter: {} (param {pidx}, {blks} blocks)",
                     ex.as_str()

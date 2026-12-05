@@ -106,14 +106,15 @@ impl Callgraph {
 
 /// Builds the graph of every `Ok` func, with `interns` mapping each item to the interns of the
 /// object it was read from (the caller builds it from `LinkJir::interns`).
-pub fn build(
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+pub fn build<F: std::borrow::Borrow<Func>>(
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     interns: &BTreeMap<JsName, &Interns>,
 ) -> Callgraph {
     // The program-wide fn-pointer target scan, shared with the flat-ABI plan's facts.
     let mut scan = RefScan::default();
     for (name, func) in funcs {
         let Ok(func) = func else { continue };
+        let func: &Func = func.borrow();
         let table = interns.get(name).map(|interns| &interns.types);
         for block in &func.blocks {
             for op in block.all_ops() {
@@ -128,6 +129,7 @@ pub fn build(
     };
     for (name, func) in funcs {
         let Ok(func) = func else { continue };
+        let func: &Func = func.borrow();
         graph
             .by_item
             .entry(func.item)
@@ -136,6 +138,7 @@ pub fn build(
     }
     for (name, func) in funcs {
         let Ok(func) = func else { continue };
+        let func: &Func = func.borrow();
         let interns = interns.get(name).copied();
         let callees = graph.callees.entry(name.clone()).or_default();
         for block in &func.blocks {

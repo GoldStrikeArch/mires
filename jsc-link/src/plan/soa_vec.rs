@@ -330,9 +330,9 @@ impl CandidateSet {
 }
 
 /// Computes the whole-program fail-closed SoA plan over `table` and post-rewrite `funcs`.
-pub fn plan<V>(
+pub fn plan<F: std::borrow::Borrow<Func>, V>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &BTreeMap<JsName, V>,
     live: &BTreeSet<JsName>,
     opts: &Opts,
@@ -383,9 +383,9 @@ pub fn plan<V>(
 
 /// Phase 1: discover every structurally eligible `T` appearing as `Vec<T, Global>` in an
 /// effective-live JIR function.
-fn discover_candidates<V>(
+fn discover_candidates<F: std::borrow::Borrow<Func>, V>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &BTreeMap<JsName, V>,
     effective_live: &BTreeSet<JsName>,
     heap: &HeapPlan,
@@ -404,6 +404,7 @@ fn discover_candidates<V>(
         let Some(Ok(func)) = funcs.get(name) else {
             continue;
         };
+        let func: &Func = func.borrow();
         let Some(interns) = item.jir.interns() else {
             continue;
         };
@@ -467,9 +468,9 @@ fn discover_candidates<V>(
 }
 
 /// Phase 2: whole-program fail-closed audit across every effective-live item.
-fn audit_live_items<V>(
+fn audit_live_items<F: std::borrow::Borrow<Func>, V>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &BTreeMap<JsName, V>,
     effective_live: &BTreeSet<JsName>,
     opts: &Opts,
@@ -581,6 +582,7 @@ fn audit_live_items<V>(
         let Some(Ok(func)) = funcs.get(name) else {
             continue;
         };
+        let func: &Func = func.borrow();
         let Some(interns) = item.jir.interns() else {
             continue;
         };
@@ -1172,19 +1174,19 @@ fn place_final_ty(func: &Func, types: &TypeTable, root: Root, path: &[Proj]) -> 
 }
 
 /// Fail-closed intra-function SoA auditor for one JIR-R [`Func`].
-struct SoaFuncAuditor<'a, V> {
+struct SoaFuncAuditor<'a, F, V> {
     fn_name: &'a JsName,
     func: &'a Func,
     types: &'a TypeTable,
     interns: &'a Interns,
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &'a BTreeMap<JsName, V>,
     op_policy: InterceptedOpPolicy,
     state: &'a mut CandidateSet,
 }
 
-impl<V> SoaFuncAuditor<'_, V> {
+impl<F, V> SoaFuncAuditor<'_, F, V> {
     fn audit(&mut self) {
         self.audit_forbidden_containers();
         if self.state.candidates.is_empty() {

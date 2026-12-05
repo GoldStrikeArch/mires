@@ -4001,7 +4001,7 @@ mod corpus {
                 continue;
             };
             counts.functions += 1;
-            let mut after = before.clone();
+            let mut after = before.as_func().clone();
             if !super::super::run(&mut after, table) {
                 continue;
             }

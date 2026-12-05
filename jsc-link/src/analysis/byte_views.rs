@@ -103,9 +103,9 @@ fn bv_debug_enabled() -> bool {
 }
 
 /// Computes the conservative whole-program [`ByteViewPlan`] over items reachable from program roots.
-pub fn analyze_reachable(
+pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     extra_roots: &[String],
 ) -> ByteViewPlan {
@@ -164,7 +164,8 @@ pub fn analyze_reachable(
                 elide_scale_scalar: false,
             };
         };
-        let (fn_raw, fn_scalar) = analyze_func(item, func, interns, table, &std_crate_ids, debug);
+        let (fn_raw, fn_scalar) =
+            analyze_func(item, func.borrow(), interns, table, &std_crate_ids, debug);
         raw_byte_derefs |= fn_raw;
         scalar_byte_views |= fn_scalar;
         if raw_byte_derefs && !debug {
@@ -322,14 +323,14 @@ pub(crate) fn collect_unsize_vtables_with<'a, F>(
     }
 }
 
-struct ByteViewReachPolicy<'a> {
+struct ByteViewReachPolicy<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &'a BTreeMap<JsName, NativeBody>,
     vtables: BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
 }
 
-impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
+impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'_, F> {
     fn expand(&mut self, name: &JsName, enqueue: &mut dyn FnMut(JsName)) {
         if let Some(body) = self.native_bodies.get(name) {
             for ident in reach::native_body_idents(body) {
@@ -346,6 +347,7 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
             return;
         }
         if let (Some(Ok(func)), Some(interns)) = (self.funcs.get(name), item.jir.interns()) {
+            let func: &Func = func.borrow();
             let reached = reachable_blocks(func, &interns.types);
             let mut reachable_refs: BTreeSet<&str> = BTreeSet::new();
             let mut has_closure_coercion = false;
@@ -529,9 +531,9 @@ fn intrinsic_never_uses_fallback(name: &str) -> bool {
     )
 }
 
-pub(crate) fn collect_reachable_items(
+pub(crate) fn collect_reachable_items<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     extra_roots: &[String],
 ) -> BTreeSet<JsName> {

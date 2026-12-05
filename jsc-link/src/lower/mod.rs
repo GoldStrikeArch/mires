@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{FlatZombie, JsName};
 use crate::jir::decline::Decline;
-use crate::jir::repr::Func;
+use crate::jir::repr::{PreAbi, VerifiedFunc};
 use crate::jir::summary::ItemSummary;
 use crate::jir::{Body, Interns, ItemId, OriginTable, TypeTable};
 use crate::jsast;
@@ -211,12 +211,13 @@ fn lower_function(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
     lower_func(input, &build_func(input)?)
 }
 
-/// The front half of the function pipeline: the JIR-R [`Func`] of `input`'s body.
+/// The front half of the function pipeline: the verified JIR-R [`VerifiedFunc<PreAbi>`] of
+/// `input`'s body.
 ///
 /// Split out from [`lower_func`] so the lane driver can hold every item's `Func` at once — which
 /// is what a whole-program pass (`plan::abi_flat`) and a per-function one (`opt::optimize`) run
 /// between the two halves. `lower_item` still runs both back to back.
-pub fn build_func(input: &LowerInput<'_>) -> Result<Func, Decline> {
+pub fn build_func(input: &LowerInput<'_>) -> Result<VerifiedFunc<PreAbi>, Decline> {
     let fold_runtime_checks = input.opts.applies(crate::opts::OptimizerPass::AstDce);
     ssa::build_with(
         input.body,
@@ -227,24 +228,28 @@ pub fn build_func(input: &LowerInput<'_>) -> Result<Func, Decline> {
     )
 }
 
-/// The back half: `fuse::plan → structure::structure → js::function::lower` over a built [`Func`].
-pub fn lower_func(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+/// The back half: `fuse::plan → structure::structure → js::function::lower` over a verified
+/// [`VerifiedFunc`].
+pub fn lower_func<S>(
+    input: &LowerInput<'_>,
+    func: &VerifiedFunc<S>,
+) -> Result<LoweredItem, Decline> {
     lower_func_with_ascii(input, func, None)
 }
 
 /// [`lower_func`] carrying whole-program ASCII facts (`js-str=bytes`).
-pub fn lower_func_with_ascii(
+pub fn lower_func_with_ascii<S>(
     input: &LowerInput<'_>,
-    func: &Func,
+    func: &VerifiedFunc<S>,
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'_>>,
 ) -> Result<LoweredItem, Decline> {
     lower_func_with_plans(input, func, ascii, None)
 }
 
 /// [`lower_func`] carrying whole-program ASCII facts and an optional SoA `Vec` plan.
-pub fn lower_func_with_plans(
+pub fn lower_func_with_plans<S>(
     input: &LowerInput<'_>,
-    func: &Func,
+    func: &VerifiedFunc<S>,
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'_>>,
     soa: Option<&crate::plan::soa_vec::SoaPlan>,
 ) -> Result<LoweredItem, Decline> {

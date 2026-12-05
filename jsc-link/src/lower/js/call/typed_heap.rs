@@ -875,7 +875,18 @@ mod tests {
             fat_str: false,
             track_panic_unwind: false,
         };
-        jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(func),
+            )
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
     }
 
     #[test]
@@ -1228,7 +1239,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![u32_ty, struct_ty, ind1_ty, unit, usize_ty],
                 result: ptr_ind1,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 5,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![v_u32, v_struct, v_ind1, v_unit, v_cap],
             cells: IndexVec::new(),
@@ -1416,7 +1430,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![map_ref, u32_ty, u32_ty],
                 result: u32_ty,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![v_map, v_k, v_v],
             cells: IndexVec::new(),

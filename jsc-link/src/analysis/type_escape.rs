@@ -313,9 +313,9 @@ pub(crate) enum PostSsaBoundaryAudit {
 /// `Static`s, declined functions, and exported/root/JS-boundary function signatures into a
 /// [`TypeEscapeAudit`]. Returns [`PostSsaBoundaryAudit::OpaqueItem`] if any non-synthesized live
 /// item lacks inspectable metadata.
-pub(crate) fn audit_post_ssa_boundaries<V>(
+pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &BTreeMap<JsName, V>,
     effective_live: &BTreeSet<JsName>,
     opts: &Opts,
@@ -338,7 +338,7 @@ pub(crate) fn audit_post_ssa_boundaries<V>(
                 );
             } else if let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) {
                 audit.mark_closure_local(
-                    func_referenced_types(func),
+                    func_referenced_types(func.borrow()),
                     TypeEscapeFlags::UNLOWERED_REF,
                     &interns.types,
                     Some(interns),
@@ -430,6 +430,7 @@ pub(crate) fn audit_post_ssa_boundaries<V>(
             continue;
         };
 
+        let func: &Func = func.borrow();
         let Some(interns) = item.jir.interns() else {
             return PostSsaBoundaryAudit::OpaqueItem {
                 item: name.clone(),

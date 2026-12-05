@@ -19,15 +19,15 @@ use rcgjs_object::jir::types::TypeKind;
 use crate::analysis::heap::HeapPlan;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::Func;
+use crate::jir::repr::{Func, VerifiedFunc};
 use crate::jir::Interns;
 use crate::opt::cfg::{mask_bits, Cfg, DefUse};
 
 /// Runs no-op heap drop-glue pruning and dead pure drop-loop pruning over `funcs` in place,
 /// returning the names of modified items.
-pub fn run(
+pub fn run<S>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     heap: &HeapPlan,
 ) -> BTreeSet<JsName> {
     let pruner = DropPruner::new(table, heap);
@@ -122,9 +122,9 @@ impl<'a> DropPruner<'a> {
 
     /// Pass 1: empty directly known no-op String / POD-Vec `DropGlue`s and strip
     /// rustc-elaborated `.buf` / `String` `OpKind::Drop`s across all `funcs`.
-    fn clear_direct_noops(
+    fn clear_direct_noops<S>(
         &self,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         modified: &mut BTreeSet<JsName>,
     ) -> BTreeSet<JsName> {
         let mut direct_noop: BTreeSet<JsName> = BTreeSet::new();
@@ -135,13 +135,14 @@ impl<'a> DropPruner<'a> {
             let is_noop_vec = self.nvec
                 && crate::analysis::heap::is_noop_global_vec_drop_glue(item, self.nstr, self.nvec);
             if is_noop_str || is_noop_vec {
-                let pre = func.clone();
-                clear_to_empty_return(func);
-                if verify_mutated_func(func, item.and_then(|i| i.jir.interns())) {
+                let mut candidate = func.as_func().clone();
+                clear_to_empty_return(&mut candidate);
+                if let Some(verified) =
+                    verify_mutated_func::<S>(candidate, item.and_then(|i| i.jir.interns()))
+                {
+                    *func = verified;
                     modified.insert(name.clone());
                     direct_noop.insert(name.clone());
-                } else {
-                    *func = pre;
                 }
                 continue;
             }
@@ -181,18 +182,17 @@ impl<'a> DropPruner<'a> {
                 }
             }
             if !to_clear.is_empty() {
-                let pre = func.clone();
+                let mut candidate = func.as_func().clone();
                 for (bi, oi) in to_clear {
-                    if let Some(op) = func.blocks[bi].op_mut(oi) {
+                    if let Some(op) = candidate.blocks[bi].op_mut(oi) {
                         if let OpKind::Drop { glue, .. } = &mut op.kind {
                             *glue = DropGlue::None;
                         }
                     }
                 }
-                if verify_mutated_func(func, Some(interns)) {
+                if let Some(verified) = verify_mutated_func::<S>(candidate, Some(interns)) {
+                    *func = verified;
                     modified.insert(name.clone());
-                } else {
-                    *func = pre;
                 }
             }
             if func.blocks.len() == 1
@@ -211,9 +211,9 @@ impl<'a> DropPruner<'a> {
     /// Every candidate starts optimistically no-op unless it contains an impure op, an
     /// unknown/impure call or invoke, a non-standard CFG loop (guards against inlined user
     /// `fn drop() { loop {} }`), a dynamic drop, or transitively calls/drops a live candidate.
-    fn solve_coinductive_noops(
+    fn solve_coinductive_noops<S>(
         &self,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         direct_noop: BTreeSet<JsName>,
         modified: &mut BTreeSet<JsName>,
     ) -> BTreeSet<JsName> {
@@ -254,13 +254,12 @@ impl<'a> DropPruner<'a> {
             if !live.contains(name) {
                 let interns = self.table.get(name).and_then(|i| i.jir.interns());
                 if let Some(Ok(func)) = funcs.get_mut(name) {
-                    let pre = func.clone();
-                    clear_to_empty_return(func);
-                    if verify_mutated_func(func, interns) {
+                    let mut candidate = func.as_func().clone();
+                    clear_to_empty_return(&mut candidate);
+                    if let Some(verified) = verify_mutated_func::<S>(candidate, interns) {
+                        *func = verified;
                         modified.insert(name.clone());
                         noop_funcs.insert(name.clone());
-                    } else {
-                        *func = pre;
                     }
                 } else {
                     noop_funcs.insert(name.clone());
@@ -270,9 +269,9 @@ impl<'a> DropPruner<'a> {
         noop_funcs
     }
 
-    fn candidate_drop_glues(
+    fn candidate_drop_glues<S>(
         &self,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     ) -> BTreeSet<JsName> {
         funcs
             .iter()
@@ -296,11 +295,11 @@ impl<'a> DropPruner<'a> {
 
     /// Checks one drop-glue candidate for local purity; returns `Some(deps)` on candidate
     /// drop-glues it depends on, or `None` if it is unconditionally live.
-    fn analyze_candidate(
+    fn analyze_candidate<S>(
         &self,
         name: &JsName,
         func: &Func,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         direct_noop: &BTreeSet<JsName>,
         cand_dg: &BTreeSet<JsName>,
     ) -> Option<Vec<JsName>> {
@@ -382,10 +381,10 @@ impl<'a> DropPruner<'a> {
 
     /// Checks whether a non-DropGlue direct callee in `funcs` is a small pure acyclic
     /// accessor/dealloc helper (e.g. `Vec::as_mut_ptr`, `RawVecInner::current_memory`).
-    fn is_pure_acyclic_helper(
+    fn is_pure_acyclic_helper<S>(
         &self,
         target: &'a str,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         depth: u8,
         visiting: &mut BTreeSet<&'a str>,
     ) -> bool {
@@ -507,9 +506,9 @@ impl<'a> DropPruner<'a> {
     /// Pass 3: rewrite all `OpKind::Drop { glue: DropGlue::Direct(dg) }` targeting any proven
     /// no-op `DropGlue` across ALL functions to `DropGlue::None`, unblocking `prune_invoke`,
     /// `partial_escape::unbox_cells`, and `dce`.
-    fn rewrite_noop_drop_sites(
+    fn rewrite_noop_drop_sites<S>(
         &self,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         noop_funcs: &BTreeSet<JsName>,
         modified: &mut BTreeSet<JsName>,
     ) {
@@ -536,18 +535,17 @@ impl<'a> DropPruner<'a> {
                 }
             }
             if !to_clear.is_empty() {
-                let pre = func.clone();
+                let mut candidate = func.as_func().clone();
                 for (bi, oi) in to_clear {
-                    if let Some(op) = func.blocks[bi].op_mut(oi) {
+                    if let Some(op) = candidate.blocks[bi].op_mut(oi) {
                         if let OpKind::Drop { glue, .. } = &mut op.kind {
                             *glue = DropGlue::None;
                         }
                     }
                 }
-                if verify_mutated_func(func, Some(interns)) {
+                if let Some(verified) = verify_mutated_func::<S>(candidate, Some(interns)) {
+                    *func = verified;
                     modified.insert(name.clone());
-                } else {
-                    *func = pre;
                 }
             }
         }
@@ -556,9 +554,9 @@ impl<'a> DropPruner<'a> {
     /// Pass 4: prunes dead, pure, provably-terminating Copy/no-op-drop loops across all functions
     /// (e.g. inlined `drop_in_place::<[T]>` / `Vec<T>::drop` loops whose element drops became
     /// `DropGlue::None`, leaving `for(;;){if(r===X)break;else r=r+1>>>0}`).
-    fn prune_dead_drop_loops(
+    fn prune_dead_drop_loops<S>(
         &self,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         noop_funcs: &BTreeSet<JsName>,
         modified: &mut BTreeSet<JsName>,
     ) {
@@ -570,30 +568,30 @@ impl<'a> DropPruner<'a> {
             let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
                 continue;
             };
-            let pre = func.clone();
-            if self.prune_dead_drop_loops_in_func(func, interns, noop_funcs) {
+            let mut candidate = func.as_func().clone();
+            if self.prune_dead_drop_loops_in_func(&mut candidate, interns, noop_funcs) {
                 let mut witnesses = Vec::new();
                 crate::opt::dce::run_with(
-                    func,
+                    &mut candidate,
                     &interns.types,
                     &crate::opt::dce::Options::default(),
                     &mut witnesses,
                 );
-                let verified = verify_mutated_func(func, Some(interns));
-                let witnesses_ok = !crate::opt::witness::enabled()
-                    || witnesses.is_empty()
-                    || crate::opt::witness::check_all_with_interns(
-                        &witnesses,
-                        func,
-                        &interns.types,
-                        Some(interns),
-                        None,
-                    )
-                    .is_ok();
-                if verified && witnesses_ok {
-                    modified.insert(name.clone());
-                } else {
-                    *func = pre;
+                if let Some(verified) = verify_mutated_func::<S>(candidate, Some(interns)) {
+                    let witnesses_ok = !crate::opt::witness::enabled()
+                        || witnesses.is_empty()
+                        || crate::opt::witness::check_all_with_interns(
+                            &witnesses,
+                            &verified,
+                            &interns.types,
+                            Some(interns),
+                            None,
+                        )
+                        .is_ok();
+                    if witnesses_ok {
+                        *func = verified;
+                        modified.insert(name.clone());
+                    }
                 }
             }
         }
@@ -1241,12 +1239,11 @@ fn clear_to_empty_return(func: &mut Func) {
     crate::opt::dce::cleanup::compact_values(func);
 }
 
-fn verify_mutated_func(func: &Func, interns: Option<&Interns>) -> bool {
-    let Some(interns) = interns else {
-        return true;
-    };
-    func.verify_carriers_with_interns(interns, crate::opt::pipeline::observed_carriers(func))
-        .is_ok()
+fn verify_mutated_func<S>(func: Func, interns: Option<&Interns>) -> Option<VerifiedFunc<S>> {
+    let interns = interns?;
+    let carriers = crate::opt::pipeline::observed_carriers(&func);
+    func.into_verified_carriers_with_interns::<S>(interns, carriers)
+        .ok()
 }
 
 fn empty_blocks(func: &Func) -> IndexVec<RBlockId, RBlock> {

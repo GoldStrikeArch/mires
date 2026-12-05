@@ -186,9 +186,9 @@ impl Default for EffectsOptions {
 }
 
 /// Derives [`EffectsOptions`] for a linked program from its item table and lowered functions.
-pub fn options_for_program(
+pub fn options_for_program<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
 ) -> EffectsOptions {
     let has_custom_allocator = table.values().any(|item| {
         matches!(
@@ -208,8 +208,8 @@ pub fn options_for_program(
 /// Defaults to `has_custom_allocator = false` and `has_unwinding_panic = true` so callers without
 /// full program context stay conservatively sound.
 #[cfg(test)]
-pub fn compute(
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+pub fn compute<F: std::borrow::Borrow<Func>>(
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     interns: &BTreeMap<JsName, &Interns>,
     graph: &Callgraph,
 ) -> Summaries {
@@ -219,8 +219,8 @@ pub fn compute(
 /// Computes the summary of every `Ok` func, bottom-up over `graph`'s components, accounting
 /// for whether a custom/conflicting global allocator can unwind out of `CallKind::Registry` ops.
 #[cfg(test)]
-pub fn compute_with_allocator(
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+pub fn compute_with_allocator<F: std::borrow::Borrow<Func>>(
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     interns: &BTreeMap<JsName, &Interns>,
     graph: &Callgraph,
     has_custom_allocator: bool,
@@ -238,8 +238,8 @@ pub fn compute_with_allocator(
 
 /// Computes the summary of every `Ok` func, bottom-up over `graph`'s components, using explicit
 /// program-level allocator and panic-strategy options.
-pub fn compute_with_options(
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+pub fn compute_with_options<F: std::borrow::Borrow<Func>>(
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     interns: &BTreeMap<JsName, &Interns>,
     graph: &Callgraph,
     options: EffectsOptions,
@@ -307,9 +307,9 @@ pub fn compute_with_options(
 }
 
 /// Computes summaries and prints coverage under `RCGJS_SUMMARY_REPORT=1`.
-pub fn print_report(
+pub fn print_report<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
 ) {
     let interns_map: BTreeMap<JsName, &Interns> = table
         .iter()
@@ -366,8 +366,8 @@ struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-    fn new(
-        funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    fn new<F: std::borrow::Borrow<Func>>(
+        funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
         interns: &'a BTreeMap<JsName, &'a Interns>,
         graph: &'a Callgraph,
         options: EffectsOptions,
@@ -2648,7 +2648,9 @@ mod corpus {
             let Ok(func) = ssa::build(body, Some(origins), table, interns) else {
                 continue;
             };
-            funcs.entry(JsName::new(name.clone())).or_insert(Ok(func));
+            funcs
+                .entry(JsName::new(name.clone()))
+                .or_insert(Ok(func.into_inner()));
         }
         let callees: BTreeMap<StrId, &Func> = interns
             .strings

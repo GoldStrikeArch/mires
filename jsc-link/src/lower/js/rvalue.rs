@@ -4176,7 +4176,18 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+            let verified = func
+                .clone()
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                    input.table,
+                    crate::opt::observed_carriers(func),
+                )
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
         };
         let vdef = |ty: TypeId| ValueDef {
             ty,
@@ -4199,7 +4210,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![t_u8],
                 result: out_ty,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
@@ -4257,7 +4271,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![t_u8],
                 result: t_arr8,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
@@ -4458,7 +4475,18 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+            let verified = func
+                .clone()
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                    input.table,
+                    crate::opt::observed_carriers(func),
+                )
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
         };
         let vdef = |ty: TypeId| ValueDef {
             ty,
@@ -4483,7 +4511,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![t_u8],
                 result: out_ty,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
@@ -4544,7 +4575,7 @@ mod tests {
             }]),
         };
 
-        // 2. Mutation through a `Move` alias: `m = Move(buf); m[0] = x; c = Copy(buf); transmute(c)`.
+        // 2. Mutation through a `Move` alias: `m = Move(buf); m[0] = x; c = Copy(m); transmute(c)`.
         let f_move_alias = Func {
             item: ItemId {
                 definition: DefinitionId {
@@ -4556,7 +4587,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![t_u8],
                 result: t_u64,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
@@ -4566,7 +4600,7 @@ mod tests {
                 vdef(t_arr8),   // 2: [0u8; 8]
                 vdef(t_arr8),   // 3: Move(2)
                 vdef(t_mut_u8), // 4: &mut v3[0]
-                vdef(t_arr8),   // 5: Copy(2)
+                vdef(t_arr8),   // 5: Copy(3)
                 vdef(t_u64),    // 6: transmute(5)
             ]),
             blocks: IndexVec::from(vec![RBlock {
@@ -4604,7 +4638,7 @@ mod tests {
                             v: ValueId(0),
                         },
                     ),
-                    mk_op(Some(5), OpKind::Copy(ValueId(2))),
+                    mk_op(Some(5), OpKind::Copy(ValueId(3))),
                     mk_op(
                         Some(6),
                         OpKind::Cast {
@@ -4631,7 +4665,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![t_u8],
                 result: t_u64,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
@@ -4812,7 +4849,18 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+            let verified = func
+                .clone()
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                    input.table,
+                    crate::opt::observed_carriers(func),
+                )
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
         };
         let vdef = |ty: TypeId| ValueDef {
             ty,
@@ -4835,7 +4883,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![t_u8],
                 result: t_u8,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),

@@ -48,9 +48,9 @@ impl RefScan {
 
 /// The items named by the `refs` of everything the lane did not lower, whose baseline text may
 /// mention them any way at all.
-pub fn named_by_unlowered(
+pub fn named_by_unlowered<F>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     by_name: &BTreeMap<&str, ItemId>,
 ) -> BTreeSet<ItemId> {
     let mut named = BTreeSet::new();

@@ -1341,22 +1341,22 @@ fn is_invoke_prune_fault_injected() -> bool {
 ///
 /// Shares [`prune_invoke::ThrowAnalysis`] and [`prune_invoke::check_noop_unwind_chain`] instead of
 /// duplicating a mirror throw solver.
-pub(crate) struct InvokeCheckProgram<'a> {
+pub(crate) struct InvokeCheckProgram<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
-    pre_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    pre_funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     live: &'a BTreeSet<JsName>,
     extra_roots: &'a [String],
     fault_injected: bool,
     solved: OnceLock<(
-        prune_invoke::ThrowAnalysis<'a>,
+        prune_invoke::ThrowAnalysis<'a, F>,
         prune_invoke::SolvedMayThrow,
     )>,
 }
 
-impl<'a> InvokeCheckProgram<'a> {
+impl<'a, F: std::borrow::Borrow<Func> + Sync> InvokeCheckProgram<'a, F> {
     pub(crate) fn new(
         table: &'a BTreeMap<JsName, LinkItem>,
-        pre_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+        pre_funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
         live: &'a BTreeSet<JsName>,
         extra_roots: &'a [String],
     ) -> Self {
@@ -1389,7 +1389,7 @@ impl<'a> InvokeCheckProgram<'a> {
     fn solved(
         &self,
     ) -> &(
-        prune_invoke::ThrowAnalysis<'a>,
+        prune_invoke::ThrowAnalysis<'a, F>,
         prune_invoke::SolvedMayThrow,
     ) {
         self.solved.get_or_init(|| {
@@ -1406,8 +1406,8 @@ impl<'a> InvokeCheckProgram<'a> {
 }
 
 /// Verifies `pruned_sites` against `pre_func` using shared [`InvokeCheckProgram`] facts.
-pub(crate) fn check_invoke_pruning_with_program(
-    program: &InvokeCheckProgram<'_>,
+pub(crate) fn check_invoke_pruning_with_program<F: std::borrow::Borrow<Func> + Sync>(
+    program: &InvokeCheckProgram<'_, F>,
     pre_func: &Func,
     interns: &Interns,
     pruned_sites: &[InvokePrunedSite],
@@ -1442,6 +1442,7 @@ pub(crate) fn check_invoke_pruning_with_program(
                         .pre_funcs
                         .get(name)
                         .and_then(|res| res.as_ref().ok())
+                        .map(std::borrow::Borrow::borrow)
                         .ok_or_else(|| format!("unwind callee `{name}` is missing or declined"))?;
                     if prune_invoke::is_empty_return_func(callee) {
                         Ok(())
@@ -1475,12 +1476,12 @@ pub(crate) fn check_invoke_pruning_with_program(
 
 /// Convenience wrapper for verifying `prune_invoke` sites in unit tests.
 #[cfg(test)]
-pub(crate) fn check_invoke_pruning(
+pub(crate) fn check_invoke_pruning<F: std::borrow::Borrow<Func> + Sync>(
     pre_func: &Func,
     interns: &Interns,
     pruned_sites: &[InvokePrunedSite],
     table: &BTreeMap<JsName, LinkItem>,
-    pre_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    pre_funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     extra_roots: &[String],
 ) -> Result<(), WitnessError> {
@@ -2415,7 +2416,7 @@ mod tests {
             reason: InvokePruneReason::NoopUnwindChain,
         }];
         let empty_table = BTreeMap::new();
-        let empty_funcs = BTreeMap::new();
+        let empty_funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
         let empty_live = BTreeSet::new();
         check_invoke_pruning(
             &valid_func,
@@ -2560,7 +2561,7 @@ mod tests {
             b.terminate(unwind, RTerm::Throw(None));
             let func = b.finish();
 
-            let err = check_invoke_pruning(
+            let err = check_invoke_pruning::<Func>(
                 &func,
                 &interns,
                 &[InvokePrunedSite {

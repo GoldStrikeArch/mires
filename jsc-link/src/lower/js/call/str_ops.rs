@@ -3281,7 +3281,18 @@ mod tests {
             fat_str: false,
             track_panic_unwind: false,
         };
-        jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(func),
+            )
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
     }
 
     #[test]
@@ -3409,7 +3420,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![ref_str_ty],
                 result: bool_ty,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0)],
             cells: IndexVec::from(vec![CellDef {
@@ -3639,7 +3653,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![ref_slice_u8_ty],
                 result: res_ty,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
@@ -3862,7 +3879,7 @@ mod tests {
         let v1 = push_val(u8_ty);
         let v2 = push_val(arr4_u8_ty);
         let v3 = push_val(raw_arr4_ty);
-        let v4 = push_val(raw_slice_u8_ty);
+        let v4 = push_val(ref_slice_u8_ty);
         let v5 = push_val(ref_slice_u8_ty);
         let v6 = push_val(char_ty);
         let v7 = push_val(mut_ref_str_ty);
@@ -3876,14 +3893,17 @@ mod tests {
             sig: Signature {
                 arguments: vec![ref_str_ty],
                 result: bool_ty,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![v0],
             cells: IndexVec::new(),
             values: IndexVec::from(values),
             blocks: IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
-                params: vec![],
+                params: vec![v0],
                 plain_ops: vec![
                     mk_op(
                         Some(v1),
@@ -4038,7 +4058,18 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, f).expect("lower").decl)
+            let verified = f
+                .clone()
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                    input.table,
+                    crate::opt::observed_carriers(f),
+                )
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
         };
 
         let mut items = host::ItemIndex::new();
@@ -4068,7 +4099,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![ref_str_ty, usize_ty, usize_ty],
                 result: ref_str_ty,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
             cells: IndexVec::new(),
@@ -4096,7 +4130,7 @@ mod tests {
             ]),
             blocks: IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
-                params: vec![],
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
                 plain_ops: vec![mk_op(
                     Some(ValueId(3)),
                     OpKind::Call {
@@ -4249,10 +4283,17 @@ mod tests {
             sig: Signature {
                 arguments: vec![ref_str_ty],
                 result: bool_ty,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
             },
             params: vec![ValueId(0)],
-            cells: IndexVec::new(),
+            cells: IndexVec::from(vec![CellDef {
+                ty: bool_ty,
+                boxed: false,
+                origin: OriginId(0),
+            }]),
             values: IndexVec::from(vec![
                 v(ref_str_ty),
                 v(u8_ty),
@@ -4277,6 +4318,7 @@ mod tests {
                     id: RBlockId(0),
                     params: vec![ValueId(0)],
                     plain_ops: vec![
+                        mk_op(None, OpKind::CellAlloc(CellId(0))),
                         mk_op(
                             Some(ValueId(1)),
                             OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
@@ -4357,7 +4399,7 @@ mod tests {
                         mk_op(
                             None,
                             OpKind::Drop {
-                                root: Root::Value(ValueId(8)),
+                                root: Root::Cell(CellId(0)),
                                 path: vec![],
                                 glue: DropGlue::None,
                             },

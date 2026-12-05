@@ -43,9 +43,9 @@ use crate::plan::abi_flat::{AbiPlan, ByteStrParam, FlatParam, FlatSig};
 use crate::plan::names::NamePool;
 
 /// Read-only program inputs handed to [`augment_plan`].
-pub(crate) struct BstrAugmentCx<'a> {
+pub(crate) struct BstrAugmentCx<'a, F> {
     pub table: &'a BTreeMap<JsName, LinkItem>,
-    pub funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    pub funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     pub opts: &'a Opts,
     pub excluded: &'a BTreeSet<ItemId>,
     pub ineligible: &'a BTreeSet<ItemId>,
@@ -92,7 +92,11 @@ struct ConsistencySolution {
 
 /// Augments `plan` with interprocedural read-only `ByteStrParam` specializations under
 /// `OptimizerMode::On` + `js-str=bytes`.
-pub(crate) fn augment_plan(cx: BstrAugmentCx<'_>, pool: &mut NamePool, plan: &mut AbiPlan) {
+pub(crate) fn augment_plan<F: std::borrow::Borrow<Func>>(
+    cx: BstrAugmentCx<'_, F>,
+    pool: &mut NamePool,
+    plan: &mut AbiPlan,
+) {
     if !cx.opts.is_optimized()
         || cx.fat_str
         || !crate::lower::bstr::enabled_for(cx.opts)
@@ -125,8 +129,8 @@ pub(crate) fn augment_plan(cx: BstrAugmentCx<'_>, pool: &mut NamePool, plan: &mu
     planner.commit_to_plan(solution, pool, plan);
 }
 
-struct BstrPlanner<'a> {
-    cx: BstrAugmentCx<'a>,
+struct BstrPlanner<'a, F> {
+    cx: BstrAugmentCx<'a, F>,
     name_to_item: BTreeMap<JsName, ItemId>,
     interns_map: BTreeMap<JsName, &'a Interns>,
     abi_clone_by_source: BTreeMap<JsName, JsName>,
@@ -134,8 +138,8 @@ struct BstrPlanner<'a> {
     probed: BTreeMap<JsName, ProbedFunc>,
 }
 
-impl<'a> BstrPlanner<'a> {
-    fn new(cx: BstrAugmentCx<'a>, plan: &AbiPlan) -> Self {
+impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
+    fn new(cx: BstrAugmentCx<'a, F>, plan: &AbiPlan) -> Self {
         let mut planner = Self {
             cx,
             name_to_item: BTreeMap::new(),
@@ -158,7 +162,7 @@ impl<'a> BstrPlanner<'a> {
             .collect();
         for (name, res) in self.cx.funcs {
             if let Ok(func) = res {
-                self.name_to_item.insert(name.clone(), func.item);
+                self.name_to_item.insert(name.clone(), func.borrow().item);
             }
         }
         self.abi_clone_by_source = plan
@@ -169,6 +173,7 @@ impl<'a> BstrPlanner<'a> {
 
         for (name, res) in self.cx.funcs {
             let Ok(func) = res else { continue };
+            let func: &'a Func = func.borrow();
             if self.cx.excluded.contains(&func.item) || func.blocks.is_empty() {
                 continue;
             }
@@ -235,6 +240,7 @@ impl<'a> BstrPlanner<'a> {
         probe_opts.optimizer = OptimizerMode::On;
         for (name, res) in self.cx.funcs {
             let Ok(func) = res else { continue };
+            let func: &Func = func.borrow();
             let Some(&interns) = self.interns_map.get(name) else {
                 continue;
             };
@@ -667,6 +673,7 @@ impl<'a> BstrPlanner<'a> {
         let mut all_sites_by_callee: BTreeMap<ItemId, Vec<SiteRecord>> = BTreeMap::new();
         for (caller_name, res) in self.cx.funcs {
             let Ok(caller_func) = res else { continue };
+            let caller_func: &Func = caller_func.borrow();
             let tracked = caller_func.sig.abi.caller_location;
             for block in &caller_func.blocks {
                 for (op_idx, op) in block.all_ops().enumerate() {
@@ -771,7 +778,7 @@ impl<'a> BstrPlanner<'a> {
             .cx
             .funcs
             .values()
-            .filter_map(|r| r.as_ref().ok().map(|f| f.item))
+            .filter_map(|r| r.as_ref().ok().map(|f| f.borrow().item))
             .chain(plan.flat_map().keys().copied())
             .collect();
 

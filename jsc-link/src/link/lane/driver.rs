@@ -1,6 +1,7 @@
 //! Multi-phase lane driver: Phase A (JIR-R build), Phase O, Phase B1/B2 planning, Phase C
 //! transactional lowering with retry, and installation into the link item table.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use crate::analysis::str_provenance::StrProvenancePlan;
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, LinkJir, Linkage};
 use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
-use crate::jir::repr::Func;
+use crate::jir::repr::{AbiRewritten, Func, PreAbi, VerifiedFunc};
 use crate::jir::semantic::{BodySemantic, Callee};
 use crate::jsast;
 use crate::lower::bstr::FatStrOptCtx;
@@ -71,7 +72,13 @@ pub(super) fn run_with_opts(
     fault: Option<&str>,
 ) -> LaneRun {
     let _lane_scope = crate::profile::scope("lane.total");
-    LaneDriver::new(dcx, table, reachable, opts, fault).execute()
+    LaneSession::new(dcx, table, reachable, opts, fault)
+        .build_phase_a()
+        .run_phase_o_and_b1()
+        .plan_abi_phase_b2()
+        .lower_phase_c_with_retry()
+        .install_synthesized()
+        .commit()
 }
 
 /// Whole-program `&str` representation and owned-`String` provenance state.
@@ -159,7 +166,7 @@ impl NativeContainerModes {
     }
 }
 
-/// Owned program-wide indexes and analyses held alongside [`LaneDriver`], borrowable as a [`Ctx`]
+/// Owned program-wide indexes and analyses held alongside [`LaneCore`], borrowable as a [`Ctx`]
 /// independently of `table`, `defined`, and `live`.
 struct LaneIndexes<'a> {
     opts: &'a Opts,
@@ -171,7 +178,7 @@ struct LaneIndexes<'a> {
     track_panic_unwind: bool,
 }
 
-impl<'a> LaneIndexes<'a> {
+impl LaneIndexes<'_> {
     fn heap(&self) -> &HeapPlan {
         &self.heap_state.heap
     }
@@ -220,19 +227,6 @@ impl<'a> LaneIndexes<'a> {
             ctx.fat_str = false;
         }
         ctx
-    }
-
-    fn default_analysis_ctx(&self, default_heap: &'a HeapPlan) -> Ctx<'_> {
-        Ctx {
-            opts: self.opts,
-            items: &self.items,
-            drop_glue: &self.drop_glue,
-            vtables: &self.vtables,
-            byte_views: ByteViewPlan::default(),
-            heap: default_heap,
-            fat_str: false,
-            track_panic_unwind: self.track_panic_unwind,
-        }
     }
 }
 
@@ -344,6 +338,134 @@ impl TableUndoLog {
     }
 }
 
+/// Validity state of whole-program [`EffectsSummaries`] computed by Phase O.
+///
+/// Encoding freshness in the enum prevents Phase B2 ABI planning from ever reusing stale
+/// summaries after post-O IR rewrites (`prune_drops`, `fmt_kernel`, or fat-region cloning):
+/// [`Self::fresh`] yields `None` once [`Self::mark_stale`] has run, while Phase C per-item
+/// optimization may still consult [`Self::latest`].
+enum EffectsState {
+    Absent,
+    Fresh(EffectsSummaries),
+    Stale(EffectsSummaries),
+}
+
+impl EffectsState {
+    fn from_cache(cache: Option<OGroupCache>) -> (Self, u64, u64) {
+        match cache {
+            None => (Self::Absent, 0, 0),
+            Some(cache) => {
+                let (summaries, asserts, comps) = cache.into_effects_and_range();
+                (Self::Fresh(summaries), asserts, comps)
+            }
+        }
+    }
+
+    fn fresh(&self) -> Option<&EffectsSummaries> {
+        match self {
+            Self::Fresh(summaries) => Some(summaries),
+            Self::Absent | Self::Stale(_) => None,
+        }
+    }
+
+    fn latest(&self) -> Option<&EffectsSummaries> {
+        match self {
+            Self::Fresh(summaries) | Self::Stale(summaries) => Some(summaries),
+            Self::Absent => None,
+        }
+    }
+
+    fn mark_stale(&mut self) {
+        if let Self::Fresh(_) = self {
+            let Self::Fresh(summaries) = std::mem::replace(self, Self::Absent) else {
+                unreachable!()
+            };
+            *self = Self::Stale(summaries);
+        }
+    }
+}
+
+/// Phase B1 whole-type native-representation state.
+///
+/// Downstream Stage B1 passes (`fmt_kernel`, fat-region body installation) can still populate
+/// `touched` / `bodies` on [`ReprOutcome`] even when [`OptimizerPass::NativeRepresentations`] is
+/// skipped, so keeping `Skipped` vs `Applied` in one enum preserves exact sidecar reporting
+/// (`None` when skipped, `Some(block)` when applied) without a separate `repr_ran` boolean.
+enum ReprState {
+    Skipped(ReprOutcome),
+    Applied(ReprOutcome),
+}
+
+impl ReprState {
+    fn outcome(&self) -> &ReprOutcome {
+        match self {
+            Self::Skipped(outcome) | Self::Applied(outcome) => outcome,
+        }
+    }
+
+    fn outcome_mut(&mut self) -> &mut ReprOutcome {
+        match self {
+            Self::Skipped(outcome) | Self::Applied(outcome) => outcome,
+        }
+    }
+
+    const fn is_applied(&self) -> bool {
+        matches!(self, Self::Applied(_))
+    }
+
+    fn replace_outcome(&mut self, outcome: ReprOutcome) {
+        *self.outcome_mut() = outcome;
+    }
+
+    fn clear_for_retry(&mut self) {
+        let emptied = self.outcome().emptied();
+        self.replace_outcome(emptied);
+    }
+
+    fn report_block(&self) -> Option<super::report::ReprBlock> {
+        match self {
+            Self::Skipped(_) => None,
+            Self::Applied(outcome) => Some(outcome.block.clone()),
+        }
+    }
+}
+
+/// SoA helper names currently registered in `defined` and `live` for the active Phase C attempt.
+#[derive(Default)]
+struct ActiveSoaHelpers(Vec<JsName>);
+
+impl ActiveSoaHelpers {
+    fn clear(&mut self, defined: &mut BTreeSet<JsName>, live: &mut BTreeSet<JsName>) {
+        for helper in self.0.drain(..) {
+            defined.remove(&helper);
+            live.remove(&helper);
+        }
+    }
+
+    fn activate(
+        &mut self,
+        plan: &SoaPlan,
+        defined: &mut BTreeSet<JsName>,
+        live: &mut BTreeSet<JsName>,
+    ) {
+        self.clear(defined, live);
+        self.0 = plan.all_helper_names();
+        for helper in &self.0 {
+            defined.insert(helper.clone());
+            live.insert(helper.clone());
+        }
+    }
+}
+
+/// Classification of one transactional Phase C lowering attempt.
+enum LowerAttemptOutcome {
+    Done(LoweringResult),
+    Retry {
+        enum_conflict_items: Vec<JsName>,
+        disable_soa: bool,
+    },
+}
+
 /// Outputs of Phase A (enum specialization and initial JIR-R build).
 struct StageA {
     unspec_shells: Option<JirShellSnapshot>,
@@ -355,17 +477,12 @@ struct StageA {
 
 /// Outputs of pre-representation Phase O, Phase B1 native types, and post-representation Phase O.
 struct StageB1 {
-    funcs: BTreeMap<JsName, Result<Func, Decline>>,
     table_undo: TableUndoLog,
     o_stats: OGroup,
-    effects: Option<EffectsSummaries>,
-    /// Whether post-O rewrites (`prune_drops`, `fmt_kernel`, or fat-region cloning) modified
-    /// `funcs` after Phase O computed `effects`.
-    effects_stale: bool,
+    effects: EffectsState,
     o_range_asserts: u64,
     o_range_comparisons: u64,
-    repr_ran: bool,
-    repr: ReprOutcome,
+    repr: ReprState,
     pre_repr_native_modes: NativeContainerModes,
     fat_str_opt: FatStrOptCtx,
     fat_region: InstalledFatRegion,
@@ -390,8 +507,31 @@ struct LoweringResult {
     plan_retries: u32,
 }
 
-/// Orchestrates all stages of one lane pass over `table`.
-struct LaneDriver<'a> {
+fn install_enum_sentinels(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    enum_plan: &EnumReprPlan,
+) {
+    for sentinel in enum_plan.sentinel_items() {
+        defined.insert(sentinel.name.clone());
+        live.insert(sentinel.name.clone());
+        table.insert(sentinel.name.clone(), sentinel);
+    }
+}
+
+/// Entry state of one lane pass before Phase A builds initial verified JIR-R functions and
+/// whole-program analyses (`str_prov`, `heap_state`, `track_panic_unwind`).
+struct LaneSession<'a> {
+    dcx: &'a Sink,
+    table: &'a mut BTreeMap<JsName, LinkItem>,
+    reachable: &'a [JsName],
+    opts: &'a Opts,
+    fault: Option<&'a str>,
+}
+
+/// Fully initialized program-wide tables and indexes shared across move-consumed lane phases.
+struct LaneCore<'a> {
     dcx: &'a Sink,
     table: &'a mut BTreeMap<JsName, LinkItem>,
     reachable: &'a [JsName],
@@ -404,7 +544,56 @@ struct LaneDriver<'a> {
     names: Vec<JsName>,
 }
 
-impl<'a> LaneDriver<'a> {
+/// Phase A output: enum specialization applied and every offered function built into a verified
+/// [`PreAbi`] JIR-R function.
+struct PhaseABuilt<'a> {
+    core: LaneCore<'a>,
+    stage_a: StageA,
+    funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+}
+
+/// Phase B1 output: pre/post-repr Phase O, native container planning, `fmt_kernel`, and fat-region
+/// installation completed on [`PreAbi`] functions.
+struct PhaseB1Planned<'a> {
+    core: LaneCore<'a>,
+    stage_a: StageA,
+    stage_b1: StageB1,
+    funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+}
+
+/// Phase B2 output: physical ABI planned, clones installed, and synthetic names prepared; still
+/// holds [`PreAbi`] functions ready for the single [`AbiPlan::rewrite_verified`] transition in
+/// Phase C.
+struct PhaseB2Ready<'a> {
+    core: LaneCore<'a>,
+    stage_a: StageA,
+    stage_b1: StageB1,
+    stage_b2: StageB2,
+    synth: SyntheticNames,
+    funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+}
+
+/// Phase C output: every function lowered from [`AbiRewritten`] JIR-R (or retried to fixed point)
+/// and any failed tentative clones already pruned from `core.table`.
+struct PhaseCLowered<'a> {
+    core: LaneCore<'a>,
+    stage_a: StageA,
+    stage_b1: StageB1,
+    stage_b2: StageB2,
+    synth: SyntheticNames,
+    result: LoweringResult,
+}
+
+/// Stage 6 output: synthesized spill/BigInt/const/clone-helper items installed into `core.table`.
+struct PhaseInstalled<'a> {
+    core: LaneCore<'a>,
+    stage_b1: StageB1,
+    stage_b2: StageB2,
+    result: LoweringResult,
+    added_items: bool,
+}
+
+impl<'a> LaneSession<'a> {
     fn new(
         dcx: &'a Sink,
         table: &'a mut BTreeMap<JsName, LinkItem>,
@@ -412,19 +601,166 @@ impl<'a> LaneDriver<'a> {
         opts: &'a Opts,
         fault: Option<&'a str>,
     ) -> Self {
+        Self {
+            dcx,
+            table,
+            reachable,
+            opts,
+            fault,
+        }
+    }
+
+    /// Stage 1: specialize enums (when `opts.is_optimized()`), build initial verified [`PreAbi`]
+    /// JIR-R functions, retry enum exclusions on Phase A declines, and initialize whole-program
+    /// `str_prov`, `heap_state`, and `track_panic_unwind`.
+    fn build_phase_a(self) -> PhaseABuilt<'a> {
+        let Self {
+            dcx,
+            table,
+            reachable,
+            opts,
+            fault,
+        } = self;
         // The names the reachability walk can follow, taken before any item is replaced. Cloned
-        // rather than borrowed because the loop below holds `&mut` on one item of the same table.
-        let defined: BTreeSet<JsName> = table.keys().cloned().collect();
+        // rather than borrowed because downstream loops hold `&mut` on items of the same table.
+        let mut defined: BTreeSet<JsName> = table.keys().cloned().collect();
         // What the walk has already decoded, ordered and will print. A lowering may reference any of
         // it, whether or not the baseline did; see `apply`.
-        let live: BTreeSet<JsName> = reachable.iter().cloned().collect();
+        let mut live: BTreeSet<JsName> = reachable.iter().cloned().collect();
         // Every item of the program by its semantic identity: what the host lowering resolves a
         // closure body's name and arity through (`lower/js/host.rs`).
         let (items, drop_glue) = item_index(table);
         let vtables = vtable_index(table);
         let original_names = offered(table, reachable, opts);
         let names = original_names.clone();
-        Self {
+
+        // Link-time whole-program enum specialization (`EnumRepr::NullNiche` and `EnumRepr::IntTag`)
+        // runs BEFORE Phase A `build_funcs` when optimizing so SSA cell boxing, `SetDiscriminant`,
+        // `needs_clone`, `fresh_container`, and `PointerForm::Thin -> Slot` all observe one
+        // consistent `TypeTable`. Skipped completely under `Off`.
+        let mut enum_excluded: BTreeSet<rcgjs_object::jir::semantic::TypeId> = BTreeSet::new();
+        let allow_enum_repr = !crate::lower::js::pass_disabled("enum_repr");
+        let unspec_shells = crate::profile::time("lane.A.clone_unspec", || {
+            (opts.is_optimized() && allow_enum_repr).then(|| JirShellSnapshot::capture(table))
+        });
+        let mut enum_body_undo: Vec<(JsName, crate::jir::semantic::Body)> = Vec::new();
+        let mut enum_plan = if allow_enum_repr {
+            crate::profile::time("lane.A.enum_repr", || {
+                crate::plan::enum_repr::specialize_table_with_body_undo(
+                    table,
+                    reachable,
+                    &original_names,
+                    &enum_excluded,
+                    opts,
+                    unspec_shells.is_some().then_some(&mut enum_body_undo),
+                )
+            })
+        } else {
+            EnumReprPlan::default()
+        };
+        install_enum_sentinels(table, &mut defined, &mut live, &enum_plan);
+
+        // Phase A, once: the plan is made over the same Funcs the first pass rewrites, and a retry
+        // rebuilds them because the rewrite consumed them.
+        let default_heap = HeapPlan::default();
+        let phase_a_ctx = Ctx {
+            opts,
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::default(),
+            heap: &default_heap,
+            fat_str: false,
+            track_panic_unwind: false,
+        };
+        let mut pristine_funcs = {
+            let _scope = crate::profile::scope("lane.A.build_funcs");
+            build_funcs(table, &original_names, &phase_a_ctx)
+        };
+        if !enum_plan.is_empty() {
+            let declined_a: Vec<JsName> = pristine_funcs
+                .iter()
+                .filter_map(|(n, res)| res.is_err().then_some(n.clone()))
+                .collect();
+            if !declined_a.is_empty() {
+                if let Some(unspec) = &unspec_shells {
+                    let prev_len = enum_excluded.len();
+                    let spec_shells = JirShellSnapshot::capture(table);
+                    let removed_sentinel = enum_plan
+                        .sentinel_none
+                        .as_ref()
+                        .and_then(|s| table.remove(s));
+                    unspec.restore(table);
+                    crate::plan::enum_repr::collect_item_signature_types(
+                        table,
+                        &declined_a,
+                        &mut enum_excluded,
+                    );
+                    if enum_excluded.len() > prev_len {
+                        if let Some(old_sentinel) = &enum_plan.sentinel_none {
+                            defined.remove(old_sentinel);
+                            live.remove(old_sentinel);
+                        }
+                        for (name, body) in enum_body_undo.drain(..) {
+                            if let Some(item) = table.get_mut(&name) {
+                                item.jir.body = Some(body);
+                            }
+                        }
+                        enum_plan = crate::plan::enum_repr::specialize_table_with_body_undo(
+                            table,
+                            reachable,
+                            &original_names,
+                            &enum_excluded,
+                            opts,
+                            Some(&mut enum_body_undo),
+                        );
+                        install_enum_sentinels(table, &mut defined, &mut live, &enum_plan);
+                        pristine_funcs = build_funcs(table, &original_names, &phase_a_ctx);
+                    } else {
+                        spec_shells.restore(table);
+                        if let Some(sentinel) = removed_sentinel {
+                            table.insert(sentinel.name.clone(), sentinel);
+                        }
+                    }
+                }
+            }
+        }
+        crate::opt::type_id_fold::fold_const_type_id_branches(table, &live, &mut pristine_funcs);
+        if opts.is_optimized() {
+            fold_unused_custom_panic_hook(table, &live, &mut pristine_funcs);
+        }
+        let empty_native_bodies = BTreeMap::new();
+        let str_prov_plan = crate::profile::time("lane.A.str_prov", || {
+            crate::analysis::str_provenance::analyze_plan(
+                table,
+                &pristine_funcs,
+                &empty_native_bodies,
+                &opts.roots,
+            )
+        });
+        let str_prov = StrProvState::from_plan(&str_prov_plan);
+        let heap_state = crate::profile::time("lane.A.heap", || {
+            refresh_heap_analyses(
+                table,
+                &pristine_funcs,
+                &empty_native_bodies,
+                opts,
+                &enum_plan,
+                str_prov,
+            )
+        });
+        // Effects-summary coverage (phase 5, W5b): analysis only, stderr only, computed on demand.
+        if std::env::var("RCGJS_SUMMARY_REPORT").is_ok_and(|value| value == "1") {
+            crate::analysis::effects::print_report(table, &pristine_funcs);
+        }
+        let pristine_shells = crate::profile::time("lane.A.clone_pristine", || {
+            opts.is_optimized()
+                .then(|| JirShellSnapshot::capture(table))
+        });
+        let track_panic_unwind =
+            crate::opt::prune_invoke::program_uses_js_panic_error(table, &pristine_funcs);
+
+        let core = LaneCore {
             dcx,
             table,
             reachable,
@@ -437,68 +773,584 @@ impl<'a> LaneDriver<'a> {
                 items,
                 drop_glue,
                 vtables,
-                heap_state: HeapSnapshot::default(),
-                str_prov: StrProvState::default(),
-                track_panic_unwind: false,
+                heap_state,
+                str_prov,
+                track_panic_unwind,
             },
             original_names,
             names,
+        };
+        PhaseABuilt {
+            core,
+            stage_a: StageA {
+                unspec_shells,
+                enum_body_undo,
+                enum_excluded,
+                enum_plan,
+                pristine_shells,
+            },
+            funcs: pristine_funcs,
         }
     }
+}
 
-    fn execute(mut self) -> LaneRun {
-        let (mut stage_a, initial_funcs) = self.specialize_enums_and_build_a();
-        self.indexes.track_panic_unwind =
-            crate::opt::prune_invoke::program_uses_js_panic_error(self.table, &initial_funcs);
-        let mut stage_b1 = self.run_pre_repr_o_and_b1(&stage_a, initial_funcs);
-        let mut stage_b2 = self.plan_and_price_abi(&mut stage_b1);
-        let synth = self.prepare_synthetic_names(
-            &stage_b2.plan,
-            stage_b1.fat_region.enabled,
-            &mut stage_b1.table_undo,
+impl<'a> PhaseABuilt<'a> {
+    /// Stage 2: run pre-repr Phase O, Phase B1 native container planning, drop-glue pruning,
+    /// post-repr Phase O, and universal `NativeString` format-kernel commitment.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "stage 2 sequences O-group, native container planning, region partitioning, and fmt kernel"
+    )]
+    fn run_phase_o_and_b1(mut self) -> PhaseB1Planned<'a> {
+        let mut table_undo = TableUndoLog::default();
+        let empty_native_bodies = BTreeMap::new();
+        let (mut o_stats, mut o_cache) = crate::profile::time("lane.O", || {
+            self.core.run_o_if_enabled(
+                &mut self.funcs,
+                self.core.opts.is_optimized().then_some(&mut table_undo),
+            )
+        });
+        self.core
+            .refresh_str_prov_string_obs(&self.funcs, &empty_native_bodies);
+        self.core.indexes.heap_state = crate::profile::time("lane.B1.heap_pre_repr", || {
+            refresh_heap_analyses(
+                self.core.table,
+                &self.funcs,
+                &empty_native_bodies,
+                self.core.opts,
+                &self.stage_a.enum_plan,
+                self.core.indexes.str_prov,
+            )
+        });
+        let mut pre_repr_native_modes = NativeContainerModes::from_heap(self.core.indexes.heap());
+
+        // Phase B1: whole-type native container lowering (`Box<T, Global>` drop-glue elision and
+        // order-unobserved `BTreeMap<K, V, Global>` -> JS `Map`).
+        let mut repr = if self.core.opts.applies(OptimizerPass::NativeRepresentations) {
+            let repr_live = crate::analysis::heap::filter_live_for_repr(
+                self.core.table,
+                &self.funcs,
+                &self.core.live,
+                self.core.opts,
+                self.core.indexes.heap(),
+            );
+            let repr_cx = crate::plan::native_types::ReprCx {
+                opts: self.core.opts,
+                drop_glue: &self.core.indexes.drop_glue,
+                heap: self.core.indexes.heap(),
+            };
+            ReprState::Applied(crate::profile::time("lane.B1.native_types", || {
+                crate::plan::native_types::plan_and_commit(
+                    self.core.table,
+                    &self.funcs,
+                    &repr_live,
+                    &repr_cx,
+                )
+            }))
+        } else {
+            ReprState::Skipped(ReprOutcome::default())
+        };
+        let (mut effects, o_range_asserts, o_range_comparisons) =
+            if self.core.opts.applies(OptimizerPass::AstDce) {
+                let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
+                    crate::opt::prune_drops::run(
+                        self.core.table,
+                        &mut self.funcs,
+                        self.core.indexes.heap(),
+                    )
+                });
+                if let Some(cache) = o_cache.as_mut() {
+                    cache.mark_dirty(pruned_drops);
+                }
+                let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
+                let ctx = self.core.indexes.o_group_ctx();
+                let post_o = crate::profile::time("lane.O.post_repr", || {
+                    o_group_with_cache(
+                        self.core.table,
+                        &mut self.funcs,
+                        &ctx,
+                        &self.core.live,
+                        true,
+                        &mut o_cache,
+                        self.core.opts.is_optimized().then_some(&mut table_undo),
+                    )
+                });
+                merge_o_stats(&mut o_stats, post_o);
+                let (mut effects, o_range_asserts, o_range_comparisons) =
+                    EffectsState::from_cache(o_cache);
+                let post_pruned_drops = crate::opt::prune_drops::run(
+                    self.core.table,
+                    &mut self.funcs,
+                    self.core.indexes.heap(),
+                );
+                if !post_pruned_drops.is_empty() {
+                    effects.mark_stale();
+                    if crate::opt::pipeline::OPass::Dce.enabled() {
+                        let pruned = crate::profile::time("lane.B1.post_prune_invoke", || {
+                            crate::opt::prune_invoke::run_checked(
+                                self.core.table,
+                                &mut self.funcs,
+                                &self.core.live,
+                                &self.core.opts.roots,
+                            )
+                        });
+                        o_stats.witnesses_recorded += pruned.witnesses_recorded;
+                        o_stats.witnesses_failed += pruned.witnesses_failed;
+                    }
+                }
+                self.funcs.extend(excluded);
+                (effects, o_range_asserts, o_range_comparisons)
+            } else {
+                EffectsState::from_cache(o_cache)
+            };
+        self.core
+            .refresh_str_prov_string_obs(&self.funcs, &repr.outcome().bodies);
+        let pre_refresh_heap = self.core.indexes.heap().clone();
+        if repr.is_applied() && pre_repr_native_modes.can_upgrade() {
+            // Post-repr Phase O (`allow_std_post_repr = true`) can inline and prune cold stdlib
+            // fallback paths (e.g. `from_iter_in_place` -> `needs_realloc() == false` ->
+            // `Global::shrink_impl_runtime`), unlocking `native_string_enabled` /
+            // `native_vec_enabled`. Re-emit `repr.bodies` against the upgraded `HeapPlan` when
+            // that happens so native bodies and lowered items stay in lockstep instead of clamping
+            // the post-O upgrade back down to the stale pre-repr flags.
+            let post_o_heap = crate::profile::time("lane.B1.heap_post_o_check", || {
+                refresh_heap_analyses(
+                    self.core.table,
+                    &self.funcs,
+                    &repr.outcome().bodies,
+                    self.core.opts,
+                    &self.stage_a.enum_plan,
+                    self.core.indexes.str_prov,
+                )
+            })
+            .heap;
+            if pre_repr_native_modes.is_upgraded_by(&post_o_heap) {
+                let repr_live = crate::analysis::heap::filter_live_for_repr(
+                    self.core.table,
+                    &self.funcs,
+                    &self.core.live,
+                    self.core.opts,
+                    &post_o_heap,
+                );
+                let repr_cx = crate::plan::native_types::ReprCx {
+                    opts: self.core.opts,
+                    drop_glue: &self.core.indexes.drop_glue,
+                    heap: &post_o_heap,
+                };
+                let new_repr = crate::profile::time("lane.B1.native_types.post_o", || {
+                    crate::plan::native_types::plan_and_commit(
+                        self.core.table,
+                        &self.funcs,
+                        &repr_live,
+                        &repr_cx,
+                    )
+                });
+                let verify_heap = refresh_heap_analyses(
+                    self.core.table,
+                    &self.funcs,
+                    &new_repr.bodies,
+                    self.core.opts,
+                    &self.stage_a.enum_plan,
+                    self.core.indexes.str_prov,
+                )
+                .heap;
+                let upgraded_modes = NativeContainerModes::from_heap(&post_o_heap);
+                if NativeContainerModes::from_heap(&verify_heap) == upgraded_modes {
+                    repr.replace_outcome(new_repr);
+                    pre_repr_native_modes = upgraded_modes;
+                }
+            }
+        }
+        crate::profile::time("lane.B1.heap_post_repr", || {
+            self.core.refresh_heap_post_repr(
+                &self.funcs,
+                &repr.outcome().bodies,
+                &self.stage_a.enum_plan,
+                pre_repr_native_modes,
+            );
+        });
+        if self.core.opts.applies(OptimizerPass::AstDce)
+            && self.core.indexes.heap() != &pre_refresh_heap
+        {
+            let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
+            let refreshed_drops = crate::opt::prune_drops::run(
+                self.core.table,
+                &mut self.funcs,
+                self.core.indexes.heap(),
+            );
+            if !refreshed_drops.is_empty() {
+                effects.mark_stale();
+                if crate::opt::pipeline::OPass::Dce.enabled() {
+                    let pruned = crate::profile::time("lane.B1.refreshed_prune_invoke", || {
+                        crate::opt::prune_invoke::run_checked(
+                            self.core.table,
+                            &mut self.funcs,
+                            &self.core.live,
+                            &self.core.opts.roots,
+                        )
+                    });
+                    o_stats.witnesses_recorded += pruned.witnesses_recorded;
+                    o_stats.witnesses_failed += pruned.witnesses_failed;
+                }
+            }
+            self.funcs.extend(excluded);
+        }
+
+        let region_plan = crate::profile::time("lane.B1.fat_region_plan", || {
+            self.core
+                .compute_fat_region_plan(&self.funcs, &repr.outcome().bodies)
+        });
+
+        // Universal `NativeString` call-site format kernel (`format!`/`write!`/`writeln!`): runs
+        // once `heap.native_string_enabled` is finalized after post-repr inlining and before
+        // `abi_flat` and Phase C, so helper functions containing `format!`/`write!` remain
+        // baseline during inlining and every proven site lowers inline to `{ s, cap }` / `out.s +=`.
+        // Under whole-program `fat_str = true`, skipped; under region-scoped `fat_str`, runs on
+        // all non-fat (`!R`) functions while skipping `R` functions.
+        if self.core.opts.is_optimized()
+            && self.core.indexes.heap().native_string_enabled
+            && (!self.core.indexes.fat_str() || region_plan.enabled)
+        {
+            let mut skip_bodies: BTreeSet<JsName> = repr.outcome().bodies.keys().cloned().collect();
+            if region_plan.enabled {
+                skip_bodies.extend(region_plan.fat_only.iter().cloned());
+                skip_bodies.extend(region_plan.shared_clones.iter().cloned());
+            }
+            let fmt_touched = crate::profile::time("lane.B1.fmt_kernel", || {
+                crate::lower::semantic_ops::fmt_kernel::commit_universal_native_string_sites(
+                    self.core.table,
+                    &mut self.funcs,
+                    &self.core.live,
+                    &skip_bodies,
+                    &self.core.indexes.items,
+                )
+            });
+            if !fmt_touched.is_empty() {
+                effects.mark_stale();
+                if self.core.opts.applies(OptimizerPass::AstDce)
+                    && crate::opt::pipeline::OPass::Dce.enabled()
+                {
+                    let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
+                    let pruned = crate::profile::time("lane.B1.fmt_prune_invoke", || {
+                        crate::opt::prune_invoke::run_checked(
+                            self.core.table,
+                            &mut self.funcs,
+                            &self.core.live,
+                            &self.core.opts.roots,
+                        )
+                    });
+                    o_stats.witnesses_recorded += pruned.witnesses_recorded;
+                    o_stats.witnesses_failed += pruned.witnesses_failed;
+                    self.funcs.extend(excluded);
+                }
+                // Eliminating MIR-inlined `Arguments` (`&raw const *s as NonNull<()>`) can
+                // remove the last raw-pointer erasure of `String` / formatted types from
+                // `heap.boxed_defs`; refresh before Phase B2/C.
+                self.core.refresh_heap_post_repr(
+                    &self.funcs,
+                    &repr.outcome().bodies,
+                    &self.stage_a.enum_plan,
+                    pre_repr_native_modes,
+                );
+                repr.outcome_mut().touched.extend(fmt_touched);
+            }
+        }
+
+        let (fat_region, fat_str_opt) = crate::profile::time("lane.B1.install_fat_region", || {
+            self.core.install_fat_region_and_bodies(
+                &mut self.funcs,
+                &mut repr.outcome_mut().bodies,
+                &region_plan,
+                self.core.opts.is_optimized().then_some(&mut table_undo),
+            )
+        });
+        if !fat_region.added_items.is_empty() {
+            effects.mark_stale();
+        }
+
+        PhaseB1Planned {
+            core: self.core,
+            stage_a: self.stage_a,
+            stage_b1: StageB1 {
+                table_undo,
+                o_stats,
+                effects,
+                o_range_asserts,
+                o_range_comparisons,
+                repr,
+                pre_repr_native_modes,
+                fat_str_opt,
+                fat_region,
+            },
+            funcs: self.funcs,
+        }
+    }
+}
+
+impl<'a> PhaseB1Planned<'a> {
+    /// Stages 3–4: plan and locally cost-screen the Phase B2 flat direct-call ABI, install ABI
+    /// clones into `core.table` / `funcs`, and prepare synthetic spill/sentinel/helper/BigInt
+    /// names before transactional Phase C lowering.
+    fn plan_abi_phase_b2(mut self) -> PhaseB2Ready<'a> {
+        let repr_outcome = self.stage_b1.repr.outcome();
+        let mut abi_excluded: BTreeSet<crate::jir::semantic::ItemId> = repr_outcome
+            .bodies
+            .keys()
+            .filter_map(|source| self.funcs.get(source)?.as_ref().ok().map(|func| func.item))
+            .collect();
+        // Synthetic `NativeBody` ASTs (e.g. ordered map `key_clone`/`val_clone`/`key_eq`/drop
+        // helpers) call referenced Rust items using the baseline calling convention, so those
+        // callees must never be rewritten in place to a flat ABI.
+        for body in repr_outcome.bodies.values() {
+            for stmt in &body.statements {
+                crate::jsast::visit_idents(stmt, &mut |ident| {
+                    if let Some(Ok(func)) = self.funcs.get(ident) {
+                        abi_excluded.insert(func.item);
+                    }
+                });
+            }
+        }
+        abi_excluded.extend(self.stage_b1.fat_region.abi_excluded_ids.iter().copied());
+        let precomputed_effects = self.stage_b1.effects.fresh();
+        let mut plan = if crate::lower::js::pass_disabled("abi_flat") {
+            AbiPlan::default()
+        } else {
+            crate::profile::time("lane.B2.abi_flat", || {
+                AbiPlan::plan_with_effects(
+                    self.core.table,
+                    &self.funcs,
+                    self.core.opts,
+                    &abi_excluded,
+                    self.core.indexes.op_policy(),
+                    Some(&repr_outcome.committed_native_types),
+                    precomputed_effects,
+                )
+            })
+        };
+        if !plan.is_empty() {
+            let _scope = crate::profile::scope("lane.B2.physical");
+            let ctx = self.core.indexes.ctx();
+            let screener = LocalAbiScreener::new(
+                self.core.table,
+                &self.funcs,
+                &ctx,
+                repr_outcome.has_native_map,
+                &self.stage_b1.fat_region,
+                &plan,
+            );
+            plan = crate::plan::physical_cost::evaluate_groups_local(&plan, |candidate| {
+                screener.screen_local(candidate)
+            });
+        }
+        let abi_clone_names: BTreeSet<JsName> = plan.clones().keys().cloned().collect();
+        if self.core.opts.is_optimized() {
+            plan.install_clones(self.core.table, &mut self.funcs);
+            for clone in &abi_clone_names {
+                self.core.names.push(clone.clone());
+                self.core.defined.insert(clone.clone());
+                self.core.live.insert(clone.clone());
+            }
+            self.core.names.sort();
+            self.core.names.dedup();
+        }
+        let synth = self.core.prepare_synthetic_names(
+            &plan,
+            self.stage_b1.fat_region.enabled,
+            &mut self.stage_b1.table_undo,
         );
-        let mut result = self.lower_with_retry(&mut stage_a, &mut stage_b1, &mut stage_b2, &synth);
+        PhaseB2Ready {
+            core: self.core,
+            stage_a: self.stage_a,
+            stage_b1: self.stage_b1,
+            stage_b2: StageB2 {
+                plan,
+                abi_clone_names,
+            },
+            synth,
+            funcs: self.funcs,
+        }
+    }
+}
+
+impl<'a> PhaseB2Ready<'a> {
+    /// Stage 5: consume [`PreAbi`] functions through [`AbiPlan::rewrite_verified`], plan SoA, and
+    /// run transactional Phase C lowering over [`AbiRewritten`] functions, retrying from pristine
+    /// inputs whenever a planned or enum-specialized item declines.
+    ///
+    /// Before constructing [`PhaseCLowered`], unconditionally prunes any failed tentative ABI or
+    /// fat-region clones from `core.table`.
+    fn lower_phase_c_with_retry(mut self) -> PhaseCLowered<'a> {
+        let emitting_plans = self.core.opts.is_optimized();
+        let mut funcs = self.funcs;
+        let mut plan_retries = 0u32;
+        let mut enum_retries = 0u32;
+        let mut soa_allowed = !crate::lower::js::pass_disabled("soa_vec");
+        let mut active_soa_helpers = ActiveSoaHelpers::default();
+
+        let result = loop {
+            let rewritten_funcs = {
+                let _rewrite_scope = crate::profile::scope("lane.rewrite");
+                self.stage_b2.plan.rewrite_verified(funcs, self.core.table)
+            };
+            active_soa_helpers.clear(&mut self.core.defined, &mut self.core.live);
+            let soa_plan = if soa_allowed && emitting_plans {
+                crate::profile::time("lane.C.soa_plan", || {
+                    Arc::new(crate::plan::soa_vec::plan(
+                        self.core.table,
+                        &rewritten_funcs,
+                        &self.stage_b1.repr.outcome().bodies,
+                        &self.core.live,
+                        self.core.opts,
+                        self.core.indexes.heap(),
+                    ))
+                })
+            } else {
+                Arc::new(SoaPlan::default())
+            };
+            active_soa_helpers.activate(&soa_plan, &mut self.core.defined, &mut self.core.live);
+
+            // Phase C: `lower_all` accepts only `VerifiedFunc<AbiRewritten>`.
+            let (lowered, retry) = crate::profile::time("lane.C.lower_all", || {
+                let ctx = self.core.indexes.ctx();
+                let lcx = LowerAllCx {
+                    table: self.core.table,
+                    names: &self.core.names,
+                    ctx: &ctx,
+                    plan: &self.stage_b2.plan,
+                    repr: self.stage_b1.repr.outcome(),
+                    soa: &soa_plan,
+                    fat_region: &self.stage_b1.fat_region,
+                    effects: self.stage_b1.effects.latest(),
+                    defined: &self.core.defined,
+                    live: &self.core.live,
+                    fault: self.core.fault,
+                    bigints: self.synth.bigint_names.as_ref(),
+                };
+                lower_all(&lcx, rewritten_funcs)
+            });
+
+            let enum_conflict_items = self.core.find_enum_conflicts(
+                &self.stage_a,
+                &self.stage_b1,
+                &self.stage_b2,
+                &lowered,
+                enum_retries,
+            );
+            let outcome = if !enum_conflict_items.is_empty()
+                || (retry
+                    && (!self.stage_b2.plan.is_empty()
+                        || !self.stage_b1.repr.outcome().touched.is_empty()
+                        || !soa_plan.is_empty()))
+            {
+                LowerAttemptOutcome::Retry {
+                    enum_conflict_items,
+                    disable_soa: !soa_plan.is_empty(),
+                }
+            } else {
+                LowerAttemptOutcome::Done(LoweringResult {
+                    lowered,
+                    final_soa_plan: soa_plan,
+                    plan_retries,
+                })
+            };
+
+            match outcome {
+                LowerAttemptOutcome::Done(result) => break result,
+                LowerAttemptOutcome::Retry {
+                    enum_conflict_items,
+                    disable_soa,
+                } => {
+                    if disable_soa {
+                        soa_allowed = false;
+                    }
+                    active_soa_helpers.clear(&mut self.core.defined, &mut self.core.live);
+                    plan_retries += 1;
+                    if !enum_conflict_items.is_empty() {
+                        enum_retries += 1;
+                    }
+                    funcs = self.core.reset_for_retry(
+                        &mut self.stage_a,
+                        &mut self.stage_b1,
+                        &mut self.stage_b2,
+                        &enum_conflict_items,
+                    );
+                }
+            }
+        };
+
         // Remove any tentative ABI or fat-region clones that did not lower `Ok` so downstream
-        // passes (`hoist_consts`, `commit_outcomes`) see the exact same `self.table` entries as
-        // staging clones in a scratch table and copying them in only on `Ok`.
-        if !stage_b2.abi_clone_names.is_empty() || !stage_b1.fat_region.added_items.is_empty() {
+        // passes (`hoist_consts`, `commit`) see the exact same `core.table` entries as staging
+        // clones in a scratch table and copying them in only on `Ok`.
+        if !self.stage_b2.abi_clone_names.is_empty()
+            || !self.stage_b1.fat_region.added_items.is_empty()
+        {
             let lowered_ok: BTreeSet<&JsName> = result
                 .lowered
                 .iter()
                 .filter_map(|(name, res, _, _)| res.is_ok().then_some(name))
                 .collect();
-            for name in stage_b2
+            for name in self
+                .stage_b2
                 .abi_clone_names
                 .iter()
-                .chain(stage_b1.fat_region.added_items.iter())
+                .chain(self.stage_b1.fat_region.added_items.iter())
             {
                 if !lowered_ok.contains(name) {
-                    self.table.remove(name);
+                    self.core.table.remove(name);
                 }
             }
         }
-        let added_items = self.install_synthesized_items(
-            &mut result.lowered,
-            &stage_b2.plan,
-            &stage_a.enum_plan,
-            &stage_b2.abi_clone_names,
-            &stage_b1.fat_region,
-            synth,
-        );
-        self.commit_outcomes(result, &stage_b1, &stage_b2, added_items)
-    }
 
-    fn install_enum_sentinels(&mut self, enum_plan: &EnumReprPlan) {
-        for sentinel in enum_plan.sentinel_items() {
-            self.defined.insert(sentinel.name.clone());
-            self.live.insert(sentinel.name.clone());
-            self.table.insert(sentinel.name.clone(), sentinel);
+        PhaseCLowered {
+            core: self.core,
+            stage_a: self.stage_a,
+            stage_b1: self.stage_b1,
+            stage_b2: self.stage_b2,
+            synth: self.synth,
+            result,
         }
     }
+}
 
+impl<'a> PhaseCLowered<'a> {
+    /// Stage 6: hoist constant tables and ES2018 BigInts and insert synthesized spill, BigInt, and
+    /// byte-string constant items into `core.table`.
+    fn install_synthesized(mut self) -> PhaseInstalled<'a> {
+        let added_items = self.core.install_synthesized_items(
+            &mut self.result.lowered,
+            &self.stage_b2.plan,
+            &self.stage_a.enum_plan,
+            &self.stage_b2.abi_clone_names,
+            &self.stage_b1.fat_region,
+            self.synth,
+        );
+        PhaseInstalled {
+            core: self.core,
+            stage_b1: self.stage_b1,
+            stage_b2: self.stage_b2,
+            result: self.result,
+            added_items,
+        }
+    }
+}
+
+impl PhaseInstalled<'_> {
+    /// Stage 7: apply every lowered declaration into `core.table`, emit diagnostics for any
+    /// declined item, install required runtime helper items, and assemble the final [`LaneRun`].
+    fn commit(self) -> LaneRun {
+        self.core.commit_outcomes(
+            self.result,
+            &self.stage_b1,
+            &self.stage_b2,
+            self.added_items,
+        )
+    }
+}
+
+impl LaneCore<'_> {
     fn run_o_if_enabled(
         &mut self,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         undo: Option<&mut TableUndoLog>,
     ) -> (OGroup, Option<OGroupCache>) {
         if self.opts.applies(OptimizerPass::AstDce) {
@@ -509,418 +1361,9 @@ impl<'a> LaneDriver<'a> {
         }
     }
 
-    /// Stage 1: specialize enums (when `opts.is_optimized()`), build initial JIR-R `Func`s, retry
-    /// enum exclusions on Phase A declines, and initialize byte-view / heap analyses.
-    fn specialize_enums_and_build_a(
+    fn refresh_str_prov_string_obs<F: Borrow<Func>>(
         &mut self,
-    ) -> (StageA, BTreeMap<JsName, Result<Func, Decline>>) {
-        // Link-time whole-program enum specialization (`EnumRepr::NullNiche` and `EnumRepr::IntTag`)
-        // runs BEFORE Phase A `build_funcs` when optimizing so SSA cell boxing, `SetDiscriminant`,
-        // `needs_clone`, `fresh_container`, and `PointerForm::Thin -> Slot` all observe one
-        // consistent `TypeTable`. Skipped completely under `Off`.
-        let mut enum_excluded: BTreeSet<rcgjs_object::jir::semantic::TypeId> = BTreeSet::new();
-        let allow_enum_repr = !crate::lower::js::pass_disabled("enum_repr");
-        let unspec_shells = crate::profile::time("lane.A.clone_unspec", || {
-            (self.opts.is_optimized() && allow_enum_repr)
-                .then(|| JirShellSnapshot::capture(self.table))
-        });
-        let mut enum_body_undo: Vec<(JsName, crate::jir::semantic::Body)> = Vec::new();
-        let mut enum_plan = if allow_enum_repr {
-            crate::profile::time("lane.A.enum_repr", || {
-                crate::plan::enum_repr::specialize_table_with_body_undo(
-                    self.table,
-                    self.reachable,
-                    &self.original_names,
-                    &enum_excluded,
-                    self.opts,
-                    unspec_shells.is_some().then_some(&mut enum_body_undo),
-                )
-            })
-        } else {
-            EnumReprPlan::default()
-        };
-        self.install_enum_sentinels(&enum_plan);
-
-        // Phase A, once: the plan is made over the same Funcs the first pass rewrites, and a retry
-        // rebuilds them because the rewrite consumed them.
-        let default_heap = HeapPlan::default();
-        let mut pristine_funcs = {
-            let _scope = crate::profile::scope("lane.A.build_funcs");
-            let ctx = self.indexes.default_analysis_ctx(&default_heap);
-            build_funcs(self.table, &self.original_names, &ctx)
-        };
-        if !enum_plan.is_empty() {
-            let declined_a: Vec<JsName> = pristine_funcs
-                .iter()
-                .filter_map(|(n, res)| res.is_err().then_some(n.clone()))
-                .collect();
-            if !declined_a.is_empty() {
-                if let Some(unspec) = &unspec_shells {
-                    let prev_len = enum_excluded.len();
-                    let spec_shells = JirShellSnapshot::capture(self.table);
-                    let removed_sentinel = enum_plan
-                        .sentinel_none
-                        .as_ref()
-                        .and_then(|s| self.table.remove(s));
-                    unspec.restore(self.table);
-                    crate::plan::enum_repr::collect_item_signature_types(
-                        self.table,
-                        &declined_a,
-                        &mut enum_excluded,
-                    );
-                    if enum_excluded.len() > prev_len {
-                        if let Some(old_sentinel) = &enum_plan.sentinel_none {
-                            self.defined.remove(old_sentinel);
-                            self.live.remove(old_sentinel);
-                        }
-                        for (name, body) in enum_body_undo.drain(..) {
-                            if let Some(item) = self.table.get_mut(&name) {
-                                item.jir.body = Some(body);
-                            }
-                        }
-                        enum_plan = crate::plan::enum_repr::specialize_table_with_body_undo(
-                            self.table,
-                            self.reachable,
-                            &self.original_names,
-                            &enum_excluded,
-                            self.opts,
-                            Some(&mut enum_body_undo),
-                        );
-                        self.install_enum_sentinels(&enum_plan);
-                        let ctx = self.indexes.default_analysis_ctx(&default_heap);
-                        pristine_funcs = build_funcs(self.table, &self.original_names, &ctx);
-                    } else {
-                        spec_shells.restore(self.table);
-                        if let Some(sentinel) = removed_sentinel {
-                            self.table.insert(sentinel.name.clone(), sentinel);
-                        }
-                    }
-                }
-            }
-        }
-        crate::opt::type_id_fold::fold_const_type_id_branches(
-            self.table,
-            &self.live,
-            &mut pristine_funcs,
-        );
-        if self.opts.is_optimized() {
-            fold_unused_custom_panic_hook(self.table, &self.live, &mut pristine_funcs);
-        }
-        let empty_native_bodies = BTreeMap::new();
-        let str_prov = crate::profile::time("lane.A.str_prov", || {
-            crate::analysis::str_provenance::analyze_plan(
-                self.table,
-                &pristine_funcs,
-                &empty_native_bodies,
-                &self.opts.roots,
-            )
-        });
-        self.indexes.str_prov = StrProvState::from_plan(&str_prov);
-        self.indexes.heap_state = crate::profile::time("lane.A.heap", || {
-            refresh_heap_analyses(
-                self.table,
-                &pristine_funcs,
-                &empty_native_bodies,
-                self.opts,
-                &enum_plan,
-                self.indexes.str_prov,
-            )
-        });
-        // Effects-summary coverage (phase 5, W5b): analysis only, stderr only, computed on demand.
-        if std::env::var("RCGJS_SUMMARY_REPORT").is_ok_and(|value| value == "1") {
-            crate::analysis::effects::print_report(self.table, &pristine_funcs);
-        }
-        let pristine_shells = crate::profile::time("lane.A.clone_pristine", || {
-            self.opts
-                .is_optimized()
-                .then(|| JirShellSnapshot::capture(self.table))
-        });
-        (
-            StageA {
-                unspec_shells,
-                enum_body_undo,
-                enum_excluded,
-                enum_plan,
-                pristine_shells,
-            },
-            pristine_funcs,
-        )
-    }
-
-    /// Stage 2: run pre-repr Phase O, Phase B1 native container planning, drop-glue pruning,
-    /// post-repr Phase O, and universal `NativeString` format-kernel commitment.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "stage 2 sequences O-group, native container planning, region partitioning, and fmt kernel"
-    )]
-    fn run_pre_repr_o_and_b1(
-        &mut self,
-        stage_a: &StageA,
-        mut funcs: BTreeMap<JsName, Result<Func, Decline>>,
-    ) -> StageB1 {
-        let mut table_undo = TableUndoLog::default();
-        let empty_native_bodies = BTreeMap::new();
-        let (mut o_stats, mut o_cache) = crate::profile::time("lane.O", || {
-            self.run_o_if_enabled(
-                &mut funcs,
-                self.opts.is_optimized().then_some(&mut table_undo),
-            )
-        });
-        self.refresh_str_prov_string_obs(&funcs, &empty_native_bodies);
-        self.indexes.heap_state = crate::profile::time("lane.B1.heap_pre_repr", || {
-            refresh_heap_analyses(
-                self.table,
-                &funcs,
-                &empty_native_bodies,
-                self.opts,
-                &stage_a.enum_plan,
-                self.indexes.str_prov,
-            )
-        });
-        let mut pre_repr_native_modes = NativeContainerModes::from_heap(self.indexes.heap());
-
-        // Phase B1: whole-type native container lowering (`Box<T, Global>` drop-glue elision and
-        // order-unobserved `BTreeMap<K, V, Global>` -> JS `Map`).
-        let repr_ran = self.opts.applies(OptimizerPass::NativeRepresentations);
-        let mut repr = if repr_ran {
-            let repr_live = crate::analysis::heap::filter_live_for_repr(
-                self.table,
-                &funcs,
-                &self.live,
-                self.opts,
-                self.indexes.heap(),
-            );
-            let repr_cx = crate::plan::native_types::ReprCx {
-                opts: self.opts,
-                drop_glue: &self.indexes.drop_glue,
-                heap: self.indexes.heap(),
-            };
-            crate::profile::time("lane.B1.native_types", || {
-                crate::plan::native_types::plan_and_commit(self.table, &funcs, &repr_live, &repr_cx)
-            })
-        } else {
-            ReprOutcome::default()
-        };
-        let mut effects_stale = false;
-        if self.opts.applies(OptimizerPass::AstDce) {
-            let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
-                crate::opt::prune_drops::run(self.table, &mut funcs, self.indexes.heap())
-            });
-            if let Some(cache) = o_cache.as_mut() {
-                cache.mark_dirty(pruned_drops);
-            }
-            let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
-            let ctx = self.indexes.o_group_ctx();
-            let post_o = crate::profile::time("lane.O.post_repr", || {
-                o_group_with_cache(
-                    self.table,
-                    &mut funcs,
-                    &ctx,
-                    &self.live,
-                    true,
-                    &mut o_cache,
-                    self.opts.is_optimized().then_some(&mut table_undo),
-                )
-            });
-            merge_o_stats(&mut o_stats, post_o);
-            let post_pruned_drops =
-                crate::opt::prune_drops::run(self.table, &mut funcs, self.indexes.heap());
-            if !post_pruned_drops.is_empty() {
-                effects_stale = true;
-                if crate::opt::pipeline::OPass::Dce.enabled() {
-                    let pruned = crate::profile::time("lane.B1.post_prune_invoke", || {
-                        crate::opt::prune_invoke::run_checked(
-                            self.table,
-                            &mut funcs,
-                            &self.live,
-                            &self.opts.roots,
-                        )
-                    });
-                    o_stats.witnesses_recorded += pruned.witnesses_recorded;
-                    o_stats.witnesses_failed += pruned.witnesses_failed;
-                }
-            }
-            funcs.extend(excluded);
-        }
-        self.refresh_str_prov_string_obs(&funcs, &repr.bodies);
-        let pre_refresh_heap = self.indexes.heap().clone();
-        if repr_ran && pre_repr_native_modes.can_upgrade() {
-            // Post-repr Phase O (`allow_std_post_repr = true`) can inline and prune cold stdlib
-            // fallback paths (e.g. `from_iter_in_place` -> `needs_realloc() == false` ->
-            // `Global::shrink_impl_runtime`), unlocking `native_string_enabled` /
-            // `native_vec_enabled`. Re-emit `repr.bodies` against the upgraded `HeapPlan` when
-            // that happens so native bodies and lowered items stay in lockstep instead of clamping
-            // the post-O upgrade back down to the stale pre-repr flags.
-            let post_o_heap = crate::profile::time("lane.B1.heap_post_o_check", || {
-                refresh_heap_analyses(
-                    self.table,
-                    &funcs,
-                    &repr.bodies,
-                    self.opts,
-                    &stage_a.enum_plan,
-                    self.indexes.str_prov,
-                )
-            })
-            .heap;
-            if pre_repr_native_modes.is_upgraded_by(&post_o_heap) {
-                let repr_live = crate::analysis::heap::filter_live_for_repr(
-                    self.table,
-                    &funcs,
-                    &self.live,
-                    self.opts,
-                    &post_o_heap,
-                );
-                let repr_cx = crate::plan::native_types::ReprCx {
-                    opts: self.opts,
-                    drop_glue: &self.indexes.drop_glue,
-                    heap: &post_o_heap,
-                };
-                let new_repr = crate::profile::time("lane.B1.native_types.post_o", || {
-                    crate::plan::native_types::plan_and_commit(
-                        self.table, &funcs, &repr_live, &repr_cx,
-                    )
-                });
-                let verify_heap = refresh_heap_analyses(
-                    self.table,
-                    &funcs,
-                    &new_repr.bodies,
-                    self.opts,
-                    &stage_a.enum_plan,
-                    self.indexes.str_prov,
-                )
-                .heap;
-                let upgraded_modes = NativeContainerModes::from_heap(&post_o_heap);
-                if NativeContainerModes::from_heap(&verify_heap) == upgraded_modes {
-                    repr = new_repr;
-                    pre_repr_native_modes = upgraded_modes;
-                }
-            }
-        }
-        crate::profile::time("lane.B1.heap_post_repr", || {
-            self.refresh_heap_post_repr(
-                &funcs,
-                &repr.bodies,
-                &stage_a.enum_plan,
-                pre_repr_native_modes,
-            );
-        });
-        if self.opts.applies(OptimizerPass::AstDce) && self.indexes.heap() != &pre_refresh_heap {
-            let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
-            let refreshed_drops =
-                crate::opt::prune_drops::run(self.table, &mut funcs, self.indexes.heap());
-            if !refreshed_drops.is_empty() {
-                effects_stale = true;
-                if crate::opt::pipeline::OPass::Dce.enabled() {
-                    let pruned = crate::profile::time("lane.B1.refreshed_prune_invoke", || {
-                        crate::opt::prune_invoke::run_checked(
-                            self.table,
-                            &mut funcs,
-                            &self.live,
-                            &self.opts.roots,
-                        )
-                    });
-                    o_stats.witnesses_recorded += pruned.witnesses_recorded;
-                    o_stats.witnesses_failed += pruned.witnesses_failed;
-                }
-            }
-            funcs.extend(excluded);
-        }
-
-        let region_plan = crate::profile::time("lane.B1.fat_region_plan", || {
-            self.compute_fat_region_plan(&funcs, &repr.bodies)
-        });
-
-        // Universal `NativeString` call-site format kernel (`format!`/`write!`/`writeln!`): runs
-        // once `heap.native_string_enabled` is finalized after post-repr inlining and before
-        // `abi_flat` and Phase C, so helper functions containing `format!`/`write!` remain
-        // baseline during inlining and every proven site lowers inline to `{ s, cap }` / `out.s +=`.
-        // Under whole-program `fat_str = true`, skipped; under region-scoped `fat_str`, runs on
-        // all non-fat (`!R`) functions while skipping `R` functions.
-        if self.opts.is_optimized()
-            && self.indexes.heap().native_string_enabled
-            && (!self.indexes.fat_str() || region_plan.enabled)
-        {
-            let mut skip_bodies: BTreeSet<JsName> = repr.bodies.keys().cloned().collect();
-            if region_plan.enabled {
-                skip_bodies.extend(region_plan.fat_only.iter().cloned());
-                skip_bodies.extend(region_plan.shared_clones.iter().cloned());
-            }
-            let fmt_touched = crate::profile::time("lane.B1.fmt_kernel", || {
-                crate::lower::semantic_ops::fmt_kernel::commit_universal_native_string_sites(
-                    self.table,
-                    &mut funcs,
-                    &self.live,
-                    &skip_bodies,
-                    &self.indexes.items,
-                )
-            });
-            if !fmt_touched.is_empty() {
-                effects_stale = true;
-                if self.opts.applies(OptimizerPass::AstDce)
-                    && crate::opt::pipeline::OPass::Dce.enabled()
-                {
-                    let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
-                    let pruned = crate::profile::time("lane.B1.fmt_prune_invoke", || {
-                        crate::opt::prune_invoke::run_checked(
-                            self.table,
-                            &mut funcs,
-                            &self.live,
-                            &self.opts.roots,
-                        )
-                    });
-                    o_stats.witnesses_recorded += pruned.witnesses_recorded;
-                    o_stats.witnesses_failed += pruned.witnesses_failed;
-                    funcs.extend(excluded);
-                }
-                // Eliminating MIR-inlined `Arguments` (`&raw const *s as NonNull<()>`) can
-                // remove the last raw-pointer erasure of `String` / formatted types from
-                // `heap.boxed_defs`; refresh before Phase B2/C.
-                self.refresh_heap_post_repr(
-                    &funcs,
-                    &repr.bodies,
-                    &stage_a.enum_plan,
-                    pre_repr_native_modes,
-                );
-                repr.touched.extend(fmt_touched);
-            }
-        }
-
-        let (fat_region, fat_str_opt) = crate::profile::time("lane.B1.install_fat_region", || {
-            self.install_fat_region_and_bodies(
-                &mut funcs,
-                &mut repr.bodies,
-                &region_plan,
-                self.opts.is_optimized().then_some(&mut table_undo),
-            )
-        });
-        if !fat_region.added_items.is_empty() {
-            effects_stale = true;
-        }
-        let (effects, o_range_asserts, o_range_comparisons) =
-            o_cache.map_or((None, 0, 0), |cache| {
-                let (summaries, asserts, comps) = cache.into_effects_and_range();
-                (Some(summaries), asserts, comps)
-            });
-
-        StageB1 {
-            funcs,
-            table_undo,
-            o_stats,
-            effects,
-            effects_stale,
-            o_range_asserts,
-            o_range_comparisons,
-            repr_ran,
-            repr,
-            pre_repr_native_modes,
-            fat_str_opt,
-            fat_region,
-        }
-    }
-
-    fn refresh_str_prov_string_obs(
-        &mut self,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
         native_bodies: &BTreeMap<JsName, NativeBody>,
     ) {
         if self.indexes.str_prov.is_fat_decoupled() {
@@ -936,9 +1379,9 @@ impl<'a> LaneDriver<'a> {
         }
     }
 
-    fn compute_fat_region_plan(
+    fn compute_fat_region_plan<F: Borrow<Func>>(
         &self,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
         repr_bodies: &BTreeMap<JsName, NativeBody>,
     ) -> crate::analysis::str_provenance::FatStrRegion {
         if self.indexes.fat_str()
@@ -960,9 +1403,9 @@ impl<'a> LaneDriver<'a> {
         }
     }
 
-    fn install_fat_region_and_bodies(
+    fn install_fat_region_and_bodies<S>(
         &mut self,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         repr_bodies: &mut BTreeMap<JsName, NativeBody>,
         region_plan: &crate::analysis::str_provenance::FatStrRegion,
         table_undo: Option<&mut TableUndoLog>,
@@ -984,9 +1427,9 @@ impl<'a> LaneDriver<'a> {
         install_fat_region_and_bodies(&mut env, funcs, repr_bodies, region_plan, table_undo)
     }
 
-    fn refresh_heap_post_repr(
+    fn refresh_heap_post_repr<F: Borrow<Func> + Sync>(
         &mut self,
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
         repr_bodies: &BTreeMap<JsName, NativeBody>,
         enum_plan: &EnumReprPlan,
         pre_repr_native_modes: NativeContainerModes,
@@ -1005,85 +1448,6 @@ impl<'a> LaneDriver<'a> {
             pre_repr_native_modes.clamp_heap(&mut snapshot.heap);
         }
         self.indexes.heap_state = snapshot;
-    }
-
-    /// Stage 3: plan and locally cost-screen the Phase B2 flat direct-call ABI and install ABI
-    /// clones into `self.table` / `funcs`.
-    fn plan_and_price_abi(&mut self, stage_b1: &mut StageB1) -> StageB2 {
-        let mut abi_excluded: BTreeSet<crate::jir::semantic::ItemId> = stage_b1
-            .repr
-            .bodies
-            .keys()
-            .filter_map(|source| {
-                stage_b1
-                    .funcs
-                    .get(source)?
-                    .as_ref()
-                    .ok()
-                    .map(|func| func.item)
-            })
-            .collect();
-        // Synthetic `NativeBody` ASTs (e.g. ordered map `key_clone`/`val_clone`/`key_eq`/drop
-        // helpers) call referenced Rust items using the baseline calling convention, so those
-        // callees must never be rewritten in place to a flat ABI.
-        for body in stage_b1.repr.bodies.values() {
-            for stmt in &body.statements {
-                crate::jsast::visit_idents(stmt, &mut |ident| {
-                    if let Some(Ok(func)) = stage_b1.funcs.get(ident) {
-                        abi_excluded.insert(func.item);
-                    }
-                });
-            }
-        }
-        abi_excluded.extend(stage_b1.fat_region.abi_excluded_ids.iter().copied());
-        let precomputed_effects = (!stage_b1.effects_stale)
-            .then_some(stage_b1.effects.as_ref())
-            .flatten();
-        let mut plan = if crate::lower::js::pass_disabled("abi_flat") {
-            AbiPlan::default()
-        } else {
-            crate::profile::time("lane.B2.abi_flat", || {
-                AbiPlan::plan_with_effects(
-                    self.table,
-                    &stage_b1.funcs,
-                    self.opts,
-                    &abi_excluded,
-                    self.indexes.op_policy(),
-                    Some(&stage_b1.repr.committed_native_types),
-                    precomputed_effects,
-                )
-            })
-        };
-        if !plan.is_empty() {
-            let _scope = crate::profile::scope("lane.B2.physical");
-            let ctx = self.indexes.ctx();
-            let screener = LocalAbiScreener::new(
-                self.table,
-                &stage_b1.funcs,
-                &ctx,
-                stage_b1.repr.has_native_map,
-                &stage_b1.fat_region,
-                &plan,
-            );
-            plan = crate::plan::physical_cost::evaluate_groups_local(&plan, |candidate| {
-                screener.screen_local(candidate)
-            });
-        }
-        let abi_clone_names: BTreeSet<JsName> = plan.clones().keys().cloned().collect();
-        if self.opts.is_optimized() {
-            plan.install_clones(self.table, &mut stage_b1.funcs);
-            for clone in &abi_clone_names {
-                self.names.push(clone.clone());
-                self.defined.insert(clone.clone());
-                self.live.insert(clone.clone());
-            }
-            self.names.sort();
-            self.names.dedup();
-        }
-        StageB2 {
-            plan,
-            abi_clone_names,
-        }
     }
 
     /// Stage 4: register planned spill/sentinel/helper names, rewrite byte-string const items, and
@@ -1177,101 +1541,6 @@ impl<'a> LaneDriver<'a> {
         }
     }
 
-    /// Stage 5: rewrite with Phase B2 + SoA planning and run Phase C transactional lowering,
-    /// retrying from pristine inputs whenever a planned or enum-specialized item declines.
-    fn lower_with_retry(
-        &mut self,
-        stage_a: &mut StageA,
-        stage_b1: &mut StageB1,
-        stage_b2: &mut StageB2,
-        synth: &SyntheticNames,
-    ) -> LoweringResult {
-        let emitting_plans = self.opts.is_optimized();
-        let mut funcs = std::mem::take(&mut stage_b1.funcs);
-        let mut plan_retries = 0u32;
-        let mut enum_retries = 0u32;
-        let mut soa_allowed = !crate::lower::js::pass_disabled("soa_vec");
-        let mut active_soa_helpers: Vec<JsName> = Vec::new();
-
-        loop {
-            {
-                let _rewrite_scope = crate::profile::scope("lane.rewrite");
-                stage_b2.plan.rewrite(&mut funcs, self.table);
-            }
-            for helper in active_soa_helpers.drain(..) {
-                self.defined.remove(&helper);
-                self.live.remove(&helper);
-            }
-            let soa_plan = if soa_allowed && emitting_plans {
-                crate::profile::time("lane.C.soa_plan", || {
-                    Arc::new(crate::plan::soa_vec::plan(
-                        self.table,
-                        &funcs,
-                        &stage_b1.repr.bodies,
-                        &self.live,
-                        self.opts,
-                        self.indexes.heap(),
-                    ))
-                })
-            } else {
-                Arc::new(SoaPlan::default())
-            };
-            active_soa_helpers = soa_plan.all_helper_names();
-            for helper in &active_soa_helpers {
-                self.defined.insert(helper.clone());
-                self.live.insert(helper.clone());
-            }
-
-            // Phase C.
-            let (lowered, retry) = crate::profile::time("lane.C.lower_all", || {
-                let ctx = self.indexes.ctx();
-                let lcx = LowerAllCx {
-                    table: self.table,
-                    names: &self.names,
-                    ctx: &ctx,
-                    plan: &stage_b2.plan,
-                    repr: &stage_b1.repr,
-                    soa: &soa_plan,
-                    fat_region: &stage_b1.fat_region,
-                    effects: stage_b1.effects.as_ref(),
-                    defined: &self.defined,
-                    live: &self.live,
-                    fault: self.fault,
-                    bigints: synth.bigint_names.as_ref(),
-                };
-                lower_all(&lcx, funcs)
-            });
-
-            let enum_conflict_items =
-                self.find_enum_conflicts(stage_a, stage_b1, stage_b2, &lowered, enum_retries);
-            let needs_retry = !enum_conflict_items.is_empty()
-                || (retry
-                    && (!stage_b2.plan.is_empty()
-                        || !stage_b1.repr.touched.is_empty()
-                        || !soa_plan.is_empty()));
-            if needs_retry {
-                if !soa_plan.is_empty() {
-                    soa_allowed = false;
-                }
-                for helper in active_soa_helpers.drain(..) {
-                    self.defined.remove(&helper);
-                    self.live.remove(&helper);
-                }
-                plan_retries += 1;
-                if !enum_conflict_items.is_empty() {
-                    enum_retries += 1;
-                }
-                funcs = self.reset_for_retry(stage_a, stage_b1, stage_b2, &enum_conflict_items);
-                continue;
-            }
-            return LoweringResult {
-                lowered,
-                final_soa_plan: soa_plan,
-                plan_retries,
-            };
-        }
-    }
-
     fn find_enum_conflicts(
         &mut self,
         stage_a: &StageA,
@@ -1332,13 +1601,13 @@ impl<'a> LaneDriver<'a> {
         stage_b1: &mut StageB1,
         stage_b2: &mut StageB2,
         enum_conflict_items: &[JsName],
-    ) -> BTreeMap<JsName, Result<Func, Decline>> {
+    ) -> BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> {
         let _scope = crate::profile::scope("lane.retry");
         // BOTH plans are emptied (D1): the retried run rebuilds pristine Funcs and rewrites
         // nothing, so nothing it touched can decline. Each keeps its refusal accounting, so the
         // sidecar still says what was considered on a run that kept none of it.
         stage_b2.plan = stage_b2.plan.emptied();
-        stage_b1.repr = stage_b1.repr.emptied();
+        stage_b1.repr.clear_for_retry();
         for clone in &stage_b2.abi_clone_names {
             self.table.remove(clone);
             self.defined.remove(clone);
@@ -1381,7 +1650,12 @@ impl<'a> LaneDriver<'a> {
                     self.opts,
                     Some(&mut stage_a.enum_body_undo),
                 );
-                self.install_enum_sentinels(&stage_a.enum_plan);
+                install_enum_sentinels(
+                    self.table,
+                    &mut self.defined,
+                    &mut self.live,
+                    &stage_a.enum_plan,
+                );
                 stage_a.pristine_shells = Some(JirShellSnapshot::capture(self.table));
             } else if let Some(pristine) = &stage_a.pristine_shells {
                 pristine.restore(self.table);
@@ -1418,30 +1692,28 @@ impl<'a> LaneDriver<'a> {
             );
             merge_o_stats(&mut stage_b1.o_stats, post_o);
         }
-        self.refresh_str_prov_string_obs(&funcs, &stage_b1.repr.bodies);
-        let (effects, o_range_asserts, o_range_comparisons) =
-            retry_cache.map_or((None, 0, 0), |cache| {
-                let (summaries, asserts, comps) = cache.into_effects_and_range();
-                (Some(summaries), asserts, comps)
-            });
-        stage_b1.effects = effects;
-        stage_b1.effects_stale = false;
+        self.refresh_str_prov_string_obs(&funcs, &stage_b1.repr.outcome().bodies);
+        let (mut effects, o_range_asserts, o_range_comparisons) =
+            EffectsState::from_cache(retry_cache);
         stage_b1.o_range_asserts = o_range_asserts;
         stage_b1.o_range_comparisons = o_range_comparisons;
         self.refresh_heap_post_repr(
             &funcs,
-            &stage_b1.repr.bodies,
+            &stage_b1.repr.outcome().bodies,
             &stage_a.enum_plan,
             stage_b1.pre_repr_native_modes,
         );
-        let region_plan = self.compute_fat_region_plan(&funcs, &stage_b1.repr.bodies);
+        let region_plan = self.compute_fat_region_plan(&funcs, &stage_b1.repr.outcome().bodies);
         let (fat_region, fat_str_opt) = self.install_fat_region_and_bodies(
             &mut funcs,
-            &mut stage_b1.repr.bodies,
+            &mut stage_b1.repr.outcome_mut().bodies,
             &region_plan,
             self.opts.is_optimized().then_some(&mut stage_b1.table_undo),
         );
-        stage_b1.effects_stale |= !fat_region.added_items.is_empty();
+        if !fat_region.added_items.is_empty() {
+            effects.mark_stale();
+        }
+        stage_b1.effects = effects;
         stage_b1.fat_region = fat_region;
         stage_b1.fat_str_opt = fat_str_opt;
         funcs
@@ -1874,7 +2146,7 @@ impl<'a> LaneDriver<'a> {
             abi_json: stage_b2.plan.json(true),
             // The representation plan's accounting (Phase 4, D12): present whenever its analysis
             // ran.
-            repr: stage_b1.repr_ran.then(|| stage_b1.repr.block.clone()),
+            repr: stage_b1.repr.report_block(),
             plan_retries: result.plan_retries,
             added_items,
             byte_views: self.indexes.heap_state.byte_views,
@@ -1929,10 +2201,10 @@ fn record_applied_passes(
 
 /// Recomputes the reachable byte-view policy, heap plan, and post-SSA SMI `u32` fields together
 /// so the `raw_byte_derefs` guard cannot drift between initial lowering and retries.
-fn remove_repr_bodies(
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+fn remove_repr_bodies<S>(
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &BTreeMap<JsName, NativeBody>,
-) -> BTreeMap<JsName, Result<Func, Decline>> {
+) -> BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>> {
     let mut excluded = BTreeMap::new();
     for name in repr_bodies.keys() {
         if let Some(entry) = funcs.remove(name) {
@@ -1942,9 +2214,9 @@ fn remove_repr_bodies(
     excluded
 }
 
-fn refresh_heap_analyses(
+fn refresh_heap_analyses<F: Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
     enum_plan: &EnumReprPlan,
@@ -2110,14 +2382,15 @@ impl LocalLowering {
 
 /// Computes transitively loop-called function names directly from JIR-R CFGs so local ABI
 /// screening does not have to lower untouched functions.
-fn compute_hot_items(
+fn compute_hot_items<F: Borrow<Func>>(
     source_table: &BTreeMap<JsName, LinkItem>,
-    source_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    source_funcs: &BTreeMap<JsName, Result<F, Decline>>,
 ) -> BTreeSet<JsName> {
     let mut direct_calls: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
     let mut hot_work: Vec<JsName> = Vec::new();
     for (name, entry) in source_funcs {
         let Ok(func) = entry else { continue };
+        let func = func.borrow();
         let Some(interns) = source_table.get(name).and_then(|item| item.jir.interns()) else {
             continue;
         };
@@ -2180,7 +2453,7 @@ fn affected_non_clone_names(abi: &AbiPlan) -> BTreeSet<JsName> {
 /// then lowers only the functions touched by each economic group after its ABI rewrite.
 struct LocalAbiScreener<'a> {
     source_table: &'a BTreeMap<JsName, LinkItem>,
-    source_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    source_funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ctx: &'a Ctx<'a>,
     has_native_map: bool,
     fat_region: &'a InstalledFatRegion,
@@ -2191,7 +2464,7 @@ struct LocalAbiScreener<'a> {
 impl<'a> LocalAbiScreener<'a> {
     fn new(
         source_table: &'a BTreeMap<JsName, LinkItem>,
-        source_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+        source_funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         ctx: &'a Ctx<'a>,
         has_native_map: bool,
         fat_region: &'a InstalledFatRegion,
@@ -2263,7 +2536,8 @@ impl<'a> LocalAbiScreener<'a> {
         let affected = affected_non_clone_names(abi);
 
         let mut clone_items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
-        let mut trial_funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        let mut trial_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> =
+            BTreeMap::new();
         for name in &affected {
             if let Some(entry) = self.source_funcs.get(name) {
                 trial_funcs.insert(name.clone(), entry.clone());
@@ -2275,47 +2549,51 @@ impl<'a> LocalAbiScreener<'a> {
             &mut clone_items,
             &mut trial_funcs,
         );
-        abi.rewrite_subset(&mut trial_funcs, self.source_table, &clone_items);
+        let trial_funcs = abi.rewrite_subset_verified(trial_funcs, self.source_table, &clone_items);
 
         let mut after_lowerings: BTreeMap<JsName, LocalLowering> = BTreeMap::new();
-        let lower_one =
-            |name: &JsName, entry: &Result<Func, Decline>| -> Result<Option<LocalLowering>, ()> {
-                let Ok(func) = entry else {
-                    return if abi.touches(name) { Err(()) } else { Ok(None) };
-                };
-                let Some(item) = clone_items
-                    .get(name)
-                    .or_else(|| self.source_table.get(name))
-                else {
-                    return Err(());
-                };
-                let is_fat = self.fat_region.is_fat(name, self.ctx.fat_str, Some(abi));
-                let plan_retargets = abi.call_retargets(name);
-                let merged = self.fat_region.merged_retargets(is_fat, plan_retargets);
-                let retargets = merged.as_ref().unwrap_or(plan_retargets);
-                let Some(mut input) =
-                    lower_input_with_retargets(name, item, self.ctx, abi.spill_names(), retargets)
-                else {
-                    return Err(());
-                };
-                input.fat_str = is_fat;
-                input.vtables = self.fat_region.vtables_for(is_fat, self.ctx.vtables);
-                input.abi = Some(abi);
-                input.nested_clone.map = self.has_native_map;
-                crate::profile::bump(crate::profile::Counter::LowerPhysical);
-                match crate::plan::cost::lower_item(&input, func) {
-                    Ok(measured) => Ok(Some(LocalLowering::from_measured(measured, self.ctx.opts))),
-                    Err(_) if abi.touches(name) => Err(()),
-                    Err(_) => Ok(None),
-                }
+        let lower_one = |name: &JsName,
+                         entry: &Result<VerifiedFunc<AbiRewritten>, Decline>|
+         -> Result<Option<LocalLowering>, ()> {
+            let Ok(func) = entry else {
+                return if abi.touches(name) { Err(()) } else { Ok(None) };
             };
+            let Some(item) = clone_items
+                .get(name)
+                .or_else(|| self.source_table.get(name))
+            else {
+                return Err(());
+            };
+            let is_fat = self.fat_region.is_fat(name, self.ctx.fat_str, Some(abi));
+            let plan_retargets = abi.call_retargets(name);
+            let merged = self.fat_region.merged_retargets(is_fat, plan_retargets);
+            let retargets = merged.as_ref().unwrap_or(plan_retargets);
+            let Some(mut input) =
+                lower_input_with_retargets(name, item, self.ctx, abi.spill_names(), retargets)
+            else {
+                return Err(());
+            };
+            input.fat_str = is_fat;
+            input.vtables = self.fat_region.vtables_for(is_fat, self.ctx.vtables);
+            input.abi = Some(abi);
+            input.nested_clone.map = self.has_native_map;
+            crate::profile::bump(crate::profile::Counter::LowerPhysical);
+            match crate::plan::cost::lower_item(&input, func) {
+                Ok(measured) => Ok(Some(LocalLowering::from_measured(measured, self.ctx.opts))),
+                Err(_) if abi.touches(name) => Err(()),
+                Err(_) => Ok(None),
+            }
+        };
         if trial_funcs.len() >= 64 && crate::par::num_threads() > 1 {
             // Giant ABI-connected parser clusters (hundreds of mutually recursive functions)
             // would otherwise serialize all of `lane.B2.physical` on a single core. Lower them
             // heaviest-first across all cores with early abort on any touched-item decline.
-            let mut work: Vec<(&JsName, &Result<Func, Decline>)> = trial_funcs.iter().collect();
+            let mut work: Vec<(&JsName, &Result<VerifiedFunc<AbiRewritten>, Decline>)> =
+                trial_funcs.iter().collect();
             work.sort_by(|(na, ea), (nb, eb)| {
-                let blocks = |e: &Result<Func, Decline>| e.as_ref().map_or(0, |f| f.blocks.len());
+                let blocks = |e: &Result<VerifiedFunc<AbiRewritten>, Decline>| {
+                    e.as_ref().map_or(0, |f| f.blocks.len())
+                };
                 blocks(eb).cmp(&blocks(ea)).then_with(|| na.cmp(nb))
             });
             let aborted = std::sync::atomic::AtomicBool::new(false);
@@ -2434,7 +2712,7 @@ pub(super) fn propagated_alloc_term(
 fn fold_unused_custom_panic_hook(
     table: &mut BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
 ) {
     let is_std_panicking_item = |item: &LinkItem, tail: &str| {
         item.crate_name == "std"
@@ -2477,12 +2755,13 @@ fn fold_unused_custom_panic_hook(
         let Some(item) = table.get_mut(name) else {
             continue;
         };
-        let is_bool_ret = item.jir.interns().is_some_and(|interns| {
-            matches!(
-                interns.types.get(func.sig.result).map(|d| &d.kind),
-                Some(rcgjs_object::jir::types::TypeKind::Bool)
-            )
-        });
+        let Some(interns) = item.jir.interns().cloned() else {
+            continue;
+        };
+        let is_bool_ret = matches!(
+            interns.types.get(func.sig.result).map(|d| &d.kind),
+            Some(rcgjs_object::jir::types::TypeKind::Bool)
+        );
         if !is_bool_ret {
             continue;
         }
@@ -2510,12 +2789,16 @@ fn fold_unused_custom_panic_hook(
             }],
             term: mires_jir_ssa::repr::RTerm::Return(Some(ret_val)),
         });
-        func.sig.abi.inline = rcgjs_object::jir::semantic::InlineHint::Always;
-        func.values = values;
-        func.cells = rcgjs_object::index_vec::IndexVec::new();
-        func.blocks = blocks;
-        item.refs.clear();
-        folded_names.insert(name.clone());
+        let mut candidate = func.as_func().clone();
+        candidate.sig.abi.inline = rcgjs_object::jir::semantic::InlineHint::Always;
+        candidate.values = values;
+        candidate.cells = rcgjs_object::index_vec::IndexVec::new();
+        candidate.blocks = blocks;
+        if let Ok(verified) = candidate.into_verified_with_interns::<PreAbi>(&interns) {
+            *func = verified;
+            item.refs.clear();
+            folded_names.insert(name.clone());
+        }
     }
     if folded_names.is_empty() {
         return;
@@ -2528,6 +2811,23 @@ fn fold_unused_custom_panic_hook(
     }
     // Directly substitute calls to folded `has_custom_hook()` with `false` even inside `#[cold]`
     // panic functions so Phase O CFG simplification immediately removes dead hook branches.
+    let calls_folded_hook = |func: &Func, interns: &crate::jir::Interns| {
+        func.blocks.iter().any(|block| {
+            block.all_ops().any(|op| {
+                matches!(
+                    &op.kind,
+                    mires_jir_ssa::repr::OpKind::Call {
+                        callee: Callee::Direct { link_name, .. },
+                        args,
+                        ..
+                    } if args.is_empty()
+                        && interns
+                            .str(*link_name)
+                            .is_some_and(|s| folded_names.contains(s))
+                )
+            })
+        })
+    };
     for (fname, res) in funcs.iter_mut() {
         let Ok(func) = res else {
             continue;
@@ -2535,7 +2835,11 @@ fn fold_unused_custom_panic_hook(
         let Some(interns) = table.get(fname).and_then(|it| it.jir.interns()) else {
             continue;
         };
-        for block in &mut func.blocks {
+        if !calls_folded_hook(func, interns) {
+            continue;
+        }
+        let mut candidate = func.as_func().clone();
+        for block in &mut candidate.blocks {
             for op in &mut block.plain_ops {
                 if let mires_jir_ssa::repr::OpKind::Call {
                     callee: Callee::Direct { link_name, .. },
@@ -2582,17 +2886,22 @@ fn fold_unused_custom_panic_hook(
                 block.term = mires_jir_ssa::repr::RTerm::Goto(normal_block, normal_args);
             }
         }
+        let policy = crate::opt::observed_carriers(&candidate);
+        if let Ok(verified) =
+            candidate.into_verified_carriers_with_interns::<PreAbi>(interns, policy)
+        {
+            *func = verified;
+        }
     }
 }
 
-///
 /// A `static` and a vtable are absent: they have no `Func`, and phase C lowers them from the
 /// body's own tree.
 pub(super) fn build_funcs(
     table: &BTreeMap<JsName, LinkItem>,
     names: &[JsName],
     ctx: &Ctx<'_>,
-) -> BTreeMap<JsName, Result<Func, Decline>> {
+) -> BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> {
     let mut eligible: Vec<(&JsName, &LinkItem)> = names
         .iter()
         .filter_map(|name| {
@@ -2670,13 +2979,13 @@ struct LowerAllCx<'a> {
 /// one item in Phase C.
 fn prepare_opt_func(
     name: &JsName,
-    func: &mut Func,
+    func: VerifiedFunc<AbiRewritten>,
     interns: &crate::jir::Interns,
     opt_cx: &OptFuncCx<'_>,
-) -> Result<(OptStats, Option<String>), Decline> {
+) -> Result<(VerifiedFunc<AbiRewritten>, OptStats, Option<String>), Decline> {
     let mut stats = OptStats::default();
     let saved = crate::opt::witness::enabled().then(|| func.clone());
-    let outcome = crate::opt::pipeline::optimize_with_facts_and_effects(
+    let outcome = crate::opt::pipeline::optimize_verified_with_facts_and_effects(
         func,
         &interns.types,
         interns,
@@ -2687,7 +2996,7 @@ fn prepare_opt_func(
     );
     match outcome {
         Err(Decline::Proof(_)) if saved.is_some() => {
-            *func = saved.expect("checked above");
+            let func = saved.expect("checked above");
             let recorded = stats.witnesses_recorded;
             let failed = stats.witnesses_failed.max(1);
             stats = OptStats {
@@ -2698,8 +3007,8 @@ fn prepare_opt_func(
             let alloc = opt_cx
                 .opts
                 .needs_lane_telemetry()
-                .then(|| crate::analysis::alloc_sites::AllocSites::of(func, interns).to_json());
-            Ok((stats, alloc))
+                .then(|| crate::analysis::alloc_sites::AllocSites::of(&func, interns).to_json());
+            Ok((func, stats, alloc))
         }
         Err(decline) => {
             if opt_debug_func().is_some_and(|filter| name.as_str().contains(filter)) {
@@ -2707,17 +3016,17 @@ fn prepare_opt_func(
             }
             Err(decline)
         }
-        Ok(()) => {
+        Ok(func) => {
             // The `RCGJS_O_DEBUG_FUNC` precedent, after the per-item passes: the exact `Func`
             // the alloc analysis counts and the printer prints.
             if opt_debug_func().is_some_and(|filter| name.as_str().contains(filter)) {
-                eprintln!("opt-func: {} = {func:#?}", name.as_str());
+                eprintln!("opt-func: {} = {:#?}", name.as_str(), func.as_func());
             }
             let alloc = opt_cx
                 .opts
                 .needs_lane_telemetry()
-                .then(|| crate::analysis::alloc_sites::AllocSites::of(func, interns).to_json());
-            Ok((stats, alloc))
+                .then(|| crate::analysis::alloc_sites::AllocSites::of(&func, interns).to_json());
+            Ok((func, stats, alloc))
         }
     }
 }
@@ -2726,11 +3035,11 @@ fn prepare_opt_func(
 /// is enabled.
 fn prepare_bstr_ascii(
     lcx: &LowerAllCx<'_>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     opt_cx: &OptFuncCx<'_>,
     prepared_meta: &mut BTreeMap<JsName, (OptStats, Option<String>)>,
 ) -> crate::analysis::ascii::AsciiFacts {
-    let mut work: Vec<(JsName, Func, &crate::jir::Interns)> = Vec::new();
+    let mut work: Vec<(JsName, VerifiedFunc<AbiRewritten>, &crate::jir::Interns)> = Vec::new();
     for name in lcx.names {
         if lcx.repr.bodies.contains_key(name)
             || lcx.fat_region.is_fat(name, lcx.ctx.fat_str, Some(lcx.plan))
@@ -2760,15 +3069,15 @@ fn prepare_bstr_ascii(
             .cmp(&a_func.blocks.len())
             .then_with(|| a_name.cmp(b_name))
     });
-    let prepared = crate::par::map_owned(work, |(name, mut func, interns)| {
-        let res = prepare_opt_func(&name, &mut func, interns, opt_cx);
-        (name, func, res)
+    let prepared = crate::par::map_owned(work, |(name, func, interns)| {
+        let res = prepare_opt_func(&name, func, interns, opt_cx);
+        (name, res)
     });
-    for (name, func, res) in prepared {
+    for (name, res) in prepared {
         match res {
-            Ok(meta) => {
+            Ok((func, opt_stats, opt_alloc)) => {
                 funcs.insert(name.clone(), Ok(func));
-                prepared_meta.insert(name, meta);
+                prepared_meta.insert(name, (opt_stats, opt_alloc));
             }
             Err(decline) => {
                 funcs.insert(name, Err(decline));
@@ -2783,7 +3092,7 @@ fn prepare_bstr_ascii(
             {
                 return None;
             }
-            res.as_ref().ok().map(|f| (name.clone(), f))
+            res.as_ref().ok().map(|f| (name.clone(), f.as_func()))
         })
         .collect();
     let roots: BTreeSet<JsName> = lcx
@@ -2808,7 +3117,7 @@ struct LowerWorkItem<'a> {
     idx: usize,
     name: &'a JsName,
     item: &'a LinkItem,
-    func: Option<Result<Func, Decline>>,
+    func: Option<Result<VerifiedFunc<AbiRewritten>, Decline>>,
     prepared: Option<(OptStats, Option<String>)>,
 }
 
@@ -2855,14 +3164,14 @@ fn lower_one_item(
             // A `static` or a vtable: no `Func`, no passes, lowered from its own tree.
             None => lower_item(&input),
             Some(Err(decline)) => Err(decline),
-            Some(Ok(mut func)) => {
+            Some(Ok(func)) => {
                 let prepared = match prepared {
-                    Some(meta) => Ok(meta),
-                    None => prepare_opt_func(name, &mut func, input.interns, opt_cx),
+                    Some((opt_stats, opt_alloc)) => Ok((func, opt_stats, opt_alloc)),
+                    None => prepare_opt_func(name, func, input.interns, opt_cx),
                 };
                 match prepared {
                     Err(decline) => Err(decline),
-                    Ok((opt_stats, opt_alloc)) => {
+                    Ok((func, opt_stats, opt_alloc)) => {
                         stats = opt_stats;
                         alloc = opt_alloc;
                         crate::lower::lower_func_with_plans(
@@ -2914,7 +3223,7 @@ fn lower_one_item(
 /// Nothing here touches the table: a retry has to be decided before any item is replaced.
 fn lower_all(
     lcx: &LowerAllCx<'_>,
-    mut funcs: BTreeMap<JsName, Result<Func, Decline>>,
+    mut funcs: BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
 ) -> (Vec<Lowered>, bool) {
     let bounds_facts = lcx.ctx.opts.is_optimized().then(|| {
         crate::analysis::arena::analyze(
@@ -3688,5 +3997,63 @@ fn expr_contains_bigint(expr: &jsast::Expr) -> bool {
         }
         jsast::Expr::Arrow(_, jsast::ArrowBody::Expr(body)) => expr_contains_bigint(body),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod phase_state_tests {
+    use super::{EffectsState, ReprState};
+    use crate::analysis::effects::Summaries as EffectsSummaries;
+    use crate::item::JsName;
+    use crate::plan::native_types::ReprOutcome;
+
+    #[test]
+    fn effects_state_hides_stale_summaries_from_fresh_consumers() {
+        let mut state = EffectsState::Absent;
+        assert!(state.fresh().is_none());
+        assert!(state.latest().is_none());
+        state.mark_stale();
+        assert!(state.fresh().is_none());
+        assert!(state.latest().is_none());
+
+        let mut state = EffectsState::Fresh(EffectsSummaries::default());
+        assert!(state.fresh().is_some());
+        assert!(state.latest().is_some());
+
+        state.mark_stale();
+        assert!(state.fresh().is_none());
+        assert!(state.latest().is_some());
+
+        // Marking stale a second time is idempotent and preserves `latest`.
+        state.mark_stale();
+        assert!(state.fresh().is_none());
+        assert!(state.latest().is_some());
+    }
+
+    #[test]
+    fn repr_state_preserves_applied_vs_skipped_across_retry_clear() {
+        let mut skipped = ReprState::Skipped(ReprOutcome::default());
+        assert!(!skipped.is_applied());
+        assert!(skipped.report_block().is_none());
+        skipped
+            .outcome_mut()
+            .touched
+            .insert(JsName::new("fmt_site".to_owned()));
+        assert_eq!(skipped.outcome().touched.len(), 1);
+        skipped.clear_for_retry();
+        assert!(!skipped.is_applied());
+        assert!(skipped.report_block().is_none());
+        assert!(skipped.outcome().touched.is_empty());
+
+        let mut outcome = ReprOutcome::default();
+        outcome.block.committed = 2;
+        outcome.touched.insert(JsName::new("map_fn".to_owned()));
+        let mut applied = ReprState::Applied(outcome);
+        assert!(applied.is_applied());
+        assert_eq!(applied.report_block().map(|b| b.committed), Some(2));
+        applied.clear_for_retry();
+        assert!(applied.is_applied());
+        assert_eq!(applied.report_block().map(|b| b.committed), Some(0));
+        assert!(applied.outcome().touched.is_empty());
     }
 }

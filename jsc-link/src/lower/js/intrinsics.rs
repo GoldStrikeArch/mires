@@ -4882,6 +4882,28 @@ mod tests {
         }
     }
 
+    fn abi_params(parameters: u16) -> AbiSignature {
+        AbiSignature {
+            parameters,
+            ..AbiSignature::default()
+        }
+    }
+
+    fn verify_and_lower(input: &crate::lower::LowerInput<'_>, func: &Func) -> String {
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(func),
+            )
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func(input, &verified)
+                .expect("lower")
+                .decl,
+        )
+    }
+
     #[test]
     fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
         let mut interns = Interns::new();
@@ -5010,7 +5032,7 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+            verify_and_lower(&input, func)
         };
 
         // 1. Dynamic count: guarded by `> 0`, inline `<= 32` loop, `.set(.subarray())` for `> 32`,
@@ -5026,7 +5048,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ptr_const_u8, ptr_mut_u8, usize_ty],
                 result: unit,
-                abi: AbiSignature::default(),
+                abi: abi_params(3),
             },
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
             cells: rcgjs_object::index_vec::IndexVec::new(),
@@ -5082,7 +5104,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ptr_const_u8, ptr_mut_u8],
                 result: unit,
-                abi: AbiSignature::default(),
+                abi: abi_params(2),
             },
             params: vec![ValueId(0), ValueId(1)],
             cells: rcgjs_object::index_vec::IndexVec::new(),
@@ -5269,7 +5291,7 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+            verify_and_lower(&input, func)
         };
 
         let f_2 = Func {
@@ -5283,7 +5305,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ptr_const_u8, ptr_mut_u8],
                 result: unit,
-                abi: AbiSignature::default(),
+                abi: abi_params(2),
             },
             params: vec![ValueId(0), ValueId(1)],
             cells: rcgjs_object::index_vec::IndexVec::new(),
@@ -5482,7 +5504,7 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+            verify_and_lower(&input, func)
         };
         let vdef = |ty: TypeId| ValueDef {
             ty,
@@ -5507,7 +5529,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ptr_u8],
                 result: u16_ty,
-                abi: AbiSignature::default(),
+                abi: abi_params(1),
             },
             params: vec![ValueId(0)],
             cells: IndexVec::from(vec![CellDef {
@@ -5599,7 +5621,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ptr_mut_u8, u64_ty],
                 result: unit,
-                abi: AbiSignature::default(),
+                abi: abi_params(2),
             },
             params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::from(vec![CellDef {
@@ -5810,7 +5832,7 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+            verify_and_lower(&input, func)
         };
         let vdef = |ty: TypeId| ValueDef {
             ty,
@@ -5834,7 +5856,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ptr_u8],
                 result: u64_ty,
-                abi: AbiSignature::default(),
+                abi: abi_params(1),
             },
             params: vec![ValueId(0)],
             cells: IndexVec::new(),
@@ -5877,7 +5899,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ptr_mut_u8, u64_ty],
                 result: unit,
-                abi: AbiSignature::default(),
+                abi: abi_params(2),
             },
             params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::new(),
@@ -5977,7 +5999,10 @@ mod tests {
             sig: Signature {
                 arguments: vec![ty; arity],
                 result: ty,
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: arity as u16,
+                    ..AbiSignature::default()
+                },
             },
             params: params.clone(),
             cells: IndexVec::new(),
@@ -6059,7 +6084,7 @@ mod tests {
             fat_str: false,
             track_panic_unwind: false,
         };
-        jsast::stmt_to_string(&crate::lower::lower_func(&input, &func).expect("lower").decl)
+        verify_and_lower(&input, &func)
     }
 
     #[test]
@@ -6465,7 +6490,7 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, &func).expect("lower").decl)
+            verify_and_lower(&input, &func)
         };
 
         assert!(!lower_guard(&mut interns, "assert_zero_valid", u32_ty).contains("js_abort"));
@@ -6727,7 +6752,7 @@ mod tests {
                 fat_str: false,
                 track_panic_unwind: false,
             };
-            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+            verify_and_lower(&input, func)
         };
         let vdef = |ty: TypeId| ValueDef {
             ty,
@@ -6752,7 +6777,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ref_pair, ref_pair],
                 result: unit,
-                abi: AbiSignature::default(),
+                abi: abi_params(2),
             },
             params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::new(),
@@ -6811,7 +6836,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![u32_ty, u32_ty],
                 result: u32_ty,
-                abi: AbiSignature::default(),
+                abi: abi_params(2),
             },
             params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::from(vec![
@@ -6840,6 +6865,8 @@ mod tests {
                 id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1)],
                 plain_ops: vec![
+                    mk_op(None, OpKind::CellAlloc(CellId(0))),
+                    mk_op(None, OpKind::CellAlloc(CellId(1))),
                     mk_op(
                         Some(2),
                         OpKind::Aggregate {
@@ -6924,7 +6951,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ref_tup, ref_tup],
                 result: unit,
-                abi: AbiSignature::default(),
+                abi: abi_params(2),
             },
             params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::new(),
@@ -6983,7 +7010,7 @@ mod tests {
             sig: Signature {
                 arguments: vec![ptr_pair, ptr_pair],
                 result: unit,
-                abi: AbiSignature::default(),
+                abi: abi_params(2),
             },
             params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::new(),

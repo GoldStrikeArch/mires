@@ -345,7 +345,7 @@ fn check_body(interns: &Interns, body: &Body) -> (Func, super::super::plan::Plan
         }
     }
     assert!(agreed > 0);
-    (func, plan)
+    (func.into_inner(), plan)
 }
 
 #[test]
@@ -369,7 +369,7 @@ fn failed_execution_preserves_effects_in_differentials() {
     source.verify(&interns.types, &interns).unwrap();
     let original = build(&source, None, &interns.types, &interns).unwrap();
     original.verify(&interns.types).unwrap();
-    let mut faulty = original.clone();
+    let mut faulty = original.as_func().clone();
     let mut removed = 0;
     for block in &mut faulty.blocks {
         block.plain_ops.retain(|op| {

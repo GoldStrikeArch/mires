@@ -182,7 +182,7 @@ fn check_object(label: &str, bytes: &[u8], counts: &mut Counts, seen: &mut BTree
             continue;
         };
         counts.functions += 1;
-        let mut after = before.clone();
+        let mut after = before.as_func().clone();
         let stats = super::run(&mut after, table);
         if stats.scalarized == 0 {
             continue;

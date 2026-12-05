@@ -9,10 +9,10 @@ use crate::analysis::heap::HeapPlan;
 use crate::analysis::str_provenance::FatStrRegion;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{Func, OpKind};
+use crate::jir::repr::{OpKind, VerifiedFunc};
 use crate::jir::semantic::{
-    BodyKind, BodySemantic, CallSemantic, Callee, DefinitionId, DropGlue, ItemId,
-    StandardOperation, VtableEntry,
+    BodyKind, BodySemantic, CallSemantic, Callee, DefinitionId, ItemId, StandardOperation,
+    VtableEntry,
 };
 use crate::jsast;
 use crate::lower::bstr::{
@@ -112,9 +112,9 @@ pub(super) struct FatRegionEnv<'a> {
 }
 
 /// Payload installed alongside a cloned [`LinkItem`].
-enum ClonePayload {
-    /// A cloned JIR-R [`Func`] whose `item` is rewritten to the synthetic `ItemId`.
-    Func(Func),
+enum ClonePayload<S> {
+    /// A cloned verified JIR-R [`VerifiedFunc`] whose `item` is rewritten to the synthetic `ItemId`.
+    Func(VerifiedFunc<S>),
     /// A synthesized JS [`NativeBody`] (clears `entry.standard` and excludes from flat ABI).
     Native(NativeBody),
 }
@@ -171,14 +171,15 @@ impl<'a> CloneInstaller<'a> {
     }
 
     /// Clones `orig_name` under a fresh `{orig_name}${suffix}` name and synthetic `ItemId`,
-    /// registering its `LinkItem`, `ItemIndex` entry, `Func`/`NativeBody`, and `fat_call_retargets`.
-    fn install_synthetic_clone(
+    /// registering its `LinkItem`, `ItemIndex` entry, `VerifiedFunc`/`NativeBody`, and
+    /// `fat_call_retargets`.
+    fn install_synthetic_clone<S>(
         &mut self,
         orig_name: &JsName,
         orig_id: Option<ItemId>,
         suffix: &str,
-        payload: ClonePayload,
-        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        payload: ClonePayload<S>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     ) -> Option<(JsName, ItemId)> {
         let orig_item = self.table.get(orig_name)?.clone();
@@ -207,9 +208,8 @@ impl<'a> CloneInstaller<'a> {
 
         self.table.insert(clone_name.clone(), cloned_item);
         match payload {
-            ClonePayload::Func(mut cloned_func) => {
-                cloned_func.item = synth_id;
-                funcs.insert(clone_name.clone(), Ok(cloned_func));
+            ClonePayload::Func(cloned_func) => {
+                funcs.insert(clone_name.clone(), Ok(cloned_func.with_item(synth_id)));
             }
             ClonePayload::Native(native_body) => {
                 repr_bodies.insert(clone_name.clone(), native_body);
@@ -285,10 +285,10 @@ fn build_str_param_adapter_body(
 
 /// Retargets direct `Call` (and optionally `Drop`) `ItemId`s inside `fat_items` functions from
 /// original callee IDs/names to their synthetic `$fstr`/`$f2b` clone IDs.
-fn retarget_fat_item_calls(
+fn retarget_fat_item_calls<S>(
     fat_items: &BTreeSet<JsName>,
     table: &BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     id_retargets: &BTreeMap<ItemId, ItemId>,
     name_retargets: &BTreeMap<JsName, ItemId>,
@@ -307,37 +307,16 @@ fn retarget_fat_item_calls(
         let Some(interns) = table.get(fname).and_then(|i| i.jir.interns()) else {
             continue;
         };
-        for block in &mut func.blocks {
-            for op in block.all_ops_mut() {
-                match &mut op.kind {
-                    OpKind::Call {
-                        callee: Callee::Direct { item, link_name },
-                        ..
-                    } => {
-                        if let Some(&clone_id) = id_retargets.get(item) {
-                            *item = clone_id;
-                        } else if let Some(target_str) = interns.str(*link_name) {
-                            if let Some(&clone_id) = name_retargets.get(target_str) {
-                                *item = clone_id;
-                            }
-                        }
-                    }
-                    OpKind::Drop {
-                        glue: DropGlue::Direct { item, link_name },
-                        ..
-                    } if include_drops => {
-                        if let Some(&clone_id) = id_retargets.get(item) {
-                            *item = clone_id;
-                        } else if let Some(target_str) = interns.str(*link_name) {
-                            if let Some(&clone_id) = name_retargets.get(target_str) {
-                                *item = clone_id;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let remap = |item: ItemId, link_name| {
+            id_retargets.get(&item).copied().or_else(|| {
+                interns
+                    .str(link_name)
+                    .and_then(|target_str| name_retargets.get(target_str).copied())
+            })
+        };
+        func.retarget_direct_items(remap, |item, link_name| {
+            include_drops.then(|| remap(item, link_name)).flatten()
+        });
     }
 }
 
@@ -387,9 +366,9 @@ fn remap_vtable_item(
 
 /// Installs region-scoped `$fstr` clones, vtables, `$f2b`/`$b2f` boundary adapters, fast
 /// `Uint8Array` `core::str` `NativeBody`s, and `&str`-crossing `NativeString` bridges.
-pub(super) fn install_fat_region_and_bodies(
+pub(super) fn install_fat_region_and_bodies<S>(
     env: &mut FatRegionEnv<'_>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     region_plan: &FatStrRegion,
     mut table_undo: Option<&mut TableUndoLog>,
@@ -501,10 +480,10 @@ pub(super) fn install_fat_region_and_bodies(
     (installed, opt_ctx)
 }
 
-fn install_region_partition(
+fn install_region_partition<S>(
     installer: &mut CloneInstaller<'_>,
     default_vtables: &VtableIndex,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     region_plan: &FatStrRegion,
     opt_ctx: &mut FatStrOptCtx,
@@ -684,11 +663,11 @@ struct FatStdRetargets {
     by_id: BTreeMap<ItemId, ItemId>,
 }
 
-fn install_fast_str_op_bodies(
+fn install_fast_str_op_bodies<S>(
     installer: &mut CloneInstaller<'_>,
     live: &BTreeSet<JsName>,
     offered_set: &BTreeSet<JsName>,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     opt_ctx: &mut FatStrOptCtx,
     retargets: &mut FatStdRetargets,
@@ -761,12 +740,12 @@ fn install_fast_str_op_bodies(
     clippy::too_many_arguments,
     reason = "installs bridged NativeString bodies and updates heap + region retarget maps"
 )]
-fn install_nstr_bridges(
+fn install_nstr_bridges<S>(
     installer: &mut CloneInstaller<'_>,
     live: &BTreeSet<JsName>,
     offered_set: &BTreeSet<JsName>,
     heap: &mut HeapPlan,
-    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     opt_ctx: &mut FatStrOptCtx,
     retargets: &mut FatStdRetargets,
@@ -893,17 +872,13 @@ fn install_nstr_bridges(
             continue;
         }
         let Ok(func) = entry else { continue };
-        for block in &mut func.blocks {
-            for op in block.all_ops_mut() {
-                if let OpKind::Call { semantic, .. } = &mut op.kind {
-                    if matches!(
-                        semantic,
-                        CallSemantic::Standard(std_op) if is_fat_str_bridged_nstr_op(*std_op)
-                    ) {
-                        *semantic = CallSemantic::Ordinary;
-                    }
-                }
+        func.map_call_semantics(|semantic| {
+            if matches!(
+                semantic,
+                CallSemantic::Standard(std_op) if is_fat_str_bridged_nstr_op(*std_op)
+            ) {
+                *semantic = CallSemantic::Ordinary;
             }
-        }
+        });
     }
 }

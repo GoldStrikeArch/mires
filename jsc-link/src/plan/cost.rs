@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::js_alloc::JsAllocSites;
 use crate::jir::decline::Decline;
-use crate::jir::repr::Func;
+use crate::jir::repr::VerifiedFunc;
 use crate::jsast;
 use crate::lower::{LowerInput, LoweredItem};
 use crate::opt::OptStats;
@@ -63,14 +63,14 @@ impl Cost {
     }
 }
 
-/// Runs the probe optimizer and JS lowerer for one function with `OptimizerMode::On`.
-fn lower_for_probe<'a>(
+/// Runs the probe optimizer and JS lowerer for one verified function with `OptimizerMode::On`.
+fn lower_for_probe<'a, S>(
     input: &LowerInput<'a>,
-    func: &Func,
+    func: &VerifiedFunc<S>,
     inline_sizing: bool,
 ) -> Result<(LoweredItem, Cow<'a, Opts>), Decline> {
     crate::profile::bump(crate::profile::Counter::LowerItem);
-    let mut func = func.clone();
+    let func = func.clone();
     let opts: Cow<'a, Opts> = if input.opts.optimizer == OptimizerMode::On {
         Cow::Borrowed(input.opts)
     } else {
@@ -83,18 +83,18 @@ fn lower_for_probe<'a>(
         ..*input
     };
     let mut stats = OptStats::default();
-    crate::profile::time("cost.opt_probe", || {
+    let func = crate::profile::time("cost.opt_probe", || {
         if inline_sizing {
-            crate::opt::optimize_for_inline_probe(
-                &mut func,
+            crate::opt::optimize_verified_for_inline_probe(
+                func,
                 probe_input.table,
                 probe_input.interns,
                 opts.as_ref(),
                 &mut stats,
             )
         } else {
-            crate::opt::optimize_for_probe(
-                &mut func,
+            crate::opt::optimize_verified_for_probe(
+                func,
                 probe_input.table,
                 probe_input.interns,
                 opts.as_ref(),
@@ -114,9 +114,12 @@ fn lower_for_probe<'a>(
     Ok((lowered, opts))
 }
 
-/// Lowers one function with optimizer mode forced on, returning the exact declaration, its
+/// Lowers one verified function with optimizer mode forced on, returning the exact declaration, its
 /// allocation sites, and the allocation term of the final JIR-R body.
-pub fn lower_item(input: &LowerInput<'_>, func: &Func) -> Result<MeasuredItem, Decline> {
+pub fn lower_item<S>(
+    input: &LowerInput<'_>,
+    func: &VerifiedFunc<S>,
+) -> Result<MeasuredItem, Decline> {
     let (lowered, opts) = lower_for_probe(input, func, false)?;
     let sites = JsAllocSites::of(&lowered.decl);
     let alloc_term = Cost::new(&opts).alloc_term(&sites);
@@ -128,9 +131,9 @@ pub fn lower_item(input: &LowerInput<'_>, func: &Func) -> Result<MeasuredItem, D
 }
 
 /// Prices an inlining probe with the program's allocated item names.
-pub fn measure_inline_item(
+pub fn measure_inline_item<S>(
     input: &LowerInput<'_>,
-    func: &Func,
+    func: &VerifiedFunc<S>,
     renames: &BTreeMap<String, String>,
 ) -> Option<(u64, BTreeSet<crate::item::JsName>)> {
     crate::profile::bump(crate::profile::Counter::LowerInline);

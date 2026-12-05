@@ -34,7 +34,7 @@ use std::sync::OnceLock;
 use crate::analysis::arena::ProgramBoundsFacts;
 use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
-use crate::jir::repr::Func;
+use crate::jir::repr::{Func, PassResult, VerifiedFunc};
 use crate::jir::TypeTable;
 use crate::opts::{OptimizerPass, Opts};
 
@@ -148,6 +148,79 @@ struct PipelineCx<'a> {
     max_pea_rounds: usize,
 }
 
+/// Target function threaded through [`run`]: either a step-verified [`VerifiedFunc<S>`] (zero
+/// extra verify passes) or a borrowed `&mut Func` for legacy/probe callers.
+enum PipelineTarget<'a, S> {
+    StepVerified(Option<VerifiedFunc<S>>),
+    Raw {
+        func: &'a mut Func,
+        verify_steps: bool,
+    },
+}
+
+impl<S> PipelineTarget<'_, S> {
+    fn as_func(&self) -> &Func {
+        match self {
+            Self::StepVerified(slot) => slot
+                .as_ref()
+                .expect("verified function present during pipeline"),
+            Self::Raw { func, .. } => func,
+        }
+    }
+
+    fn has_cells(&self) -> bool {
+        !self.as_func().cells.is_empty()
+    }
+
+    fn run_step<T>(
+        &mut self,
+        cx: &PipelineCx<'_>,
+        pass: &str,
+        any_changed: &mut bool,
+        mutate: impl FnOnce(&mut Func) -> PassResult<T, Decline>,
+    ) -> Result<T, Decline> {
+        match self {
+            Self::StepVerified(slot) => {
+                let func = slot.take().expect("verified function present before step");
+                let mut changed = false;
+                let (next, out) = func.try_pass_with_interns(
+                    cx.interns,
+                    observed_carriers,
+                    |raw| {
+                        let res = mutate(raw);
+                        if matches!(res, PassResult::Changed(_)) {
+                            changed = true;
+                        }
+                        res
+                    },
+                    |err| verify_decline(pass, err),
+                )?;
+                *any_changed |= changed;
+                *slot = Some(next);
+                Ok(out)
+            }
+            Self::Raw { func, verify_steps } => match mutate(func) {
+                PassResult::Unchanged(out) => Ok(out),
+                PassResult::Changed(out) => {
+                    *any_changed = true;
+                    if *verify_steps {
+                        verified_with_interns(func, cx.interns, pass)?;
+                    }
+                    Ok(out)
+                }
+                PassResult::Abort(err) => Err(err),
+            },
+        }
+    }
+
+    fn into_verified(self) -> VerifiedFunc<S> {
+        match self {
+            Self::StepVerified(slot) => slot.expect("verified function present at end of pipeline"),
+            Self::Raw { .. } => unreachable!("into_verified called on raw pipeline target"),
+        }
+    }
+}
+
 /// Runs the lane's optimizer over one function, in place.
 ///
 /// Each pass runs only when `opts.applies` its name, and is verified only when it changed
@@ -203,7 +276,39 @@ pub fn optimize_with_facts_and_effects(
         verify_steps: true,
         max_pea_rounds: 3,
     };
-    run(func, &cx, stats)
+    let mut target = PipelineTarget::<crate::jir::repr::AnyStage>::Raw {
+        func,
+        verify_steps: true,
+    };
+    run(&mut target, &cx, stats)?;
+    Ok(())
+}
+
+/// Runs the lane's optimizer over a [`VerifiedFunc<S>`] with optional whole-program
+/// [`ProgramBoundsFacts`] and interprocedural [`EffectsSummaries`], preserving the verification
+/// capability token with zero extra runtime `verify()` calls.
+pub fn optimize_verified_with_facts_and_effects<S>(
+    func: VerifiedFunc<S>,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    stats: &mut OptStats,
+) -> Result<VerifiedFunc<S>, Decline> {
+    let cx = PipelineCx {
+        table,
+        interns,
+        opts,
+        facts,
+        effects,
+        inject_fault: true,
+        verify_steps: true,
+        max_pea_rounds: 3,
+    };
+    let mut target = PipelineTarget::StepVerified(Some(func));
+    run(&mut target, &cx, stats)?;
+    Ok(target.into_verified())
 }
 
 /// Runs the lane's optimizer without injecting `RCGJS_WITNESS_FAULT`, for planning and sizing
@@ -225,7 +330,35 @@ pub fn optimize_for_probe(
         verify_steps: true,
         max_pea_rounds: 3,
     };
-    run(func, &cx, stats)
+    let mut target = PipelineTarget::<crate::jir::repr::AnyStage>::Raw {
+        func,
+        verify_steps: true,
+    };
+    run(&mut target, &cx, stats)?;
+    Ok(())
+}
+
+/// Verified counterpart of [`optimize_for_probe`] for [`VerifiedFunc<S>`].
+pub fn optimize_verified_for_probe<S>(
+    func: VerifiedFunc<S>,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    stats: &mut OptStats,
+) -> Result<VerifiedFunc<S>, Decline> {
+    let cx = PipelineCx {
+        table,
+        interns,
+        opts,
+        facts: None,
+        effects: None,
+        inject_fault: false,
+        verify_steps: true,
+        max_pea_rounds: 3,
+    };
+    let mut target = PipelineTarget::StepVerified(Some(func));
+    run(&mut target, &cx, stats)?;
+    Ok(target.into_verified())
 }
 
 /// Lightweight optimizer for throwaway inliner byte-sizing probes (`measure_inline_item`).
@@ -252,22 +385,70 @@ pub fn optimize_for_inline_probe(
         verify_steps: false,
         max_pea_rounds: 1,
     };
-    run(func, &cx, stats)?;
+    let mut target = PipelineTarget::<crate::jir::repr::AnyStage>::Raw {
+        func,
+        verify_steps: false,
+    };
+    let any_changed = run(&mut target, &cx, stats)?;
     // Verify the final post-probe IR once (instead of after every sub-pass) so invalid inlined
     // candidates still decline cleanly with `CostUnavailable` before commit.
-    if stats.ast_dce_changed || stats.sroa_changed || stats.range_changed {
+    if any_changed {
         verified(func, table, "inline-probe")?;
     }
     Ok(())
 }
 
+/// Verified counterpart of [`optimize_for_inline_probe`] for [`VerifiedFunc<S>`]: skips
+/// intermediate step verification and verifies the final IR once iff any pass modified it.
+pub fn optimize_verified_for_inline_probe<S>(
+    func: VerifiedFunc<S>,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    stats: &mut OptStats,
+) -> Result<VerifiedFunc<S>, Decline> {
+    let cx = PipelineCx {
+        table,
+        interns,
+        opts,
+        facts: None,
+        effects: None,
+        inject_fault: false,
+        verify_steps: false,
+        max_pea_rounds: 1,
+    };
+    let (func, ()) = func.try_pass(
+        table,
+        observed_carriers,
+        |raw| {
+            let mut target = PipelineTarget::<S>::Raw {
+                func: raw,
+                verify_steps: false,
+            };
+            match run(&mut target, &cx, stats) {
+                Ok(true) => PassResult::Changed(()),
+                Ok(false) => PassResult::Unchanged(()),
+                Err(decline) => PassResult::Abort(decline),
+            }
+        },
+        |err| verify_decline("inline-probe", err),
+    )?;
+    Ok(func)
+}
+
 /// The passes themselves, over whichever function the caller is willing to have rewritten.
-fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(), Decline> {
+/// Returns `true` if any pass modified the function.
+fn run<S>(
+    target: &mut PipelineTarget<'_, S>,
+    cx: &PipelineCx<'_>,
+    stats: &mut OptStats,
+) -> Result<bool, Decline> {
     let table = cx.table;
     let interns = cx.interns;
     let opts = cx.opts;
     let passes = pass_set();
     let mut witnesses: Vec<Witness> = Vec::new();
+    let mut any_changed = false;
     let dce_options = dce::Options {
         no_constant_params: !passes.constprop,
         no_deletions: !passes.dce,
@@ -275,9 +456,16 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
     };
     let runs_dce = opts.applies(OptimizerPass::AstDce);
     if runs_dce && passes.dce && passes.host_args {
-        stats.host_args = super::host_args::run(func, table, interns);
+        let host_args = target.run_step(cx, "host-arguments", &mut any_changed, |func| {
+            let res = super::host_args::run(func, table, interns);
+            if res.would_lower > 0 {
+                PassResult::Changed(res)
+            } else {
+                PassResult::Unchanged(res)
+            }
+        })?;
+        stats.host_args = host_args;
         if stats.host_args.would_lower > 0 {
-            verified_cx(func, cx, "host-arguments")?;
             stats.ast_dce_changed = true;
         }
     }
@@ -295,44 +483,61 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
     let mut pea_clean = false;
     for _ in 0..cx.max_pea_rounds {
         let mut round = false;
-        if runs_pea
-            && !func.cells.is_empty()
-            && crate::profile::time("opt.promote_cell", || {
-                super::partial_escape::promote_cell_borrows(func, table)
-            })
-        {
-            stats.sroa_changed = true;
-            round = true;
-            dce_clean = false;
-            verified_cx(func, cx, "sroa")?;
+        if runs_pea && target.has_cells() {
+            let promoted = target.run_step(cx, "sroa", &mut any_changed, |func| {
+                let changed = crate::profile::time("opt.promote_cell", || {
+                    super::partial_escape::promote_cell_borrows(func, table)
+                });
+                if changed {
+                    PassResult::Changed(true)
+                } else {
+                    PassResult::Unchanged(false)
+                }
+            })?;
+            if promoted {
+                stats.sroa_changed = true;
+                round = true;
+                dce_clean = false;
+            }
         }
         if runs_dce {
-            let changed = crate::profile::time("opt.dce", || {
-                dce::run_with(func, table, &dce_options, &mut witnesses)
-            });
+            let changed = target.run_step(cx, "ast-dce", &mut any_changed, |func| {
+                let changed = crate::profile::time("opt.dce", || {
+                    dce::run_with(func, table, &dce_options, &mut witnesses)
+                });
+                if changed {
+                    PassResult::Changed(true)
+                } else {
+                    PassResult::Unchanged(false)
+                }
+            })?;
             stats.ast_dce_changed |= changed;
             round |= changed;
             dce_clean = !changed;
-            if changed {
-                verified_cx(func, cx, "ast-dce")?;
-            }
         }
         if runs_pea {
-            let pea = crate::profile::time("opt.pea", || super::partial_escape::run(func, table));
+            let (pea, changed) = target.run_step(cx, "sroa", &mut any_changed, |func| {
+                let pea =
+                    crate::profile::time("opt.pea", || super::partial_escape::run(func, table));
+                let changed = pea.scalarized > 0
+                    || (!func.cells.is_empty()
+                        && crate::profile::time("opt.unbox_cells", || {
+                            super::partial_escape::unbox_cells(func, table)
+                        }));
+                if changed {
+                    PassResult::Changed((pea, true))
+                } else {
+                    PassResult::Unchanged((pea, false))
+                }
+            })?;
             stats.pea.objects += pea.objects;
             stats.pea.scalarized += pea.scalarized;
             stats.pea.escaped += pea.escaped;
             stats.pea.params_added += pea.params_added;
-            if pea.scalarized > 0
-                || (!func.cells.is_empty()
-                    && crate::profile::time("opt.unbox_cells", || {
-                        super::partial_escape::unbox_cells(func, table)
-                    }))
-            {
+            if changed {
                 stats.sroa_changed = true;
                 round = true;
                 dce_clean = false;
-                verified_cx(func, cx, "sroa")?;
             }
         }
         if !round {
@@ -341,130 +546,196 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
         }
     }
     if stats.sroa_changed && runs_dce && !dce_clean {
-        let changed = dce::run_with(func, table, &dce_options, &mut witnesses);
+        let changed = target.run_step(cx, "ast-dce", &mut any_changed, |func| {
+            if dce::run_with(func, table, &dce_options, &mut witnesses) {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
         stats.ast_dce_changed |= changed;
         if changed {
             pea_clean = false;
-            verified_cx(func, cx, "ast-dce")?;
         }
     }
 
     if runs_dce
         && passes.slice_iter
-        && run_slice_iter(func, cx, &dce_options, &mut witnesses, stats)?
+        && run_slice_iter(
+            target,
+            cx,
+            &dce_options,
+            &mut witnesses,
+            stats,
+            &mut any_changed,
+        )?
     {
         pea_clean = false;
     }
 
     if runs_dce {
-        let forwarded = super::slice_forward::run(func, table);
+        let forwarded = target.run_step(cx, "slice-forward", &mut any_changed, |func| {
+            let forwarded = super::slice_forward::run(func, table);
+            if forwarded > 0 {
+                PassResult::Changed(forwarded)
+            } else {
+                PassResult::Unchanged(0)
+            }
+        })?;
         if forwarded > 0 {
             pea_clean = false;
-            verified_cx(func, cx, "slice-forward")?;
-            if dce::run_with(func, table, &dce_options, &mut witnesses) {
-                stats.ast_dce_changed = true;
-                verified_cx(func, cx, "ast-dce")?;
-            }
+            let dce_changed = target.run_step(cx, "ast-dce", &mut any_changed, |func| {
+                if dce::run_with(func, table, &dce_options, &mut witnesses) {
+                    PassResult::Changed(true)
+                } else {
+                    PassResult::Unchanged(false)
+                }
+            })?;
+            stats.ast_dce_changed |= dce_changed;
         }
     }
 
     if runs_dce && passes.dce {
-        let gvn_changed = crate::profile::time("opt.gvn", || {
-            super::gvn::run_with_interns_and_effects(
-                func,
-                table,
-                Some(interns),
-                cx.effects,
-                &mut witnesses,
-            )
-        });
+        let gvn_changed = target.run_step(cx, "gvn", &mut any_changed, |func| {
+            let changed = crate::profile::time("opt.gvn", || {
+                super::gvn::run_with_interns_and_effects(
+                    func,
+                    table,
+                    Some(interns),
+                    cx.effects,
+                    &mut witnesses,
+                )
+            });
+            if changed {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
         if gvn_changed {
             pea_clean = false;
             stats.ast_dce_changed = true;
-            verified_cx(func, cx, "gvn")?;
-            if dce::run_with(func, table, &dce_options, &mut witnesses) {
-                verified_cx(func, cx, "ast-dce")?;
-            }
+            let _ = target.run_step(cx, "ast-dce", &mut any_changed, |func| {
+                if dce::run_with(func, table, &dce_options, &mut witnesses) {
+                    PassResult::Changed(true)
+                } else {
+                    PassResult::Unchanged(false)
+                }
+            })?;
         }
     }
 
     if runs_dce && passes.range {
-        let range = crate::profile::time("opt.range", || {
-            range::run_with_interns_facts_and_effects(
-                func,
-                table,
-                interns,
-                cx.facts,
-                cx.effects,
-                &mut witnesses,
-            )
-        });
+        let range = target.run_step(cx, "range", &mut any_changed, |func| {
+            let range = crate::profile::time("opt.range", || {
+                range::run_with_interns_facts_and_effects(
+                    func,
+                    table,
+                    interns,
+                    cx.facts,
+                    cx.effects,
+                    &mut witnesses,
+                )
+            });
+            if range.changed() {
+                PassResult::Changed(range)
+            } else {
+                PassResult::Unchanged(range)
+            }
+        })?;
         if range.changed() {
             pea_clean = false;
             stats.range_changed = true;
             stats.asserts_removed += range.asserts_removed;
             stats.range_comparisons_folded += range.comparisons_folded;
-            verified_cx(func, cx, "range")?;
         }
     }
 
     // The `BoundsRemoved` witnesses name blocks and values of the function as `range` left it,
     // so they are checked before the cleanup below renumbers anything.
-    checked(&mut witnesses, func, cx, stats)?;
+    checked(&mut witnesses, target.as_func(), cx, stats)?;
 
     // The removed asserts leave their comparisons and length reads dead; this cleanup's own
     // witnesses are payload-only and get their own check.
     if stats.range_changed && runs_dce {
         let mut cleanup: Vec<Witness> = Vec::new();
-        if dce::run_with(func, table, &dce_options, &mut cleanup) {
+        let changed = target.run_step(cx, "ast-dce", &mut any_changed, |func| {
+            if dce::run_with(func, table, &dce_options, &mut cleanup) {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
+        if changed {
             pea_clean = false;
             stats.ast_dce_changed = true;
-            verified_cx(func, cx, "ast-dce")?;
         }
-        checked(&mut cleanup, func, cx, stats)?;
+        checked(&mut cleanup, target.as_func(), cx, stats)?;
     }
-    if runs_pea && !pea_clean && !func.cells.is_empty() {
-        if super::partial_escape::promote_cell_borrows(func, table) {
+    if runs_pea && !pea_clean && target.has_cells() {
+        let promoted = target.run_step(cx, "sroa", &mut any_changed, |func| {
+            if super::partial_escape::promote_cell_borrows(func, table) {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
+        if promoted {
             stats.sroa_changed = true;
-            verified_cx(func, cx, "sroa")?;
             if runs_dce {
                 let mut cleanup: Vec<Witness> = Vec::new();
-                if dce::run_with(func, table, &dce_options, &mut cleanup) {
+                let changed = target.run_step(cx, "ast-dce", &mut any_changed, |func| {
+                    if dce::run_with(func, table, &dce_options, &mut cleanup) {
+                        PassResult::Changed(true)
+                    } else {
+                        PassResult::Unchanged(false)
+                    }
+                })?;
+                if changed {
                     stats.ast_dce_changed = true;
-                    verified_cx(func, cx, "ast-dce")?;
                 }
-                checked(&mut cleanup, func, cx, stats)?;
+                checked(&mut cleanup, target.as_func(), cx, stats)?;
             }
         }
-        if super::partial_escape::unbox_cells(func, table) {
+        let unboxed = target.run_step(cx, "sroa", &mut any_changed, |func| {
+            if super::partial_escape::unbox_cells(func, table) {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
+        if unboxed {
             stats.sroa_changed = true;
-            verified_cx(func, cx, "sroa")?;
         }
     }
-    Ok(())
+    Ok(any_changed)
 }
 
 /// Runs `slice_iter` once, validates any cursor witnesses before DCE renumbers blocks,
 /// and cleans up the dead adapter graph. Returns whether any loop was lowered.
-fn run_slice_iter(
-    func: &mut Func,
+fn run_slice_iter<S>(
+    target: &mut PipelineTarget<'_, S>,
     cx: &PipelineCx<'_>,
     dce_options: &dce::Options,
     witnesses: &mut Vec<Witness>,
     stats: &mut OptStats,
+    any_changed: &mut bool,
 ) -> Result<bool, Decline> {
-    let lowered = super::slice_iter::run(func, cx.table);
-    if lowered.is_empty() {
-        return Ok(false);
-    }
-    stats.slice_iterator_loops_would_lower += lowered.len() as u32;
-    let mut slice_witnesses: Vec<Witness> = lowered.iter().map(|l| l.to_witness()).collect();
-    checked(&mut slice_witnesses, func, cx, stats)?;
-    if dce::run_with(func, cx.table, dce_options, witnesses) {
-        stats.ast_dce_changed = true;
-    }
-    verified_cx(func, cx, "slice-iterator-cursor")?;
-    Ok(true)
+    target.run_step(cx, "slice-iterator-cursor", any_changed, |func| {
+        let lowered = super::slice_iter::run(func, cx.table);
+        if lowered.is_empty() {
+            return PassResult::Unchanged(false);
+        }
+        stats.slice_iterator_loops_would_lower += lowered.len() as u32;
+        let mut slice_witnesses: Vec<Witness> = lowered.iter().map(|l| l.to_witness()).collect();
+        if let Err(decline) = checked(&mut slice_witnesses, func, cx, stats) {
+            return PassResult::Abort(decline);
+        }
+        if dce::run_with(func, cx.table, dce_options, witnesses) {
+            stats.ast_dce_changed = true;
+        }
+        PassResult::Changed(true)
+    })
 }
 
 /// Runs the independent witness checks over one batch, when they are enabled, and turns a
@@ -553,6 +824,13 @@ pub(crate) fn corrupt_witnesses(witnesses: &mut [Witness], target: &str) {
     }
 }
 
+fn verify_decline(pass: &str, err: rcgjs_object::jir::VerifyError) -> Decline {
+    Decline::Lower(LowerDecline::Other {
+        op: OpClass::Region,
+        detail: format!("opt/{pass}: {err}"),
+    })
+}
+
 /// `Func::verify` as a [`Decline`]: the item falls back rather than the build failing.
 ///
 /// Verified under the carriers the function's values already have: a committed representation
@@ -560,30 +838,21 @@ pub(crate) fn corrupt_witnesses(witnesses: &mut [Witness], target: &str) {
 /// exact committed policy — a pass must not decline the item for carrying them. A pass cannot
 /// invent a carrier (it only moves and copies `ValueDef`s), so deriving the policy from the
 /// values keeps the canary while accepting the plan's work.
-fn verified_cx(func: &Func, cx: &PipelineCx<'_>, pass: &str) -> Result<(), Decline> {
-    if !cx.verify_steps {
-        return Ok(());
-    }
+fn verified_with_interns(
+    func: &Func,
+    interns: &crate::jir::interns::Interns,
+    pass: &str,
+) -> Result<(), Decline> {
     crate::profile::time("opt.verify", || {
-        func.verify_carriers_with_interns(cx.interns, observed_carriers(func))
-            .map_err(|err| {
-                Decline::Lower(LowerDecline::Other {
-                    op: OpClass::Region,
-                    detail: format!("opt/{pass}: {err}"),
-                })
-            })
+        func.verify_carriers_with_interns(interns, observed_carriers(func))
+            .map_err(|err| verify_decline(pass, err))
     })
 }
 
 fn verified(func: &Func, table: &TypeTable, pass: &str) -> Result<(), Decline> {
     crate::profile::time("opt.verify", || {
         func.verify_carriers(table, observed_carriers(func))
-            .map_err(|err| {
-                Decline::Lower(LowerDecline::Other {
-                    op: OpClass::Region,
-                    detail: format!("opt/{pass}: {err}"),
-                })
-            })
+            .map_err(|err| verify_decline(pass, err))
     })
 }
 

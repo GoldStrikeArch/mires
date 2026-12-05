@@ -167,6 +167,282 @@ pub struct Func {
     pub blocks: IndexVec<RBlockId, RBlock>,
 }
 
+impl AsRef<Func> for Func {
+    #[inline]
+    fn as_ref(&self) -> &Func {
+        self
+    }
+}
+
+/// Default stage marker when a consumer accepts any verified [`Func`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AnyStage;
+
+/// Stage marker for a verified JIR-R function before physical ABI rewriting (`AbiPlan::rewrite`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PreAbi;
+
+/// Stage marker for a verified JIR-R function after physical ABI rewriting, ready for Phase C
+/// lowering.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AbiRewritten;
+
+/// Outcome returned by an in-place pass closure run through [`VerifiedFunc::try_pass`] or
+/// [`VerifiedFunc::try_pass_with_interns`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PassResult<T, E> {
+    /// The pass left the function unmodified; the existing verification witness stays valid.
+    Unchanged(T),
+    /// The pass modified the function and requires re-verification before committing.
+    Changed(T),
+    /// The pass declined or aborted with `E`; the function is discarded without re-verification.
+    Abort(E),
+}
+
+/// Compile-time capability witness that the wrapped [`Func`] passed IR verification and sits at
+/// phantom compiler lifecycle stage `S`.
+///
+/// Both fields are private so outside code can never construct a `VerifiedFunc` without going
+/// through one of the verifying constructors on [`Func`].
+///
+/// # Compile-time invariants
+///
+/// Direct construction from outside [`crate::repr`] is rejected:
+///
+/// ```compile_fail
+/// use std::marker::PhantomData;
+/// use mires_jir_ssa::repr::{AnyStage, Func, VerifiedFunc};
+///
+/// fn forge(func: Func) -> VerifiedFunc<AnyStage> {
+///     VerifiedFunc {
+///         func,
+///         _stage: PhantomData,
+///     }
+/// }
+/// ```
+///
+/// Passing a [`PreAbi`] function where an [`AbiRewritten`] function is required is rejected:
+///
+/// ```compile_fail
+/// use mires_jir_ssa::repr::{AbiRewritten, PreAbi, VerifiedFunc};
+///
+/// fn lower_phase_c(_func: &VerifiedFunc<AbiRewritten>) {}
+///
+/// fn bad(func: &VerifiedFunc<PreAbi>) {
+///     lower_phase_c(func);
+/// }
+/// ```
+#[derive(Debug)]
+pub struct VerifiedFunc<S = AnyStage> {
+    func: Func,
+    _stage: std::marker::PhantomData<fn(S) -> S>,
+}
+
+impl<S> Clone for VerifiedFunc<S> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            func: self.func.clone(),
+            _stage: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<S> PartialEq for VerifiedFunc<S> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.func == other.func
+    }
+}
+
+impl<S> Eq for VerifiedFunc<S> {}
+
+impl<S> VerifiedFunc<S> {
+    /// Borrows the verified [`Func`].
+    #[inline]
+    pub fn as_func(&self) -> &Func {
+        &self.func
+    }
+
+    /// Unwraps the inner [`Func`] so a pass can mutate and re-verify it.
+    #[inline]
+    pub fn into_inner(self) -> Func {
+        self.func
+    }
+
+    /// Erases the phantom stage marker into [`AnyStage`] while preserving the verification witness.
+    #[inline]
+    pub fn erase_stage(self) -> VerifiedFunc<AnyStage> {
+        VerifiedFunc {
+            func: self.func,
+            _stage: std::marker::PhantomData,
+        }
+    }
+
+    /// Retags the function's [`ItemId`] metadata without altering any CFG, SSA value, or carrier
+    /// checked by [`Func::verify`].
+    #[inline]
+    #[must_use]
+    pub fn with_item(mut self, item: ItemId) -> Self {
+        self.func.item = item;
+        self
+    }
+
+    /// Retargets direct `Call` and `Drop` [`ItemId`]s in place.
+    ///
+    /// [`Func::verify`] never inspects [`Callee::Direct::item`] or [`DropGlue::Direct::item`], so
+    /// updating direct call/drop target item IDs (e.g. for region-scoped clones) preserves every
+    /// verified invariant without re-running the verifier.
+    pub fn retarget_direct_items(
+        &mut self,
+        mut map_call: impl FnMut(ItemId, StrId) -> Option<ItemId>,
+        mut map_drop: impl FnMut(ItemId, StrId) -> Option<ItemId>,
+    ) {
+        for block in &mut self.func.blocks {
+            for op in block.all_ops_mut() {
+                match &mut op.kind {
+                    OpKind::Call {
+                        callee: Callee::Direct { item, link_name },
+                        ..
+                    } => {
+                        if let Some(new_item) = map_call(*item, *link_name) {
+                            *item = new_item;
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::Direct { item, link_name },
+                        ..
+                    } => {
+                        if let Some(new_item) = map_drop(*item, *link_name) {
+                            *item = new_item;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Rewrites [`CallSemantic`] tags on `OpKind::Call` operations in place.
+    ///
+    /// [`Func::verify`] never inspects [`CallSemantic`], so updating call semantic annotations
+    /// preserves every verified invariant without re-running the verifier.
+    pub fn map_call_semantics(&mut self, mut map: impl FnMut(&mut CallSemantic)) {
+        for block in &mut self.func.blocks {
+            for op in block.all_ops_mut() {
+                if let OpKind::Call { semantic, .. } = &mut op.kind {
+                    map(semantic);
+                }
+            }
+        }
+    }
+
+    /// Runs an in-place pass over the verified [`Func`], re-verifying against `table` iff `mutate`
+    /// reports [`PassResult::Changed`].
+    ///
+    /// In debug builds, [`PassResult::Unchanged`] also `debug_assert!`s that the function still
+    /// passes verification so a pass that mutates while claiming no change is caught immediately.
+    pub fn try_pass<T, E>(
+        mut self,
+        table: &TypeTable,
+        carriers: impl FnOnce(&Func) -> CarrierPolicy,
+        mutate: impl FnOnce(&mut Func) -> PassResult<T, E>,
+        map_verify_err: impl FnOnce(VerifyError) -> E,
+    ) -> Result<(Self, T), E> {
+        match mutate(&mut self.func) {
+            PassResult::Unchanged(out) => {
+                debug_assert!(
+                    self.func
+                        .verify_carriers(table, carriers(&self.func))
+                        .is_ok(),
+                    "pass reported PassResult::Unchanged after leaving Func invalid",
+                );
+                Ok((self, out))
+            }
+            PassResult::Changed(out) => {
+                let policy = carriers(&self.func);
+                self.func
+                    .verify_carriers(table, policy)
+                    .map_err(map_verify_err)?;
+                Ok((self, out))
+            }
+            PassResult::Abort(err) => Err(err),
+        }
+    }
+
+    /// Runs an in-place pass over the verified [`Func`], re-verifying against `interns` iff
+    /// `mutate` reports [`PassResult::Changed`].
+    ///
+    /// In debug builds, [`PassResult::Unchanged`] also `debug_assert!`s that the function still
+    /// passes verification so a pass that mutates while claiming no change is caught immediately.
+    pub fn try_pass_with_interns<T, E>(
+        mut self,
+        interns: &Interns,
+        carriers: impl FnOnce(&Func) -> CarrierPolicy,
+        mutate: impl FnOnce(&mut Func) -> PassResult<T, E>,
+        map_verify_err: impl FnOnce(VerifyError) -> E,
+    ) -> Result<(Self, T), E> {
+        match mutate(&mut self.func) {
+            PassResult::Unchanged(out) => {
+                debug_assert!(
+                    self.func
+                        .verify_carriers_with_interns(interns, carriers(&self.func))
+                        .is_ok(),
+                    "pass reported PassResult::Unchanged after leaving Func invalid",
+                );
+                Ok((self, out))
+            }
+            PassResult::Changed(out) => {
+                let policy = carriers(&self.func);
+                self.func
+                    .verify_carriers_with_interns(interns, policy)
+                    .map_err(map_verify_err)?;
+                Ok((self, out))
+            }
+            PassResult::Abort(err) => Err(err),
+        }
+    }
+}
+
+impl VerifiedFunc<PreAbi> {
+    /// Advances an unmodified [`PreAbi`] function to [`AbiRewritten`] without re-running the
+    /// verifier.
+    ///
+    /// Callers may only use this when physical ABI rewriting was a no-op for this function.
+    /// Modified functions must instead unwrap via [`Self::into_inner`] and re-verify into
+    /// `VerifiedFunc<AbiRewritten>`.
+    #[inline]
+    pub fn into_abi_rewritten_unchanged(self) -> VerifiedFunc<AbiRewritten> {
+        VerifiedFunc {
+            func: self.func,
+            _stage: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<S> std::ops::Deref for VerifiedFunc<S> {
+    type Target = Func;
+
+    #[inline]
+    fn deref(&self) -> &Func {
+        &self.func
+    }
+}
+
+impl<S> AsRef<Func> for VerifiedFunc<S> {
+    #[inline]
+    fn as_ref(&self) -> &Func {
+        &self.func
+    }
+}
+
+impl<S> std::borrow::Borrow<Func> for VerifiedFunc<S> {
+    #[inline]
+    fn borrow(&self) -> &Func {
+        &self.func
+    }
+}
+
 /// The definition-site facts of one SSA value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ValueDef {
@@ -2819,6 +3095,72 @@ impl Func {
         self.verify_inner(table, None, carriers)
     }
 
+    /// Verifies this function under [`CarrierPolicy::BASELINE`] and returns a [`VerifiedFunc`]
+    /// capability token at stage `S`.
+    pub fn into_verified<S>(self, table: &TypeTable) -> Result<VerifiedFunc<S>, VerifyError> {
+        self.verify(table)?;
+        Ok(VerifiedFunc {
+            func: self,
+            _stage: std::marker::PhantomData,
+        })
+    }
+
+    /// Verifies this function against `interns` under [`CarrierPolicy::BASELINE`] and returns a
+    /// [`VerifiedFunc`] capability token at stage `S`.
+    pub fn into_verified_with_interns<S>(
+        self,
+        interns: &Interns,
+    ) -> Result<VerifiedFunc<S>, VerifyError> {
+        self.verify_with_interns(interns)?;
+        Ok(VerifiedFunc {
+            func: self,
+            _stage: std::marker::PhantomData,
+        })
+    }
+
+    /// Like [`Self::into_verified_with_interns`], returning `self` alongside the error on failure
+    /// so callers such as SSA construction can inspect the unverified IR before retrying.
+    pub fn try_into_verified_with_interns<S>(
+        self,
+        interns: &Interns,
+    ) -> Result<VerifiedFunc<S>, Box<(Self, VerifyError)>> {
+        match self.verify_with_interns(interns) {
+            Ok(()) => Ok(VerifiedFunc {
+                func: self,
+                _stage: std::marker::PhantomData,
+            }),
+            Err(err) => Err(Box::new((self, err))),
+        }
+    }
+
+    /// Verifies this function under `carriers` and returns a [`VerifiedFunc`] capability token at
+    /// stage `S`.
+    pub fn into_verified_carriers<S>(
+        self,
+        table: &TypeTable,
+        carriers: CarrierPolicy,
+    ) -> Result<VerifiedFunc<S>, VerifyError> {
+        self.verify_carriers(table, carriers)?;
+        Ok(VerifiedFunc {
+            func: self,
+            _stage: std::marker::PhantomData,
+        })
+    }
+
+    /// Verifies this function against `interns` under `carriers` and returns a [`VerifiedFunc`]
+    /// capability token at stage `S`.
+    pub fn into_verified_carriers_with_interns<S>(
+        self,
+        interns: &Interns,
+        carriers: CarrierPolicy,
+    ) -> Result<VerifiedFunc<S>, VerifyError> {
+        self.verify_carriers_with_interns(interns, carriers)?;
+        Ok(VerifiedFunc {
+            func: self,
+            _stage: std::marker::PhantomData,
+        })
+    }
+
     fn verify_inner(
         &self,
         table: &TypeTable,
@@ -3933,5 +4275,125 @@ mod tests {
             b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ok)));
             assert!(b.finish().verify_with_interns(&interns).is_ok());
         }
+    }
+
+    #[test]
+    fn verified_func_enforces_verification_and_stage_transitions() {
+        use rcgjs_object::jir::semantic::InlineHint;
+        use rcgjs_object::jir::types::{
+            IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeMeta,
+        };
+
+        let mut interns = Interns::new();
+        let i32_ty = TypeId(1);
+        interns.intern_type(TypeDescriptor {
+            id: i32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: true,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: i32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 0,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: Vec::new(),
+            result: i32_ty,
+        };
+
+        // Invalid IR cannot enter `VerifiedFunc`.
+        let mut bad = FuncBuilder::new(item, sig.clone());
+        bad.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ValueId(99))));
+        assert!(bad
+            .finish()
+            .into_verified::<PreAbi>(&interns.types)
+            .is_err());
+
+        // Valid IR enters `VerifiedFunc<PreAbi>`, supports `with_item` and `try_pass_with_interns`,
+        // and advances to `VerifiedFunc<AbiRewritten>`.
+        let mut good = FuncBuilder::new(item, sig);
+        let c = good.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            i32_ty,
+            OriginId(0),
+        );
+        good.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+        let pre: VerifiedFunc<PreAbi> = good
+            .finish()
+            .into_verified_with_interns(&interns)
+            .expect("valid func verifies");
+        let retagged = pre.with_item(ItemId {
+            instantiation: 9,
+            ..item
+        });
+        assert_eq!(retagged.item.instantiation, 9);
+
+        let (retagged, out) = retagged
+            .try_pass_with_interns(
+                &interns,
+                |_| CarrierPolicy::BASELINE,
+                |func| {
+                    func.blocks[RBlockId(0)].plain_ops[0].kind =
+                        OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 });
+                    PassResult::<u32, VerifyError>::Changed(42)
+                },
+                |e| e,
+            )
+            .expect("valid rewrite re-verifies");
+        assert_eq!(out, 42);
+
+        // An invalid rewrite fails re-verification.
+        let invalid_rewrite = retagged.clone().try_pass_with_interns(
+            &interns,
+            |_| CarrierPolicy::BASELINE,
+            |func| {
+                func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(999)));
+                PassResult::<(), VerifyError>::Changed(())
+            },
+            |e| e,
+        );
+        assert!(invalid_rewrite.is_err());
+
+        let rewritten: VerifiedFunc<AbiRewritten> = retagged.into_abi_rewritten_unchanged();
+        let erased: VerifiedFunc<AnyStage> = rewritten.erase_stage();
+        assert_eq!(
+            erased.blocks[RBlockId(0)].plain_ops[0].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 })
+        );
     }
 }
