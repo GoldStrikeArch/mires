@@ -216,10 +216,10 @@ impl<T: Payload> Payload for Vec<T> {
 /// See the crate documentation for what the input has to look like and what
 /// the output guarantees.
 pub fn structure<S: Payload, C>(
-    cfg: Cfg<S, C>,
+    mut cfg: Cfg<S, C>,
     opts: &Options,
 ) -> Result<Structured<S, C>, StructureError> {
-    let mut order = order::Order::build(&cfg)?;
+    let mut order = order::Order::build(&mut cfg)?;
     let dom = dom::Dom::build(&order)?;
     let stats = StructureStats {
         irreducible: !loops::is_reducible(&order, &dom),

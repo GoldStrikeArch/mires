@@ -53,7 +53,8 @@ use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, TypeId};
 use crate::jir::types::{EnumRepr, NominalForm, TypeKind, TypeTable};
 
 use super::candidates;
-use super::cfg::{mask, Cfg};
+use super::cfg::{mask, Cfg, CfgReach};
+use super::copy_elide::RefTypeCache;
 
 /// What the pass saw in one function.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -73,11 +74,18 @@ mod slice_sink;
 
 /// Scalarizes every non-escaping aggregate of `func`, in place.
 pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
-    let mut ref_cache = copy_elide::RefTypeCache::default();
-    let mut aux_changed = slice_sink::forward_slice_views(func, table, false);
-    aux_changed |= copy_elide::elide_non_scalarizable_copies(func, table, &mut ref_cache);
+    let mut ref_cache = RefTypeCache::default();
+    let mut cfg = Cfg::of(func);
+    let mut reach_cache: Option<CfgReach> = None;
+    let mut aux_changed = slice_sink::forward_slice_views(func, table, &cfg, false);
+    aux_changed |= copy_elide::elide_non_scalarizable_copies(
+        func,
+        table,
+        &cfg,
+        &mut reach_cache,
+        &mut ref_cache,
+    );
 
-    let cfg = Cfg::of(func);
     let analysis = Analysis::of(func, table, &cfg);
     let objects = analysis.nodes.len() as u32;
     let escaped = analysis.escaped.len() as u32;
@@ -93,6 +101,8 @@ pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
                 *func = built;
                 stats.params_added = params_added;
                 unbox_cells(func, table);
+                cfg = Cfg::of(func);
+                reach_cache = None;
             }
             // The rewrite found the function in a shape it does not model. Doing nothing is always
             // correct here, so the function is left exactly as the builder made it.
@@ -102,9 +112,10 @@ pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
             }
         }
     }
-    aux_changed |= copy_elide::elide_cross_block_copies(func, table, &mut ref_cache);
-    aux_changed |= slice_sink::forward_slice_views(func, table, true);
-    aux_changed |= slice_sink::sink_pure_ops(func, table);
+    aux_changed |=
+        copy_elide::elide_cross_block_copies(func, table, &cfg, &mut reach_cache, &mut ref_cache);
+    aux_changed |= slice_sink::forward_slice_views(func, table, &cfg, true);
+    aux_changed |= slice_sink::sink_pure_ops(func, table, &cfg);
     if stats.scalarized == 0 && aux_changed {
         stats.scalarized = 1;
     }
@@ -2587,7 +2598,7 @@ fn backward_node_liveness(
         for &id in cfg.doms.rpo.iter().rev() {
             let bi = id.0 as usize;
             let mut next = used[bi].clone();
-            for &succ in &cfg.doms.succs[bi] {
+            for &succ in &cfg.doms.succs[id] {
                 next.extend(live_in[succ.0 as usize].iter().copied());
             }
             for &def in &defined[bi] {
@@ -2795,7 +2806,7 @@ impl Rewriter<'_> {
     /// The reachable predecessors of `id` already walked, and whether any is a back edge — which
     /// makes `id` a loop header, whose every live field takes a parameter.
     fn incoming_blocks(&self, id: RBlockId) -> (Vec<RBlockId>, bool) {
-        let order = |block: RBlockId| self.cfg.doms.order[block.0 as usize];
+        let order = |block: RBlockId| self.cfg.doms.order[block];
         let mut processed = Vec::new();
         let mut header = false;
         for pred in self.cfg.reachable_preds(id) {

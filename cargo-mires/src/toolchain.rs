@@ -1223,7 +1223,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
                 copy_dir_filtered(&sysroot_dir, &dst_sysroot)?;
             }
             prebuilt_sysroots.insert(
-                format!("{}:{}", profile.as_str(), panic.as_str()),
+                mires_config::legacy_prebuilt_sysroot_key(profile, panic),
                 format!("sysroots/{key}"),
             );
         }

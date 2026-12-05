@@ -36,7 +36,6 @@ use crate::item::{
     object_identity, prologue, Decline, Interns, ItemKind, JsItem, JsItemJir, JsName, Linkage,
     ObjectIdentity, Zombie, ZombieKind, ZombieLog,
 };
-use crate::jsast;
 
 /// A codegen unit's worth of JavaScript, as a list of independently linkable items.
 pub(crate) struct JsModule {
@@ -120,10 +119,13 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
                 let debug_path = with_no_trimmed_paths!(tcx.def_path_str(def_id));
                 // Global assembly is emitted whether or not anything names it, so it is its own
                 // root: the zombie in it is always reported.
-                module.items.push(JsItem::new(
+                let js = format!("let {name} = {value};\n");
+                let refs = BTreeSet::from([JsName::new("__rt".to_owned())]);
+                module.items.push(JsItem::new_raw(
                     name.clone(),
                     ItemKind::Static,
-                    jsast::let_(name.as_str(), value),
+                    js,
+                    refs,
                     zombies.take(),
                     Linkage::rooted(name.into_string()),
                     debug_path,
@@ -197,7 +199,7 @@ fn collect_jir_outcome<'tcx>(
                     }
                 }
             }
-            // Keep any self-reference out of `refs` so dependency ordering matches `JsItem::new`.
+            // Keep any self-reference out of `refs` so dependency ordering stays acyclic.
             refs.remove(name);
             (JsItemJir::from(encoded.item), refs, Vec::new())
         }
@@ -241,8 +243,6 @@ fn codegen_jir_fn<'tcx>(cx: &CguCx<'tcx>, instance: rustc_middle::ty::Instance<'
     } else {
         None
     };
-    let names = vec![(name.as_str().to_owned(), debug_path.clone())];
-    let loc = crate::jir::encode::location_of(tcx, mir.span);
 
     let (jir, refs, zombies) = collect_jir_outcome(
         cx,
@@ -261,12 +261,7 @@ fn codegen_jir_fn<'tcx>(cx: &CguCx<'tcx>, instance: rustc_middle::ty::Instance<'
             (Some(crate::jir::encode::item_id(cx, instance)), message)
         },
     );
-    let decl = jsast::function(name.as_str(), Vec::new(), Vec::new());
-    JsItem::new(name, ItemKind::Fn, decl, zombies, linkage, debug_path)
-        .with_extra_refs(refs)
-        .with_source(loc, names, crate::opts::get().source_map)
-        .with_dts(dts)
-        .with_jir(jir)
+    JsItem::new_jir(name, ItemKind::Fn, refs, zombies, linkage, debug_path, jir).with_dts(dts)
 }
 
 /// Builds a JIR-only static item. See [`codegen_jir_fn`].
@@ -277,8 +272,6 @@ fn codegen_jir_static<'tcx>(cx: &CguCx<'tcx>, def_id: rustc_hir::def_id::DefId) 
         .namer
         .linkage_of(rustc_middle::ty::Instance::mono(tcx, def_id));
     let debug_path = with_no_trimmed_paths!(tcx.def_path_str(def_id));
-    let names = vec![(name.as_str().to_owned(), debug_path.clone())];
-    let loc = crate::jir::encode::location_of(tcx, tcx.def_span(def_id));
 
     let (jir, refs, zombies) = collect_jir_outcome(
         cx,
@@ -287,11 +280,15 @@ fn codegen_jir_static<'tcx>(cx: &CguCx<'tcx>, def_id: rustc_hir::def_id::DefId) 
         crate::jir::encode::static_item(cx, def_id),
         |decline| (None, format!("JIR encoding declined: {decline}")),
     );
-    let decl = jsast::let_(name.as_str(), jsast::undefined());
-    JsItem::new(name, ItemKind::Static, decl, zombies, linkage, debug_path)
-        .with_extra_refs(refs)
-        .with_source(loc, names, crate::opts::get().source_map)
-        .with_jir(jir)
+    JsItem::new_jir(
+        name,
+        ItemKind::Static,
+        refs,
+        zombies,
+        linkage,
+        debug_path,
+        jir,
+    )
 }
 
 /// Write a codegen unit's JavaScript out as its "object file" and describe it to rustc.

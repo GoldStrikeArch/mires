@@ -6,11 +6,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jsast::{
-    self, walk_expr, walk_expr_mut, walk_stmt, Expr, Stmt, SwitchCase, Visit, VisitMut,
+    self, walk_expr, walk_expr_mut, walk_stmt, BinOp, Expr, Stmt, SwitchCase, UnOp, Visit, VisitMut,
 };
 
-use super::super::super::js::ast_util::{rt_member, stmts_definitely_exit};
-use super::{collect_closure_captured, collect_fn_locals};
+use super::super::super::js::ast_util::{
+    any_local_stmt, exact_u32, is_one_num, is_zero_num, rt_call, rt_member, stmts_definitely_exit,
+    visit_local_writes_stmts_with, LocalWrite, WriteScanMode,
+};
+use super::{collect_written_locals, flip_cmp_op, match_method_call, strip_u32_wrap, FnScope};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum IndexAtom {
@@ -61,14 +64,11 @@ fn intersect_set<T: Ord + Clone>(a: &BTreeSet<T>, b: &BTreeSet<T>) -> BTreeSet<T
 #[derive(Clone, Default)]
 struct SubEnv {
     str_alias: BTreeMap<String, String>,
-    len_alias: BTreeMap<String, String>,
     range_fields: BTreeMap<(String, &'static str), IndexAtom>,
     idx_alias: BTreeMap<String, IndexAtom>,
     valid_boundary: BTreeSet<(String, IndexAtom)>,
     lt_len: BTreeSet<(String, IndexAtom)>,
-    le_len: BTreeSet<(String, IndexAtom)>,
     le_pairs: BTreeSet<(IndexAtom, IndexAtom)>,
-    lt_pairs: BTreeSet<(IndexAtom, IndexAtom)>,
     gt_zero: BTreeSet<String>,
     ge_zero: BTreeSet<String>,
 }
@@ -77,13 +77,9 @@ impl SubEnv {
     fn resolve_str_ident(&self, name: &str) -> String {
         let mut cur = name;
         for _ in 0..8 {
-            if let Some(next) = self.str_alias.get(cur) {
-                if next == cur {
-                    break;
-                }
-                cur = next.as_str();
-            } else {
-                break;
+            match self.str_alias.get(cur) {
+                Some(next) if next != cur => cur = next.as_str(),
+                _ => break,
             }
         }
         cur.to_owned()
@@ -96,16 +92,15 @@ impl SubEnv {
         }
     }
 
+    fn record_le_len(&mut self, s: &str, atom: IndexAtom) {
+        self.le_pairs
+            .insert((atom, IndexAtom::StrLen(s.to_owned())));
+    }
+
     fn record_valid_var_boundary(&mut self, s: &str, v: &str) {
         let atom = IndexAtom::Var(v.to_owned());
         self.valid_boundary.insert((s.to_owned(), atom.clone()));
-        self.le_len.insert((s.to_owned(), atom));
-    }
-
-    fn restore_invariants(&mut self, invariants: &BTreeSet<(String, String)>) {
-        for (s, v) in invariants {
-            self.record_valid_var_boundary(s, v);
-        }
+        self.record_le_len(s, atom);
     }
 
     fn kill_vars_and_restore(
@@ -116,12 +111,13 @@ impl SubEnv {
         for v in modified {
             self.kill_var(v);
         }
-        self.restore_invariants(invariants);
+        for (s, v) in invariants {
+            self.record_valid_var_boundary(s, v);
+        }
     }
 
     fn kill_var(&mut self, var: &str) {
         self.str_alias.retain(|k, v| k != var && v != var);
-        self.len_alias.retain(|k, v| k != var && v != var);
         self.range_fields
             .retain(|(obj, _), atom| obj != var && !atom.mentions(var));
         self.idx_alias
@@ -130,11 +126,7 @@ impl SubEnv {
             .retain(|(s, atom)| s != var && !atom.mentions(var));
         self.lt_len
             .retain(|(s, atom)| s != var && !atom.mentions(var));
-        self.le_len
-            .retain(|(s, atom)| s != var && !atom.mentions(var));
         self.le_pairs
-            .retain(|(a, b)| !a.mentions(var) && !b.mentions(var));
-        self.lt_pairs
             .retain(|(a, b)| !a.mentions(var) && !b.mentions(var));
         self.gt_zero.remove(var);
         self.ge_zero.remove(var);
@@ -143,14 +135,11 @@ impl SubEnv {
     fn intersect(a: &SubEnv, b: &SubEnv) -> SubEnv {
         SubEnv {
             str_alias: intersect_map(&a.str_alias, &b.str_alias),
-            len_alias: intersect_map(&a.len_alias, &b.len_alias),
             range_fields: intersect_map(&a.range_fields, &b.range_fields),
             idx_alias: intersect_map(&a.idx_alias, &b.idx_alias),
             valid_boundary: intersect_set(&a.valid_boundary, &b.valid_boundary),
             lt_len: intersect_set(&a.lt_len, &b.lt_len),
-            le_len: intersect_set(&a.le_len, &b.le_len),
             le_pairs: intersect_set(&a.le_pairs, &b.le_pairs),
-            lt_pairs: intersect_set(&a.lt_pairs, &b.lt_pairs),
             gt_zero: intersect_set(&a.gt_zero, &b.gt_zero),
             ge_zero: intersect_set(&a.ge_zero, &b.ge_zero),
         }
@@ -158,13 +147,11 @@ impl SubEnv {
 
     fn is_lt_len_var(&self, root_s: &str, var: &str) -> bool {
         let v = IndexAtom::Var(var.to_owned());
-        if self.lt_len.contains(&(root_s.to_owned(), v)) {
-            return true;
-        }
-        if let Some(orig) = self.idx_alias.get(var) {
-            return self.lt_len.contains(&(root_s.to_owned(), orig.clone()));
-        }
-        false
+        self.lt_len.contains(&(root_s.to_owned(), v))
+            || self
+                .idx_alias
+                .get(var)
+                .is_some_and(|orig| self.lt_len.contains(&(root_s.to_owned(), orig.clone())))
     }
 
     fn resolve_u32_atom(
@@ -173,50 +160,33 @@ impl SubEnv {
         root_s_hint: Option<&str>,
         u32_locals: &BTreeSet<String>,
     ) -> Option<IndexAtom> {
+        let expr = strip_u32_wrap(expr);
+        if let Some(n) = exact_u32(expr) {
+            return Some(IndexAtom::Const(n));
+        }
         match expr {
-            Expr::Num(n)
-                if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= f64::from(u32::MAX) =>
-            {
-                Some(IndexAtom::Const(*n as u32))
-            }
             Expr::Ident(n) => {
-                if let Some(s) = self.len_alias.get(n) {
+                if let Some(IndexAtom::StrLen(s)) = self.idx_alias.get(n) {
                     return Some(IndexAtom::StrLen(s.clone()));
                 }
-                if u32_locals.contains(n) || self.ge_zero.contains(n) {
-                    return Some(IndexAtom::Var(n.clone()));
-                }
-                None
+                (u32_locals.contains(n) || self.ge_zero.contains(n))
+                    .then(|| IndexAtom::Var(n.clone()))
             }
-            Expr::Member(obj, prop) => {
-                if prop == "length" {
-                    if let Some(s) = self.resolve_str(obj) {
-                        return Some(IndexAtom::StrLen(s));
-                    }
-                }
-                if prop == "start" || prop == "end" {
-                    if let Expr::Ident(obj_n) = obj.as_ref() {
-                        let key = if prop == "start" { "start" } else { "end" };
-                        if let Some(atom) = self.range_fields.get(&(obj_n.clone(), key)) {
-                            return Some(atom.clone());
-                        }
-                    }
-                }
-                None
+            Expr::Member(obj, prop) if prop == "length" => {
+                self.resolve_str(obj).map(IndexAtom::StrLen)
             }
-            Expr::Binary(jsast::BinOp::UShr, l, r) if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0) => {
-                self.resolve_u32_atom(l, root_s_hint, u32_locals)
+            Expr::Member(obj, prop) if prop == "start" || prop == "end" => {
+                let Expr::Ident(obj_n) = obj.as_ref() else {
+                    return None;
+                };
+                let key = if prop == "start" { "start" } else { "end" };
+                self.range_fields.get(&(obj_n.clone(), key)).cloned()
             }
-            Expr::Binary(jsast::BinOp::Add, l, r) => {
+            Expr::Binary(BinOp::Add, l, r) => {
                 let (v, k) = match (l.as_ref(), r.as_ref()) {
-                    (Expr::Ident(v), Expr::Num(k)) | (Expr::Num(k), Expr::Ident(v))
-                        if k.is_finite()
-                            && k.fract() == 0.0
-                            && *k >= 1.0
-                            && *k <= 65536.0
-                            && u32_locals.contains(v) =>
-                    {
-                        (v, *k as u32)
+                    (Expr::Ident(v), num) | (num, Expr::Ident(v)) if u32_locals.contains(v) => {
+                        let k = exact_u32(num)?;
+                        (1..=65536).contains(&k).then_some((v, k))?
                     }
                     _ => return None,
                 };
@@ -230,14 +200,12 @@ impl SubEnv {
                 };
                 no_wrap.then(|| IndexAtom::VarPlus(v.clone(), k))
             }
-            Expr::Binary(jsast::BinOp::Sub, l, r) => {
-                if let (Expr::Ident(v), Expr::Num(k)) = (l.as_ref(), r.as_ref()) {
-                    if *k == 1.0 && u32_locals.contains(v) && self.gt_zero.contains(v) {
-                        return Some(IndexAtom::VarMinus(v.clone(), 1));
-                    }
+            Expr::Binary(BinOp::Sub, l, r) if is_one_num(r) => match l.as_ref() {
+                Expr::Ident(v) if u32_locals.contains(v) && self.gt_zero.contains(v) => {
+                    Some(IndexAtom::VarMinus(v.clone(), 1))
                 }
-                None
-            }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -257,7 +225,10 @@ impl SubEnv {
                     return true;
                 }
                 if known_ascii.contains(root_s)
-                    && (self.le_len.contains(&key) || self.lt_len.contains(&key))
+                    && (self.lt_len.contains(&key)
+                        || self
+                            .le_pairs
+                            .contains(&(atom.clone(), IndexAtom::StrLen(root_s.to_owned()))))
                 {
                     return true;
                 }
@@ -283,12 +254,10 @@ impl SubEnv {
         if let (IndexAtom::Const(x), IndexAtom::Const(y)) = (a, b) {
             return x <= y;
         }
-        if self.le_pairs.contains(&(a.clone(), b.clone()))
-            || self.lt_pairs.contains(&(a.clone(), b.clone()))
-        {
+        if self.le_pairs.contains(&(a.clone(), b.clone())) {
             return true;
         }
-        // Check `Var(v) <= VarPlus(v, k)` and `VarPlus(v, k1) <= VarPlus(v, k2)` when `v < len`.
+        // `Var(v) <= VarPlus(v, k)` and `VarPlus(v, k1) <= VarPlus(v, k2)` when `v < len`.
         match (a, b) {
             (IndexAtom::Var(v1), IndexAtom::VarPlus(v2, _)) if v1 == v2 => {
                 return self.is_lt_len_var(root_s, v1);
@@ -298,7 +267,6 @@ impl SubEnv {
             }
             _ => {}
         }
-        // Resolve one step through `idx_alias`.
         if let IndexAtom::Var(vb) = b {
             if let Some(orig_b) = self.idx_alias.get(vb) {
                 if orig_b != b && self.is_le_atoms(root_s, a, orig_b) {
@@ -318,105 +286,43 @@ impl SubEnv {
 }
 
 fn is_u32_expr(e: &Expr, u32_locals: &BTreeSet<String>) -> bool {
-    match e {
-        Expr::Num(n) => n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= f64::from(u32::MAX),
-        Expr::Ident(n) => u32_locals.contains(n),
-        Expr::Member(_, prop) => prop == "length",
-        Expr::Binary(jsast::BinOp::UShr, _, r) => matches!(r.as_ref(), Expr::Num(n) if *n == 0.0),
-        Expr::Cond(_, t, f) => is_u32_expr(t, u32_locals) && is_u32_expr(f, u32_locals),
-        _ => false,
-    }
-}
-
-struct U32Scan<'a> {
-    locals: &'a BTreeSet<String>,
-    writes: BTreeMap<String, Vec<Expr>>,
-    bad: BTreeSet<String>,
-}
-
-impl Visit for U32Scan<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::Let(n, Some(init)) | Stmt::Const(n, init) => {
-                if self.locals.contains(n) {
-                    self.writes.entry(n.clone()).or_default().push(init.clone());
-                }
-                self.visit_expr(init);
-            }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    if let Some(init) = init {
-                        if self.locals.contains(n) {
-                            self.writes.entry(n.clone()).or_default().push(init.clone());
-                        }
-                        self.visit_expr(init);
-                    }
-                }
-            }
-            Stmt::TryCatch {
-                body,
-                binding,
-                handler,
-            } => {
-                self.bad.insert(binding.clone());
-                self.visit_stmts(body);
-                self.visit_stmts(handler);
-            }
-            Stmt::FunctionDecl { .. } => {}
-            _ => walk_stmt(self, stmt),
+    exact_u32(e).is_some()
+        || match e {
+            Expr::Ident(n) => u32_locals.contains(n),
+            Expr::Member(_, prop) => prop == "length",
+            Expr::Binary(BinOp::UShr, _, r) => is_zero_num(r),
+            Expr::Cond(_, t, f) => is_u32_expr(t, u32_locals) && is_u32_expr(f, u32_locals),
+            _ => false,
         }
-    }
-
-    fn visit_expr(&mut self, e: &Expr) {
-        match e {
-            Expr::Assign(lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
-                    if self.locals.contains(n) {
-                        self.writes
-                            .entry(n.clone())
-                            .or_default()
-                            .push((**rhs).clone());
-                    }
-                }
-                self.visit_expr(lhs);
-                self.visit_expr(rhs);
-            }
-            Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
-                    if self.locals.contains(n) {
-                        self.bad.insert(n.clone());
-                    }
-                }
-                self.visit_expr(lhs);
-                self.visit_expr(rhs);
-            }
-            Expr::Arrow(_, _) => {}
-            _ => walk_expr(self, e),
-        }
-    }
 }
 
-fn collect_u32_locals(
-    body: &[Stmt],
-    locals: &BTreeSet<String>,
-    captured: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut scan = U32Scan {
-        locals,
-        writes: BTreeMap::new(),
-        bad: captured.clone(),
-    };
-    scan.visit_stmts(body);
-    let mut u32_set: BTreeSet<String> = scan
-        .writes
+fn collect_u32_locals(body: &[Stmt], scope: &FnScope) -> BTreeSet<String> {
+    let mut writes: BTreeMap<String, Vec<Expr>> = BTreeMap::new();
+    let mut bad = scope.captured.clone();
+    visit_local_writes_stmts_with(
+        body,
+        WriteScanMode::LOCAL_ONLY,
+        |name, kind, _| match kind {
+            LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) | LocalWrite::Assign(rhs)
+                if scope.locals.contains(name) =>
+            {
+                writes.entry(name.to_owned()).or_default().push(rhs.clone());
+            }
+            LocalWrite::CompoundAssign | LocalWrite::CatchBinding => {
+                bad.insert(name.to_owned());
+            }
+            _ => {}
+        },
+    );
+    let mut u32_set: BTreeSet<String> = writes
         .keys()
-        .filter(|k| !scan.bad.contains(*k))
+        .filter(|k| !bad.contains(*k))
         .cloned()
         .collect();
     loop {
         let remove: Vec<String> = u32_set
             .iter()
-            .filter(|k| !scan.writes[*k].iter().all(|e| is_u32_expr(e, &u32_set)))
+            .filter(|k| !writes[*k].iter().all(|e| is_u32_expr(e, &u32_set)))
             .cloned()
             .collect();
         if remove.is_empty() {
@@ -429,249 +335,116 @@ fn collect_u32_locals(
     u32_set
 }
 
-struct AssignedVarsCollector<'a>(&'a mut BTreeSet<String>);
-
-impl Visit for AssignedVarsCollector<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
-                self.0.insert(n.clone());
-                self.visit_expr(e);
-            }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    if let Some(e) = init {
-                        self.0.insert(n.clone());
-                        self.visit_expr(e);
-                    }
-                }
-            }
-            Stmt::TryCatch {
-                body,
-                binding,
-                handler,
-            } => {
-                self.0.insert(binding.clone());
-                self.visit_stmts(body);
-                self.visit_stmts(handler);
-            }
-            Stmt::FunctionDecl { .. } => {}
-            _ => walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, e: &Expr) {
-        match e {
-            Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
-                    self.0.insert(n.clone());
-                } else if let Expr::Member(obj, _) = lhs.as_ref() {
-                    if let Expr::Ident(n) = obj.as_ref() {
-                        self.0.insert(n.clone());
-                    }
-                }
-                self.visit_expr(lhs);
-                self.visit_expr(rhs);
-            }
-            Expr::Arrow(_, _) => {}
-            _ => walk_expr(self, e),
-        }
-    }
-}
-
 fn collect_assigned_vars_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
-    AssignedVarsCollector(out).visit_stmts(stmts);
-}
-
-struct BreakFinder<'a> {
-    label: &'a str,
-    found: bool,
-}
-
-impl Visit for BreakFinder<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        if self.found {
-            return;
+    collect_written_locals(stmts, out);
+    // Also record base objects whose properties are mutated (`w.start = ...`) so `range_fields`
+    // entries on them are conservatively killed.
+    jsast::visit_each_expr(stmts, |e| {
+        if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = e {
+            if let Expr::Member(obj, _) = lhs.as_ref() {
+                if let Expr::Ident(n) = obj.as_ref() {
+                    out.insert(n.clone());
+                }
+            }
         }
-        match stmt {
-            Stmt::Break(Some(l)) if l == self.label => self.found = true,
-            Stmt::FunctionDecl { .. } => {}
-            _ => walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, _: &Expr) {}
-}
-
-fn contains_break_to(stmt: &Stmt, label: &str) -> bool {
-    let mut finder = BreakFinder {
-        label,
-        found: false,
-    };
-    finder.visit_stmt(stmt);
-    finder.found
+    });
 }
 
 fn record_ascii_char_at(env: &mut SubEnv, root_s: String, idx_atom: IndexAtom) {
     env.valid_boundary
         .insert((root_s.clone(), idx_atom.clone()));
     env.lt_len.insert((root_s.clone(), idx_atom.clone()));
-    env.le_len.insert((root_s.clone(), idx_atom.clone()));
+    env.record_le_len(&root_s, idx_atom.clone());
     if let Some(next) = idx_atom.plus_one() {
         env.valid_boundary.insert((root_s.clone(), next.clone()));
-        env.le_len.insert((root_s.clone(), next.clone()));
-        env.lt_pairs.insert((idx_atom.clone(), next.clone()));
+        env.record_le_len(&root_s, next.clone());
         env.le_pairs.insert((idx_atom.clone(), next.clone()));
         if let IndexAtom::VarPlus(ref v, _) = idx_atom {
-            let v_atom = IndexAtom::Var(v.clone());
-            env.lt_pairs.insert((v_atom.clone(), next.clone()));
-            env.le_pairs.insert((v_atom, next));
+            env.le_pairs.insert((IndexAtom::Var(v.clone()), next));
         }
     }
     if let IndexAtom::Var(ref v) = idx_atom {
         if let Some(orig) = env.idx_alias.get(v).cloned() {
             env.valid_boundary.insert((root_s.clone(), orig.clone()));
             env.lt_len.insert((root_s.clone(), orig.clone()));
-            env.le_len.insert((root_s, orig));
+            env.record_le_len(&root_s, orig);
         }
     }
 }
 
-fn negate_cmp_op(op: jsast::BinOp) -> Option<jsast::BinOp> {
+fn negate_cmp_op(op: BinOp) -> Option<BinOp> {
     Some(match op {
-        jsast::BinOp::Lt => jsast::BinOp::Ge,
-        jsast::BinOp::Le => jsast::BinOp::Gt,
-        jsast::BinOp::Gt => jsast::BinOp::Le,
-        jsast::BinOp::Ge => jsast::BinOp::Lt,
-        jsast::BinOp::StrictEq => jsast::BinOp::StrictNe,
-        jsast::BinOp::StrictNe => jsast::BinOp::StrictEq,
+        BinOp::Lt => BinOp::Ge,
+        BinOp::Le => BinOp::Gt,
+        BinOp::Gt => BinOp::Le,
+        BinOp::Ge => BinOp::Lt,
+        BinOp::StrictEq => BinOp::StrictNe,
+        BinOp::StrictNe => BinOp::StrictEq,
         _ => return None,
     })
 }
 
-fn match_charcode_call<'a>(env: &SubEnv, e: &'a Expr) -> Option<(String, &'a Expr)> {
-    let Expr::Call(callee, args) = e else {
-        return None;
-    };
-    if args.len() != 1 {
-        return None;
-    }
-    let Expr::Member(obj, method) = callee.as_ref() else {
-        return None;
-    };
-    if method != "charCodeAt" {
-        return None;
-    }
-    let root_s = env.resolve_str(obj)?;
-    Some((root_s, &args[0]))
-}
-
-fn is_ascii_guard_num(op: jsast::BinOp, k: f64) -> bool {
+fn is_ascii_guard_num(op: BinOp, k: f64) -> bool {
     if !k.is_finite() || k.fract() != 0.0 || k < 0.0 {
         return false;
     }
     match op {
-        jsast::BinOp::StrictEq | jsast::BinOp::Le => k <= 127.0,
-        jsast::BinOp::Lt => (1.0..=128.0).contains(&k),
+        BinOp::StrictEq | BinOp::Le => k <= 127.0,
+        BinOp::Lt => (1.0..=128.0).contains(&k),
         _ => false,
     }
 }
 
 fn try_apply_charcode_guard(
     env: &mut SubEnv,
-    eff_op: jsast::BinOp,
+    eff_op: BinOp,
     l: &Expr,
     r: &Expr,
     u32_locals: &BTreeSet<String>,
 ) -> bool {
-    if let (Some((root_s, idx_e)), Expr::Num(k)) = (match_charcode_call(env, l), r) {
-        if is_ascii_guard_num(eff_op, *k) {
-            if let Some(atom) = env.resolve_u32_atom(idx_e, Some(&root_s), u32_locals) {
-                record_ascii_char_at(env, root_s, atom);
-            }
-        }
-        return true;
+    fn match_cc<'a>(env: &SubEnv, e: &'a Expr) -> Option<(String, &'a Expr)> {
+        let (recv, args) = match_method_call(e, "charCodeAt")?;
+        (args.len() == 1).then_some((env.resolve_str(recv)?, &args[0]))
     }
-    if let (Expr::Num(k), Some((root_s, idx_e))) = (l, match_charcode_call(env, r)) {
-        let flipped = match eff_op {
-            jsast::BinOp::StrictEq => jsast::BinOp::StrictEq,
-            jsast::BinOp::Gt => jsast::BinOp::Lt,
-            jsast::BinOp::Ge => jsast::BinOp::Le,
-            _ => return true,
-        };
-        if is_ascii_guard_num(flipped, *k) {
-            if let Some(atom) = env.resolve_u32_atom(idx_e, Some(&root_s), u32_locals) {
-                record_ascii_char_at(env, root_s, atom);
-            }
+    let (op, root_s, idx_e, k) = match (match_cc(env, l), r, l, match_cc(env, r)) {
+        (Some((s, idx)), Expr::Num(k), _, _) => (eff_op, s, idx, *k),
+        (_, _, Expr::Num(k), Some((s, idx))) => match flip_cmp_op(eff_op) {
+            Some(flipped) => (flipped, s, idx, *k),
+            None => return true,
+        },
+        _ => return false,
+    };
+    if is_ascii_guard_num(op, k) {
+        if let Some(atom) = env.resolve_u32_atom(idx_e, Some(&root_s), u32_locals) {
+            record_ascii_char_at(env, root_s, atom);
         }
-        return true;
     }
-    false
+    true
 }
 
-fn apply_nonneg_ident_guard(env: &mut SubEnv, eff_op: jsast::BinOp, l: &Expr, r: &Expr) {
-    match (eff_op, l, r) {
-        (jsast::BinOp::Ge, Expr::Ident(v), Expr::Num(k))
-        | (jsast::BinOp::Le, Expr::Num(k), Expr::Ident(v))
-            if *k >= 0.0 =>
-        {
-            env.ge_zero.insert(v.clone());
-            if *k > 0.0 {
-                env.gt_zero.insert(v.clone());
-            }
-        }
-        (jsast::BinOp::Gt, Expr::Ident(v), Expr::Num(k))
-        | (jsast::BinOp::Lt, Expr::Num(k), Expr::Ident(v))
-            if *k >= 0.0 =>
-        {
-            env.ge_zero.insert(v.clone());
+fn apply_nonneg_ident_guard(env: &mut SubEnv, eff_op: BinOp, l: &Expr, r: &Expr) {
+    let Some((op, v, k)) = (match (l, r) {
+        (Expr::Ident(v), Expr::Num(k)) => Some((eff_op, v, *k)),
+        (Expr::Num(k), Expr::Ident(v)) => flip_cmp_op(eff_op).map(|op| (op, v, *k)),
+        _ => None,
+    }) else {
+        return;
+    };
+    if k >= 0.0 && matches!(op, BinOp::Ge | BinOp::Gt) {
+        env.ge_zero.insert(v.clone());
+        if op == BinOp::Gt || k > 0.0 {
             env.gt_zero.insert(v.clone());
         }
-        _ => {}
     }
 }
 
-fn apply_atom_order_guard(env: &mut SubEnv, eff_op: jsast::BinOp, a: IndexAtom, b: IndexAtom) {
-    match eff_op {
-        jsast::BinOp::Lt => {
-            env.lt_pairs.insert((a.clone(), b.clone()));
-            env.le_pairs.insert((a.clone(), b.clone()));
-            if let IndexAtom::StrLen(s) = &b {
-                env.lt_len.insert((s.clone(), a.clone()));
-                env.le_len.insert((s.clone(), a.clone()));
-            }
-            if a == IndexAtom::Const(0) {
-                if let IndexAtom::Var(v) = b {
-                    env.gt_zero.insert(v);
-                }
-            }
-        }
-        jsast::BinOp::Le => {
-            env.le_pairs.insert((a.clone(), b.clone()));
-            if let IndexAtom::StrLen(s) = &b {
-                env.le_len.insert((s.clone(), a));
-            }
-        }
-        jsast::BinOp::Gt => {
-            env.lt_pairs.insert((b.clone(), a.clone()));
-            env.le_pairs.insert((b.clone(), a.clone()));
-            if let IndexAtom::StrLen(s) = &a {
-                env.lt_len.insert((s.clone(), b.clone()));
-                env.le_len.insert((s.clone(), b.clone()));
-            }
-            if b == IndexAtom::Const(0) {
-                if let IndexAtom::Var(v) = a {
-                    env.gt_zero.insert(v);
-                }
-            }
-        }
-        jsast::BinOp::Ge => {
-            env.le_pairs.insert((b.clone(), a.clone()));
-            if let IndexAtom::StrLen(s) = &a {
-                env.le_len.insert((s.clone(), b));
-            }
-        }
-        jsast::BinOp::StrictNe => {
+fn apply_atom_order_guard(env: &mut SubEnv, eff_op: BinOp, a: IndexAtom, b: IndexAtom) {
+    let (strict, lo, hi) = match eff_op {
+        BinOp::Lt => (true, a, b),
+        BinOp::Le => (false, a, b),
+        BinOp::Gt => (true, b, a),
+        BinOp::Ge => (false, b, a),
+        BinOp::StrictNe => {
             if b == IndexAtom::Const(0) {
                 if let IndexAtom::Var(v) = a {
                     env.gt_zero.insert(v);
@@ -681,21 +454,31 @@ fn apply_atom_order_guard(env: &mut SubEnv, eff_op: jsast::BinOp, a: IndexAtom, 
                     env.gt_zero.insert(v);
                 }
             }
+            return;
         }
-        _ => {}
+        _ => return,
+    };
+    env.le_pairs.insert((lo.clone(), hi.clone()));
+    if strict {
+        if let IndexAtom::StrLen(s) = &hi {
+            env.lt_len.insert((s.clone(), lo.clone()));
+        }
+        if lo == IndexAtom::Const(0) {
+            if let IndexAtom::Var(v) = hi {
+                env.gt_zero.insert(v);
+            }
+        }
     }
 }
 
 fn apply_guard(env: &mut SubEnv, cond: &Expr, positive: bool, u32_locals: &BTreeSet<String>) {
     match cond {
-        Expr::Unary(jsast::UnOp::Not, inner) => {
-            apply_guard(env, inner, !positive, u32_locals);
-        }
-        Expr::Binary(jsast::BinOp::And, l, r) if positive => {
+        Expr::Unary(UnOp::Not, inner) => apply_guard(env, inner, !positive, u32_locals),
+        Expr::Binary(BinOp::And, l, r) if positive => {
             apply_guard(env, l, true, u32_locals);
             apply_guard(env, r, true, u32_locals);
         }
-        Expr::Binary(jsast::BinOp::Or, l, r) if !positive => {
+        Expr::Binary(BinOp::Or, l, r) if !positive => {
             apply_guard(env, l, false, u32_locals);
             apply_guard(env, r, false, u32_locals);
         }
@@ -707,12 +490,9 @@ fn apply_guard(env: &mut SubEnv, cond: &Expr, positive: bool, u32_locals: &BTree
             } else {
                 return;
             };
-            // 1. Check `s.charCodeAt(idx) === K` (K < 128) or `< K` (K <= 128) or `<= K` (K <= 127).
             if try_apply_charcode_guard(env, eff_op, l, r, u32_locals) {
                 return;
             }
-            // 2. Ordering / nonzero guards between `u32` atoms (seed non-negative guards for
-            // parameter identifiers like `i >= 0` or `i > 0`).
             apply_nonneg_ident_guard(env, eff_op, l, r);
             if let (Some(a), Some(b)) = (
                 env.resolve_u32_atom(l, None, u32_locals),
@@ -725,88 +505,46 @@ fn apply_guard(env: &mut SubEnv, cond: &Expr, positive: bool, u32_locals: &BTree
     }
 }
 
-#[derive(Default)]
-struct CarriedFacts {
-    valid: Vec<String>,
-    lt_len: Vec<String>,
-    le_len: Vec<String>,
-    le_from: Vec<IndexAtom>,
-    lt_from: Vec<IndexAtom>,
-    le_to: Vec<IndexAtom>,
-    lt_to: Vec<IndexAtom>,
-}
-
-fn snapshot_carried_facts(env: &SubEnv, lhs: &str, atom: &IndexAtom) -> CarriedFacts {
-    let mut facts = CarriedFacts::default();
-    for (s, a) in &env.valid_boundary {
-        if a == atom && s != lhs {
-            facts.valid.push(s.clone());
-        }
-    }
+fn carry_atom_facts(
+    env: &SubEnv,
+    lhs: &str,
+    atom: &IndexAtom,
+) -> (Vec<String>, Vec<String>, Vec<IndexAtom>, Vec<IndexAtom>) {
+    let mut valid: Vec<String> = env
+        .valid_boundary
+        .iter()
+        .filter(|(s, a)| a == atom && s != lhs)
+        .map(|(s, _)| s.clone())
+        .collect();
     if let IndexAtom::Var(v) = atom {
         if let Some(orig) = env.idx_alias.get(v) {
-            for (s, a) in &env.valid_boundary {
-                if a == orig && s != lhs {
-                    facts.valid.push(s.clone());
-                }
-            }
+            valid.extend(
+                env.valid_boundary
+                    .iter()
+                    .filter(|(s, a)| a == orig && s != lhs)
+                    .map(|(s, _)| s.clone()),
+            );
         }
     }
-    for (s, a) in &env.lt_len {
-        if a == atom && s != lhs {
-            facts.lt_len.push(s.clone());
-        }
-    }
-    for (s, a) in &env.le_len {
-        if a == atom && s != lhs {
-            facts.le_len.push(s.clone());
-        }
-    }
-    for (a, b) in &env.le_pairs {
-        if b == atom && !a.mentions(lhs) {
-            facts.le_from.push(a.clone());
-        }
-        if a == atom && !b.mentions(lhs) {
-            facts.le_to.push(b.clone());
-        }
-    }
-    for (a, b) in &env.lt_pairs {
-        if b == atom && !a.mentions(lhs) {
-            facts.lt_from.push(a.clone());
-        }
-        if a == atom && !b.mentions(lhs) {
-            facts.lt_to.push(b.clone());
-        }
-    }
-    facts
-}
-
-fn apply_carried_facts(env: &mut SubEnv, lhs: &str, facts: CarriedFacts) {
-    let lhs_atom = IndexAtom::Var(lhs.to_owned());
-    for s in facts.valid {
-        env.record_valid_var_boundary(&s, lhs);
-    }
-    for s in facts.lt_len {
-        env.lt_len.insert((s.clone(), lhs_atom.clone()));
-        env.le_len.insert((s, lhs_atom.clone()));
-    }
-    for s in facts.le_len {
-        env.le_len.insert((s, lhs_atom.clone()));
-    }
-    for a in facts.le_from {
-        env.le_pairs.insert((a, lhs_atom.clone()));
-    }
-    for a in facts.lt_from {
-        env.lt_pairs.insert((a.clone(), lhs_atom.clone()));
-        env.le_pairs.insert((a, lhs_atom.clone()));
-    }
-    for b in facts.le_to {
-        env.le_pairs.insert((lhs_atom.clone(), b));
-    }
-    for b in facts.lt_to {
-        env.lt_pairs.insert((lhs_atom.clone(), b.clone()));
-        env.le_pairs.insert((lhs_atom.clone(), b));
-    }
+    let lt_len = env
+        .lt_len
+        .iter()
+        .filter(|(s, a)| a == atom && s != lhs)
+        .map(|(s, _)| s.clone())
+        .collect();
+    let le_from = env
+        .le_pairs
+        .iter()
+        .filter(|(a, b)| b == atom && !a.mentions(lhs))
+        .map(|(a, _)| a.clone())
+        .collect();
+    let le_to = env
+        .le_pairs
+        .iter()
+        .filter(|(a, b)| a == atom && !b.mentions(lhs))
+        .map(|(_, b)| b.clone())
+        .collect();
+    (valid, lt_len, le_from, le_to)
 }
 
 fn extract_range_fields(
@@ -845,19 +583,13 @@ fn update_env_for_assign(
     known_ascii: &BTreeSet<String>,
     mode: &mut WalkMode<'_>,
 ) {
-    // Compute pre-kill facts about `rhs`.
     let rhs_str_alias = match rhs {
         Expr::Ident(s) if s != lhs => Some(env.resolve_str_ident(s)),
-        _ => None,
-    };
-    let rhs_len_of = match rhs {
-        Expr::Member(obj, prop) if prop == "length" => env.resolve_str(obj),
         _ => None,
     };
     let rhs_range_fields = extract_range_fields(env, lhs, rhs, u32_locals);
     let rhs_atom = env.resolve_u32_atom(rhs, None, u32_locals);
 
-    // If verifying loop-invariant boundary candidates, check whether `rhs` preserves `(s, lhs)`.
     if let WalkMode::VerifyInv(inv) = mode {
         inv.retain(|(s, v)| {
             v != lhs
@@ -867,23 +599,13 @@ fn update_env_for_assign(
         });
     }
 
-    let carried = rhs_atom
-        .as_ref()
-        .map(|atom| snapshot_carried_facts(env, lhs, atom))
-        .unwrap_or_default();
+    let carried = rhs_atom.as_ref().map(|a| carry_atom_facts(env, lhs, a));
 
-    // Kill all old facts involving `lhs`.
     env.kill_var(lhs);
 
     if let Some(root_s) = rhs_str_alias {
         if root_s != lhs {
             env.str_alias.insert(lhs.to_owned(), root_s);
-        }
-    }
-    if let Some(root_s) = rhs_len_of {
-        if root_s != lhs {
-            env.len_alias.insert(lhs.to_owned(), root_s.clone());
-            env.record_valid_var_boundary(&root_s, lhs);
         }
     }
     for (field, atom) in rhs_range_fields {
@@ -899,7 +621,22 @@ fn update_env_for_assign(
             }
         }
     }
-    apply_carried_facts(env, lhs, carried);
+    if let Some((valid, lt_len, le_from, le_to)) = carried {
+        let lhs_atom = IndexAtom::Var(lhs.to_owned());
+        for s in valid {
+            env.record_valid_var_boundary(&s, lhs);
+        }
+        for s in lt_len {
+            env.lt_len.insert((s.clone(), lhs_atom.clone()));
+            env.record_le_len(&s, lhs_atom.clone());
+        }
+        for a in le_from {
+            env.le_pairs.insert((a, lhs_atom.clone()));
+        }
+        for b in le_to {
+            env.le_pairs.insert((lhs_atom.clone(), b));
+        }
+    }
 }
 
 fn try_rewrite_bstr_sub_call(
@@ -908,163 +645,127 @@ fn try_rewrite_bstr_sub_call(
     u32_locals: &BTreeSet<String>,
     known_ascii: &BTreeSet<String>,
 ) {
-    let Expr::Call(callee, args) = expr else {
+    let Some((member, args)) = rt_call(expr) else {
         return;
     };
-    let Some(member) = rt_member(callee) else {
+    let (tail_start, is_two_idx) = match (member, args.len()) {
+        ("bstr_sub", 4 | 5) => (3, true),
+        ("bstr_sub_from" | "bstr_sub_to", 3 | 4) => (2, false),
+        _ => return,
+    };
+    if !args[tail_start..].iter().all(jsast::is_droppable) {
+        return;
+    }
+    let Some(root_s) = env.resolve_str(&args[0]) else {
         return;
     };
-    let replacement = match (member, args.len()) {
-        ("bstr_sub", 4 | 5) => try_fold_sub(args, env, u32_locals, known_ascii),
-        ("bstr_sub_from", 3 | 4) => try_fold_sub_from(args, env, u32_locals, known_ascii),
-        ("bstr_sub_to", 3 | 4) => try_fold_sub_to(args, env, u32_locals, known_ascii),
-        _ => None,
+    let replacement = if is_two_idx {
+        let (Some(a), Some(b)) = (
+            env.resolve_u32_atom(&args[1], Some(&root_s), u32_locals),
+            env.resolve_u32_atom(&args[2], Some(&root_s), u32_locals),
+        ) else {
+            return;
+        };
+        if a == IndexAtom::Const(0)
+            && b == IndexAtom::Const(0)
+            && jsast::is_droppable(&args[0])
+            && jsast::is_droppable(&args[1])
+            && jsast::is_droppable(&args[2])
+        {
+            Some(jsast::string(""))
+        } else if a == IndexAtom::Const(0)
+            && b == IndexAtom::StrLen(root_s.clone())
+            && jsast::is_droppable(&args[1])
+            && jsast::is_droppable(&args[2])
+        {
+            Some(args[0].clone())
+        } else if env.is_valid_boundary_atom(known_ascii, &root_s, &a)
+            && env.is_valid_boundary_atom(known_ascii, &root_s, &b)
+            && env.is_le_atoms(&root_s, &a, &b)
+        {
+            Some(jsast::method_call(
+                args[0].clone(),
+                "slice",
+                vec![args[1].clone(), args[2].clone()],
+            ))
+        } else {
+            None
+        }
+    } else {
+        let Some(idx) = env.resolve_u32_atom(&args[1], Some(&root_s), u32_locals) else {
+            return;
+        };
+        if member == "bstr_sub_from" {
+            if idx == IndexAtom::Const(0) && jsast::is_droppable(&args[1]) {
+                Some(args[0].clone())
+            } else if env.is_valid_boundary_atom(known_ascii, &root_s, &idx) {
+                Some(jsast::method_call(
+                    args[0].clone(),
+                    "slice",
+                    vec![args[1].clone()],
+                ))
+            } else {
+                None
+            }
+        } else if idx == IndexAtom::Const(0)
+            && jsast::is_droppable(&args[0])
+            && jsast::is_droppable(&args[1])
+        {
+            Some(jsast::string(""))
+        } else if idx == IndexAtom::StrLen(root_s.clone()) && jsast::is_droppable(&args[1]) {
+            Some(args[0].clone())
+        } else if env.is_valid_boundary_atom(known_ascii, &root_s, &idx) {
+            Some(jsast::method_call(
+                args[0].clone(),
+                "slice",
+                vec![jsast::num(0), args[1].clone()],
+            ))
+        } else {
+            None
+        }
     };
     if let Some(new_expr) = replacement {
         *expr = new_expr;
     }
 }
 
-fn try_fold_sub(
-    args: &[Expr],
-    env: &SubEnv,
-    u32_locals: &BTreeSet<String>,
-    known_ascii: &BTreeSet<String>,
-) -> Option<Expr> {
-    if !jsast::is_droppable(&args[3]) || args.get(4).is_some_and(|l| !jsast::is_droppable(l)) {
-        return None;
-    }
-    let root_s = env.resolve_str(&args[0])?;
-    let a = env.resolve_u32_atom(&args[1], Some(&root_s), u32_locals)?;
-    let b = env.resolve_u32_atom(&args[2], Some(&root_s), u32_locals)?;
-    if a == IndexAtom::Const(0)
-        && b == IndexAtom::Const(0)
-        && jsast::is_droppable(&args[0])
-        && jsast::is_droppable(&args[1])
-        && jsast::is_droppable(&args[2])
-    {
-        return Some(jsast::string(""));
-    }
-    if a == IndexAtom::Const(0)
-        && b == IndexAtom::StrLen(root_s.clone())
-        && jsast::is_droppable(&args[1])
-        && jsast::is_droppable(&args[2])
-    {
-        return Some(args[0].clone());
-    }
-    if env.is_valid_boundary_atom(known_ascii, &root_s, &a)
-        && env.is_valid_boundary_atom(known_ascii, &root_s, &b)
-        && env.is_le_atoms(&root_s, &a, &b)
-    {
-        return Some(jsast::method_call(
-            args[0].clone(),
-            "slice",
-            vec![args[1].clone(), args[2].clone()],
-        ));
-    }
-    None
-}
-
-fn try_fold_sub_from(
-    args: &[Expr],
-    env: &SubEnv,
-    u32_locals: &BTreeSet<String>,
-    known_ascii: &BTreeSet<String>,
-) -> Option<Expr> {
-    if !jsast::is_droppable(&args[2]) || args.get(3).is_some_and(|l| !jsast::is_droppable(l)) {
-        return None;
-    }
-    let root_s = env.resolve_str(&args[0])?;
-    let a = env.resolve_u32_atom(&args[1], Some(&root_s), u32_locals)?;
-    if a == IndexAtom::Const(0) && jsast::is_droppable(&args[1]) {
-        return Some(args[0].clone());
-    }
-    if env.is_valid_boundary_atom(known_ascii, &root_s, &a) {
-        return Some(jsast::method_call(
-            args[0].clone(),
-            "slice",
-            vec![args[1].clone()],
-        ));
-    }
-    None
-}
-
-fn try_fold_sub_to(
-    args: &[Expr],
-    env: &SubEnv,
-    u32_locals: &BTreeSet<String>,
-    known_ascii: &BTreeSet<String>,
-) -> Option<Expr> {
-    if !jsast::is_droppable(&args[2]) || args.get(3).is_some_and(|l| !jsast::is_droppable(l)) {
-        return None;
-    }
-    let root_s = env.resolve_str(&args[0])?;
-    let b = env.resolve_u32_atom(&args[1], Some(&root_s), u32_locals)?;
-    if b == IndexAtom::Const(0) && jsast::is_droppable(&args[0]) && jsast::is_droppable(&args[1]) {
-        return Some(jsast::string(""));
-    }
-    if b == IndexAtom::StrLen(root_s.clone()) && jsast::is_droppable(&args[1]) {
-        return Some(args[0].clone());
-    }
-    if env.is_valid_boundary_atom(known_ascii, &root_s, &b) {
-        return Some(jsast::method_call(
-            args[0].clone(),
-            "slice",
-            vec![jsast::num(0), args[1].clone()],
-        ));
-    }
-    None
-}
-
-struct CandidateStrsCollector<'a> {
-    env: &'a SubEnv,
-    out: &'a mut BTreeSet<String>,
-}
-
-impl Visit for CandidateStrsCollector<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        if matches!(stmt, Stmt::FunctionDecl { .. }) {
-            return;
-        }
-        walk_stmt(self, stmt);
-    }
-
-    fn visit_expr(&mut self, e: &Expr) {
-        match e {
-            Expr::Member(obj, prop) if prop == "length" => {
-                if let Some(root_s) = self.env.resolve_str(obj) {
-                    self.out.insert(root_s);
-                }
-                self.visit_expr(obj);
-            }
-            Expr::Call(callee, args) => {
-                if let Expr::Member(obj, method) = callee.as_ref() {
-                    if method == "charCodeAt" {
-                        if let Some(root_s) = self.env.resolve_str(obj) {
-                            self.out.insert(root_s);
-                        }
-                    }
-                }
-                if matches!(
-                    rt_member(callee),
-                    Some("bstr_sub" | "bstr_sub_from" | "bstr_sub_to")
-                ) {
-                    if let Some(first) = args.first() {
-                        if let Some(root_s) = self.env.resolve_str(first) {
-                            self.out.insert(root_s);
-                        }
-                    }
-                }
-                walk_expr(self, e);
-            }
-            Expr::Arrow(_, _) => {}
-            _ => walk_expr(self, e),
-        }
-    }
-}
-
 fn collect_candidate_strs_stmts(stmts: &[Stmt], env: &SubEnv, out: &mut BTreeSet<String>) {
-    CandidateStrsCollector { env, out }.visit_stmts(stmts);
+    struct Collector<'a> {
+        env: &'a SubEnv,
+        out: &'a mut BTreeSet<String>,
+    }
+    impl Visit for Collector<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, e: &Expr) {
+            if matches!(e, Expr::Arrow(_, _)) {
+                return;
+            }
+            let str_arg = match e {
+                Expr::Member(obj, prop) if prop == "length" => Some(obj.as_ref()),
+                Expr::Call(callee, args) => match callee.as_ref() {
+                    Expr::Member(obj, m) if m == "charCodeAt" => Some(obj.as_ref()),
+                    _ if matches!(
+                        rt_member(callee),
+                        Some("bstr_sub" | "bstr_sub_from" | "bstr_sub_to")
+                    ) =>
+                    {
+                        args.first()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(root_s) = str_arg.and_then(|s| self.env.resolve_str(s)) {
+                self.out.insert(root_s);
+            }
+            walk_expr(self, e);
+        }
+    }
+    Collector { env, out }.visit_stmts(stmts);
 }
 
 struct ExprWalk<'a, 'b, 'c> {
@@ -1108,7 +809,7 @@ impl VisitMut for ExprWalk<'_, '_, '_> {
                 }
                 return;
             }
-            Expr::Binary(jsast::BinOp::And, l, r) => {
+            Expr::Binary(BinOp::And, l, r) => {
                 self.visit_expr_mut(l);
                 let mut r_env = self.env.clone();
                 apply_guard(&mut r_env, l, true, self.w.u32_locals);
@@ -1165,12 +866,12 @@ impl SubWalker<'_> {
             }
         }
         let mut candidate_strs: BTreeSet<String> = self.known_ascii.clone();
-        for s in env.len_alias.values().chain(env.str_alias.values()) {
-            candidate_strs.insert(s.clone());
-        }
-        for (s, _) in &env.valid_boundary {
-            candidate_strs.insert(s.clone());
-        }
+        candidate_strs.extend(env.str_alias.values().cloned());
+        candidate_strs.extend(env.idx_alias.values().filter_map(|a| match a {
+            IndexAtom::StrLen(s) => Some(s.clone()),
+            _ => None,
+        }));
+        candidate_strs.extend(env.valid_boundary.iter().map(|(s, _)| s.clone()));
         collect_candidate_strs_stmts(loop_body, env, &mut candidate_strs);
         for (v, atom) in &env.idx_alias {
             if *atom == IndexAtom::Const(0) && modified.contains(v) && !self.captured.contains(v) {
@@ -1255,20 +956,16 @@ impl SubWalker<'_> {
         self.walk_stmts(then_b, &mut then_env, active_inv, mode);
         let mut else_env = env.clone();
         apply_guard(&mut else_env, test, false, self.u32_locals);
-        let else_exits = if let Some(else_stmts) = else_b {
+        let else_exits = else_b.is_some_and(|else_stmts| {
             self.walk_stmts(else_stmts, &mut else_env, active_inv, mode);
             stmts_definitely_exit(else_stmts)
-        } else {
-            false
-        };
+        });
         let then_exits = stmts_definitely_exit(then_b);
-        if then_exits && !else_exits {
-            *env = else_env;
-        } else if else_exits && !then_exits {
-            *env = then_env;
-        } else {
-            *env = SubEnv::intersect(&then_env, &else_env);
-        }
+        *env = match (then_exits, else_exits) {
+            (true, false) => else_env,
+            (false, true) => then_env,
+            _ => SubEnv::intersect(&then_env, &else_env),
+        };
     }
 
     fn walk_switch(
@@ -1302,13 +999,15 @@ impl SubWalker<'_> {
         active_inv: &BTreeSet<(String, String)>,
         mode: &mut WalkMode<'_>,
     ) {
-        let is_loop = matches!(inner, Stmt::LoopForever(..) | Stmt::While(..));
-        if is_loop {
+        if matches!(inner, Stmt::LoopForever(..) | Stmt::While(..)) {
             self.walk_stmts(std::slice::from_mut(inner), env, active_inv, mode);
             return;
         }
         let pre = env.clone();
-        let has_break = contains_break_to(inner, label);
+        let has_break = any_local_stmt(
+            std::slice::from_ref(&*inner),
+            |s| matches!(s, Stmt::Break(Some(l)) if l == label),
+        );
         let mut modified = BTreeSet::new();
         if has_break {
             collect_assigned_vars_stmts(std::slice::from_ref(&*inner), &mut modified);
@@ -1338,11 +1037,11 @@ impl SubWalker<'_> {
         let mut handler_env = env.clone();
         handler_env.kill_vars_and_restore(&modified, active_inv);
         self.walk_stmts(handler, &mut handler_env, active_inv, mode);
-        if stmts_definitely_exit(handler) {
-            *env = try_env;
+        *env = if stmts_definitely_exit(handler) {
+            try_env
         } else {
-            *env = SubEnv::intersect(&try_env, &handler_env);
-        }
+            SubEnv::intersect(&try_env, &handler_env)
+        };
     }
 
     fn walk_stmts(
@@ -1409,22 +1108,28 @@ impl SubWalker<'_> {
 /// `s.slice(...)` (or `s` / `""`) whenever BOTH bounds (`0 <= start <= end <= s.length`) AND
 /// UTF-8 char boundaries at `start`/`end` are statically proven from dominating guards,
 /// `KnownAscii` provenance, or loop-invariant boundary induction.
-pub(in crate::lower::bstr) fn elide_proven_bstr_sub(
+pub(super) fn elide_proven_bstr_sub_in(
     body: &mut [Stmt],
+    scope: &FnScope,
     known_ascii: &BTreeSet<String>,
 ) {
-    let mut locals = BTreeSet::new();
-    collect_fn_locals(body, &mut locals);
-    let mut captured = BTreeSet::new();
-    collect_closure_captured(body, &locals, &mut captured);
-    let u32_locals = collect_u32_locals(body, &locals, &captured);
+    let u32_locals = collect_u32_locals(body, scope);
     let mut env = SubEnv::default();
     let empty_inv = BTreeSet::new();
     let mut mode = WalkMode::Rewrite;
     SubWalker {
         u32_locals: &u32_locals,
         known_ascii,
-        captured: &captured,
+        captured: &scope.captured,
     }
     .walk_stmts(body, &mut env, &empty_inv, &mut mode);
+}
+
+#[cfg(test)]
+pub(in crate::lower::bstr) fn elide_proven_bstr_sub(
+    body: &mut [Stmt],
+    known_ascii: &BTreeSet<String>,
+) {
+    let scope = FnScope::scan(&[], body);
+    elide_proven_bstr_sub_in(body, &scope, known_ascii);
 }

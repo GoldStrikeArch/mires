@@ -158,7 +158,7 @@ done < <(
 touch_compiler=0
 touch_cli=0
 touch_runtime=0
-touch_mires_build=0
+touch_ecosystem=0
 touch_crates=()
 touch_scripts=()
 
@@ -185,6 +185,11 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 		add_crate rcgjs-object
 		add_crate jsc-link
 		;;
+	mires-jir-ssa/* | mires-jsast/* | jsc-runtime/*)
+		touch_compiler=1
+		add_crate "${f%%/*}"
+		add_crate jsc-link
+		;;
 	jsc-link/*)
 		touch_compiler=1
 		add_crate jsc-link
@@ -199,6 +204,7 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 	runtime/*)
 		touch_compiler=1
 		touch_runtime=1
+		add_crate jsc-runtime
 		;;
 	cargo-mires/*)
 		touch_cli=1
@@ -206,12 +212,25 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 		;;
 	mires-build/*)
 		touch_cli=1
-		touch_mires_build=1
 		add_crate mires-build
 		;;
-	mires-config/* | mires-marker-abi/* | mires-js/* | mires/* | mires-web/* | mires-react-macro/* | mires-react/* | mires-bindgen/* | js-extern-macro/* | js-macro/* | test-node/*)
+	mires-config/* | test-node/*)
 		touch_cli=1
 		add_crate "${f%%/*}"
+		;;
+	mires-marker-abi/* | mires-js/* | mires/* | js-extern-macro/* | js-macro/*)
+		touch_cli=1
+		touch_ecosystem=1
+		add_crate "${f%%/*}"
+		;;
+	ecosystem/*)
+		touch_ecosystem=1
+		case "$f" in
+		ecosystem/mires-bindgen/*)
+			touch_cli=1
+			add_crate cargo-mires
+			;;
+		esac
 		;;
 	mires-std/* | mires-test/* | examples/* | oracle/*)
 		touch_cli=1
@@ -219,7 +238,7 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 	Cargo.toml | Cargo.lock)
 		touch_compiler=1
 		touch_cli=1
-		touch_mires_build=1
+		touch_ecosystem=1
 		;;
 	scripts/*.mjs)
 		touch_runtime=1
@@ -239,8 +258,8 @@ if [ "$run_all" -eq 1 ]; then
 	touch_compiler=1
 	touch_cli=1
 	touch_runtime=1
-	touch_mires_build=1
-	for c in rcgjs-object jsc-link cargo-mires mires-build; do
+	touch_ecosystem=1
+	for c in rcgjs-object mires-jir-ssa mires-jsast jsc-runtime jsc-link cargo-mires mires-build; do
 		add_crate "$c"
 	done
 fi
@@ -255,7 +274,7 @@ if [ "${#touch_crates[@]}" -gt 0 ]; then
 	crates_label="${touch_crates[*]}"
 fi
 
-echo "==> [fast-gate] base=$base_ref changed=${#changed_files[@]} buckets=(compiler=$touch_compiler cli=$touch_cli runtime=$touch_runtime) crates=($crates_label)"
+echo "==> [fast-gate] base=$base_ref changed=${#changed_files[@]} buckets=(compiler=$touch_compiler cli=$touch_cli runtime=$touch_runtime ecosystem=$touch_ecosystem) crates=($crates_label)"
 
 # 1. Always: formatting + workspace clippy + shell syntax check on touched scripts.
 step "cargo fmt --all --check"
@@ -263,8 +282,13 @@ cargo fmt --all --check
 
 step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
-if [ "$touch_mires_build" -eq 1 ]; then
-	cargo clippy -p mires-build --all-features --all-targets -- -D warnings
+
+if [ "$touch_ecosystem" -eq 1 ]; then
+	step "cargo fmt --manifest-path ecosystem/Cargo.toml --all --check"
+	cargo fmt --manifest-path ecosystem/Cargo.toml --all --check
+
+	step "cargo clippy --manifest-path ecosystem/Cargo.toml --workspace --all-targets -- -D warnings"
+	cargo clippy --manifest-path ecosystem/Cargo.toml --workspace --all-targets -- -D warnings
 fi
 
 if [ "${#touch_scripts[@]}" -gt 0 ]; then
@@ -289,6 +313,11 @@ if [ "${#touch_crates[@]}" -gt 0 ]; then
 	done
 	step "cargo ${test_args[*]} (RCGJS_WITNESS_CHECK=1)"
 	RCGJS_WITNESS_CHECK=1 cargo "${test_args[@]}"
+fi
+
+if [ "$touch_ecosystem" -eq 1 ]; then
+	step "cargo test --manifest-path ecosystem/Cargo.toml --workspace"
+	cargo test --manifest-path ecosystem/Cargo.toml --workspace
 fi
 
 # 3. Runtime / JS harness tests if runtime/shim.js or scripts/*.mjs changed.

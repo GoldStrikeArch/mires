@@ -15,11 +15,11 @@ use rcgjs_object::index_vec::{Idx, IndexVec};
 use crate::analysis::graph::WorklistSolver;
 use crate::analysis::program_index::{FuncIdx, ProgramIndex};
 use crate::analysis::refs::{self, RefScan};
+use crate::analysis::std_index::StdCrateIndex;
 use crate::item::{JsName, LinkItem};
 use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, Proj, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, BodySemantic, CallSemantic, Callee, CastKind, ConstTree, ItemId, StandardOperation,
-    TypeId,
+    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, ItemId, StandardOperation, TypeId,
 };
 use crate::jir::types::{RepresentationCandidate, TypeKind, TypeTable, VariantDescriptor};
 use crate::jir::{Interns, StrId};
@@ -187,12 +187,22 @@ where
 
     // Locate authentic `core::str::slice_error_fail` if live and keeping its standard 4-arg ABI,
     // plus authenticated `core::slice::{reverse,revswap,starts_with,ends_with}` items.
-    let slice_error_fail = find_slice_error_fail(input, &get_interns);
+    let std_index = StdCrateIndex::discover_from_funcs(
+        input.funcs.iter().filter_map(|(name, &func)| {
+            (input.defined.contains(name)
+                && input.live.contains(name)
+                && !input.repr.bodies.contains_key(name))
+            .then_some((name, func))
+        }),
+        input.table,
+        &get_interns,
+    );
+    let slice_error_fail = find_slice_error_fail(input, &std_index, &get_interns);
     if let Some(fail_name) = &slice_error_fail {
         // Outlined `StrIndex` jumps directly to `slice_error_fail` without modifying JIR calls.
         open_names.insert(fail_name.clone());
     }
-    let core_slice_items = find_core_slice_items(input, &get_interns);
+    let core_slice_items = find_core_slice_items(input, &std_index, &get_interns);
 
     // 2. Build per-function value metadata, intra-procedural rules, and direct call edges.
     let mut incoming_calls: IndexVec<FuncIdx, Vec<Vec<(FuncIdx, ValueId)>>> =
@@ -1565,76 +1575,15 @@ struct CoreSliceItems {
 /// Authenticates live `core::slice::<impl [T]>::{reverse,reverse::revswap,starts_with,ends_with}`
 /// items via an unforgeable unique `core` `StableCrateId`, origin metadata, and exact JIR
 /// parameter/return types, propagating authenticated IDs to any `bstr_abi` synthetic clones.
-fn find_core_slice_items<'a, F>(input: &AsciiInput<'a>, get_interns: &F) -> CoreSliceItems
+fn find_core_slice_items<'a, F>(
+    input: &AsciiInput<'a>,
+    std_index: &StdCrateIndex,
+    get_interns: &F,
+) -> CoreSliceItems
 where
     F: Fn(&JsName) -> Option<&'a Interns>,
 {
-    let is_core_std_op = |op: StandardOperation| {
-        op.is_str()
-            || op.is_fast_str_op()
-            || matches!(
-                op,
-                StandardOperation::SliceSwap
-                    | StandardOperation::SliceSort
-                    | StandardOperation::SliceSortCmp
-                    | StandardOperation::F64FromStr
-                    | StandardOperation::F32FromStr
-                    | StandardOperation::FormatArgumentNewDisplay
-                    | StandardOperation::FormatArgsNew
-            )
-    };
-    let mut std_core_crates = BTreeSet::new();
-    let mut named_core_crates = BTreeSet::new();
-    for (name, func) in input.funcs {
-        if !input.defined.contains(name)
-            || !input.live.contains(name)
-            || input.repr.bodies.contains_key(name)
-        {
-            continue;
-        }
-        if let Some(item) = input.table.get(name) {
-            if matches!(
-                item.jir.body.as_ref().map(|b| b.semantic),
-                Some(BodySemantic::Standard(op)) if is_core_std_op(op)
-            ) {
-                std_core_crates.insert(func.item.definition.crate_id);
-            }
-            if item.crate_name == "core" {
-                if let Some(interns) = get_interns(name) {
-                    let (origin_crate, _) =
-                        crate::lower::semantic_ops::item_origin_info(item, interns);
-                    if origin_crate == "core" {
-                        named_core_crates.insert(func.item.definition.crate_id);
-                    }
-                }
-            }
-        }
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                if let OpKind::Call {
-                    callee: Callee::Direct { item, .. },
-                    function: None,
-                    semantic: CallSemantic::Standard(std_op),
-                    host: None,
-                    ..
-                } = &op.kind
-                {
-                    if is_core_std_op(*std_op) {
-                        std_core_crates.insert(item.definition.crate_id);
-                    }
-                }
-            }
-        }
-    }
-    let core_crate_ids = if !std_core_crates.is_empty() {
-        std_core_crates
-    } else {
-        named_core_crates
-    };
-    if core_crate_ids.len() != 1 {
-        return CoreSliceItems::default();
-    }
-    let Some(&core_crate_id) = core_crate_ids.iter().next() else {
+    let Some(core_crate_id) = std_index.unique_core_crate() else {
         return CoreSliceItems::default();
     };
 
@@ -1764,40 +1713,19 @@ where
     out
 }
 
-/// Locates the unique live `core::str::slice_error_fail` item authenticated by `StrIndex`
-/// callees' `StableCrateId` (`core` by Rust coherence/orphan rules), origin metadata, and exact
-/// 4-parameter `(s: &str, start: usize, end: usize, $loc) -> !` ABI without a flat call shape.
-fn find_slice_error_fail<'a, F>(input: &AsciiInput<'a>, get_interns: &F) -> Option<JsName>
+/// Locates the unique live `core::str::slice_error_fail` item authenticated by rustc-tagged
+/// `core` operations' `StableCrateId` (`core` by Rust coherence/orphan rules), origin metadata,
+/// and exact 4-parameter `(s: &str, start: usize, end: usize, $loc) -> !` ABI without a flat call
+/// shape.
+fn find_slice_error_fail<'a, F>(
+    input: &AsciiInput<'a>,
+    std_index: &StdCrateIndex,
+    get_interns: &F,
+) -> Option<JsName>
 where
     F: Fn(&JsName) -> Option<&'a Interns>,
 {
-    let mut core_crate_ids = BTreeSet::new();
-    for (name, func) in input.funcs {
-        if !input.defined.contains(name)
-            || !input.live.contains(name)
-            || input.repr.bodies.contains_key(name)
-        {
-            continue;
-        }
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                if let OpKind::Call {
-                    callee: Callee::Direct { item, .. },
-                    function: None,
-                    semantic: CallSemantic::Standard(StandardOperation::StrIndex),
-                    host: None,
-                    ..
-                } = &op.kind
-                {
-                    core_crate_ids.insert(item.definition.crate_id);
-                }
-            }
-        }
-    }
-    if core_crate_ids.len() != 1 {
-        return None;
-    }
-    let core_crate_id = *core_crate_ids.iter().next()?;
+    let core_crate_id = std_index.unique_str_index_core_crate()?;
 
     let mut candidates = Vec::new();
     for (name, func) in input.funcs {
@@ -1981,8 +1909,8 @@ fn is_ascii_const(
 )]
 mod tests {
     use super::*;
+    use mires_jir_ssa::repr::{FuncBuilder, RTerm};
     use rcgjs_object::item::{ItemKind, ItemMap, LinkJir};
-    use rcgjs_object::jir::repr::{FuncBuilder, RTerm};
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use rcgjs_object::jir::types::{
         FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalForm, TypeDescriptor, TypeMeta,
@@ -2025,18 +1953,12 @@ mod tests {
 
     fn test_interns() -> (Interns, StrId, StrId, StrId, StrId) {
         let mut interns = Interns::new();
-        interns.strings.push("ascii".to_owned());
-        let ascii_str = StrId(0);
-        interns.strings.push("é😀".to_owned());
-        let non_ascii_str = StrId(1);
-        interns.strings.push("None".to_owned());
-        let none_str = StrId(2);
-        interns.strings.push("Some".to_owned());
-        let some_str = StrId(3);
-        interns.strings.push("callee".to_owned());
-        let callee_link = StrId(4);
-        interns.strings.push("helper".to_owned());
-        let helper_link = StrId(5);
+        let ascii_str = interns.intern_str("ascii");
+        let non_ascii_str = interns.intern_str("é😀");
+        let none_str = interns.intern_str("None");
+        let some_str = interns.intern_str("Some");
+        let callee_link = interns.intern_str("callee");
+        let helper_link = interns.intern_str("helper");
 
         interns.types.insert(desc(STR_PRIM, TypeKind::Str));
         interns.types.insert(desc(
@@ -2177,12 +2099,9 @@ mod tests {
     #[test]
     fn sound_across_callers_loops_exports_cycles_and_preserve_ops() {
         let (mut interns, ascii_id, wide_id, callee_link, helper_link) = test_interns();
-        let cycle_str = StrId(interns.strings.len() as u32);
-        interns.strings.push("cycle".to_owned());
-        let mixed_str = StrId(interns.strings.len() as u32);
-        interns.strings.push("mixed".to_owned());
-        let exported_str = StrId(interns.strings.len() as u32);
-        interns.strings.push("exported".to_owned());
+        let cycle_str = interns.intern_str("cycle");
+        let mixed_str = interns.intern_str("mixed");
+        let exported_str = interns.intern_str("exported");
         let o = OriginId(0);
 
         // `callee(p: &str) -> &str`: called only with ASCII, trims & returns &str -> KnownAscii.
@@ -2532,8 +2451,7 @@ mod tests {
         let mut caller_func = caller_b.finish();
         caller_func.values[int_str].carrier = Carrier::HostString;
 
-        let fail_path = StrId(interns.strings.len() as u32);
-        interns.strings.push("str::slice_error_fail".to_owned());
+        let fail_path = interns.intern_str("str::slice_error_fail");
 
         // Also test live `core::str::slice_error_fail` detection.
         let mut fail_b = FuncBuilder::new(
@@ -2645,12 +2563,8 @@ mod tests {
     #[test]
     fn slice_error_fail_rejects_lexical_and_crate_name_spoofs() {
         let (mut interns, ascii_id, _, _, helper_link) = test_interns();
-        let fail_path = StrId(interns.strings.len() as u32);
-        interns.strings.push("str::slice_error_fail".to_owned());
-        let core_fail_path = StrId(interns.strings.len() as u32);
-        interns
-            .strings
-            .push("core::str::slice_error_fail".to_owned());
+        let fail_path = interns.intern_str("str::slice_error_fail");
+        let core_fail_path = interns.intern_str("core::str::slice_error_fail");
         let o = OriginId(0);
 
         let mut caller_b = FuncBuilder::new(item_id(5), sig(vec![], STR_REF, false));

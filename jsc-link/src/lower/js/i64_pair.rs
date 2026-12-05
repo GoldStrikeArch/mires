@@ -10,18 +10,20 @@
 //! `i128` and `u128` remain canonical `BigInt`, and explicit JS FFI / public export / memory /
 //! aggregate boundaries convert seamlessly between `(lo, hi)` and canonical 64-bit `BigInt`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rcgjs_object::item::{ItemMap, JsName, LinkItem, Linkage};
-use rcgjs_object::jir::semantic::BinaryOp;
-use rcgjs_object::jir::types::{TypeId, TypeKind, TypeTable};
-use rcgjs_object::jsast::{
-    self, ArrowBody, BinOp as JsBinOp, Expr, Stmt, UnOp as JsUnOp, Visit, VisitMut,
+use mires_jir_ssa::repr::{
+    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
 };
+use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt, UnOp as JsUnOp};
+use rcgjs_object::index_vec::IndexVec;
+use rcgjs_object::item::{ItemMap, JsName, LinkItem, Linkage};
+use rcgjs_object::jir::semantic::{BinaryOp, Callee, CastKind, ConstTree, DropGlue};
+use rcgjs_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;
 use rcgjs_object::opts::Profile;
 
-use super::function::LoweringFacts;
+use super::super::plan::Plan;
 use super::JsCx;
 
 pub const HELPER_HI: &str = "$__mires_i64_hi";
@@ -693,6 +695,171 @@ pub fn div_rem_pair(
     let (bind, lo_var) = cx.temp(call);
     stmts.push(bind);
     (lo_var, jsast::id(HELPER_HI))
+}
+
+/// Computes BOTH quotient `(q_lo, q_hi)` and remainder `(r_lo, r_hi)` for a fused same-block
+/// 64-bit `Div` + `Rem` pair on identical operands, folding constants, power-of-two divisors,
+/// small unsigned constant divisors (under non-`ReleaseSize` optimization), and 32-bit zero-high
+/// unsigned division inline, and otherwise issuing ONE call to `$__mires_i64_{u,s}divrem`.
+pub fn div_rem_both_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    signed: bool,
+    (al, ah): (Expr, Expr),
+    (bl, bh): (Expr, Expr),
+) -> ((Expr, Expr), (Expr, Expr)) {
+    if let (Some(blo), Some(bhi)) = (const_i32(&bl), const_i32(&bh)) {
+        let bv = u64::from(blo as u32) | (u64::from(bhi as u32) << 32);
+        if bv != 0 {
+            if let (Some(alo), Some(ahi)) = (const_i32(&al), const_i32(&ah)) {
+                let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
+                if !(signed && av == (i64::MIN as u64) && bv == u64::MAX) {
+                    let (q, r) = if signed {
+                        (
+                            ((av as i64) / (bv as i64)) as u64,
+                            ((av as i64) % (bv as i64)) as u64,
+                        )
+                    } else {
+                        (av / bv, av % bv)
+                    };
+                    return (literal_pair(u128::from(q)), literal_pair(u128::from(r)));
+                }
+            }
+            if bv == 1 {
+                return ((al, ah), (jsast::num(0.0), jsast::num(0.0)));
+            }
+            if !signed && bhi == 0 && (blo as u32).is_power_of_two() {
+                let b_u32 = blo as u32;
+                let (al, ah) = materialize_pair(cx, stmts, (al, ah));
+                let q = shr_pair(
+                    cx,
+                    stmts,
+                    false,
+                    (al.clone(), ah),
+                    jsast::num(f64::from(b_u32.trailing_zeros())),
+                );
+                let mask = jsast::num(f64::from((b_u32 - 1) as i32));
+                let (rlo, _) = bitwise_pair(
+                    JsBinOp::BitAnd,
+                    (al, jsast::num(0.0)),
+                    (mask, jsast::num(0.0)),
+                );
+                return (q, (rlo, jsast::num(0.0)));
+            }
+            if !signed && blo == 0 && (bhi as u32).is_power_of_two() {
+                let bhi_u32 = bhi as u32;
+                let (al, ah) = materialize_pair(cx, stmts, (al, ah));
+                let q = shr_pair(
+                    cx,
+                    stmts,
+                    false,
+                    (al.clone(), ah.clone()),
+                    jsast::num(f64::from(32 + bhi_u32.trailing_zeros())),
+                );
+                let mask = jsast::num(f64::from((bhi_u32 - 1) as i32));
+                let (rhi, _) = bitwise_pair(
+                    JsBinOp::BitAnd,
+                    (ah, jsast::num(0.0)),
+                    (mask, jsast::num(0.0)),
+                );
+                return (q, (al, rhi));
+            }
+            // Compile-time small positive unsigned constant divisor `2 <= v <= 2^21`:
+            // `(uah % v) * 2^32 + ual < 2^21 * 2^32 = 2^53` and `qlu * v < 2^53`, so both
+            // quotient and remainder are 100% exact in IEEE-754 f64 with one division per limb.
+            if !signed
+                && bhi == 0
+                && cx.opts.is_optimized()
+                && cx.opts.profile != Some(Profile::ReleaseSize)
+            {
+                let v = blo as u32;
+                if (2..=2_097_152).contains(&v) {
+                    let v_expr = jsast::num(f64::from(v));
+                    if const_i32(&ah) == Some(0) {
+                        discard_effect(stmts, ah);
+                        let ual = materialize(cx, stmts, jsast::u32_wrap(al));
+                        let ql = materialize(
+                            cx,
+                            stmts,
+                            jsast::i32_wrap(jsast::binary(
+                                JsBinOp::Div,
+                                ual.clone(),
+                                v_expr.clone(),
+                            )),
+                        );
+                        let rl = jsast::i32_wrap(jsast::binary(
+                            JsBinOp::Sub,
+                            ual,
+                            jsast::binary(JsBinOp::Mul, ql.clone(), v_expr),
+                        ));
+                        return ((ql, jsast::num(0.0)), (rl, jsast::num(0.0)));
+                    }
+                    let uah = materialize(cx, stmts, jsast::u32_wrap(ah));
+                    let qh = materialize(
+                        cx,
+                        stmts,
+                        jsast::i32_wrap(jsast::binary(JsBinOp::Div, uah.clone(), v_expr.clone())),
+                    );
+                    let r0 = jsast::binary(
+                        JsBinOp::Sub,
+                        uah,
+                        jsast::binary(JsBinOp::Mul, qh.clone(), v_expr.clone()),
+                    );
+                    let mid = materialize(
+                        cx,
+                        stmts,
+                        jsast::binary(
+                            JsBinOp::Add,
+                            jsast::binary(JsBinOp::Mul, r0, jsast::num(4_294_967_296.0)),
+                            jsast::u32_wrap(al),
+                        ),
+                    );
+                    let qlu = materialize(
+                        cx,
+                        stmts,
+                        jsast::u32_wrap(jsast::binary(JsBinOp::Div, mid.clone(), v_expr.clone())),
+                    );
+                    let ql = jsast::i32_wrap(qlu.clone());
+                    let rl = jsast::i32_wrap(jsast::binary(
+                        JsBinOp::Sub,
+                        mid,
+                        jsast::binary(JsBinOp::Mul, qlu, v_expr),
+                    ));
+                    return ((ql, qh), (rl, jsast::num(0.0)));
+                }
+            }
+        }
+    }
+    if !signed && const_i32(&ah) == Some(0) && const_i32(&bh) == Some(0) {
+        discard_effect(stmts, ah);
+        discard_effect(stmts, bh);
+        let u = materialize(cx, stmts, jsast::u32_wrap(al));
+        let v = materialize(cx, stmts, jsast::u32_wrap(bl));
+        let qu = materialize(
+            cx,
+            stmts,
+            jsast::u32_wrap(jsast::binary(JsBinOp::Div, u.clone(), v.clone())),
+        );
+        let ql = jsast::i32_wrap(qu.clone());
+        let rl = jsast::i32_wrap(jsast::binary(
+            JsBinOp::Sub,
+            u,
+            jsast::binary(JsBinOp::Mul, qu, v),
+        ));
+        return ((ql, jsast::num(0.0)), (rl, jsast::num(0.0)));
+    }
+    let helper = if signed {
+        HELPER_SDIVREM
+    } else {
+        HELPER_UDIVREM
+    };
+    let call = jsast::call(jsast::id(helper), vec![al, ah, bl, bh]);
+    let (bind, qlo) = cx.temp(call);
+    stmts.push(bind);
+    (
+        (qlo, jsast::id(HELPER_HI)),
+        (jsast::id(HELPER_RL), jsast::id(HELPER_RH)),
+    )
 }
 
 /// Emits `expr` as a statement when it may have side effects (calls, assignments, raw JS).
@@ -1670,6 +1837,1620 @@ pub fn bits_pair_to_f64((lo, hi): (Expr, Expr)) -> Expr {
     jsast::call(jsast::id(HELPER_BITS_TO_F64), vec![lo, hi])
 }
 
+// ---------------------------------------------------------------------------------------------
+// Per-function typed SSA analyses for `i64`/`u64`:
+//   1. Non-escaping `[u64; N]` / `[i64; N]` array `(lo, hi)` scalarization (`PairArrayAnalysis`)
+//   2. BigInt-native passthrough `ValueId`s (`bigint_native`)
+//   3. Same-block `Div` + `Rem` fusion (`fused_divrem`)
+// ---------------------------------------------------------------------------------------------
+
+/// Maximum array length eligible for per-slot `(arr$k$lo, arr$k$hi)` scalarization.
+const MAX_SCALAR_ARRAY_LEN: usize = 32;
+
+/// Maximum array length eligible for paired `Int32Array(N)` `(arr$lo, arr$hi)` lowering.
+const MAX_PAIR_ARRAY_LEN: usize = 256;
+
+/// Backing storage root of a scalarized non-escaping `[u64; N]` / `[i64; N]` array.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) enum PairArrayRoot {
+    /// An unboxed storage cell of type `[u64; N]` / `[i64; N]`.
+    Cell(CellId),
+    /// A non-parameter SSA value of type `[u64; N]` / `[i64; N]`.
+    Value(ValueId),
+}
+
+/// Physical JavaScript storage chosen for a scalarized `[u64; N]` / `[i64; N]` array.
+#[derive(Clone, Debug)]
+pub(super) enum PairArrayStorage {
+    /// Constant-indexed only (`1 <= len <= 32`): each accessed slot `k` lives in two signed-`Int32`
+    /// JS locals `(arr$k$lo, arr$k$hi)`.
+    ScalarSlots {
+        slots: BTreeMap<usize, (String, String)>,
+    },
+    /// Dynamically indexed (or `32 < len <= 256`): lives in two `Int32Array(len)` JS locals
+    /// `(arr$lo, arr$hi)`.
+    TypedArrays { lo_arr: String, hi_arr: String },
+}
+
+/// Lowering metadata for one scalarized non-escaping `[u64; N]` / `[i64; N]` array.
+#[derive(Clone, Debug)]
+pub(super) struct PairArrayInfo {
+    pub len: usize,
+    pub elem_ty: TypeId,
+    pub storage: PairArrayStorage,
+    /// For `PairArrayRoot::Cell`, whether every `CellAlloc` is immediately followed in the same
+    /// block by a `CellStore` before any other op on the cell (so `CellAlloc` can omit redundant
+    /// `Int32Array` allocation).
+    pub skip_alloc_init: bool,
+}
+
+/// How an element pointer (`&u64` / `&mut u64` / `&i64` / `&mut i64`) indexes into its scalarized
+/// array root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PairArrayElemIndex {
+    /// Compile-time constant index `0 <= k < len`.
+    Const(usize),
+    /// Runtime `usize` index evaluated inline from `ValueId` at its single `Deref`/`StoreThrough`.
+    InlineDynamic(ValueId),
+    /// Runtime `usize` index captured into the JS local of `ValueId` at its definition site.
+    CapturedDynamic(ValueId),
+}
+
+/// Scalarized element pointer descriptor keyed by the pointer's `ValueId`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PairArrayElemPtr {
+    pub root: PairArrayRoot,
+    pub index: PairArrayElemIndex,
+}
+
+/// How a non-inline dynamic element pointer initializes its captured index local at its def site.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DynElemPtrInit {
+    FromIndexValue(ValueId),
+    FromCapturedPtr(ValueId),
+}
+
+/// Per-function analysis results for non-escaping `[u64; N]` / `[i64; N]` array scalarization.
+#[derive(Clone, Debug, Default)]
+pub(super) struct PairArrayAnalysis {
+    pub arrays: BTreeMap<PairArrayRoot, PairArrayInfo>,
+    /// `Move` aliases of a `PairArrayRoot::Value` (emit nothing at definition).
+    pub whole_val_aliases: BTreeMap<ValueId, PairArrayRoot>,
+    /// Whole-array `&[u64; N]` / `&mut [u64; N]` pointers to a scalarized root.
+    pub whole_ptrs: BTreeMap<ValueId, PairArrayRoot>,
+    /// Element `&u64` / `&mut u64` / `&i64` / `&mut i64` pointers into a scalarized root.
+    pub elem_ptrs: BTreeMap<ValueId, PairArrayElemPtr>,
+    /// Initialization sources for non-inline dynamic element pointers (`CapturedDynamic`).
+    pub dyn_ptr_inits: BTreeMap<ValueId, DynElemPtrInit>,
+    /// Single-use whole-array initializers (`Repeat`/`Aggregate`/`Const`/inline `Copy`) consumed
+    /// directly by a `CellStore`/`StoreThrough` into a scalarized root without allocating a JS array.
+    pub virtual_inits: BTreeSet<ValueId>,
+}
+
+impl PairArrayAnalysis {
+    pub(super) fn get(&self, root: PairArrayRoot) -> Option<&PairArrayInfo> {
+        self.arrays.get(&root)
+    }
+
+    pub(super) fn is_skipped_decl(&self, v: ValueId) -> bool {
+        self.arrays.contains_key(&PairArrayRoot::Value(v))
+            || self.whole_val_aliases.contains_key(&v)
+            || self.whole_ptrs.contains_key(&v)
+            || self.virtual_inits.contains(&v)
+            || self.elem_ptrs.get(&v).is_some_and(
+                |ep| !matches!(ep.index, PairArrayElemIndex::CapturedDynamic(c) if c == v),
+            )
+    }
+}
+
+/// Metadata attached to the first op of a fused same-block `(Div, Rem)` pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FusedDivRemFirst {
+    pub partner: ValueId,
+    pub first_is_rem: bool,
+    pub assign_partner_eagerly: bool,
+}
+
+/// Participation role of a `BinaryOp::{Div, Rem}` result in same-block divrem fusion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FusedDivRemRole {
+    First(FusedDivRemFirst),
+    Second { assigned_eagerly: bool },
+}
+
+/// Consolidated per-function `i64`/`u64` SSA analyses built once when constructing [`JsCx`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct I64FuncAnalysis {
+    pub pair_arrays: PairArrayAnalysis,
+    pub bigint_native: BTreeSet<ValueId>,
+    pub fused_divrem: BTreeMap<ValueId, FusedDivRemRole>,
+    pub setfield_bases: BTreeSet<ValueId>,
+}
+
+/// Precomputed per-function SSA use/def tables shared by the `i64_pair` analyses.
+struct FuncUseIndex {
+    val_uses: Vec<Vec<(RBlockId, usize)>>,
+    term_used: Vec<bool>,
+    cell_ops: Vec<Vec<(RBlockId, usize)>>,
+    setfield_bases: BTreeSet<ValueId>,
+}
+
+impl FuncUseIndex {
+    fn build(func: &Func) -> Self {
+        let mut val_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); func.values.len()];
+        let mut term_used = vec![false; func.values.len()];
+        let mut cell_ops: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); func.cells.len()];
+        let mut setfield_bases = BTreeSet::new();
+
+        for (bi, block) in func.blocks.iter_enumerated() {
+            block.term.for_each_use(|u| {
+                if let Some(slot) = term_used.get_mut(u.0 as usize) {
+                    *slot = true;
+                }
+            });
+            for (oi, op) in block.all_ops().enumerate() {
+                op.kind.for_each_use(|u| {
+                    if let Some(list) = val_uses.get_mut(u.0 as usize) {
+                        if list.last().copied() != Some((bi, oi)) {
+                            list.push((bi, oi));
+                        }
+                    }
+                });
+                match &op.kind {
+                    OpKind::SetField { base, .. } => {
+                        setfield_bases.insert(*base);
+                    }
+                    OpKind::CellAlloc(c)
+                    | OpKind::CellLoad(c)
+                    | OpKind::CellStore { cell: c, .. }
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } => {
+                        if let Some(list) = cell_ops.get_mut(c.0 as usize) {
+                            if list.last().copied() != Some((bi, oi)) {
+                                list.push((bi, oi));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self {
+            val_uses,
+            term_used,
+            cell_ops,
+            setfield_bases,
+        }
+    }
+}
+
+/// Runs the three typed `i64`/`u64` SSA analyses in dependency order:
+/// 1. Non-escaping `[u64; N]` / `[i64; N]` array scalarization,
+/// 2. BigInt-native passthrough `ValueId` detection (respecting scalarized arrays),
+/// 3. Same-block `Div` + `Rem` fusion.
+pub(super) fn analyze_i64_function(
+    func: &Func,
+    plan: &Plan,
+    table: &TypeTable,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    carried_pairs: &BTreeMap<ValueId, super::rvalue::CarriedPair>,
+    abi: Option<&crate::plan::abi_flat::AbiPlan>,
+    target_abi: Option<&crate::plan::abi_flat::FlatSig>,
+) -> I64FuncAnalysis {
+    let uses = FuncUseIndex::build(func);
+    let pair_arrays = analyze_pair_arrays(func, plan, table, defs, &uses);
+    let bigint_native = compute_bigint_native(&BigIntNativeCx {
+        func,
+        table,
+        defs,
+        carried_pairs,
+        abi,
+        target_abi,
+        uses: &uses,
+        pair_arrays: &pair_arrays,
+    });
+    let fused_divrem = compute_fused_divrem(func, plan, table, defs, carried_pairs, &uses);
+    I64FuncAnalysis {
+        pair_arrays,
+        bigint_native,
+        fused_divrem,
+        setfield_bases: uses.setfield_bases,
+    }
+}
+
+/// Returns `Some((signed, len, elem_ty))` if `ty` is a fixed-size `[u64; N]` / `[i64; N]` array
+/// with `1 <= N <= MAX_PAIR_ARRAY_LEN` whose elements are non-union 64-bit integers.
+fn pair_array_ty_info(table: &TypeTable, ty: TypeId) -> Option<(bool, usize, TypeId)> {
+    let TypeKind::Array { element, length } = &table.get(ty)?.kind else {
+        return None;
+    };
+    if *length == 0 || *length > MAX_PAIR_ARRAY_LEN as u64 {
+        return None;
+    }
+    if table.crosses_transparent_union(*element) {
+        return None;
+    }
+    let signed = i64_signedness(table, *element)?;
+    Some((signed, *length as usize, *element))
+}
+
+/// Resolves a compile-time `usize` / integer constant index from a `ValueId`.
+fn const_usize_index(
+    func: &Func,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    mut v: ValueId,
+    len: usize,
+) -> Option<usize> {
+    for _ in 0..8 {
+        let (bi, oi) = defs.get(v).copied().flatten()?;
+        let op = func.blocks.get(RBlockId(bi))?.op(oi as usize)?;
+        match &op.kind {
+            OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                let idx = usize::try_from(*bits).ok()?;
+                return (idx < len).then_some(idx);
+            }
+            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Checks whether `tail` consists solely of transparent `Proj::Field` projections preserving an
+/// `i64`/`u64` type.
+fn trailing_transparent_i64_fields(table: &TypeTable, mut ty: TypeId, tail: &[Proj]) -> bool {
+    for step in tail {
+        let Proj::Field {
+            field,
+            ty: field_ty,
+        } = *step
+        else {
+            return false;
+        };
+        let is_transparent = table
+            .field(ty, None, field)
+            .is_some_and(|fd| fd.key == FieldKey::Transparent);
+        if !is_transparent || !is_i64(table, field_ty) {
+            return false;
+        }
+        ty = field_ty;
+    }
+    true
+}
+
+/// Classifies a single array indexing projection step (plus optional trailing transparent `i64`
+/// fields) into either a compile-time slot `k < len` or a runtime index `ValueId`.
+enum RawArrayStep {
+    Const(usize),
+    Dynamic(ValueId),
+}
+
+fn classify_array_elem_path(
+    func: &Func,
+    table: &TypeTable,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    elem_ty: TypeId,
+    len: usize,
+    path: &[Proj],
+) -> Option<RawArrayStep> {
+    let (first, tail) = path.split_first()?;
+    if !trailing_transparent_i64_fields(table, elem_ty, tail) {
+        return None;
+    }
+    match *first {
+        Proj::ConstantIndex {
+            offset, from_end, ..
+        } => {
+            let idx = if from_end {
+                (len as u64).checked_sub(offset)? as usize
+            } else {
+                usize::try_from(offset).ok()?
+            };
+            (idx < len).then_some(RawArrayStep::Const(idx))
+        }
+        Proj::Index(idx_val) => {
+            if let Some(k) = const_usize_index(func, defs, idx_val, len) {
+                Some(RawArrayStep::Const(k))
+            } else {
+                Some(RawArrayStep::Dynamic(idx_val))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ElemPtrOrigin {
+    Const(usize),
+    DynamicDirect(ValueId),
+    DynamicAlias(ValueId),
+}
+
+struct PairArrayCandidate {
+    len: usize,
+    skip_alloc_init: bool,
+    whole_vals: BTreeSet<ValueId>,
+    whole_ptrs: BTreeSet<ValueId>,
+    elem_ptrs: BTreeMap<ValueId, ElemPtrOrigin>,
+    const_slots: BTreeSet<usize>,
+    has_dynamic_index: bool,
+    store_sources: Vec<(RBlockId, usize, ValueId)>,
+}
+
+struct PairArrayAnalyzeCx<'a> {
+    func: &'a Func,
+    plan: &'a Plan,
+    table: &'a TypeTable,
+    defs: &'a IndexVec<ValueId, Option<(u32, u32)>>,
+    uses: &'a FuncUseIndex,
+}
+
+struct PairArrayWorklist {
+    len: usize,
+    elem_ty: TypeId,
+    whole_vals: BTreeSet<ValueId>,
+    whole_ptrs: BTreeSet<ValueId>,
+    elem_ptrs: BTreeMap<ValueId, ElemPtrOrigin>,
+    const_slots: BTreeSet<usize>,
+    has_dynamic_index: bool,
+    has_elem_access: bool,
+    skip_alloc_init: bool,
+    store_sources: Vec<(RBlockId, usize, ValueId)>,
+    q_vals: Vec<ValueId>,
+    q_whole_ptrs: Vec<ValueId>,
+    q_elem_ptrs: Vec<ValueId>,
+}
+
+impl PairArrayWorklist {
+    fn new(len: usize, elem_ty: TypeId) -> Self {
+        Self {
+            len,
+            elem_ty,
+            whole_vals: BTreeSet::new(),
+            whole_ptrs: BTreeSet::new(),
+            elem_ptrs: BTreeMap::new(),
+            const_slots: BTreeSet::new(),
+            has_dynamic_index: false,
+            has_elem_access: false,
+            skip_alloc_init: false,
+            store_sources: Vec::new(),
+            q_vals: Vec::new(),
+            q_whole_ptrs: Vec::new(),
+            q_elem_ptrs: Vec::new(),
+        }
+    }
+
+    fn record_borrow(
+        &mut self,
+        cx: &PairArrayAnalyzeCx<'_>,
+        res: ValueId,
+        path: &[Proj],
+    ) -> Option<()> {
+        if cx.plan.physical_slots.contains(&res) || cx.plan.physical_slices.contains(&res) {
+            return None;
+        }
+        if path.is_empty() {
+            if self.whole_ptrs.insert(res) {
+                self.q_whole_ptrs.push(res);
+            }
+            return Some(());
+        }
+        let step =
+            classify_array_elem_path(cx.func, cx.table, cx.defs, self.elem_ty, self.len, path)?;
+        let origin = match step {
+            RawArrayStep::Const(k) => {
+                self.const_slots.insert(k);
+                ElemPtrOrigin::Const(k)
+            }
+            RawArrayStep::Dynamic(idx_v) => {
+                self.has_dynamic_index = true;
+                ElemPtrOrigin::DynamicDirect(idx_v)
+            }
+        };
+        self.elem_ptrs.insert(res, origin);
+        self.q_elem_ptrs.push(res);
+        Some(())
+    }
+
+    fn seed(&mut self, cx: &PairArrayAnalyzeCx<'_>, root: PairArrayRoot) -> Option<()> {
+        match root {
+            PairArrayRoot::Value(v) => {
+                self.whole_vals.insert(v);
+                self.q_vals.push(v);
+            }
+            PairArrayRoot::Cell(cell) => {
+                let ops = &cx.uses.cell_ops[cell.0 as usize];
+                let mut saw_alloc = false;
+                let mut all_allocs_have_store = true;
+                for (pos, &(bi, oi)) in ops.iter().enumerate() {
+                    let op = cx.func.blocks[bi].op(oi)?;
+                    match &op.kind {
+                        OpKind::CellAlloc(c) if *c == cell => {
+                            saw_alloc = true;
+                            let next_is_same_block_store =
+                                ops.get(pos + 1).is_some_and(|&(nbi, noi)| {
+                                    nbi == bi
+                                        && matches!(
+                                            cx.func.blocks[nbi].op(noi).map(|o| &o.kind),
+                                            Some(OpKind::CellStore { cell: sc, .. }) if *sc == cell
+                                        )
+                                });
+                            if !next_is_same_block_store {
+                                all_allocs_have_store = false;
+                            }
+                        }
+                        OpKind::CellStore { cell: c, v } if *c == cell => {
+                            self.store_sources.push((bi, oi, *v));
+                        }
+                        OpKind::Drop {
+                            root: Root::Cell(c),
+                            glue: DropGlue::None,
+                            ..
+                        } if *c == cell => {}
+                        OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            path,
+                            ..
+                        } if *c == cell => {
+                            self.record_borrow(cx, op.result?, path)?;
+                        }
+                        _ => return None,
+                    }
+                }
+                self.skip_alloc_init = saw_alloc && all_allocs_have_store;
+            }
+        }
+        Some(())
+    }
+
+    fn drain_vals(&mut self, cx: &PairArrayAnalyzeCx<'_>) -> Option<()> {
+        while let Some(w) = self.q_vals.pop() {
+            if cx.uses.term_used[w.0 as usize] {
+                return None;
+            }
+            for &(bi, oi) in &cx.uses.val_uses[w.0 as usize] {
+                let op = cx.func.blocks[bi].op(oi)?;
+                match &op.kind {
+                    OpKind::Move(src) if *src == w => {
+                        let res = op.result?;
+                        if self.whole_vals.insert(res) {
+                            self.q_vals.push(res);
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if *r == w && path.is_empty() => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    } if *r == w => {
+                        self.record_borrow(cx, op.result?, path)?;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn drain_whole_ptrs(&mut self, cx: &PairArrayAnalyzeCx<'_>) -> Option<()> {
+        while let Some(p) = self.q_whole_ptrs.pop() {
+            if cx.uses.term_used[p.0 as usize] {
+                return None;
+            }
+            for &(bi, oi) in &cx.uses.val_uses[p.0 as usize] {
+                let op = cx.func.blocks[bi].op(oi)?;
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == p => {
+                        let res = op.result?;
+                        if cx.plan.physical_slots.contains(&res)
+                            || cx.plan.physical_slices.contains(&res)
+                        {
+                            return None;
+                        }
+                        if self.whole_ptrs.insert(res) {
+                            self.q_whole_ptrs.push(res);
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if *r == p && path.is_empty() => {}
+                    OpKind::StoreThrough { ptr, v } if *ptr == p && *v != p => {
+                        self.store_sources.push((bi, oi, *v));
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    } if *r == p => {
+                        let (Proj::Deref, rest) = path.split_first()? else {
+                            return None;
+                        };
+                        self.record_borrow(cx, op.result?, rest)?;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn drain_elem_ptrs(&mut self, cx: &PairArrayAnalyzeCx<'_>) -> Option<()> {
+        while let Some(ep) = self.q_elem_ptrs.pop() {
+            if cx.uses.term_used[ep.0 as usize] {
+                return None;
+            }
+            let origin = *self.elem_ptrs.get(&ep)?;
+            if !cx.uses.val_uses[ep.0 as usize].is_empty()
+                && !cx.plan.inline.contains(&ep)
+                && !cx.plan.names.contains_key(&ep)
+            {
+                return None;
+            }
+            let next_origin = match origin {
+                ElemPtrOrigin::Const(k) => ElemPtrOrigin::Const(k),
+                ElemPtrOrigin::DynamicDirect(_) | ElemPtrOrigin::DynamicAlias(_) => {
+                    ElemPtrOrigin::DynamicAlias(ep)
+                }
+            };
+            for &(bi, oi) in &cx.uses.val_uses[ep.0 as usize] {
+                let op = cx.func.blocks[bi].op(oi)?;
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == ep => {
+                        let res = op.result?;
+                        if cx.plan.physical_slots.contains(&res)
+                            || cx.plan.physical_slices.contains(&res)
+                        {
+                            return None;
+                        }
+                        self.elem_ptrs.insert(res, next_origin);
+                        self.q_elem_ptrs.push(res);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    } if *r == ep => {
+                        let (Proj::Deref, rest) = path.split_first()? else {
+                            return None;
+                        };
+                        let pt = super::value::pointee_of(cx.table, cx.func.values[ep].ty)
+                            .unwrap_or(self.elem_ty);
+                        if !trailing_transparent_i64_fields(cx.table, pt, rest) {
+                            return None;
+                        }
+                        let res = op.result?;
+                        if cx.plan.physical_slots.contains(&res)
+                            || cx.plan.physical_slices.contains(&res)
+                        {
+                            return None;
+                        }
+                        self.elem_ptrs.insert(res, next_origin);
+                        self.q_elem_ptrs.push(res);
+                    }
+                    OpKind::Deref(ptr) if *ptr == ep => {
+                        if !is_i64(cx.table, cx.func.values[op.result?].ty) {
+                            return None;
+                        }
+                        self.has_elem_access = true;
+                    }
+                    OpKind::StoreThrough { ptr, v } if *ptr == ep && *v != ep => {
+                        if !is_i64(cx.table, cx.func.values[*v].ty) {
+                            return None;
+                        }
+                        self.has_elem_access = true;
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if *r == ep && path.is_empty() => {}
+                    _ => return None,
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn analyze_one_pair_array(
+    cx: &PairArrayAnalyzeCx<'_>,
+    root: PairArrayRoot,
+    len: usize,
+    elem_ty: TypeId,
+) -> Option<PairArrayCandidate> {
+    let mut wl = PairArrayWorklist::new(len, elem_ty);
+    wl.seed(cx, root)?;
+    while !wl.q_vals.is_empty() || !wl.q_whole_ptrs.is_empty() || !wl.q_elem_ptrs.is_empty() {
+        wl.drain_vals(cx)?;
+        wl.drain_whole_ptrs(cx)?;
+        wl.drain_elem_ptrs(cx)?;
+    }
+    if !wl.has_elem_access {
+        return None;
+    }
+    if wl.store_sources.iter().any(|(_, _, v)| {
+        wl.whole_vals.contains(v) || wl.whole_ptrs.contains(v) || wl.elem_ptrs.contains_key(v)
+    }) {
+        return None;
+    }
+    Some(PairArrayCandidate {
+        len,
+        skip_alloc_init: wl.skip_alloc_init,
+        whole_vals: wl.whole_vals,
+        whole_ptrs: wl.whole_ptrs,
+        elem_ptrs: wl.elem_ptrs,
+        const_slots: wl.const_slots,
+        has_dynamic_index: wl.has_dynamic_index,
+        store_sources: wl.store_sources,
+    })
+}
+
+fn alloc_unique_pair_base(
+    preferred: &str,
+    reserved: &mut HashSet<String>,
+    slots: Option<&BTreeSet<usize>>,
+) -> String {
+    let collides = |base: &str, reserved: &HashSet<String>| match slots {
+        Some(ks) => ks.iter().any(|k| {
+            reserved.contains(&format!("{base}${k}$lo"))
+                || reserved.contains(&format!("{base}${k}$hi"))
+        }),
+        None => {
+            reserved.contains(&format!("{base}$lo")) || reserved.contains(&format!("{base}$hi"))
+        }
+    };
+    let mut base = preferred.to_owned();
+    let mut suffix = 0u32;
+    while collides(&base, reserved) {
+        suffix += 1;
+        base = format!("{preferred}$pa{suffix}");
+    }
+    match slots {
+        Some(ks) => {
+            for k in ks {
+                reserved.insert(format!("{base}${k}$lo"));
+                reserved.insert(format!("{base}${k}$hi"));
+            }
+        }
+        None => {
+            reserved.insert(format!("{base}$lo"));
+            reserved.insert(format!("{base}$hi"));
+        }
+    }
+    base
+}
+
+fn is_const_pair_array_tree(tree: &ConstTree, len: usize) -> bool {
+    match tree {
+        ConstTree::Aggregate(elems) | ConstTree::Slice(elems) => elems.len() == len,
+        ConstTree::Unit => true,
+        _ => false,
+    }
+}
+
+fn analyze_pair_arrays(
+    func: &Func,
+    plan: &Plan,
+    table: &TypeTable,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    uses: &FuncUseIndex,
+) -> PairArrayAnalysis {
+    let mut out = PairArrayAnalysis::default();
+    let mut reserved: HashSet<String> = plan.globals.iter().cloned().collect();
+    reserved.extend(plan.names.values().cloned());
+    reserved.extend(plan.cell_names.values().cloned());
+    reserved.extend(plan.copy_temps.iter().cloned());
+    reserved.extend(plan.invoke_names.values().cloned());
+    if let Some(exc) = &plan.exception_name {
+        reserved.insert(exc.clone());
+    }
+    if let Some(catch) = &plan.catch_name {
+        reserved.insert(catch.clone());
+    }
+
+    let mut candidate_roots: Vec<(PairArrayRoot, usize, TypeId)> = Vec::new();
+    for (ci, cell_def) in func.cells.iter().enumerate() {
+        let cell = CellId(ci as u32);
+        if cell_def.boxed || !plan.cell_names.contains_key(&cell) {
+            continue;
+        }
+        if let Some((_, len, elem_ty)) = pair_array_ty_info(table, cell_def.ty) {
+            candidate_roots.push((PairArrayRoot::Cell(cell), len, elem_ty));
+        }
+    }
+    let param_set: BTreeSet<ValueId> = func.params.iter().copied().collect();
+    for (vi, vdef) in func.values.iter().enumerate() {
+        let v = ValueId(vi as u32);
+        if param_set.contains(&v)
+            || vdef.carrier != Carrier::Baseline
+            || defs.get(v).copied().flatten().is_none()
+        {
+            continue;
+        }
+        if let Some((bi, oi)) = defs[v] {
+            if let Some(Op {
+                kind: OpKind::Move(src),
+                ..
+            }) = func.blocks[RBlockId(bi)].op(oi as usize)
+            {
+                if defs.get(*src).copied().flatten().is_some()
+                    && pair_array_ty_info(table, func.values[*src].ty).is_some()
+                {
+                    continue;
+                }
+            }
+        }
+        if let Some((_, len, elem_ty)) = pair_array_ty_info(table, vdef.ty) {
+            candidate_roots.push((PairArrayRoot::Value(v), len, elem_ty));
+        }
+    }
+
+    let acx = PairArrayAnalyzeCx {
+        func,
+        plan,
+        table,
+        defs,
+        uses,
+    };
+    for (root, len, elem_ty) in candidate_roots {
+        if let PairArrayRoot::Value(v) = root {
+            if out.whole_val_aliases.contains_key(&v) || out.virtual_inits.contains(&v) {
+                continue;
+            }
+        }
+        let Some(cand) = analyze_one_pair_array(&acx, root, len, elem_ty) else {
+            continue;
+        };
+        let preferred = match root {
+            PairArrayRoot::Cell(c) => plan
+                .cell_names
+                .get(&c)
+                .cloned()
+                .unwrap_or_else(|| format!("$pc{}", c.0)),
+            PairArrayRoot::Value(v) => plan
+                .names
+                .get(&v)
+                .cloned()
+                .unwrap_or_else(|| format!("$pa{}", v.0)),
+        };
+        let storage = if !cand.has_dynamic_index && len <= MAX_SCALAR_ARRAY_LEN {
+            let base = alloc_unique_pair_base(&preferred, &mut reserved, Some(&cand.const_slots));
+            let slots = cand
+                .const_slots
+                .iter()
+                .map(|&k| (k, (format!("{base}${k}$lo"), format!("{base}${k}$hi"))))
+                .collect();
+            PairArrayStorage::ScalarSlots { slots }
+        } else {
+            let base = alloc_unique_pair_base(&preferred, &mut reserved, None);
+            PairArrayStorage::TypedArrays {
+                lo_arr: format!("{base}$lo"),
+                hi_arr: format!("{base}$hi"),
+            }
+        };
+
+        // Resolve element pointer index modes (fixpoint over alias DAG).
+        let mut resolved: BTreeMap<ValueId, PairArrayElemIndex> = BTreeMap::new();
+        for (&ep, &origin) in &cand.elem_ptrs {
+            match origin {
+                ElemPtrOrigin::Const(k) => {
+                    resolved.insert(ep, PairArrayElemIndex::Const(k));
+                }
+                ElemPtrOrigin::DynamicDirect(idx_v) => {
+                    if plan.inline.contains(&ep) {
+                        resolved.insert(ep, PairArrayElemIndex::InlineDynamic(idx_v));
+                    } else {
+                        resolved.insert(ep, PairArrayElemIndex::CapturedDynamic(ep));
+                        out.dyn_ptr_inits
+                            .insert(ep, DynElemPtrInit::FromIndexValue(idx_v));
+                    }
+                }
+                ElemPtrOrigin::DynamicAlias(_) => {}
+            }
+        }
+        let mut progress = true;
+        while progress && resolved.len() < cand.elem_ptrs.len() {
+            progress = false;
+            for (&ep, &origin) in &cand.elem_ptrs {
+                if resolved.contains_key(&ep) {
+                    continue;
+                }
+                if let ElemPtrOrigin::DynamicAlias(parent) = origin {
+                    let Some(&parent_idx) = resolved.get(&parent) else {
+                        continue;
+                    };
+                    if plan.inline.contains(&ep) {
+                        resolved.insert(ep, parent_idx);
+                    } else {
+                        resolved.insert(ep, PairArrayElemIndex::CapturedDynamic(ep));
+                        match parent_idx {
+                            PairArrayElemIndex::InlineDynamic(idx_v) => {
+                                out.dyn_ptr_inits
+                                    .insert(ep, DynElemPtrInit::FromIndexValue(idx_v));
+                            }
+                            PairArrayElemIndex::CapturedDynamic(cap_v) => {
+                                out.dyn_ptr_inits
+                                    .insert(ep, DynElemPtrInit::FromCapturedPtr(cap_v));
+                            }
+                            PairArrayElemIndex::Const(_) => {}
+                        }
+                    }
+                    progress = true;
+                }
+            }
+        }
+        if resolved.len() != cand.elem_ptrs.len() {
+            continue;
+        }
+
+        // Adopt single-use pure array initializers consumed only by a whole-array store to `root`.
+        for (store_bi, store_oi, src_v) in cand.store_sources {
+            if uses.term_used[src_v.0 as usize] || uses.val_uses[src_v.0 as usize].len() != 1 {
+                continue;
+            }
+            let Some((def_bi, def_oi)) = defs.get(src_v).copied().flatten() else {
+                continue;
+            };
+            if RBlockId(def_bi) != store_bi || (def_oi as usize) >= store_oi {
+                continue;
+            }
+            let Some(def_op) = func.blocks[store_bi].op(def_oi as usize) else {
+                continue;
+            };
+            let eligible_init = match &def_op.kind {
+                OpKind::Repeat { count, .. } => *count as usize == len,
+                OpKind::Aggregate { fields, .. } => fields.len() == len,
+                OpKind::Const(tree) => is_const_pair_array_tree(tree, len),
+                OpKind::Copy(_) => plan.inline.contains(&src_v),
+                _ => false,
+            };
+            if !eligible_init {
+                continue;
+            }
+            let order_safe = plan.inline.contains(&src_v)
+                || ((def_oi as usize) + 1..store_oi).all(|mid| {
+                    func.blocks[store_bi]
+                        .op(mid)
+                        .is_some_and(|op| match op.result {
+                            None => matches!(
+                                op.kind,
+                                OpKind::Drop {
+                                    glue: DropGlue::None,
+                                    ..
+                                }
+                            ),
+                            Some(mid_res) => {
+                                plan.inline.contains(&mid_res)
+                                    || cand.whole_ptrs.contains(&mid_res)
+                                    || cand.whole_vals.contains(&mid_res)
+                                    || matches!(
+                                        resolved.get(&mid_res),
+                                        Some(PairArrayElemIndex::Const(_))
+                                    )
+                            }
+                        })
+                });
+            if order_safe {
+                out.virtual_inits.insert(src_v);
+            }
+        }
+
+        for w in cand.whole_vals {
+            if root != PairArrayRoot::Value(w) {
+                out.whole_val_aliases.insert(w, root);
+            }
+        }
+        for p in cand.whole_ptrs {
+            out.whole_ptrs.insert(p, root);
+        }
+        for (ep, index) in resolved {
+            out.elem_ptrs.insert(ep, PairArrayElemPtr { root, index });
+        }
+        out.arrays.insert(
+            root,
+            PairArrayInfo {
+                len: cand.len,
+                elem_ty,
+                storage,
+                skip_alloc_init: cand.skip_alloc_init,
+            },
+        );
+    }
+    out
+}
+
+struct BigIntNativeCx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    defs: &'a IndexVec<ValueId, Option<(u32, u32)>>,
+    carried_pairs: &'a BTreeMap<ValueId, super::rvalue::CarriedPair>,
+    abi: Option<&'a crate::plan::abi_flat::AbiPlan>,
+    target_abi: Option<&'a crate::plan::abi_flat::FlatSig>,
+    uses: &'a FuncUseIndex,
+    pair_arrays: &'a PairArrayAnalysis,
+}
+
+fn is_carried_overflow_root(
+    func: &Func,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    carried_pairs: &BTreeMap<ValueId, super::rvalue::CarriedPair>,
+    mut v: ValueId,
+) -> bool {
+    for _ in 0..8 {
+        if carried_pairs.contains_key(&v) {
+            return true;
+        }
+        let Some((bi, oi)) = defs.get(v).copied().flatten() else {
+            return false;
+        };
+        let Some(op) = func
+            .blocks
+            .get(RBlockId(bi))
+            .and_then(|b| b.op(oi as usize))
+        else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            _ => return false,
+        }
+    }
+    carried_pairs.contains_key(&v)
+}
+
+/// Identifies `i64`/`u64` SSA values that remain canonical JS `BigInt` end-to-end because both
+/// their producer and every consumer are BigInt-native (avoiding redundant unpack -> repack pairs).
+fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
+    let BigIntNativeCx {
+        func,
+        table,
+        defs,
+        carried_pairs,
+        abi,
+        target_abi,
+        uses,
+        pair_arrays,
+    } = *cx;
+    let entry_i64_pair_params: BTreeSet<usize> = target_abi
+        .map(|sig| sig.i64_pair_jir_positions().into_iter().collect())
+        .unwrap_or_default();
+    let target_returns_i64_pair = target_abi
+        .and_then(|sig| sig.result.as_ref())
+        .is_some_and(|r| r.is_i64_pair());
+
+    let call_returns_i64_pair = |op: &Op| -> bool {
+        let OpKind::Call {
+            callee: Callee::Direct { item, .. },
+            host: None,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        abi.and_then(|a| a.call_signature(*item))
+            .and_then(|sig| sig.result.as_ref())
+            .is_some_and(|r| r.is_i64_pair())
+    };
+
+    let mut set: BTreeSet<ValueId> = BTreeSet::new();
+
+    // 1. Seed candidate BigInt-native producers (direct and propagated).
+    for (pos, &param) in func.params.iter().enumerate() {
+        if !entry_i64_pair_params.contains(&pos)
+            && func.values[param].carrier == Carrier::Baseline
+            && is_i64(table, func.values[param].ty)
+            && !uses.setfield_bases.contains(&param)
+        {
+            set.insert(param);
+        }
+    }
+    for block in &func.blocks {
+        if block.id.0 > 0 {
+            for &param in &block.params {
+                if func.values[param].carrier == Carrier::Baseline
+                    && is_i64(table, func.values[param].ty)
+                    && !uses.setfield_bases.contains(&param)
+                {
+                    set.insert(param);
+                }
+            }
+        }
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            if func.values[res].carrier != Carrier::Baseline
+                || !is_i64(table, func.values[res].ty)
+                || uses.setfield_bases.contains(&res)
+            {
+                continue;
+            }
+            let eligible_def = match &op.kind {
+                OpKind::Const(_)
+                | OpKind::CellLoad(_)
+                | OpKind::Host { .. }
+                | OpKind::SpillRead(_) => true,
+                OpKind::Deref(ptr) => !pair_arrays.elem_ptrs.contains_key(ptr),
+                OpKind::Call { .. } => !call_returns_i64_pair(op),
+                OpKind::Field { base, .. } => {
+                    !is_carried_overflow_root(func, defs, carried_pairs, *base)
+                }
+                OpKind::Copy(_) | OpKind::Move(_) => true,
+                OpKind::Aggregate { ty, .. } => {
+                    table.get(*ty).and_then(|d| d.js.transparent).is_some()
+                }
+                _ => false,
+            };
+            if eligible_def {
+                set.insert(res);
+            }
+        }
+    }
+    if set.is_empty() {
+        return set;
+    }
+
+    // Precompute incoming edge arguments per block for BlockParam producer checking.
+    let mut incoming: Vec<Vec<&[ValueId]>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for (target, args) in block.term.edges() {
+            if let Some(slot) = incoming.get_mut(target.0 as usize) {
+                slot.push(args);
+            }
+        }
+    }
+
+    // Terminator non-edge uses: Switch scrutinees always use pair lowering; Return requires
+    // canonical BigInt return ABI.
+    for block in &func.blocks {
+        match &block.term {
+            RTerm::Switch { scrut, .. } => {
+                set.remove(scrut);
+            }
+            RTerm::Return(Some(v)) if target_returns_i64_pair => {
+                set.remove(v);
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Greatest fixpoint: prune any value with a non-BigInt-native producer or consumer.
+    loop {
+        let mut removed = false;
+
+        // 2a. Prune propagated producers whose inputs dropped out of `set`.
+        for block in &func.blocks {
+            if block.id.0 > 0 {
+                let preds = &incoming[block.id.0 as usize];
+                for (pos, &param) in block.params.iter().enumerate() {
+                    if !set.contains(&param) {
+                        continue;
+                    }
+                    let all_ok = !preds.is_empty()
+                        && preds
+                            .iter()
+                            .all(|args| args.get(pos).is_some_and(|arg| set.contains(arg)));
+                    if !all_ok {
+                        set.remove(&param);
+                        removed = true;
+                    }
+                }
+            }
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if !set.contains(&res) {
+                    continue;
+                }
+                let def_ok = match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => set.contains(src),
+                    OpKind::Field { base, .. } if is_i64(table, func.values[*base].ty) => {
+                        set.contains(base)
+                    }
+                    OpKind::Aggregate {
+                        ty,
+                        active_field,
+                        fields,
+                        ..
+                    } => {
+                        if let Some(desc) = table.get(*ty) {
+                            if let Some(inner) = desc.js.transparent {
+                                let is_union = matches!(
+                                    desc.kind,
+                                    TypeKind::Adt {
+                                        form: rcgjs_object::jir::types::NominalForm::Union,
+                                        ..
+                                    }
+                                );
+                                if is_union && active_field.is_some_and(|a| a != inner.field) {
+                                    true
+                                } else {
+                                    let idx = if is_union { 0 } else { inner.field as usize };
+                                    fields.get(idx).is_none_or(|src| set.contains(src))
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true,
+                };
+                if !def_ok {
+                    set.remove(&res);
+                    removed = true;
+                }
+            }
+        }
+
+        // 2b. Prune any candidate that has a non-BigInt-native consumer.
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                let target_params = &func.blocks[target].params;
+                for (pos, arg) in args.iter().enumerate() {
+                    if !set.contains(arg) {
+                        continue;
+                    }
+                    if target == RBlockId(0)
+                        || !target_params.get(pos).is_some_and(|p| set.contains(p))
+                    {
+                        set.remove(arg);
+                        removed = true;
+                    }
+                }
+            }
+            for op in block.all_ops() {
+                let op_uses = op.kind.uses();
+                if op_uses.is_empty() {
+                    continue;
+                }
+                for u in op_uses {
+                    if !set.contains(&u) {
+                        continue;
+                    }
+                    if !bigint_native_op_consumer_ok(cx, op, u, &set) {
+                        set.remove(&u);
+                        removed = true;
+                    }
+                }
+            }
+        }
+
+        if !removed {
+            break;
+        }
+    }
+
+    set
+}
+
+fn bigint_native_op_consumer_ok(
+    cx: &BigIntNativeCx<'_>,
+    op: &Op,
+    u: ValueId,
+    set: &BTreeSet<ValueId>,
+) -> bool {
+    let BigIntNativeCx {
+        func,
+        table,
+        abi,
+        pair_arrays,
+        ..
+    } = *cx;
+    match &op.kind {
+        OpKind::Copy(_) | OpKind::Move(_) => op.result.is_some_and(|r| set.contains(&r)),
+        OpKind::Field { base, .. } if *base == u => op.result.is_some_and(|r| set.contains(&r)),
+        OpKind::Aggregate { ty, .. } => {
+            if let Some(res) = op.result {
+                if pair_arrays.arrays.contains_key(&PairArrayRoot::Value(res))
+                    || pair_arrays.virtual_inits.contains(&res)
+                {
+                    return false;
+                }
+                if is_i64(table, *ty) {
+                    return set.contains(&res);
+                }
+            }
+            true
+        }
+        OpKind::Repeat { .. } => !op.result.is_some_and(|res| {
+            pair_arrays.arrays.contains_key(&PairArrayRoot::Value(res))
+                || pair_arrays.virtual_inits.contains(&res)
+        }),
+        OpKind::SetField { base, v, .. } => {
+            *v == u && *base != u && !is_i64(table, func.values[*base].ty)
+        }
+        OpKind::CellStore { v, .. } => *v == u,
+        OpKind::StoreThrough { ptr, v } => {
+            *v == u && *ptr != u && !pair_arrays.elem_ptrs.contains_key(ptr)
+        }
+        OpKind::SpillWrite { v, .. } => *v == u,
+        OpKind::BorrowView {
+            root: Root::Value(r),
+            path,
+            mutable: false,
+        } if *r == u
+            && !path
+                .iter()
+                .any(|p| matches!(p, Proj::Index(iv) if *iv == u)) =>
+        {
+            true
+        }
+        OpKind::Host { .. } | OpKind::Assert { .. } => true,
+        OpKind::Drop {
+            root: Root::Value(r),
+            path,
+            glue: DropGlue::None,
+        } if *r == u && path.is_empty() => true,
+        OpKind::Call {
+            callee,
+            function,
+            args,
+            host,
+            ..
+        } => {
+            if *function == Some(u) {
+                return false;
+            }
+            if host.is_none() {
+                if let Callee::Direct { item, .. } = callee {
+                    if let Some(sig) = abi.and_then(|a| a.call_signature(*item)) {
+                        let i64_pos = sig.i64_pair_jir_positions();
+                        for (pos, arg) in args.iter().enumerate() {
+                            if *arg == u && i64_pos.contains(&pos) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DivRemOperandKey {
+    Const(u64),
+    Value(ValueId),
+}
+
+fn canonical_divrem_operand(
+    func: &Func,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    setfield_bases: &BTreeSet<ValueId>,
+    mut v: ValueId,
+) -> Option<DivRemOperandKey> {
+    for _ in 0..8 {
+        if setfield_bases.contains(&v) {
+            return None;
+        }
+        let Some((bi, oi)) = defs.get(v).copied().flatten() else {
+            return Some(DivRemOperandKey::Value(v));
+        };
+        let Some(op) = func.blocks.get(RBlockId(bi))?.op(oi as usize) else {
+            return Some(DivRemOperandKey::Value(v));
+        };
+        match &op.kind {
+            OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                return Some(DivRemOperandKey::Const(*bits as u64));
+            }
+            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            _ => return Some(DivRemOperandKey::Value(v)),
+        }
+    }
+    (!setfield_bases.contains(&v)).then_some(DivRemOperandKey::Value(v))
+}
+
+fn op_clobbers_divrem_fusion(op: &Op, table: &TypeTable) -> bool {
+    match &op.kind {
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Deref(_)
+        | OpKind::CellLoad(_)
+        | OpKind::Assert { .. }
+        | OpKind::StoreThrough { .. }
+        | OpKind::CellStore { .. }
+        | OpKind::SetField { .. }
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => false,
+        OpKind::Binary { op: bin, ty, .. } => {
+            if is_i64(table, *ty) {
+                matches!(
+                    bin,
+                    BinaryOp::Mul
+                        | BinaryOp::MulUnchecked
+                        | BinaryOp::MulWithOverflow
+                        | BinaryOp::Div
+                        | BinaryOp::Rem
+                )
+            } else {
+                matches!(bin, BinaryOp::Div | BinaryOp::Rem)
+            }
+        }
+        OpKind::Cast { kind, from, to, .. } => match kind {
+            CastKind::FloatToInt => is_i64(table, *to),
+            CastKind::Transmute => {
+                is_i64(table, *to) && super::value::float_bits(table, *from) == Some(64)
+            }
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+/// Detects same-block `(Div, Rem)` / `(Rem, Div)` pairs on identical `i64`/`u64` SSA operands
+/// separated only by non-trapping, non-scratch-clobbering ops.
+fn compute_fused_divrem(
+    func: &Func,
+    plan: &Plan,
+    table: &TypeTable,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    carried_pairs: &BTreeMap<ValueId, super::rvalue::CarriedPair>,
+    uses: &FuncUseIndex,
+) -> BTreeMap<ValueId, FusedDivRemRole> {
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
+    for name in plan.names.values() {
+        *name_counts.entry(name.as_str()).or_insert(0) += 1;
+    }
+    let param_names: HashSet<&str> = func
+        .params
+        .iter()
+        .filter_map(|p| plan.names.get(p).map(String::as_str))
+        .collect();
+    let cell_names: HashSet<&str> = plan.cell_names.values().map(String::as_str).collect();
+
+    struct PendingDivRem {
+        result: ValueId,
+        is_rem: bool,
+        signed: bool,
+        lhs: DivRemOperandKey,
+        rhs: DivRemOperandKey,
+    }
+
+    let mut out: BTreeMap<ValueId, FusedDivRemRole> = BTreeMap::new();
+    for block in &func.blocks {
+        let mut active: Vec<PendingDivRem> = Vec::new();
+        for op in &block.plain_ops {
+            if let (
+                Some(res),
+                OpKind::Binary {
+                    op: bin @ (BinaryOp::Div | BinaryOp::Rem),
+                    l,
+                    r,
+                    ty,
+                },
+            ) = (op.result, &op.kind)
+            {
+                if let Some(signed) = i64_signedness(table, *ty) {
+                    if is_i64(table, func.values[res].ty) && !carried_pairs.contains_key(&res) {
+                        let is_rem = *bin == BinaryOp::Rem;
+                        if let (Some(lhs), Some(rhs)) = (
+                            canonical_divrem_operand(func, defs, &uses.setfield_bases, *l),
+                            canonical_divrem_operand(func, defs, &uses.setfield_bases, *r),
+                        ) {
+                            if let Some(pos) = active.iter().position(|c| {
+                                c.signed == signed
+                                    && c.is_rem != is_rem
+                                    && c.lhs == lhs
+                                    && c.rhs == rhs
+                            }) {
+                                let first = active.remove(pos);
+                                let assign_partner_eagerly = !plan.inline.contains(&res)
+                                    && plan.names.get(&res).is_some_and(|n| {
+                                        name_counts.get(n.as_str()) == Some(&1)
+                                            && !param_names.contains(n.as_str())
+                                            && !cell_names.contains(n.as_str())
+                                    });
+                                out.insert(
+                                    first.result,
+                                    FusedDivRemRole::First(FusedDivRemFirst {
+                                        partner: res,
+                                        first_is_rem: first.is_rem,
+                                        assign_partner_eagerly,
+                                    }),
+                                );
+                                out.insert(
+                                    res,
+                                    FusedDivRemRole::Second {
+                                        assigned_eagerly: assign_partner_eagerly,
+                                    },
+                                );
+                                active.clear();
+                                continue;
+                            }
+                            active.clear();
+                            active.push(PendingDivRem {
+                                result: res,
+                                is_rem,
+                                signed,
+                                lhs,
+                                rhs,
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+            if op_clobbers_divrem_fusion(op, table) {
+                active.clear();
+            }
+        }
+    }
+    out
+}
+
+/// Emits `(lo_arr[idx] = lo; hi_arr[idx] = hi;)` while snapshotting `hi` first if it reads
+/// `lo_arr` (avoiding clobbering `lo_arr` before reading it on self-updates like `w[i] = w[j]`).
+pub(super) fn emit_assign_typed_array_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    lo_arr: &str,
+    hi_arr: &str,
+    idx: Expr,
+    (lo, hi): (Expr, Expr),
+) {
+    let idx = materialize(cx, stmts, idx);
+    let hi = if super::ast_util::expr_mentions_ident(&hi, lo_arr) {
+        let (bind, tmp) = cx.temp(hi);
+        stmts.push(bind);
+        tmp
+    } else {
+        hi
+    };
+    stmts.push(jsast::assign_stmt(
+        jsast::index(jsast::id(lo_arr), idx.clone()),
+        lo,
+    ));
+    stmts.push(jsast::assign_stmt(jsast::index(jsast::id(hi_arr), idx), hi));
+}
+
+/// Emits parallel scalar-slot assignments `[(dst_name, src_expr), ...]` safely without clobbering
+/// any slot read by a later assignment (e.g. `*state = [a1, a, b, c, e1, e, f, g]`).
+pub(super) fn emit_parallel_scalar_assigns(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    mut assigns: Vec<(String, Expr)>,
+) {
+    assigns.retain(|(dst, src)| !matches!(src, Expr::Ident(id) if id == dst));
+    let mut pre: Vec<Stmt> = Vec::new();
+    for j in 1..assigns.len() {
+        if assigns[..j]
+            .iter()
+            .any(|(d, _)| super::ast_util::expr_mentions_ident(&assigns[j].1, d))
+        {
+            let tmp = jsast::id(cx.alloc_temp());
+            let expr = std::mem::replace(&mut assigns[j].1, tmp.clone());
+            pre.push(jsast::assign_stmt(tmp, expr));
+        }
+    }
+    stmts.extend(pre);
+    for (dst, src) in assigns {
+        stmts.push(jsast::assign_stmt(jsast::id(dst), src));
+    }
+}
+
+/// Unpacks a canonical `BigInt[]` expression into accessed `(arr$k$lo, arr$k$hi)` scalar slots.
+pub(super) fn emit_unpack_bigint_array_to_slots(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    src: Expr,
+    len: usize,
+    slots: &BTreeMap<usize, (String, String)>,
+) {
+    if slots.is_empty() {
+        discard_effect(stmts, src);
+        return;
+    }
+    if let Expr::Array(mut elems) = src {
+        if elems.len() == len {
+            let elem_tmp = cx.alloc_temp();
+            let elem_id = jsast::id(elem_tmp);
+            for (k, elem) in elems.drain(..).enumerate() {
+                let Some((lo_name, hi_name)) = slots.get(&k) else {
+                    discard_effect(stmts, elem);
+                    continue;
+                };
+                if is_trivial(&elem) {
+                    let (lo, hi) = unpack_bigint_exprs(elem);
+                    stmts.push(jsast::assign_stmt(jsast::id(lo_name), lo));
+                    stmts.push(jsast::assign_stmt(jsast::id(hi_name), hi));
+                } else {
+                    stmts.push(jsast::assign_stmt(elem_id.clone(), elem));
+                    let (lo, hi) = unpack_bigint_exprs(elem_id.clone());
+                    stmts.push(jsast::assign_stmt(jsast::id(lo_name), lo));
+                    stmts.push(jsast::assign_stmt(jsast::id(hi_name), hi));
+                }
+            }
+            return;
+        }
+        // Fallback if length did not match `len`.
+        let src = materialize(cx, stmts, Expr::Array(elems));
+        emit_unpack_materialized_to_slots(cx, stmts, src, slots);
+        return;
+    }
+    let src = materialize(cx, stmts, src);
+    emit_unpack_materialized_to_slots(cx, stmts, src, slots);
+}
+
+fn emit_unpack_materialized_to_slots(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    src: Expr,
+    slots: &BTreeMap<usize, (String, String)>,
+) {
+    let elem_tmp = jsast::id(cx.alloc_temp());
+    for (&k, (lo_name, hi_name)) in slots {
+        stmts.push(jsast::assign_stmt(
+            elem_tmp.clone(),
+            jsast::index(src.clone(), jsast::num(k as f64)),
+        ));
+        let (lo, hi) = unpack_bigint_exprs(elem_tmp.clone());
+        stmts.push(jsast::assign_stmt(jsast::id(lo_name), lo));
+        stmts.push(jsast::assign_stmt(jsast::id(hi_name), hi));
+    }
+}
+
+/// Unpacks a canonical `BigInt[]` expression into paired `Int32Array(len)` locals via a compact
+/// `while` loop.
+pub(super) fn emit_unpack_bigint_array_to_typed_arrays(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    src: Expr,
+    len: usize,
+    lo_arr: &str,
+    hi_arr: &str,
+) {
+    let src = materialize(cx, stmts, src);
+    let alloc = || jsast::new(jsast::id("Int32Array"), vec![jsast::num(len as f64)]);
+    stmts.push(jsast::assign_stmt(jsast::id(lo_arr), alloc()));
+    stmts.push(jsast::assign_stmt(jsast::id(hi_arr), alloc()));
+    let idx = jsast::id(cx.alloc_temp());
+    let elem = jsast::id(cx.alloc_temp());
+    stmts.push(jsast::assign_stmt(idx.clone(), jsast::num(0.0)));
+    let (lo, hi) = unpack_bigint_exprs(elem.clone());
+    let body = vec![
+        jsast::assign_stmt(elem, jsast::index(src, idx.clone())),
+        jsast::assign_stmt(jsast::index(jsast::id(lo_arr), idx.clone()), lo),
+        jsast::assign_stmt(jsast::index(jsast::id(hi_arr), idx.clone()), hi),
+        jsast::assign_stmt(
+            idx.clone(),
+            jsast::i32_wrap(jsast::binary(JsBinOp::Add, idx.clone(), jsast::num(1.0))),
+        ),
+    ];
+    stmts.push(jsast::while_(
+        jsast::binary(JsBinOp::Lt, idx, jsast::num(len as f64)),
+        body,
+    ));
+}
+
 /// Returns all helper [`LinkItem`]s needed to satisfy `referenced` (including transitive deps).
 pub fn needed_helper_items(
     referenced: &BTreeSet<JsName>,
@@ -2447,2678 +4228,12 @@ pub fn helper_preamble_js() -> String {
     out
 }
 
-// =================================================================================================
-// Post-Lowering `i64` Div/DivRem Fast-Path Specialization & Dead `BigInt` Unpack-Repack Elision
-// =================================================================================================
-
-fn is_pure_atom(expr: &Expr) -> bool {
-    matches!(expr, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_))
-}
-
-#[derive(Clone, Copy)]
-enum DivKind {
-    Udiv,
-    Urem,
-    Sdiv,
-    Srem,
-    Udivrem,
-    Sdivrem,
-}
-
-fn match_div_helper_assign(stmt: &Stmt) -> Option<(String, DivKind, [Expr; 4])> {
-    let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = stmt else {
-        return None;
-    };
-    let Expr::Ident(dst) = lhs.as_ref() else {
-        return None;
-    };
-    let Expr::Call(callee, args) = rhs.as_ref() else {
-        return None;
-    };
-    let Expr::Ident(name) = callee.as_ref() else {
-        return None;
-    };
-    if args.len() != 4 || !args.iter().all(is_pure_atom) {
-        return None;
-    }
-    let kind = match name.as_str() {
-        HELPER_UDIV => DivKind::Udiv,
-        HELPER_UREM => DivKind::Urem,
-        HELPER_SDIV => DivKind::Sdiv,
-        HELPER_SREM => DivKind::Srem,
-        HELPER_UDIVREM => DivKind::Udivrem,
-        HELPER_SDIVREM => DivKind::Sdivrem,
-        _ => return None,
-    };
-    Some((
-        dst.clone(),
-        kind,
-        [
-            args[0].clone(),
-            args[1].clone(),
-            args[2].clone(),
-            args[3].clone(),
-        ],
-    ))
-}
-
-fn match_helper_read_assign(stmt: &Stmt, helper_ident: &str) -> Option<String> {
-    let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = stmt else {
-        return None;
-    };
-    let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) else {
-        return None;
-    };
-    (src == helper_ident).then(|| dst.clone())
-}
-
-/// Returns `true` if `Math` is declared or written as a local binding inside `body` (as opposed
-/// to normal free property accesses like `Math.imul` / `Math.clz32`).
-fn math_is_locally_shadowed(body: &[Stmt]) -> bool {
-    struct Scan(bool);
-    impl Visit for Scan {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if self.0 {
-                return;
-            }
-            match stmt {
-                Stmt::Let(n, _) | Stmt::Const(n, _) if n == "Math" => {
-                    self.0 = true;
-                    return;
-                }
-                Stmt::Lets(decls) if decls.iter().any(|(n, _)| n == "Math") => {
-                    self.0 = true;
-                    return;
-                }
-                Stmt::FunctionDecl { name, params, .. }
-                    if name == "Math" || params.iter().any(|p| p == "Math") =>
-                {
-                    self.0 = true;
-                    return;
-                }
-                Stmt::TryCatch { binding, .. } if binding == "Math" => {
-                    self.0 = true;
-                    return;
-                }
-                _ => {}
-            }
-            jsast::walk_stmt(self, stmt);
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.0 {
-                return;
-            }
-            match expr {
-                Expr::Arrow(params, _) if params.iter().any(|p| p == "Math") => {
-                    self.0 = true;
-                    return;
-                }
-                Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) if matches!(lhs.as_ref(), Expr::Ident(id) if id == "Math") =>
-                {
-                    self.0 = true;
-                    return;
-                }
-                _ => {}
-            }
-            jsast::walk_expr(self, expr);
-        }
-    }
-    let mut scan = Scan(false);
-    scan.visit_stmts(body);
-    scan.0
-}
-
-struct LoopDivHoist {
-    written_in_loop: HashSet<String>,
-    /// Maps `(bl_key, bh_key)` to the hoisted `const $dinvN = bh === 0 && bl > 0 && bl <= 2097152 ? 1 / bl : 0;` ident.
-    hoisted_invs: HashMap<(String, String), String>,
-    pre_loop_stmts: Vec<Stmt>,
-}
-
-fn collect_written_or_declared_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
-    struct Scan<'a>(&'a mut HashSet<String>);
-    impl Visit for Scan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match stmt {
-                Stmt::Let(n, _) | Stmt::Const(n, _) => {
-                    self.0.insert(n.clone());
-                }
-                Stmt::Lets(decls) => {
-                    for (n, _) in decls {
-                        self.0.insert(n.clone());
-                    }
-                }
-                Stmt::FunctionDecl { name, .. } => {
-                    self.0.insert(name.clone());
-                }
-                Stmt::TryCatch { binding, .. } => {
-                    self.0.insert(binding.clone());
-                }
-                _ => {}
-            }
-            jsast::walk_stmt(self, stmt);
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
-                if let Expr::Ident(id) = lhs.as_ref() {
-                    self.0.insert(id.clone());
-                }
-            }
-            jsast::walk_expr(self, expr);
-        }
-    }
-    let mut scan = Scan(out);
-    scan.visit_stmts(stmts);
-}
-
-fn loop_inv_key(expr: &Expr, written: &HashSet<String>) -> Option<String> {
-    match expr {
-        Expr::Ident(id) if !written.contains(id) => Some(format!("id:{id}")),
-        _ => const_i32(expr).map(|c| format!("c:{c}")),
-    }
-}
-
-fn emit_imul(a: Expr, b: Expr) -> Expr {
-    jsast::method_call(jsast::id("Math"), "imul", vec![a, b])
-}
-
-/// Emits exact 1-fdiv small-divisor unsigned division/remainder steps given `inv_expr = 1 / bl`
-/// (proven bit-exact for all 64-bit `(al, ah)` and `1 <= bl <= 2^21`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "emits inline small-divisor unsigned div/rem/divrem fast path across all output slots"
-)]
-fn emit_small_unsigned_div_body(
-    kind: DivKind,
-    al: &Expr,
-    ah: &Expr,
-    bl: &Expr,
-    inv_expr: Expr,
-    qlo: &str,
-    qhi: Option<&str>,
-    rlo: Option<&str>,
-    rhi: Option<&str>,
-    fresh: &mut impl FnMut(&str) -> String,
-) -> Vec<Stmt> {
-    let mut st = Vec::with_capacity(14);
-    let uh_v = fresh("$uh");
-    let qh_v = fresh("$qh");
-    let rh_v = fresh("$rh");
-    let mid_v = fresh("$m");
-    let ql_v = fresh("$ql");
-    let rl_v = fresh("$rl");
-
-    st.push(Stmt::Const(uh_v.clone(), jsast::u32_wrap(ah.clone())));
-    st.push(Stmt::Let(
-        qh_v.clone(),
-        Some(jsast::i32_wrap(jsast::binary(
-            JsBinOp::Mul,
-            jsast::id(&uh_v),
-            inv_expr.clone(),
-        ))),
-    ));
-    st.push(Stmt::Let(
-        rh_v.clone(),
-        Some(jsast::i32_wrap(jsast::binary(
-            JsBinOp::Sub,
-            jsast::id(&uh_v),
-            emit_imul(jsast::id(&qh_v), bl.clone()),
-        ))),
-    ));
-    let need_qh = !matches!(kind, DivKind::Urem | DivKind::Srem);
-    let mut rh_neg = Vec::with_capacity(2);
-    if need_qh {
-        rh_neg.push(jsast::assign_stmt(
-            jsast::id(&qh_v),
-            jsast::i32_wrap(jsast::binary(
-                JsBinOp::Sub,
-                jsast::id(&qh_v),
-                jsast::num(1.0),
-            )),
-        ));
-    }
-    rh_neg.push(jsast::assign_stmt(
-        jsast::id(&rh_v),
-        jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&rh_v), bl.clone())),
-    ));
-    let mut rh_ge = Vec::with_capacity(2);
-    if need_qh {
-        rh_ge.push(jsast::assign_stmt(
-            jsast::id(&qh_v),
-            jsast::i32_wrap(jsast::binary(
-                JsBinOp::Add,
-                jsast::id(&qh_v),
-                jsast::num(1.0),
-            )),
-        ));
-    }
-    rh_ge.push(jsast::assign_stmt(
-        jsast::id(&rh_v),
-        jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&rh_v), bl.clone())),
-    ));
-    st.push(Stmt::If(
-        jsast::binary(JsBinOp::Lt, jsast::id(&rh_v), jsast::num(0.0)),
-        rh_neg,
-        Some(vec![Stmt::If(
-            jsast::binary(JsBinOp::Ge, jsast::id(&rh_v), bl.clone()),
-            rh_ge,
-            None,
-        )]),
-    ));
-
-    st.push(Stmt::Const(
-        mid_v.clone(),
-        jsast::binary(
-            JsBinOp::Add,
-            jsast::binary(JsBinOp::Mul, jsast::id(&rh_v), jsast::num(4_294_967_296.0)),
-            jsast::u32_wrap(al.clone()),
-        ),
-    ));
-    let ql_init = jsast::i32_wrap(jsast::binary(JsBinOp::Mul, jsast::id(&mid_v), inv_expr));
-    if matches!(kind, DivKind::Urem) {
-        st.push(Stmt::Const(ql_v.clone(), ql_init));
-    } else {
-        st.push(Stmt::Let(ql_v.clone(), Some(ql_init)));
-    }
-    let rl_init = jsast::i32_wrap(jsast::binary(
-        JsBinOp::Sub,
-        al.clone(),
-        emit_imul(jsast::id(&ql_v), bl.clone()),
-    ));
-    if matches!(kind, DivKind::Udiv) {
-        st.push(Stmt::Const(rl_v.clone(), rl_init));
-    } else {
-        st.push(Stmt::Let(rl_v.clone(), Some(rl_init)));
-    }
-
-    let mut rl_neg = Vec::with_capacity(2);
-    let mut rl_ge = Vec::with_capacity(2);
-    if !matches!(kind, DivKind::Urem) {
-        rl_neg.push(jsast::assign_stmt(
-            jsast::id(&ql_v),
-            jsast::i32_wrap(jsast::binary(
-                JsBinOp::Sub,
-                jsast::id(&ql_v),
-                jsast::num(1.0),
-            )),
-        ));
-        rl_ge.push(jsast::assign_stmt(
-            jsast::id(&ql_v),
-            jsast::i32_wrap(jsast::binary(
-                JsBinOp::Add,
-                jsast::id(&ql_v),
-                jsast::num(1.0),
-            )),
-        ));
-    }
-    if !matches!(kind, DivKind::Udiv) {
-        rl_neg.push(jsast::assign_stmt(
-            jsast::id(&rl_v),
-            jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&rl_v), bl.clone())),
-        ));
-        rl_ge.push(jsast::assign_stmt(
-            jsast::id(&rl_v),
-            jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&rl_v), bl.clone())),
-        ));
-    }
-    st.push(Stmt::If(
-        jsast::binary(JsBinOp::Lt, jsast::id(&rl_v), jsast::num(0.0)),
-        rl_neg,
-        Some(vec![Stmt::If(
-            jsast::binary(JsBinOp::Ge, jsast::id(&rl_v), bl.clone()),
-            rl_ge,
-            None,
-        )]),
-    ));
-
-    match kind {
-        DivKind::Udiv => {
-            st.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&ql_v)));
-            if let Some(qh_dst) = qhi {
-                st.push(jsast::assign_stmt(jsast::id(qh_dst), jsast::id(&qh_v)));
-            }
-        }
-        DivKind::Urem => {
-            st.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&rl_v)));
-            if let Some(qh_dst) = qhi {
-                st.push(jsast::assign_stmt(jsast::id(qh_dst), jsast::num(0.0)));
-            }
-        }
-        DivKind::Udivrem => {
-            st.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&ql_v)));
-            if let Some(qh_dst) = qhi {
-                st.push(jsast::assign_stmt(jsast::id(qh_dst), jsast::id(&qh_v)));
-            }
-            if let Some(rl_dst) = rlo {
-                st.push(jsast::assign_stmt(jsast::id(rl_dst), jsast::id(&rl_v)));
-            }
-            if let Some(rh_dst) = rhi {
-                st.push(jsast::assign_stmt(jsast::id(rh_dst), jsast::num(0.0)));
-            }
-        }
-        _ => unreachable!(),
-    }
-    st
-}
-
-/// Emits exact 1-fdiv small-divisor unsigned 32-bit `ah === 0` `Udivrem` using `inv_expr = 1 / bl`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "emits inline 32-bit unsigned fast path across quotient and remainder slots"
-)]
-fn emit_small_u32_divrem_body(
-    al: &Expr,
-    bl: &Expr,
-    inv_expr: Expr,
-    qlo: &str,
-    qhi: Option<&str>,
-    rlo: Option<&str>,
-    rhi: Option<&str>,
-    fresh: &mut impl FnMut(&str) -> String,
-) -> Vec<Stmt> {
-    let ql_v = fresh("$ql");
-    let rl_v = fresh("$rl");
-    let mut st = Vec::with_capacity(8);
-    st.push(Stmt::Let(
-        ql_v.clone(),
-        Some(jsast::i32_wrap(jsast::binary(
-            JsBinOp::Mul,
-            jsast::u32_wrap(al.clone()),
-            inv_expr,
-        ))),
-    ));
-    st.push(Stmt::Let(
-        rl_v.clone(),
-        Some(jsast::i32_wrap(jsast::binary(
-            JsBinOp::Sub,
-            al.clone(),
-            emit_imul(jsast::id(&ql_v), bl.clone()),
-        ))),
-    ));
-    st.push(Stmt::If(
-        jsast::binary(JsBinOp::Lt, jsast::id(&rl_v), jsast::num(0.0)),
-        vec![
-            jsast::assign_stmt(
-                jsast::id(&ql_v),
-                jsast::i32_wrap(jsast::binary(
-                    JsBinOp::Sub,
-                    jsast::id(&ql_v),
-                    jsast::num(1.0),
-                )),
-            ),
-            jsast::assign_stmt(
-                jsast::id(&rl_v),
-                jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&rl_v), bl.clone())),
-            ),
-        ],
-        Some(vec![Stmt::If(
-            jsast::binary(JsBinOp::Ge, jsast::id(&rl_v), bl.clone()),
-            vec![
-                jsast::assign_stmt(
-                    jsast::id(&ql_v),
-                    jsast::i32_wrap(jsast::binary(
-                        JsBinOp::Add,
-                        jsast::id(&ql_v),
-                        jsast::num(1.0),
-                    )),
-                ),
-                jsast::assign_stmt(
-                    jsast::id(&rl_v),
-                    jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&rl_v), bl.clone())),
-                ),
-            ],
-            None,
-        )]),
-    ));
-    st.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&ql_v)));
-    if let Some(qh_dst) = qhi {
-        st.push(jsast::assign_stmt(jsast::id(qh_dst), jsast::num(0.0)));
-    }
-    if let Some(rl_dst) = rlo {
-        st.push(jsast::assign_stmt(jsast::id(rl_dst), jsast::id(&rl_v)));
-    }
-    if let Some(rh_dst) = rhi {
-        st.push(jsast::assign_stmt(jsast::id(rh_dst), jsast::num(0.0)));
-    }
-    st
-}
-
-/// Wraps standalone `$__mires_i64_{udiv,urem,sdiv,srem}` and post-fusion
-/// `$__mires_i64_{udivrem,sdivrem}` calls with compact 32-bit fast paths everywhere and, inside
-/// loops, 1-fdiv small-divisor (`bh === 0 && 0 < bl <= 2^21`) fast paths (hoisting `1 / bl` before
-/// the loop when `(bl, bh)` are loop-invariant).
-///
-/// Runs AFTER `post_opt::shape::fuse_i64_div_rem` so consecutive `div`+`rem` pairs fuse first.
-pub(super) fn specialize_i64_div_fast_paths(body: &mut Vec<Stmt>) {
-    let mut all_idents = HashSet::new();
-    for s in body.iter() {
-        jsast::visit_idents(s, &mut |id| {
-            all_idents.insert(id.to_owned());
-        });
-    }
-    if !all_idents.contains(HELPER_UDIV)
-        && !all_idents.contains(HELPER_UREM)
-        && !all_idents.contains(HELPER_SDIV)
-        && !all_idents.contains(HELPER_SREM)
-        && !all_idents.contains(HELPER_UDIVREM)
-        && !all_idents.contains(HELPER_SDIVREM)
-    {
-        return;
-    }
-    let allow_math = !math_is_locally_shadowed(body);
-    let helper_live = (
-        all_idents.contains(HELPER_HI),
-        all_idents.contains(HELPER_RL),
-        all_idents.contains(HELPER_RH),
-    );
-    let mut tmp_counter = 0usize;
-    let mut fresh = |prefix: &str| -> String {
-        loop {
-            let name = if tmp_counter == 0 {
-                prefix.to_owned()
-            } else {
-                format!("{prefix}{tmp_counter}")
-            };
-            tmp_counter += 1;
-            if all_idents.insert(name.clone()) {
-                return name;
-            }
-        }
-    };
-    specialize_div_in_block(body, allow_math, helper_live, None, &mut fresh);
-}
-
-#[allow(
-    clippy::too_many_lines,
-    reason = "emits bit-exact inline small-divisor and 32-bit fast paths for all 6 i64 div/rem kinds"
-)]
-fn specialize_div_in_block(
-    block: &mut Vec<Stmt>,
-    allow_math: bool,
-    helper_live: (bool, bool, bool),
-    mut loop_ctx: Option<&mut LoopDivHoist>,
-    fresh: &mut impl FnMut(&str) -> String,
-) {
-    let (has_helper_hi, has_helper_rl, has_helper_rh) = helper_live;
-    let mut i = 0usize;
-    while i < block.len() {
-        if let Some((qlo, kind, [al, ah, bl, bh])) = match_div_helper_assign(&block[i]) {
-            let mut end_idx = i;
-            let mut qhi: Option<String> = None;
-            let mut rlo: Option<String> = None;
-            let mut rhi: Option<String> = None;
-            if let Some(next) = block.get(end_idx + 1) {
-                if let Some(d) = match_helper_read_assign(next, HELPER_HI) {
-                    qhi = Some(d);
-                    end_idx += 1;
-                }
-            }
-            if matches!(kind, DivKind::Udivrem | DivKind::Sdivrem) {
-                if let Some(next) = block.get(end_idx + 1) {
-                    if let Some(d) = match_helper_read_assign(next, HELPER_RL) {
-                        rlo = Some(d);
-                        end_idx += 1;
-                    }
-                }
-                if let Some(next) = block.get(end_idx + 1) {
-                    if let Some(d) = match_helper_read_assign(next, HELPER_RH) {
-                        rhi = Some(d);
-                        end_idx += 1;
-                    }
-                }
-            }
-
-            let slow_stmts = block[i..=end_idx].to_vec();
-            // If an output scratch register (`HELPER_HI`/`HELPER_RL`/`HELPER_RH`) was NOT
-            // immediately captured into a local, downstream expressions in the function may still
-            // read the global scratch directly. Write it in every specialized fast branch whenever
-            // the function mentions that scratch global.
-            if qhi.is_none() && has_helper_hi {
-                qhi = Some(HELPER_HI.to_owned());
-            }
-            if matches!(kind, DivKind::Udivrem | DivKind::Sdivrem) {
-                if rlo.is_none() && has_helper_rl {
-                    rlo = Some(HELPER_RL.to_owned());
-                }
-                if rhi.is_none() && has_helper_rh {
-                    rhi = Some(HELPER_RH.to_owned());
-                }
-            }
-            let bl_nonzero = jsast::binary(JsBinOp::StrictNe, bl.clone(), jsast::num(0.0));
-
-            // 1. Compact 32-bit fast path (emitted both inside and outside loops).
-            let fast32_cond = match kind {
-                DivKind::Udiv | DivKind::Urem | DivKind::Udivrem => {
-                    let hi_zero = jsast::binary(
-                        JsBinOp::StrictEq,
-                        jsast::binary(JsBinOp::BitOr, ah.clone(), bh.clone()),
-                        jsast::num(0.0),
-                    );
-                    if const_i32(&bl).is_some_and(|v| v != 0) {
-                        hi_zero
-                    } else {
-                        jsast::binary(JsBinOp::And, hi_zero, bl_nonzero)
-                    }
-                }
-                DivKind::Sdiv | DivKind::Srem | DivKind::Sdivrem => {
-                    let a_i32 = jsast::binary(
-                        JsBinOp::StrictEq,
-                        ah.clone(),
-                        jsast::binary(JsBinOp::Shr, al.clone(), jsast::num(31.0)),
-                    );
-                    let b_i32 = jsast::binary(
-                        JsBinOp::StrictEq,
-                        bh.clone(),
-                        jsast::binary(JsBinOp::Shr, bl.clone(), jsast::num(31.0)),
-                    );
-                    let no_min_neg1 = jsast::binary(
-                        JsBinOp::Or,
-                        jsast::binary(JsBinOp::StrictNe, al.clone(), jsast::num(-2147483648.0)),
-                        jsast::binary(JsBinOp::StrictNe, bl.clone(), jsast::num(-1.0)),
-                    );
-                    let core = jsast::binary(
-                        JsBinOp::And,
-                        jsast::binary(JsBinOp::And, a_i32, b_i32),
-                        no_min_neg1,
-                    );
-                    if const_i32(&bl).is_some_and(|v| v != 0) {
-                        core
-                    } else {
-                        jsast::binary(JsBinOp::And, core, bl_nonzero)
-                    }
-                }
-            };
-
-            let q_tmp = fresh("$q");
-            let mut fast32_stmts = Vec::with_capacity(6);
-            match kind {
-                DivKind::Udiv => {
-                    let q_expr = jsast::i32_wrap(jsast::binary(
-                        JsBinOp::Div,
-                        jsast::u32_wrap(al.clone()),
-                        jsast::u32_wrap(bl.clone()),
-                    ));
-                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
-                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
-                    if let Some(ref qh) = qhi {
-                        fast32_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
-                    }
-                }
-                DivKind::Urem => {
-                    let r_expr = jsast::i32_wrap(jsast::binary(
-                        JsBinOp::Rem,
-                        jsast::u32_wrap(al.clone()),
-                        jsast::u32_wrap(bl.clone()),
-                    ));
-                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), r_expr));
-                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
-                    if let Some(ref qh) = qhi {
-                        fast32_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
-                    }
-                }
-                DivKind::Sdiv => {
-                    let q_expr =
-                        jsast::i32_wrap(jsast::binary(JsBinOp::Div, al.clone(), bl.clone()));
-                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
-                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
-                    if let Some(ref qh) = qhi {
-                        fast32_stmts.push(jsast::assign_stmt(
-                            jsast::id(qh),
-                            jsast::binary(JsBinOp::Shr, jsast::id(&q_tmp), jsast::num(31.0)),
-                        ));
-                    }
-                }
-                DivKind::Srem => {
-                    let r_expr =
-                        jsast::i32_wrap(jsast::binary(JsBinOp::Rem, al.clone(), bl.clone()));
-                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), r_expr));
-                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
-                    if let Some(ref qh) = qhi {
-                        fast32_stmts.push(jsast::assign_stmt(
-                            jsast::id(qh),
-                            jsast::binary(JsBinOp::Shr, jsast::id(&q_tmp), jsast::num(31.0)),
-                        ));
-                    }
-                }
-                DivKind::Udivrem => {
-                    let u_tmp = fresh("$u");
-                    let v_tmp = fresh("$v");
-                    let r_tmp = fresh("$r");
-                    fast32_stmts.push(Stmt::Const(u_tmp.clone(), jsast::u32_wrap(al.clone())));
-                    fast32_stmts.push(Stmt::Const(v_tmp.clone(), jsast::u32_wrap(bl.clone())));
-                    let q_expr = jsast::u32_wrap(jsast::binary(
-                        JsBinOp::Div,
-                        jsast::id(&u_tmp),
-                        jsast::id(&v_tmp),
-                    ));
-                    let r_expr = jsast::i32_wrap(jsast::binary(
-                        JsBinOp::Sub,
-                        jsast::id(&u_tmp),
-                        jsast::binary(JsBinOp::Mul, jsast::id(&q_tmp), jsast::id(&v_tmp)),
-                    ));
-                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
-                    fast32_stmts.push(Stmt::Const(r_tmp.clone(), r_expr));
-                    fast32_stmts.push(jsast::assign_stmt(
-                        jsast::id(&qlo),
-                        jsast::i32_wrap(jsast::id(&q_tmp)),
-                    ));
-                    if let Some(ref qh) = qhi {
-                        fast32_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
-                    }
-                    if let Some(ref rl) = rlo {
-                        fast32_stmts.push(jsast::assign_stmt(jsast::id(rl), jsast::id(&r_tmp)));
-                    }
-                    if let Some(ref rh) = rhi {
-                        fast32_stmts.push(jsast::assign_stmt(jsast::id(rh), jsast::num(0.0)));
-                    }
-                }
-                DivKind::Sdivrem => {
-                    let r_tmp = fresh("$r");
-                    let q_expr =
-                        jsast::i32_wrap(jsast::binary(JsBinOp::Div, al.clone(), bl.clone()));
-                    let r_expr = jsast::i32_wrap(jsast::binary(
-                        JsBinOp::Sub,
-                        al.clone(),
-                        jsast::binary(JsBinOp::Mul, jsast::id(&q_tmp), bl.clone()),
-                    ));
-                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
-                    fast32_stmts.push(Stmt::Const(r_tmp.clone(), r_expr));
-                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
-                    if let Some(ref qh) = qhi {
-                        fast32_stmts.push(jsast::assign_stmt(
-                            jsast::id(qh),
-                            jsast::binary(JsBinOp::Shr, jsast::id(&q_tmp), jsast::num(31.0)),
-                        ));
-                    }
-                    if let Some(ref rl) = rlo {
-                        fast32_stmts.push(jsast::assign_stmt(jsast::id(rl), jsast::id(&r_tmp)));
-                    }
-                    if let Some(ref rh) = rhi {
-                        fast32_stmts.push(jsast::assign_stmt(
-                            jsast::id(rh),
-                            jsast::binary(JsBinOp::Shr, jsast::id(&r_tmp), jsast::num(31.0)),
-                        ));
-                    }
-                }
-            }
-
-            let fallback_if = Stmt::If(fast32_cond, fast32_stmts, Some(slow_stmts));
-
-            // 2. Inside loops (when `Math` is unshadowed): wrap with the 1-fdiv small-divisor
-            //    fast path (`bh === 0 && 0 < bl <= 2^21`), hoisting `1 / bl` before the enclosing
-            //    loop when `(bl, bh)` are loop-invariant.
-            let guarded = if allow_math && loop_ctx.is_some() {
-                let small_div_cond_raw = jsast::binary(
-                    JsBinOp::And,
-                    jsast::binary(
-                        JsBinOp::And,
-                        jsast::binary(JsBinOp::StrictEq, bh.clone(), jsast::num(0.0)),
-                        jsast::binary(JsBinOp::Gt, bl.clone(), jsast::num(0.0)),
-                    ),
-                    jsast::binary(JsBinOp::Le, bl.clone(), jsast::num(2_097_152.0)),
-                );
-                let hoisted_inv: Option<String> = loop_ctx.as_deref_mut().and_then(|ctx| {
-                    let k_bl = loop_inv_key(&bl, &ctx.written_in_loop)?;
-                    let k_bh = loop_inv_key(&bh, &ctx.written_in_loop)?;
-                    let key = (k_bl, k_bh);
-                    if let Some(existing) = ctx.hoisted_invs.get(&key) {
-                        return Some(existing.clone());
-                    }
-                    let inv_name = fresh("$dinv");
-                    ctx.pre_loop_stmts.push(Stmt::Const(
-                        inv_name.clone(),
-                        jsast::cond(
-                            small_div_cond_raw.clone(),
-                            jsast::binary(JsBinOp::Div, jsast::num(1.0), bl.clone()),
-                            jsast::num(0.0),
-                        ),
-                    ));
-                    ctx.hoisted_invs.insert(key, inv_name.clone());
-                    Some(inv_name)
-                });
-
-                let (small_cond, pre_inv_stmt, inv_expr) = if let Some(ref inv_id) = hoisted_inv {
-                    (
-                        jsast::binary(JsBinOp::StrictNe, jsast::id(inv_id), jsast::num(0.0)),
-                        None,
-                        jsast::id(inv_id),
-                    )
-                } else {
-                    let inv_local = fresh("$inv");
-                    (
-                        small_div_cond_raw,
-                        Some(Stmt::Const(
-                            inv_local.clone(),
-                            jsast::binary(JsBinOp::Div, jsast::num(1.0), bl.clone()),
-                        )),
-                        jsast::id(&inv_local),
-                    )
-                };
-
-                let mut small_stmts: Vec<Stmt> = Vec::with_capacity(18);
-                match kind {
-                    DivKind::Udiv | DivKind::Urem => {
-                        if let Some(s) = pre_inv_stmt {
-                            small_stmts.push(s);
-                        }
-                        small_stmts.extend(emit_small_unsigned_div_body(
-                            kind,
-                            &al,
-                            &ah,
-                            &bl,
-                            inv_expr,
-                            &qlo,
-                            qhi.as_deref(),
-                            rlo.as_deref(),
-                            rhi.as_deref(),
-                            fresh,
-                        ));
-                    }
-                    DivKind::Udivrem => {
-                        let pow2_cond = jsast::binary(
-                            JsBinOp::StrictEq,
-                            jsast::binary(
-                                JsBinOp::BitAnd,
-                                bl.clone(),
-                                jsast::binary(JsBinOp::Sub, bl.clone(), jsast::num(1.0)),
-                            ),
-                            jsast::num(0.0),
-                        );
-                        let s_v = fresh("$s");
-                        let ql_v = fresh("$ql");
-                        let qh_v = fresh("$qh");
-                        let rl_v = fresh("$rl");
-                        let mut pow2_stmts = Vec::with_capacity(8);
-                        pow2_stmts.push(Stmt::Const(
-                            s_v.clone(),
-                            jsast::binary(
-                                JsBinOp::Sub,
-                                jsast::num(31.0),
-                                jsast::method_call(jsast::id("Math"), "clz32", vec![bl.clone()]),
-                            ),
-                        ));
-                        let shifted_lo = jsast::binary(
-                            JsBinOp::BitOr,
-                            jsast::binary(JsBinOp::UShr, al.clone(), jsast::id(&s_v)),
-                            jsast::binary(
-                                JsBinOp::Shl,
-                                ah.clone(),
-                                jsast::binary(JsBinOp::Sub, jsast::num(32.0), jsast::id(&s_v)),
-                            ),
-                        );
-                        pow2_stmts.push(Stmt::Const(
-                            ql_v.clone(),
-                            jsast::cond(
-                                jsast::binary(JsBinOp::StrictEq, jsast::id(&s_v), jsast::num(0.0)),
-                                jsast::i32_wrap(al.clone()),
-                                shifted_lo,
-                            ),
-                        ));
-                        pow2_stmts.push(Stmt::Const(
-                            qh_v.clone(),
-                            jsast::i32_wrap(jsast::binary(
-                                JsBinOp::UShr,
-                                ah.clone(),
-                                jsast::id(&s_v),
-                            )),
-                        ));
-                        pow2_stmts.push(Stmt::Const(
-                            rl_v.clone(),
-                            jsast::binary(
-                                JsBinOp::BitAnd,
-                                al.clone(),
-                                jsast::binary(JsBinOp::Sub, bl.clone(), jsast::num(1.0)),
-                            ),
-                        ));
-                        pow2_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&ql_v)));
-                        if let Some(ref qh_dst) = qhi {
-                            pow2_stmts
-                                .push(jsast::assign_stmt(jsast::id(qh_dst), jsast::id(&qh_v)));
-                        }
-                        if let Some(ref rl_dst) = rlo {
-                            pow2_stmts
-                                .push(jsast::assign_stmt(jsast::id(rl_dst), jsast::id(&rl_v)));
-                        }
-                        if let Some(ref rh_dst) = rhi {
-                            pow2_stmts.push(jsast::assign_stmt(jsast::id(rh_dst), jsast::num(0.0)));
-                        }
-
-                        let mut non_pow2 = Vec::with_capacity(2);
-                        if let Some(s) = pre_inv_stmt {
-                            non_pow2.push(s);
-                        }
-                        let ah0_stmts = emit_small_u32_divrem_body(
-                            &al,
-                            &bl,
-                            inv_expr.clone(),
-                            &qlo,
-                            qhi.as_deref(),
-                            rlo.as_deref(),
-                            rhi.as_deref(),
-                            fresh,
-                        );
-                        let full64_stmts = emit_small_unsigned_div_body(
-                            DivKind::Udivrem,
-                            &al,
-                            &ah,
-                            &bl,
-                            inv_expr,
-                            &qlo,
-                            qhi.as_deref(),
-                            rlo.as_deref(),
-                            rhi.as_deref(),
-                            fresh,
-                        );
-                        non_pow2.push(Stmt::If(
-                            jsast::binary(JsBinOp::StrictEq, ah.clone(), jsast::num(0.0)),
-                            ah0_stmts,
-                            Some(full64_stmts),
-                        ));
-                        small_stmts.push(Stmt::If(pow2_cond, pow2_stmts, Some(non_pow2)));
-                    }
-                    DivKind::Sdiv | DivKind::Srem | DivKind::Sdivrem => {
-                        if let Some(s) = pre_inv_stmt {
-                            small_stmts.push(s);
-                        }
-                        let m_v = fresh("$sm");
-                        let sl_v = fresh("$sl");
-                        let sh_v = fresh("$sh");
-                        let qh_v = fresh("$qh");
-                        let rh_v = fresh("$rh");
-                        let mid_v = fresh("$m");
-                        let ql_v = fresh("$ql");
-                        let r_v = fresh("$r");
-                        small_stmts.push(Stmt::Const(
-                            m_v.clone(),
-                            jsast::binary(JsBinOp::Shr, ah.clone(), jsast::num(31.0)),
-                        ));
-                        small_stmts.push(Stmt::Const(
-                            sl_v.clone(),
-                            jsast::i32_wrap(jsast::binary(
-                                JsBinOp::Sub,
-                                jsast::binary(JsBinOp::BitXor, al.clone(), jsast::id(&m_v)),
-                                jsast::id(&m_v),
-                            )),
-                        ));
-                        let sl_carry = jsast::binary(
-                            JsBinOp::BitAnd,
-                            jsast::cond(
-                                jsast::binary(JsBinOp::StrictEq, jsast::id(&sl_v), jsast::num(0.0)),
-                                jsast::num(1.0),
-                                jsast::num(0.0),
-                            ),
-                            jsast::id(&m_v),
-                        );
-                        small_stmts.push(Stmt::Const(
-                            sh_v.clone(),
-                            jsast::u32_wrap(jsast::binary(
-                                JsBinOp::Add,
-                                jsast::binary(JsBinOp::BitXor, ah.clone(), jsast::id(&m_v)),
-                                sl_carry,
-                            )),
-                        ));
-                        small_stmts.push(Stmt::Let(
-                            qh_v.clone(),
-                            Some(jsast::i32_wrap(jsast::binary(
-                                JsBinOp::Mul,
-                                jsast::id(&sh_v),
-                                inv_expr.clone(),
-                            ))),
-                        ));
-                        small_stmts.push(Stmt::Let(
-                            rh_v.clone(),
-                            Some(jsast::i32_wrap(jsast::binary(
-                                JsBinOp::Sub,
-                                jsast::id(&sh_v),
-                                emit_imul(jsast::id(&qh_v), bl.clone()),
-                            ))),
-                        ));
-                        let need_qh = !matches!(kind, DivKind::Srem);
-                        let mut rh_neg = Vec::with_capacity(2);
-                        let mut rh_ge = Vec::with_capacity(2);
-                        if need_qh {
-                            rh_neg.push(jsast::assign_stmt(
-                                jsast::id(&qh_v),
-                                jsast::i32_wrap(jsast::binary(
-                                    JsBinOp::Sub,
-                                    jsast::id(&qh_v),
-                                    jsast::num(1.0),
-                                )),
-                            ));
-                            rh_ge.push(jsast::assign_stmt(
-                                jsast::id(&qh_v),
-                                jsast::i32_wrap(jsast::binary(
-                                    JsBinOp::Add,
-                                    jsast::id(&qh_v),
-                                    jsast::num(1.0),
-                                )),
-                            ));
-                        }
-                        rh_neg.push(jsast::assign_stmt(
-                            jsast::id(&rh_v),
-                            jsast::i32_wrap(jsast::binary(
-                                JsBinOp::Add,
-                                jsast::id(&rh_v),
-                                bl.clone(),
-                            )),
-                        ));
-                        rh_ge.push(jsast::assign_stmt(
-                            jsast::id(&rh_v),
-                            jsast::i32_wrap(jsast::binary(
-                                JsBinOp::Sub,
-                                jsast::id(&rh_v),
-                                bl.clone(),
-                            )),
-                        ));
-                        small_stmts.push(Stmt::If(
-                            jsast::binary(JsBinOp::Lt, jsast::id(&rh_v), jsast::num(0.0)),
-                            rh_neg,
-                            Some(vec![Stmt::If(
-                                jsast::binary(JsBinOp::Ge, jsast::id(&rh_v), bl.clone()),
-                                rh_ge,
-                                None,
-                            )]),
-                        ));
-                        small_stmts.push(Stmt::Const(
-                            mid_v.clone(),
-                            jsast::binary(
-                                JsBinOp::Add,
-                                jsast::binary(
-                                    JsBinOp::Mul,
-                                    jsast::id(&rh_v),
-                                    jsast::num(4_294_967_296.0),
-                                ),
-                                jsast::u32_wrap(jsast::id(&sl_v)),
-                            ),
-                        ));
-                        let ql_init = jsast::i32_wrap(jsast::binary(
-                            JsBinOp::Mul,
-                            jsast::id(&mid_v),
-                            inv_expr,
-                        ));
-                        if matches!(kind, DivKind::Srem) {
-                            small_stmts.push(Stmt::Const(ql_v.clone(), ql_init));
-                        } else {
-                            small_stmts.push(Stmt::Let(ql_v.clone(), Some(ql_init)));
-                        }
-                        let r_init = jsast::i32_wrap(jsast::binary(
-                            JsBinOp::Sub,
-                            jsast::id(&sl_v),
-                            emit_imul(jsast::id(&ql_v), bl.clone()),
-                        ));
-                        if matches!(kind, DivKind::Sdiv) {
-                            small_stmts.push(Stmt::Const(r_v.clone(), r_init));
-                        } else {
-                            small_stmts.push(Stmt::Let(r_v.clone(), Some(r_init)));
-                        }
-                        let mut r_neg = Vec::with_capacity(2);
-                        let mut r_ge = Vec::with_capacity(2);
-                        if !matches!(kind, DivKind::Srem) {
-                            r_neg.push(jsast::assign_stmt(
-                                jsast::id(&ql_v),
-                                jsast::i32_wrap(jsast::binary(
-                                    JsBinOp::Sub,
-                                    jsast::id(&ql_v),
-                                    jsast::num(1.0),
-                                )),
-                            ));
-                            r_ge.push(jsast::assign_stmt(
-                                jsast::id(&ql_v),
-                                jsast::i32_wrap(jsast::binary(
-                                    JsBinOp::Add,
-                                    jsast::id(&ql_v),
-                                    jsast::num(1.0),
-                                )),
-                            ));
-                        }
-                        if !matches!(kind, DivKind::Sdiv) {
-                            r_neg.push(jsast::assign_stmt(
-                                jsast::id(&r_v),
-                                jsast::i32_wrap(jsast::binary(
-                                    JsBinOp::Add,
-                                    jsast::id(&r_v),
-                                    bl.clone(),
-                                )),
-                            ));
-                            r_ge.push(jsast::assign_stmt(
-                                jsast::id(&r_v),
-                                jsast::i32_wrap(jsast::binary(
-                                    JsBinOp::Sub,
-                                    jsast::id(&r_v),
-                                    bl.clone(),
-                                )),
-                            ));
-                        }
-                        small_stmts.push(Stmt::If(
-                            jsast::binary(JsBinOp::Lt, jsast::id(&r_v), jsast::num(0.0)),
-                            r_neg,
-                            Some(vec![Stmt::If(
-                                jsast::binary(JsBinOp::Ge, jsast::id(&r_v), bl.clone()),
-                                r_ge,
-                                None,
-                            )]),
-                        ));
-
-                        match kind {
-                            DivKind::Sdiv => {
-                                let lo_v = fresh("$lo");
-                                small_stmts.push(Stmt::Const(
-                                    lo_v.clone(),
-                                    jsast::i32_wrap(jsast::binary(
-                                        JsBinOp::Sub,
-                                        jsast::binary(
-                                            JsBinOp::BitXor,
-                                            jsast::id(&ql_v),
-                                            jsast::id(&m_v),
-                                        ),
-                                        jsast::id(&m_v),
-                                    )),
-                                ));
-                                if let Some(ref qh_dst) = qhi {
-                                    let hi_v = fresh("$hi");
-                                    let lo_carry = jsast::binary(
-                                        JsBinOp::BitAnd,
-                                        jsast::cond(
-                                            jsast::binary(
-                                                JsBinOp::StrictEq,
-                                                jsast::id(&lo_v),
-                                                jsast::num(0.0),
-                                            ),
-                                            jsast::num(1.0),
-                                            jsast::num(0.0),
-                                        ),
-                                        jsast::id(&m_v),
-                                    );
-                                    small_stmts.push(Stmt::Const(
-                                        hi_v.clone(),
-                                        jsast::i32_wrap(jsast::binary(
-                                            JsBinOp::Add,
-                                            jsast::binary(
-                                                JsBinOp::BitXor,
-                                                jsast::id(&qh_v),
-                                                jsast::id(&m_v),
-                                            ),
-                                            lo_carry,
-                                        )),
-                                    ));
-                                    small_stmts.push(jsast::assign_stmt(
-                                        jsast::id(&qlo),
-                                        jsast::id(&lo_v),
-                                    ));
-                                    small_stmts.push(jsast::assign_stmt(
-                                        jsast::id(qh_dst),
-                                        jsast::id(&hi_v),
-                                    ));
-                                } else {
-                                    small_stmts.push(jsast::assign_stmt(
-                                        jsast::id(&qlo),
-                                        jsast::id(&lo_v),
-                                    ));
-                                }
-                            }
-                            DivKind::Srem => {
-                                let lo_v = fresh("$lo");
-                                small_stmts.push(Stmt::Const(
-                                    lo_v.clone(),
-                                    jsast::i32_wrap(jsast::binary(
-                                        JsBinOp::Sub,
-                                        jsast::binary(
-                                            JsBinOp::BitXor,
-                                            jsast::id(&r_v),
-                                            jsast::id(&m_v),
-                                        ),
-                                        jsast::id(&m_v),
-                                    )),
-                                ));
-                                small_stmts
-                                    .push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&lo_v)));
-                                if let Some(ref qh_dst) = qhi {
-                                    small_stmts.push(jsast::assign_stmt(
-                                        jsast::id(qh_dst),
-                                        jsast::binary(
-                                            JsBinOp::Shr,
-                                            jsast::id(&lo_v),
-                                            jsast::num(31.0),
-                                        ),
-                                    ));
-                                }
-                            }
-                            DivKind::Sdivrem => {
-                                let rlo_v = fresh("$rl");
-                                let qlo_v = fresh("$lo");
-                                small_stmts.push(Stmt::Const(
-                                    rlo_v.clone(),
-                                    jsast::i32_wrap(jsast::binary(
-                                        JsBinOp::Sub,
-                                        jsast::binary(
-                                            JsBinOp::BitXor,
-                                            jsast::id(&r_v),
-                                            jsast::id(&m_v),
-                                        ),
-                                        jsast::id(&m_v),
-                                    )),
-                                ));
-                                small_stmts.push(Stmt::Const(
-                                    qlo_v.clone(),
-                                    jsast::i32_wrap(jsast::binary(
-                                        JsBinOp::Sub,
-                                        jsast::binary(
-                                            JsBinOp::BitXor,
-                                            jsast::id(&ql_v),
-                                            jsast::id(&m_v),
-                                        ),
-                                        jsast::id(&m_v),
-                                    )),
-                                ));
-                                small_stmts
-                                    .push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&qlo_v)));
-                                if let Some(ref qh_dst) = qhi {
-                                    let lo_carry = jsast::binary(
-                                        JsBinOp::BitAnd,
-                                        jsast::cond(
-                                            jsast::binary(
-                                                JsBinOp::StrictEq,
-                                                jsast::id(&qlo_v),
-                                                jsast::num(0.0),
-                                            ),
-                                            jsast::num(1.0),
-                                            jsast::num(0.0),
-                                        ),
-                                        jsast::id(&m_v),
-                                    );
-                                    small_stmts.push(jsast::assign_stmt(
-                                        jsast::id(qh_dst),
-                                        jsast::i32_wrap(jsast::binary(
-                                            JsBinOp::Add,
-                                            jsast::binary(
-                                                JsBinOp::BitXor,
-                                                jsast::id(&qh_v),
-                                                jsast::id(&m_v),
-                                            ),
-                                            lo_carry,
-                                        )),
-                                    ));
-                                }
-                                if let Some(ref rl_dst) = rlo {
-                                    small_stmts.push(jsast::assign_stmt(
-                                        jsast::id(rl_dst),
-                                        jsast::id(&rlo_v),
-                                    ));
-                                }
-                                if let Some(ref rh_dst) = rhi {
-                                    small_stmts.push(jsast::assign_stmt(
-                                        jsast::id(rh_dst),
-                                        jsast::binary(
-                                            JsBinOp::Shr,
-                                            jsast::id(&rlo_v),
-                                            jsast::num(31.0),
-                                        ),
-                                    ));
-                                }
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
-                }
-                Stmt::If(small_cond, small_stmts, Some(vec![fallback_if]))
-            } else {
-                fallback_if
-            };
-
-            block.splice(i..=end_idx, std::iter::once(guarded));
-            i += 1;
-            continue;
-        }
-
-        let mut pre_loop: Vec<Stmt> = Vec::new();
-        match &mut block[i] {
-            Stmt::If(_, then_b, else_b) => {
-                specialize_div_in_block(
-                    then_b,
-                    allow_math,
-                    helper_live,
-                    loop_ctx.as_deref_mut(),
-                    fresh,
-                );
-                if let Some(eb) = else_b {
-                    specialize_div_in_block(
-                        eb,
-                        allow_math,
-                        helper_live,
-                        loop_ctx.as_deref_mut(),
-                        fresh,
-                    );
-                }
-            }
-            Stmt::Block(b) => {
-                specialize_div_in_block(b, allow_math, helper_live, loop_ctx.as_deref_mut(), fresh);
-            }
-            Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
-                let mut written = HashSet::new();
-                collect_written_or_declared_idents(b, &mut written);
-                let mut child_ctx = LoopDivHoist {
-                    written_in_loop: written,
-                    hoisted_invs: HashMap::new(),
-                    pre_loop_stmts: Vec::new(),
-                };
-                specialize_div_in_block(b, allow_math, helper_live, Some(&mut child_ctx), fresh);
-                pre_loop = child_ctx.pre_loop_stmts;
-            }
-            Stmt::Labeled(_, inner) => match inner.as_mut() {
-                Stmt::Block(b) => {
-                    specialize_div_in_block(
-                        b,
-                        allow_math,
-                        helper_live,
-                        loop_ctx.as_deref_mut(),
-                        fresh,
-                    );
-                }
-                Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
-                    let mut written = HashSet::new();
-                    collect_written_or_declared_idents(b, &mut written);
-                    let mut child_ctx = LoopDivHoist {
-                        written_in_loop: written,
-                        hoisted_invs: HashMap::new(),
-                        pre_loop_stmts: Vec::new(),
-                    };
-                    specialize_div_in_block(
-                        b,
-                        allow_math,
-                        helper_live,
-                        Some(&mut child_ctx),
-                        fresh,
-                    );
-                    pre_loop = child_ctx.pre_loop_stmts;
-                }
-                _ => {}
-            },
-            Stmt::Switch(_, cases) => {
-                for c in cases {
-                    specialize_div_in_block(
-                        &mut c.body,
-                        allow_math,
-                        helper_live,
-                        loop_ctx.as_deref_mut(),
-                        fresh,
-                    );
-                }
-            }
-            Stmt::TryCatch { body, handler, .. } => {
-                specialize_div_in_block(
-                    body,
-                    allow_math,
-                    helper_live,
-                    loop_ctx.as_deref_mut(),
-                    fresh,
-                );
-                specialize_div_in_block(
-                    handler,
-                    allow_math,
-                    helper_live,
-                    loop_ctx.as_deref_mut(),
-                    fresh,
-                );
-            }
-            _ => {}
-        }
-        if !pre_loop.is_empty() {
-            let n = pre_loop.len();
-            block.splice(i..i, pre_loop);
-            i += n + 1;
-        } else {
-            i += 1;
-        }
-    }
-}
-
-fn is_bigint_const(expr: &Expr, val: u64) -> bool {
-    match expr {
-        Expr::BigInt(s) => s.parse::<u64>().ok() == Some(val),
-        Expr::Call(callee, args) if args.len() == 1 => {
-            matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt")
-                && super::ast_util::exact_u64(&args[0]) == Some(val)
-        }
-        _ => false,
-    }
-}
-
-fn strip_i32_u32_wrap(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Binary(JsBinOp::BitOr, l, r) if const_i32(r) == Some(0) => l.as_ref(),
-        Expr::Binary(JsBinOp::UShr, l, r) if const_i32(r) == Some(0) => l.as_ref(),
-        other => other,
-    }
-}
-
-fn match_bigint_as_32_inner(expr: &Expr) -> Option<(&Expr, bool)> {
-    let (outer_unsigned, inner) = match expr {
-        Expr::Binary(JsBinOp::UShr, l, r) if const_i32(r) == Some(0) => {
-            (Some(true), strip_i32_u32_wrap(l))
-        }
-        Expr::Binary(JsBinOp::BitOr, l, r) if const_i32(r) == Some(0) => {
-            (Some(false), strip_i32_u32_wrap(l))
-        }
-        other => (None, other),
-    };
-    let Expr::Call(num_callee, num_args) = inner else {
-        return None;
-    };
-    if !matches!(num_callee.as_ref(), Expr::Ident(id) if id == "Number") || num_args.len() != 1 {
-        return None;
-    }
-    let Expr::Call(as_callee, as_args) = &num_args[0] else {
-        return None;
-    };
-    let Expr::Member(obj, prop) = as_callee.as_ref() else {
-        return None;
-    };
-    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt")
-        || !matches!(prop.as_str(), "asIntN" | "asUintN")
-        || as_args.len() != 2
-        || const_i32(&as_args[0]) != Some(32)
-    {
-        return None;
-    }
-    let unsigned = outer_unsigned.unwrap_or(prop == "asUintN");
-    Some((&as_args[1], unsigned))
-}
-
-fn wrap_32_word(word: Expr, unsigned: bool) -> Expr {
-    if unsigned {
-        jsast::u32_wrap(word)
-    } else {
-        jsast::i32_wrap(word)
-    }
-}
-
-/// Matches `Number(BigInt.asIntN(32, X)) [| 0 | >>> 0]` (not shifted by 32n) -> `Some((X, unsigned))`.
-fn match_bigint_unpack_lo(expr: &Expr) -> Option<(&Expr, bool)> {
-    let (arg, unsigned) = match_bigint_as_32_inner(expr)?;
-    if matches!(arg, Expr::Binary(JsBinOp::Shr, _, r) if is_bigint_const(r, 32)) {
-        return None;
-    }
-    Some((arg, unsigned))
-}
-
-/// Matches `Number(BigInt.asIntN(32, X >> 32n)) [| 0 | >>> 0]` -> `Some((X, unsigned))`.
-fn match_bigint_unpack_hi(expr: &Expr) -> Option<(&Expr, bool)> {
-    let (arg, unsigned) = match_bigint_as_32_inner(expr)?;
-    let Expr::Binary(JsBinOp::Shr, l, r) = arg else {
-        return None;
-    };
-    is_bigint_const(r, 32).then_some((l.as_ref(), unsigned))
-}
-
-/// Matches `(BigInt(hi_word) << 32n) | BigInt(lo >>> 0)` (in either operand order) and returns
-/// `(signed, lo_expr, hi_expr)`.
-fn match_bigint_pack(expr: &Expr) -> Option<(bool, &Expr, &Expr)> {
-    let Expr::Binary(JsBinOp::BitOr, a, b) = expr else {
-        return None;
-    };
-    fn parse_hi(e: &Expr) -> Option<(bool, &Expr)> {
-        let Expr::Binary(JsBinOp::Shl, l, r) = e else {
-            return None;
-        };
-        if !is_bigint_const(r, 32) {
-            return None;
-        }
-        let Expr::Call(callee, args) = l.as_ref() else {
-            return None;
-        };
-        if !matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt") || args.len() != 1 {
-            return None;
-        }
-        match &args[0] {
-            Expr::Binary(JsBinOp::UShr, hi_inner, z) if const_i32(z) == Some(0) => {
-                Some((false, hi_inner.as_ref()))
-            }
-            other => Some((true, other)),
-        }
-    }
-    fn parse_lo(e: &Expr) -> Option<&Expr> {
-        let Expr::Call(callee, args) = e else {
-            return None;
-        };
-        if !matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt") || args.len() != 1 {
-            return None;
-        }
-        match &args[0] {
-            Expr::Binary(JsBinOp::UShr, lo_inner, z) if const_i32(z) == Some(0) => {
-                Some(lo_inner.as_ref())
-            }
-            _ => None,
-        }
-    }
-    if let (Some((signed, hi)), Some(lo)) = (parse_hi(a), parse_lo(b)) {
-        return Some((signed, lo, hi));
-    }
-    if let (Some((signed, hi)), Some(lo)) = (parse_hi(b), parse_lo(a)) {
-        return Some((signed, lo, hi));
-    }
-    None
-}
-
-/// Matches `(d => d === 0n ? null : d)(pack(lo, hi))` (NonZeroU64 niche wrapper).
-fn match_nonzero_u64_pack_iife(expr: &Expr) -> Option<(bool, &Expr, &Expr)> {
-    let Expr::Call(callee, args) = expr else {
-        return None;
-    };
-    if args.len() != 1 {
-        return None;
-    }
-    let Expr::Arrow(params, ArrowBody::Expr(body)) = callee.as_ref() else {
-        return None;
-    };
-    let [p] = params.as_slice() else {
-        return None;
-    };
-    let Expr::Cond(cond, t, f) = body.as_ref() else {
-        return None;
-    };
-    let is_eq_zero = match cond.as_ref() {
-        Expr::Binary(JsBinOp::StrictEq, l, r) => {
-            (matches!(l.as_ref(), Expr::Ident(id) if id == p) && is_bigint_const(r, 0))
-                || (is_bigint_const(l, 0) && matches!(r.as_ref(), Expr::Ident(id) if id == p))
-        }
-        _ => false,
-    };
-    if !is_eq_zero
-        || !matches!(t.as_ref(), Expr::Null)
-        || !matches!(f.as_ref(), Expr::Ident(id) if id == p)
-    {
-        return None;
-    }
-    match_bigint_pack(&args[0])
-}
-
-fn is_pure_bigint_source(expr: &Expr) -> bool {
-    match expr {
-        Expr::Ident(_) => true,
-        Expr::Member(obj, _) => is_pure_bigint_source(obj),
-        Expr::Index(obj, idx) => is_pure_bigint_source(obj) && is_pure_atom(idx),
-        _ => false,
-    }
-}
-
-fn expr_is_canonical_u64(
-    expr: &Expr,
-    facts: &LoweringFacts,
-    canon_u64_locals: &HashSet<String>,
-) -> bool {
-    if facts.all_bigints_u64 {
-        return true;
-    }
-    match expr {
-        Expr::Ident(id) => facts.u64_bigint_params.contains(id) || canon_u64_locals.contains(id),
-        Expr::Member(_, prop) => facts.u64_only_fields.contains(prop),
-        _ => false,
-    }
-}
-
-fn expr_is_canonical_i64(
-    expr: &Expr,
-    facts: &LoweringFacts,
-    canon_i64_locals: &HashSet<String>,
-) -> bool {
-    if facts.all_bigints_i64 {
-        return true;
-    }
-    match expr {
-        Expr::Ident(id) => facts.i64_bigint_params.contains(id) || canon_i64_locals.contains(id),
-        Expr::Member(_, prop) => facts.i64_only_fields.contains(prop),
-        _ => false,
-    }
-}
-
-/// Elides dead `BigInt` unpack-repack, pack-unpack (including single-slot cell `c[0]`), and
-/// local `NonZeroU64` niche pack-unpack round-trips (seen in `yaml-rust2`'s `foldhash` and
-/// `hashbrown`). Uses MIR [`LoweringFacts`] to elide `BigInt.asUintN(64, X)` / `BigInt.asIntN(64, X)`
-/// completely when `X` is proven canonical `u64` / `i64`, while failing closed to `asUintN`/`asIntN`
-/// otherwise.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "direct helper used by i64_pair unit tests")
-)]
-pub(super) fn elide_dead_bigint_unpack_repack(body: &mut [Stmt], facts: &LoweringFacts) {
-    elide_dead_bigint_unpack_repack_impl(body, facts, None);
-}
-
-/// Like [`elide_dead_bigint_unpack_repack`], lazily populating `u64_only_fields` /
-/// `i64_only_fields` from `table` only when `body` actually mentions `BigInt` and reads named
-/// properties (and only on final lowering or small tables, avoiding O(|TypeTable|) scans per
-/// inliner probe).
-pub(super) fn elide_dead_bigint_unpack_repack_with_table(
-    body: &mut [Stmt],
-    facts: &LoweringFacts,
-    table: &rcgjs_object::jir::types::TypeTable,
-    interns: &rcgjs_object::jir::Interns,
-    final_lowering: bool,
-) {
-    let table_ctx =
-        (final_lowering || table.descriptors().len() <= 256).then_some((table, interns));
-    elide_dead_bigint_unpack_repack_impl(body, facts, table_ctx);
-}
-
-fn elide_dead_bigint_unpack_repack_impl(
-    body: &mut [Stmt],
-    facts: &LoweringFacts,
-    table_ctx: Option<(
-        &rcgjs_object::jir::types::TypeTable,
-        &rcgjs_object::jir::Interns,
-    )>,
-) {
-    let mut mentions_bigint = false;
-    let mut has_raw = false;
-    let mut shadowed_bigint_or_number = false;
-    let mut member_props: HashSet<String> = HashSet::new();
-    let collect_props =
-        table_ctx.is_some() && facts.u64_only_fields.is_empty() && facts.i64_only_fields.is_empty();
-    struct QuickScan<'a> {
-        mentions_bigint: &'a mut bool,
-        has_raw: &'a mut bool,
-        shadowed: &'a mut bool,
-        member_props: &'a mut HashSet<String>,
-        collect_props: bool,
-    }
-    impl Visit for QuickScan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match stmt {
-                Stmt::FunctionDecl { .. } => return,
-                Stmt::Let(n, _) | Stmt::Const(n, _) if n == "BigInt" || n == "Number" => {
-                    *self.shadowed = true;
-                }
-                Stmt::Lets(decls) => {
-                    for (n, _) in decls {
-                        if n == "BigInt" || n == "Number" {
-                            *self.shadowed = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            jsast::walk_stmt(self, stmt);
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Arrow(..) => jsast::walk_expr(self, expr),
-                Expr::Raw(_) => *self.has_raw = true,
-                Expr::Ident(id) if id == "BigInt" => *self.mentions_bigint = true,
-                Expr::Member(obj, prop) => {
-                    if self.collect_props {
-                        self.member_props.insert(prop.clone());
-                    }
-                    self.visit_expr(obj);
-                }
-                _ => jsast::walk_expr(self, expr),
-            }
-        }
-    }
-    QuickScan {
-        mentions_bigint: &mut mentions_bigint,
-        has_raw: &mut has_raw,
-        shadowed: &mut shadowed_bigint_or_number,
-        member_props: &mut member_props,
-        collect_props,
-    }
-    .visit_stmts(body);
-    if !mentions_bigint || has_raw || shadowed_bigint_or_number {
-        return;
-    }
-
-    let mut owned_facts: Option<LoweringFacts> = None;
-    if let Some((table, interns)) = table_ctx {
-        if collect_props && !member_props.is_empty() {
-            use rcgjs_object::jir::types::FieldKey;
-            let mut field_kinds: HashMap<&str, u8> = HashMap::new();
-            for desc in table.descriptors() {
-                for field in &desc.js.fields {
-                    let FieldKey::Name(str_id) = field.key else {
-                        continue;
-                    };
-                    let Some(fname) = interns.str(str_id) else {
-                        continue;
-                    };
-                    if !member_props.contains(fname) {
-                        continue;
-                    }
-                    let mask = match table.int_info(table.peeled(field.ty)) {
-                        Some((false, 64)) => 1,
-                        Some((true, 64)) => 2,
-                        _ => 4,
-                    };
-                    *field_kinds.entry(fname).or_insert(0) |= mask;
-                }
-            }
-            if !field_kinds.is_empty() {
-                let mut populated = facts.clone();
-                for (fname, mask) in field_kinds {
-                    if mask == 1 {
-                        populated.u64_only_fields.insert(fname.to_owned());
-                    } else if mask == 2 {
-                        populated.i64_only_fields.insert(fname.to_owned());
-                    }
-                }
-                owned_facts = Some(populated);
-            }
-        }
-    }
-    let effective_facts = owned_facts.as_ref().unwrap_or(facts);
-
-    // Phase 1: Elide non-escaping `NonZeroU64` niche pack-unpack locals (`n = (d => d === 0n ? null : d)(pack(lo, hi))`).
-    elide_nonzero_u64_niche_packs(body, effective_facts);
-
-    // Phase 2: Straight-line unpack-repack and pack-unpack elision across all blocks.
-    let proven_locals = collect_proven_bigint_locals(body, effective_facts);
-    let mut env = BigIntElideEnv::default();
-    elide_bigint_in_block(body, &mut env, effective_facts, &proven_locals);
-}
-
-/// Returns `true` if `id` is a non-local runtime scratch / flat-ABI spill register (`$r1..$rN`,
-/// `$__mires_i64_*`) that any function call can clobber.
-fn is_scratch_or_spill_global(id: &str) -> bool {
-    if id.starts_with("$__mires_") {
-        return true;
-    }
-    if let Some(rest) = id.strip_prefix("$r") {
-        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
-    }
-    false
-}
-
-/// Collects identifiers proven to be non-captured, unshadowed function-local bindings (declared at
-/// the top level of `body` or listed as formal integer/BigInt params in `facts`). Only these
-/// identifiers are invariant across arbitrary function calls; module-scope globals and flat-ABI
-/// spill return registers (`$r1..$rN`) are NOT in this set and must be invalidated on every call.
-fn collect_proven_bigint_locals(body: &[Stmt], facts: &LoweringFacts) -> HashSet<String> {
-    let mut locals: HashSet<String> = HashSet::new();
-    let mut shadowed: HashSet<String> = HashSet::new();
-    for stmt in body {
-        match stmt {
-            Stmt::Let(n, _) | Stmt::Const(n, _) => {
-                locals.insert(n.clone());
-            }
-            Stmt::Lets(decls) => {
-                for (n, _) in decls {
-                    locals.insert(n.clone());
-                }
-            }
-            Stmt::FunctionDecl { name, .. } => {
-                shadowed.insert(name.clone());
-            }
-            _ => {}
-        }
-    }
-    for p in facts
-        .u64_bigint_params
-        .iter()
-        .chain(facts.i64_bigint_params.iter())
-        .chain(facts.u32_int_params.iter())
-        .chain(facts.i32_int_params.iter())
-    {
-        locals.insert(p.clone());
-    }
-
-    // Any block-scoped `let`/`const`/catch binding inside a nested statement could shadow a
-    // top-level name; exclude those conservatively.
-    struct NestedDeclScan<'a>(&'a mut HashSet<String>);
-    impl Visit for NestedDeclScan<'_> {
-        fn visit_stmt(&mut self, s: &Stmt) {
-            match s {
-                Stmt::FunctionDecl { name, .. } => {
-                    self.0.insert(name.clone());
-                    return;
-                }
-                Stmt::Let(n, _) | Stmt::Const(n, _) => {
-                    self.0.insert(n.clone());
-                }
-                Stmt::Lets(decls) => {
-                    for (n, _) in decls {
-                        self.0.insert(n.clone());
-                    }
-                }
-                Stmt::TryCatch { binding, .. } => {
-                    self.0.insert(binding.clone());
-                }
-                _ => {}
-            }
-            jsast::walk_stmt(self, s);
-        }
-        fn visit_expr(&mut self, e: &Expr) {
-            if !matches!(e, Expr::Arrow(..)) {
-                jsast::walk_expr(self, e);
-            }
-        }
-    }
-    for stmt in body {
-        match stmt {
-            Stmt::Let(_, init) => {
-                if let Some(e) = init {
-                    NestedDeclScan(&mut shadowed).visit_expr(e);
-                }
-            }
-            Stmt::Const(_, e) => NestedDeclScan(&mut shadowed).visit_expr(e),
-            Stmt::Lets(decls) => {
-                for (_, init) in decls {
-                    if let Some(e) = init {
-                        NestedDeclScan(&mut shadowed).visit_expr(e);
-                    }
-                }
-            }
-            Stmt::FunctionDecl { .. } => {}
-            other => NestedDeclScan(&mut shadowed).visit_stmt(other),
-        }
-    }
-
-    for s in &shadowed {
-        locals.remove(s);
-    }
-    let captured = super::ast_util::collect_closure_captured(
-        body,
-        &locals,
-        super::ast_util::ClosureShadowMode::RespectShadowing,
-    );
-    for c in captured {
-        locals.remove(&c);
-    }
-    locals
-}
-
-fn atom_is_call_invariant(expr: &Expr, proven_locals: &HashSet<String>) -> bool {
-    match expr {
-        Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) | Expr::Undefined => true,
-        Expr::Ident(id) => proven_locals.contains(id),
-        _ => false,
-    }
-}
-
-#[derive(Clone, Default)]
-struct BigIntElideEnv {
-    /// Local `id` holds `Number(BigInt.asIntN(32, src)) | 0` (low 32 bits of `src`).
-    unpacked_lo: HashMap<String, Expr>,
-    /// Local `id` holds `Number(BigInt.asIntN(32, src >> 32n)) | 0` (high 32 bits of `src`).
-    unpacked_hi: HashMap<String, Expr>,
-    /// Local `id` holds `pack(lo, hi)` where `lo` and `hi` are pure atoms.
-    packed_var: HashMap<String, (Expr, Expr)>,
-    /// Single-slot cell `c[0]` holds `pack(lo, hi)` where `lo` and `hi` are pure atoms.
-    packed_cell0: HashMap<String, (Expr, Expr)>,
-    /// Locals known to hold canonical `u64` / `i64` `BigInt` values.
-    canon_u64_locals: HashSet<String>,
-    canon_i64_locals: HashSet<String>,
-}
-
-impl BigIntElideEnv {
-    fn invalidate_ident(&mut self, id: &str) {
-        self.unpacked_lo.remove(id);
-        self.unpacked_lo
-            .retain(|_, src| !super::ast_util::expr_reads_ident(src, id));
-        self.unpacked_hi.remove(id);
-        self.unpacked_hi
-            .retain(|_, src| !super::ast_util::expr_reads_ident(src, id));
-        self.packed_var.remove(id);
-        self.packed_var.retain(|_, (lo, hi)| {
-            !super::ast_util::expr_reads_ident(lo, id) && !super::ast_util::expr_reads_ident(hi, id)
-        });
-        self.packed_cell0.remove(id);
-        self.packed_cell0.retain(|_, (lo, hi)| {
-            !super::ast_util::expr_reads_ident(lo, id) && !super::ast_util::expr_reads_ident(hi, id)
-        });
-        self.canon_u64_locals.remove(id);
-        self.canon_i64_locals.remove(id);
-    }
-
-    /// Invalidates all heap-backed expressions AND all non-local / closure-captured identifiers
-    /// (such as flat-ABI spill return registers `$r1..$rN`, `$__mires_i64_*` scratch globals, and
-    /// module-level mutable statics) that an intervening call or heap store could overwrite.
-    fn invalidate_heap(&mut self, proven_locals: &HashSet<String>) {
-        self.unpacked_lo.retain(|dst, src| {
-            proven_locals.contains(dst)
-                && matches!(src, Expr::Ident(id) if proven_locals.contains(id))
-        });
-        self.unpacked_hi.retain(|dst, src| {
-            proven_locals.contains(dst)
-                && matches!(src, Expr::Ident(id) if proven_locals.contains(id))
-        });
-        self.packed_var.retain(|dst, (lo, hi)| {
-            proven_locals.contains(dst)
-                && atom_is_call_invariant(lo, proven_locals)
-                && atom_is_call_invariant(hi, proven_locals)
-        });
-        self.packed_cell0.clear();
-        self.canon_u64_locals
-            .retain(|id| proven_locals.contains(id));
-        self.canon_i64_locals
-            .retain(|id| proven_locals.contains(id));
-    }
-}
-
-/// Returns `true` when `expr` contains any call outside pure `BigInt`/`Number` pack/unpack helpers
-/// or any embedded assignment / mutation that could alter evaluation-order state within `expr`.
-fn expr_has_non_bigint_effect(expr: &Expr) -> bool {
-    let mut hit = false;
-    struct EffectScan<'a>(&'a mut bool);
-    impl Visit for EffectScan<'_> {
-        fn visit_expr(&mut self, e: &Expr) {
-            if *self.0 || matches!(e, Expr::Arrow(..)) {
-                return;
-            }
-            match e {
-                Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::New(..) | Expr::Raw(_) => {
-                    *self.0 = true;
-                }
-                Expr::Call(callee, args) => {
-                    let is_pure_builtin = matches!(
-                        callee.as_ref(),
-                        Expr::Ident(id) if id == "BigInt" || id == "Number"
-                    ) || matches!(
-                        callee.as_ref(),
-                        Expr::Member(obj, prop)
-                            if matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt")
-                                && matches!(prop.as_str(), "asIntN" | "asUintN")
-                    );
-                    if !is_pure_builtin {
-                        *self.0 = true;
-                        return;
-                    }
-                    for a in args {
-                        self.visit_expr(a);
-                    }
-                }
-                _ => jsast::walk_expr(self, e),
-            }
-        }
-    }
-    EffectScan(&mut hit).visit_expr(expr);
-    hit
-}
-
-fn rewrite_bigint_expr(
-    expr: &mut Expr,
-    env: &BigIntElideEnv,
-    facts: &LoweringFacts,
-    proven_locals: &HashSet<String>,
-) {
-    // If `expr` itself contains an impure call or nested assignment, avoid substituting mutable
-    // heap/non-local sources or any ident written inside `expr` across intra-expression order.
-    let safe_env;
-    let effective_env = if expr_has_non_bigint_effect(expr) {
-        let mut cloned = env.clone();
-        cloned.invalidate_heap(proven_locals);
-        let mut written = HashSet::new();
-        super::ast_util::collect_written_idents_expr(expr, &mut written);
-        for id in written {
-            cloned.invalidate_ident(&id);
-        }
-        safe_env = cloned;
-        &safe_env
-    } else {
-        env
-    };
-    // Bottom-up so nested packs/unpacks simplify cleanly first.
-    struct Walk<'a> {
-        env: &'a BigIntElideEnv,
-        facts: &'a LoweringFacts,
-    }
-    impl VisitMut for Walk<'_> {
-        fn visit_expr_mut(&mut self, e: &mut Expr) {
-            if matches!(e, Expr::Arrow(..)) {
-                return;
-            }
-            jsast::walk_expr_mut(self, e);
-
-            // 1. Direct or tracked unpack of a packed local / cell / inline pack.
-            if let Some((src, unsigned)) = match_bigint_unpack_lo(e) {
-                let repl = if let Some((_, lo, _)) = match_bigint_pack(src) {
-                    is_pure_atom(lo).then(|| wrap_32_word(lo.clone(), unsigned))
-                } else if let Expr::Ident(id) = src {
-                    self.env
-                        .packed_var
-                        .get(id)
-                        .map(|(lo, _)| wrap_32_word(lo.clone(), unsigned))
-                } else if let Expr::Index(base, idx) = src {
-                    if let (Expr::Ident(c), Some(0)) = (base.as_ref(), const_i32(idx)) {
-                        self.env
-                            .packed_cell0
-                            .get(c)
-                            .map(|(lo, _)| wrap_32_word(lo.clone(), unsigned))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(r) = repl {
-                    *e = r;
-                    return;
-                }
-            }
-            if let Some((src, unsigned)) = match_bigint_unpack_hi(e) {
-                let repl = if let Some((_, _, hi)) = match_bigint_pack(src) {
-                    is_pure_atom(hi).then(|| wrap_32_word(hi.clone(), unsigned))
-                } else if let Expr::Ident(id) = src {
-                    self.env
-                        .packed_var
-                        .get(id)
-                        .map(|(_, hi)| wrap_32_word(hi.clone(), unsigned))
-                } else if let Expr::Index(base, idx) = src {
-                    if let (Expr::Ident(c), Some(0)) = (base.as_ref(), const_i32(idx)) {
-                        self.env
-                            .packed_cell0
-                            .get(c)
-                            .map(|(_, hi)| wrap_32_word(hi.clone(), unsigned))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(r) = repl {
-                    *e = r;
-                    return;
-                }
-            }
-
-            // 2. Direct or tracked unpack-then-repack:
-            //    `(BigInt(hi [>>> 0]) << 32n) | BigInt(lo >>> 0)` where `lo` and `hi` unpack the
-            //    same pure `BigInt` source `X`.
-            if let Some((signed, lo_raw, hi_raw)) = match_bigint_pack(e) {
-                let lo_src = match_bigint_unpack_lo(lo_raw)
-                    .map(|(s, _)| s.clone())
-                    .or_else(|| {
-                        if let Expr::Ident(id) = strip_i32_u32_wrap(lo_raw) {
-                            self.env.unpacked_lo.get(id).cloned()
-                        } else {
-                            None
-                        }
-                    });
-                let hi_src = match_bigint_unpack_hi(hi_raw)
-                    .map(|(s, _)| s.clone())
-                    .or_else(|| {
-                        if let Expr::Ident(id) = strip_i32_u32_wrap(hi_raw) {
-                            self.env.unpacked_hi.get(id).cloned()
-                        } else {
-                            None
-                        }
-                    });
-                if let (Some(ls), Some(hs)) = (lo_src, hi_src) {
-                    if ls == hs && is_pure_bigint_source(&ls) {
-                        let is_canon = if signed {
-                            expr_is_canonical_i64(&ls, self.facts, &self.env.canon_i64_locals)
-                        } else {
-                            expr_is_canonical_u64(&ls, self.facts, &self.env.canon_u64_locals)
-                        };
-                        if is_canon {
-                            *e = ls;
-                        } else {
-                            let method = if signed { "asIntN" } else { "asUintN" };
-                            *e = jsast::call(
-                                jsast::member(jsast::id("BigInt"), method),
-                                vec![jsast::num(64.0), ls],
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Walk {
-        env: effective_env,
-        facts,
-    }
-    .visit_expr_mut(expr);
-}
-
-fn record_bigint_binding(env: &mut BigIntElideEnv, dst: &str, rhs: &Expr) {
-    let lo_src = match_bigint_unpack_lo(rhs)
-        .map(|(e, _)| e)
-        .filter(|e| is_pure_bigint_source(e))
-        .cloned();
-    let hi_src = match_bigint_unpack_hi(rhs)
-        .map(|(e, _)| e)
-        .filter(|e| is_pure_bigint_source(e))
-        .cloned();
-    let packed = match_bigint_pack(rhs).and_then(|(signed, lo, hi)| {
-        let lo_s = strip_i32_u32_wrap(lo);
-        let hi_s = strip_i32_u32_wrap(hi);
-        (is_pure_atom(lo_s) && is_pure_atom(hi_s)).then(|| (signed, lo_s.clone(), hi_s.clone()))
-    });
-    let is_canon_u64 = matches!(
-        rhs,
-        Expr::Call(c, a) if a.len() == 2
-            && matches!(c.as_ref(), Expr::Member(o, p) if matches!(o.as_ref(), Expr::Ident(i) if i == "BigInt") && p == "asUintN")
-            && const_i32(&a[0]) == Some(64)
-    ) || packed.as_ref().is_some_and(|(s, _, _)| !s);
-    let is_canon_i64 = matches!(
-        rhs,
-        Expr::Call(c, a) if a.len() == 2
-            && matches!(c.as_ref(), Expr::Member(o, p) if matches!(o.as_ref(), Expr::Ident(i) if i == "BigInt") && p == "asIntN")
-            && const_i32(&a[0]) == Some(64)
-    ) || packed.as_ref().is_some_and(|(s, _, _)| *s);
-
-    env.invalidate_ident(dst);
-    if let Some(src) = lo_src {
-        if !super::ast_util::expr_reads_ident(&src, dst) {
-            env.unpacked_lo.insert(dst.to_owned(), src);
-        }
-    }
-    if let Some(src) = hi_src {
-        if !super::ast_util::expr_reads_ident(&src, dst) {
-            env.unpacked_hi.insert(dst.to_owned(), src);
-        }
-    }
-    if let Some((_, lo, hi)) = packed {
-        if !super::ast_util::expr_reads_ident(&lo, dst)
-            && !super::ast_util::expr_reads_ident(&hi, dst)
-        {
-            env.packed_var.insert(dst.to_owned(), (lo, hi));
-        }
-    }
-    if is_canon_u64 {
-        env.canon_u64_locals.insert(dst.to_owned());
-    }
-    if is_canon_i64 {
-        env.canon_i64_locals.insert(dst.to_owned());
-    }
-}
-
-fn invalidate_expr_effects(expr: &Expr, env: &mut BigIntElideEnv, proven_locals: &HashSet<String>) {
-    let mut written = HashSet::new();
-    super::ast_util::collect_written_idents_expr(expr, &mut written);
-    for id in written {
-        env.invalidate_ident(&id);
-    }
-    if super::ast_util::expr_has_call(expr) && !is_pure_bigint_expr_call(expr) {
-        env.invalidate_heap(proven_locals);
-    }
-}
-
-fn process_bigint_stmt_expr(
-    expr: &mut Expr,
-    env: &mut BigIntElideEnv,
-    facts: &LoweringFacts,
-    proven_locals: &HashSet<String>,
-) {
-    match expr {
-        Expr::Seq(items) => {
-            for item in items {
-                process_bigint_stmt_expr(item, env, facts, proven_locals);
-            }
-        }
-        Expr::Assign(lhs, rhs) => {
-            rewrite_bigint_expr(rhs, env, facts, proven_locals);
-            invalidate_expr_effects(rhs, env, proven_locals);
-            if let Expr::Ident(dst) = lhs.as_ref() {
-                let dst = dst.clone();
-                record_bigint_binding(env, &dst, rhs);
-                return;
-            }
-            if let Expr::Index(base, idx) = lhs.as_ref() {
-                if let (Expr::Ident(c), Some(0)) = (base.as_ref(), const_i32(idx)) {
-                    let c = c.clone();
-                    env.invalidate_heap(proven_locals);
-                    if let Some((_, lo, hi)) = match_bigint_pack(rhs) {
-                        let lo_s = strip_i32_u32_wrap(lo);
-                        let hi_s = strip_i32_u32_wrap(hi);
-                        if is_pure_atom(lo_s)
-                            && is_pure_atom(hi_s)
-                            && !super::ast_util::expr_reads_ident(lo_s, &c)
-                            && !super::ast_util::expr_reads_ident(hi_s, &c)
-                        {
-                            env.packed_cell0.insert(c, (lo_s.clone(), hi_s.clone()));
-                        }
-                    }
-                    return;
-                }
-            }
-            rewrite_bigint_expr(lhs, env, facts, proven_locals);
-            invalidate_expr_effects(lhs, env, proven_locals);
-            env.invalidate_heap(proven_locals);
-        }
-        other => {
-            rewrite_bigint_expr(other, env, facts, proven_locals);
-            let mut w = HashSet::new();
-            super::ast_util::collect_written_idents_expr(other, &mut w);
-            for id in w {
-                env.invalidate_ident(&id);
-            }
-            if super::ast_util::expr_has_call(other) {
-                env.invalidate_heap(proven_locals);
-            }
-        }
-    }
-}
-
-fn is_pure_bigint_expr_call(expr: &Expr) -> bool {
-    if let Some((_, lo, hi)) = match_bigint_pack(expr) {
-        return !expr_has_non_bigint_effect(lo) && !expr_has_non_bigint_effect(hi);
-    }
-    if let Some((src, _)) = match_bigint_unpack_lo(expr) {
-        return !expr_has_non_bigint_effect(src);
-    }
-    if let Some((src, _)) = match_bigint_unpack_hi(expr) {
-        return !expr_has_non_bigint_effect(src);
-    }
-    false
-}
-
-fn case_ends_without_fallthrough(body: &[Stmt]) -> bool {
-    matches!(
-        body.last(),
-        Some(Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) | Stmt::Throw(_))
-    )
-}
-
-fn elide_bigint_in_block(
-    stmts: &mut [Stmt],
-    env: &mut BigIntElideEnv,
-    facts: &LoweringFacts,
-    proven_locals: &HashSet<String>,
-) {
-    for stmt in stmts.iter_mut() {
-        match stmt {
-            Stmt::FunctionDecl { .. } => {}
-            Stmt::ExprStmt(e) => process_bigint_stmt_expr(e, env, facts, proven_locals),
-            Stmt::Let(n, None) => {
-                env.invalidate_ident(n);
-            }
-            Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
-                rewrite_bigint_expr(rhs, env, facts, proven_locals);
-                invalidate_expr_effects(rhs, env, proven_locals);
-                let n = n.clone();
-                record_bigint_binding(env, &n, rhs);
-            }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    if let Some(rhs) = init {
-                        rewrite_bigint_expr(rhs, env, facts, proven_locals);
-                        invalidate_expr_effects(rhs, env, proven_locals);
-                        record_bigint_binding(env, n, rhs);
-                    } else {
-                        env.invalidate_ident(n);
-                    }
-                }
-            }
-            Stmt::Return(Some(e)) | Stmt::Throw(e) => {
-                rewrite_bigint_expr(e, env, facts, proven_locals);
-            }
-            Stmt::If(c, then_b, else_b) => {
-                rewrite_bigint_expr(c, env, facts, proven_locals);
-                let mut w = HashSet::new();
-                super::ast_util::collect_written_idents_expr(c, &mut w);
-                for id in &w {
-                    env.invalidate_ident(id);
-                }
-                if super::ast_util::expr_has_call(c) && !is_pure_bigint_expr_call(c) {
-                    env.invalidate_heap(proven_locals);
-                }
-                let mut t_env = env.clone();
-                elide_bigint_in_block(then_b, &mut t_env, facts, proven_locals);
-                super::ast_util::collect_written_idents_stmts_with(
-                    then_b,
-                    &mut w,
-                    super::ast_util::WriteScanMode::NON_DIVERGING,
-                );
-                if let Some(eb) = else_b {
-                    let mut e_env = env.clone();
-                    elide_bigint_in_block(eb, &mut e_env, facts, proven_locals);
-                    super::ast_util::collect_written_idents_stmts_with(
-                        eb,
-                        &mut w,
-                        super::ast_util::WriteScanMode::NON_DIVERGING,
-                    );
-                }
-                for id in w {
-                    env.invalidate_ident(&id);
-                }
-                env.invalidate_heap(proven_locals);
-            }
-            Stmt::Block(b) => elide_bigint_in_block(b, env, facts, proven_locals),
-            Stmt::Labeled(_, inner) => {
-                let mut inner_env = env.clone();
-                elide_bigint_in_block(
-                    std::slice::from_mut(inner.as_mut()),
-                    &mut inner_env,
-                    facts,
-                    proven_locals,
-                );
-                let mut w = HashSet::new();
-                super::ast_util::collect_written_idents_stmts_with(
-                    std::slice::from_ref(inner.as_ref()),
-                    &mut w,
-                    super::ast_util::WriteScanMode::ALL,
-                );
-                for id in w {
-                    env.invalidate_ident(&id);
-                }
-                env.invalidate_heap(proven_locals);
-            }
-            Stmt::LoopForever(_, b) => {
-                let mut w = HashSet::new();
-                super::ast_util::collect_written_idents_stmts_with(
-                    b,
-                    &mut w,
-                    super::ast_util::WriteScanMode::ALL,
-                );
-                for id in &w {
-                    env.invalidate_ident(id);
-                }
-                env.invalidate_heap(proven_locals);
-                let mut inner_env = env.clone();
-                elide_bigint_in_block(b, &mut inner_env, facts, proven_locals);
-                for id in w {
-                    env.invalidate_ident(&id);
-                }
-                env.invalidate_heap(proven_locals);
-            }
-            Stmt::While(cond, b) => {
-                let mut w = HashSet::new();
-                super::ast_util::collect_written_idents_expr(cond, &mut w);
-                super::ast_util::collect_written_idents_stmts_with(
-                    b,
-                    &mut w,
-                    super::ast_util::WriteScanMode::ALL,
-                );
-                for id in &w {
-                    env.invalidate_ident(id);
-                }
-                env.invalidate_heap(proven_locals);
-                rewrite_bigint_expr(cond, env, facts, proven_locals);
-                let mut inner_env = env.clone();
-                invalidate_expr_effects(cond, &mut inner_env, proven_locals);
-                elide_bigint_in_block(b, &mut inner_env, facts, proven_locals);
-                for id in w {
-                    env.invalidate_ident(&id);
-                }
-                env.invalidate_heap(proven_locals);
-            }
-            Stmt::Switch(d, cases) => {
-                rewrite_bigint_expr(d, env, facts, proven_locals);
-                invalidate_expr_effects(d, env, proven_locals);
-                let mut w = HashSet::new();
-                let mut prev_fell_through = false;
-                let mut prev_writes: HashSet<String> = HashSet::new();
-                for c in cases {
-                    let mut c_env = env.clone();
-                    if prev_fell_through {
-                        for id in &prev_writes {
-                            c_env.invalidate_ident(id);
-                        }
-                        c_env.invalidate_heap(proven_locals);
-                    }
-                    elide_bigint_in_block(&mut c.body, &mut c_env, facts, proven_locals);
-                    let mut case_w = HashSet::new();
-                    super::ast_util::collect_written_idents_stmts_with(
-                        &c.body,
-                        &mut case_w,
-                        super::ast_util::WriteScanMode::ALL,
-                    );
-                    if !case_ends_without_fallthrough(&c.body) {
-                        prev_fell_through = true;
-                        prev_writes.extend(case_w.iter().cloned());
-                    } else {
-                        prev_fell_through = false;
-                        prev_writes.clear();
-                    }
-                    w.extend(case_w);
-                }
-                for id in w {
-                    env.invalidate_ident(&id);
-                }
-                env.invalidate_heap(proven_locals);
-            }
-            Stmt::TryCatch { body, handler, .. } => {
-                let mut b_env = env.clone();
-                elide_bigint_in_block(body, &mut b_env, facts, proven_locals);
-                *env = BigIntElideEnv::default();
-                let mut h_env = BigIntElideEnv::default();
-                elide_bigint_in_block(handler, &mut h_env, facts, proven_locals);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Elides local `NonZeroU64` niche wrappers `n = (d => d === 0n ? null : d)(pack(lo, hi))`
-/// when `n` is a single-def local that is ONLY ever compared against `null` (`=== null` /
-/// `!== null`) and unpacked via `BigInt.asIntN(32, n)` / `n >> 32n` while `lo` and `hi` are
-/// never reassigned or clobbered across the function.
-#[allow(
-    clippy::too_many_lines,
-    reason = "single-pass NonZeroU64 niche discovery, soundness filtering, and AST rewrite"
-)]
-fn elide_nonzero_u64_niche_packs(body: &mut [Stmt], facts: &LoweringFacts) {
-    let mut local_names: HashSet<String> = HashSet::new();
-    for s in body.iter() {
-        match s {
-            Stmt::Let(n, _) | Stmt::Const(n, _) => {
-                local_names.insert(n.clone());
-            }
-            Stmt::Lets(decls) => {
-                for (n, _) in decls {
-                    local_names.insert(n.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    if local_names.is_empty() {
-        return;
-    }
-
-    let proven_locals = collect_proven_bigint_locals(body, facts);
-    let mut def_counts: HashMap<String, usize> = HashMap::new();
-    let mut write_counts: HashMap<String, usize> = HashMap::new();
-    let mut last_write_ord: HashMap<String, usize> = HashMap::new();
-    let mut cand_def_ord: HashMap<String, usize> = HashMap::new();
-    let mut loop_written: HashSet<String> = HashSet::new();
-    let mut closure_idents: HashSet<String> = HashSet::new();
-    let mut candidates: HashMap<String, (Expr, Expr)> = HashMap::new();
-    let mut disqualified: HashSet<String> = HashSet::new();
-    let mut has_non_bigint_call = false;
-
-    struct NicheScan<'a> {
-        local_names: &'a HashSet<String>,
-        def_counts: &'a mut HashMap<String, usize>,
-        write_counts: &'a mut HashMap<String, usize>,
-        last_write_ord: &'a mut HashMap<String, usize>,
-        cand_def_ord: &'a mut HashMap<String, usize>,
-        loop_written: &'a mut HashSet<String>,
-        closure_idents: &'a mut HashSet<String>,
-        candidates: &'a mut HashMap<String, (Expr, Expr)>,
-        disqualified: &'a mut HashSet<String>,
-        has_non_bigint_call: &'a mut bool,
-        loop_depth: usize,
-        ord: usize,
-    }
-    impl NicheScan<'_> {
-        fn record_write(&mut self, dst: &str) {
-            self.ord += 1;
-            *self.write_counts.entry(dst.to_owned()).or_insert(0) += 1;
-            self.last_write_ord.insert(dst.to_owned(), self.ord);
-            if self.loop_depth > 0 {
-                self.loop_written.insert(dst.to_owned());
-            }
-        }
-        fn check_def(&mut self, dst: &str, rhs: &Expr) {
-            *self.def_counts.entry(dst.to_owned()).or_insert(0) += 1;
-            self.record_write(dst);
-            let def_ord = self.ord;
-            if let Some((_, lo, hi)) = match_nonzero_u64_pack_iife(rhs) {
-                let lo_s = strip_i32_u32_wrap(lo);
-                let hi_s = strip_i32_u32_wrap(hi);
-                if self.local_names.contains(dst)
-                    && is_pure_atom(lo_s)
-                    && is_pure_atom(hi_s)
-                    && !super::ast_util::expr_reads_ident(lo_s, dst)
-                    && !super::ast_util::expr_reads_ident(hi_s, dst)
-                {
-                    if let Expr::Ident(id) = lo_s {
-                        self.disqualified.insert(id.clone());
-                    }
-                    if let Expr::Ident(id) = hi_s {
-                        self.disqualified.insert(id.clone());
-                    }
-                    self.cand_def_ord.insert(dst.to_owned(), def_ord);
-                    self.candidates
-                        .insert(dst.to_owned(), (lo_s.clone(), hi_s.clone()));
-                    return;
-                }
-            }
-            self.disqualified.insert(dst.to_owned());
-            self.visit_expr(rhs);
-        }
-    }
-    impl Visit for NicheScan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match stmt {
-                Stmt::FunctionDecl { body, .. } => {
-                    struct FnRead<'a>(&'a mut HashSet<String>, &'a mut HashSet<String>);
-                    impl Visit for FnRead<'_> {
-                        fn visit_expr(&mut self, e: &Expr) {
-                            if let Expr::Ident(id) = e {
-                                self.0.insert(id.clone());
-                                self.1.insert(id.clone());
-                            }
-                            jsast::walk_expr(self, e);
-                        }
-                    }
-                    FnRead(self.disqualified, self.closure_idents).visit_stmts(body);
-                }
-                Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => self.check_def(n, rhs),
-                Stmt::Lets(decls) => {
-                    for (n, init) in decls {
-                        if let Some(rhs) = init {
-                            self.check_def(n, rhs);
-                        }
-                    }
-                }
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                    if let Expr::Ident(dst) = lhs.as_ref() {
-                        self.check_def(dst, rhs);
-                        return;
-                    }
-                    self.visit_expr(lhs);
-                    self.visit_expr(rhs);
-                }
-                Stmt::LoopForever(_, b) => {
-                    self.loop_depth += 1;
-                    self.visit_stmts(b);
-                    self.loop_depth -= 1;
-                }
-                Stmt::While(c, b) => {
-                    self.loop_depth += 1;
-                    self.visit_expr(c);
-                    self.visit_stmts(b);
-                    self.loop_depth -= 1;
-                }
-                _ => jsast::walk_stmt(self, stmt),
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if matches!(expr, Expr::Arrow(..)) {
-                // Any variable read inside a nested closure is disqualified.
-                struct ClosureRead<'a>(&'a mut HashSet<String>, &'a mut HashSet<String>);
-                impl Visit for ClosureRead<'_> {
-                    fn visit_expr(&mut self, e: &Expr) {
-                        if let Expr::Ident(id) = e {
-                            self.0.insert(id.clone());
-                            self.1.insert(id.clone());
-                        }
-                        jsast::walk_expr(self, e);
-                    }
-                }
-                ClosureRead(self.disqualified, self.closure_idents).visit_expr(expr);
-                return;
-            }
-            if let Expr::Call(callee, _) = expr {
-                let is_pure_builtin = matches!(
-                    callee.as_ref(),
-                    Expr::Ident(id) if id == "BigInt" || id == "Number"
-                ) || matches!(
-                    callee.as_ref(),
-                    Expr::Member(obj, prop)
-                        if matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt")
-                            && matches!(prop.as_str(), "asIntN" | "asUintN")
-                );
-                if !is_pure_builtin {
-                    *self.has_non_bigint_call = true;
-                }
-            }
-            // Allowed read 1: `n === null` / `n !== null` / `null === n` / `null !== n`.
-            if let Expr::Binary(JsBinOp::StrictEq | JsBinOp::StrictNe, l, r) = expr {
-                if (matches!(l.as_ref(), Expr::Ident(_)) && matches!(r.as_ref(), Expr::Null))
-                    || (matches!(l.as_ref(), Expr::Null) && matches!(r.as_ref(), Expr::Ident(_)))
-                {
-                    return;
-                }
-            }
-            // Allowed read 2: `Number(BigInt.asIntN(32, n))` / `Number(BigInt.asIntN(32, n >> 32n))`.
-            if let Some((Expr::Ident(_), _)) = match_bigint_unpack_lo(expr) {
-                return;
-            }
-            if let Some((Expr::Ident(_), _)) = match_bigint_unpack_hi(expr) {
-                return;
-            }
-            if let Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) = expr {
-                if let Expr::Ident(dst) = lhs.as_ref() {
-                    self.record_write(dst);
-                    self.disqualified.insert(dst.clone());
-                }
-                self.visit_expr(lhs);
-                self.visit_expr(rhs);
-                return;
-            }
-            if let Expr::Ident(id) = expr {
-                self.disqualified.insert(id.clone());
-                return;
-            }
-            jsast::walk_expr(self, expr);
-        }
-    }
-    NicheScan {
-        local_names: &local_names,
-        def_counts: &mut def_counts,
-        write_counts: &mut write_counts,
-        last_write_ord: &mut last_write_ord,
-        cand_def_ord: &mut cand_def_ord,
-        loop_written: &mut loop_written,
-        closure_idents: &mut closure_idents,
-        candidates: &mut candidates,
-        disqualified: &mut disqualified,
-        has_non_bigint_call: &mut has_non_bigint_call,
-        loop_depth: 0,
-        ord: 0,
-    }
-    .visit_stmts(body);
-
-    // Retain only single-def candidates whose `lo`/`hi` atoms cannot change between `n`'s
-    // definition and any unpack of `n`.
-    candidates.retain(|name, (lo, hi)| {
-        if disqualified.contains(name)
-            || !proven_locals.contains(name)
-            || def_counts.get(name).copied() != Some(1)
-        {
-            return false;
-        }
-        let Some(def_ord) = cand_def_ord.get(name).copied() else {
-            return false;
-        };
-        let atom_stable = |e: &Expr| match e {
-            Expr::Ident(id) => {
-                if is_scratch_or_spill_global(id)
-                    || closure_idents.contains(id)
-                    || loop_written.contains(id)
-                {
-                    return false;
-                }
-                let writes = write_counts.get(id).copied().unwrap_or(0);
-                if proven_locals.contains(id) {
-                    writes == 0
-                        || (writes == 1
-                            && last_write_ord.get(id).copied().is_some_and(|w| w < def_ord))
-                } else {
-                    // Unclassified identifier (e.g. a formal parameter when `facts` is empty):
-                    // never reassigned anywhere in `body`, and never clobbered by a call.
-                    writes == 0 && !has_non_bigint_call
-                }
-            }
-            Expr::Num(_) | Expr::RawNum(_) => true,
-            _ => false,
-        };
-        atom_stable(lo) && atom_stable(hi)
-    });
-    if candidates.is_empty() {
-        return;
-    }
-
-    struct NicheRewriter<'a>(&'a HashMap<String, (Expr, Expr)>);
-    impl VisitMut for NicheRewriter<'_> {
-        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-            match stmt {
-                Stmt::FunctionDecl { .. } => {}
-                Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
-                    if let Some((lo, hi)) = self.0.get(n) {
-                        *rhs = jsast::cond(
-                            jsast::binary(
-                                JsBinOp::StrictEq,
-                                jsast::binary(JsBinOp::BitOr, lo.clone(), hi.clone()),
-                                jsast::num(0.0),
-                            ),
-                            jsast::null(),
-                            jsast::num(1.0),
-                        );
-                        return;
-                    }
-                    self.visit_expr_mut(rhs);
-                }
-                Stmt::Lets(decls) => {
-                    for (n, init) in decls {
-                        if let Some(rhs) = init {
-                            if let Some((lo, hi)) = self.0.get(n) {
-                                *rhs = jsast::cond(
-                                    jsast::binary(
-                                        JsBinOp::StrictEq,
-                                        jsast::binary(JsBinOp::BitOr, lo.clone(), hi.clone()),
-                                        jsast::num(0.0),
-                                    ),
-                                    jsast::null(),
-                                    jsast::num(1.0),
-                                );
-                            } else {
-                                self.visit_expr_mut(rhs);
-                            }
-                        }
-                    }
-                }
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                    if let Expr::Ident(n) = lhs.as_ref() {
-                        if let Some((lo, hi)) = self.0.get(n) {
-                            **rhs = jsast::cond(
-                                jsast::binary(
-                                    JsBinOp::StrictEq,
-                                    jsast::binary(JsBinOp::BitOr, lo.clone(), hi.clone()),
-                                    jsast::num(0.0),
-                                ),
-                                jsast::null(),
-                                jsast::num(1.0),
-                            );
-                            return;
-                        }
-                    }
-                    self.visit_expr_mut(lhs);
-                    self.visit_expr_mut(rhs);
-                }
-                _ => jsast::walk_stmt_mut(self, stmt),
-            }
-        }
-        fn visit_expr_mut(&mut self, expr: &mut Expr) {
-            if matches!(expr, Expr::Arrow(..)) {
-                return;
-            }
-            if let Some((Expr::Ident(n), unsigned)) = match_bigint_unpack_lo(expr) {
-                if let Some((lo, _)) = self.0.get(n) {
-                    *expr = wrap_32_word(lo.clone(), unsigned);
-                    return;
-                }
-            }
-            if let Some((Expr::Ident(n), unsigned)) = match_bigint_unpack_hi(expr) {
-                if let Some((_, hi)) = self.0.get(n) {
-                    *expr = wrap_32_word(hi.clone(), unsigned);
-                    return;
-                }
-            }
-            jsast::walk_expr_mut(self, expr);
-        }
-    }
-    NicheRewriter(&candidates).visit_stmts_mut(body);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mires_jir_ssa::repr::{FuncBuilder, RTerm};
     use rcgjs_object::item::Availability;
     use rcgjs_object::jir::interns::Interns;
-    use rcgjs_object::jir::repr::{FuncBuilder, RTerm};
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use rcgjs_object::jir::summary::{ItemClass, ItemSummary, SemanticKey};
     use rcgjs_object::object::BlobRef;
@@ -5767,90 +4882,7 @@ for (const a of [0n, 1n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn])
     }
 
     #[test]
-    fn specialized_div_and_divrem_fast_paths_are_bit_exact_in_node() {
-        let referenced: BTreeSet<JsName> =
-            [HELPER_UDIV, HELPER_SDIV, HELPER_UDIVREM, HELPER_SDIVREM]
-                .into_iter()
-                .map(|n| JsName::new(n.to_owned()))
-                .collect();
-        let helpers_js: String = needed_helper_items(&referenced, &BTreeSet::new())
-            .into_iter()
-            .map(|it| it.js)
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Build functions with aliased destinations (`al = udiv(al, ah, bl, bh); ah = hi;`) and
-        // fused `udivrem` / `sdivrem`, run `specialize_i64_div_fast_paths`, and verify in Node.
-        let mut udivrem_body = vec![
-            jsast::lets(vec![("rl".into(), None), ("rh".into(), None)]),
-            jsast::assign_stmt(
-                jsast::id("al"),
-                jsast::call(
-                    jsast::id(HELPER_UDIVREM),
-                    vec![
-                        jsast::id("al"),
-                        jsast::id("ah"),
-                        jsast::id("bl"),
-                        jsast::id("bh"),
-                    ],
-                ),
-            ),
-            jsast::assign_stmt(jsast::id("ah"), jsast::id(HELPER_HI)),
-            jsast::assign_stmt(jsast::id("rl"), jsast::id(HELPER_RL)),
-            jsast::assign_stmt(jsast::id("rh"), jsast::id(HELPER_RH)),
-            Stmt::Return(Some(jsast::array(vec![
-                jsast::id("al"),
-                jsast::id("ah"),
-                jsast::id("rl"),
-                jsast::id("rh"),
-            ]))),
-        ];
-        specialize_i64_div_fast_paths(&mut udivrem_body);
-        let udivrem_js = jsast::stmt_to_string(&jsast::function(
-            "fast_udivrem",
-            vec!["al".into(), "ah".into(), "bl".into(), "bh".into()],
-            udivrem_body,
-        ));
-        assert!(
-            udivrem_js.contains("(ah | bh) === 0"),
-            "expected inline u32 fast path:\n{udivrem_js}"
-        );
-
-        let mut sdivrem_body = vec![
-            jsast::lets(vec![("rl".into(), None), ("rh".into(), None)]),
-            jsast::assign_stmt(
-                jsast::id("al"),
-                jsast::call(
-                    jsast::id(HELPER_SDIVREM),
-                    vec![
-                        jsast::id("al"),
-                        jsast::id("ah"),
-                        jsast::id("bl"),
-                        jsast::id("bh"),
-                    ],
-                ),
-            ),
-            jsast::assign_stmt(jsast::id("ah"), jsast::id(HELPER_HI)),
-            jsast::assign_stmt(jsast::id("rl"), jsast::id(HELPER_RL)),
-            jsast::assign_stmt(jsast::id("rh"), jsast::id(HELPER_RH)),
-            Stmt::Return(Some(jsast::array(vec![
-                jsast::id("al"),
-                jsast::id("ah"),
-                jsast::id("rl"),
-                jsast::id("rh"),
-            ]))),
-        ];
-        specialize_i64_div_fast_paths(&mut sdivrem_body);
-        let sdivrem_js = jsast::stmt_to_string(&jsast::function(
-            "fast_sdivrem",
-            vec!["al".into(), "ah".into(), "bl".into(), "bh".into()],
-            sdivrem_body,
-        ));
-        assert!(
-            sdivrem_js.contains("ah === al >> 31"),
-            "expected inline i32 fast path:\n{sdivrem_js}"
-        );
-
+    fn small_const_div_rem_pair_is_bit_exact_in_node() {
         // Compile-time small positive constant divisors (`10` and boundary `2_097_151 = 2^21 - 1`).
         let mut div10_js = String::new();
         let mut rem10_js = String::new();
@@ -5887,10 +4919,7 @@ for (const a of [0n, 1n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn])
         );
 
         let script = format!(
-            r#"{helpers_js}
-{udivrem_js}
-{sdivrem_js}
-{div10_js}
+            r#"{div10_js}
 {rem10_js}
 {divmax_js}
 {remmax_js}
@@ -5914,25 +4943,6 @@ for (const a of uEdges) {{
   if (fromPair(qml, qmh, false) !== a / 2097151n || fromPair(rml, rmh, false) !== a % 2097151n) {{
     throw new Error(`divmax mismatch on ${{a}}`);
   }}
-  for (const b of uEdges) {{
-    if (b === 0n) continue;
-    const [bl, bh] = toPair(b);
-    const [ql, qh, rl, rh] = fast_udivrem(al, ah, bl, bh);
-    if (fromPair(ql, qh, false) !== a / b || fromPair(rl, rh, false) !== a % b) {{
-      throw new Error(`fast_udivrem mismatch ${{a}} / ${{b}}`);
-    }}
-  }}
-}}
-const sEdges = [0n, 1n, -1n, 2n, -2n, 0x7fffffffn, -0x80000000n, 0x100000000n, -0x100000000n, 0x7fffffffffffffffn, -0x8000000000000000n];
-for (const a of sEdges) {{
-  for (const b of sEdges) {{
-    if (b === 0n || (a === -0x8000000000000000n && b === -1n)) continue;
-    const [al, ah] = toPair(a), [bl, bh] = toPair(b);
-    const [ql, qh, rl, rh] = fast_sdivrem(al, ah, bl, bh);
-    if (fromPair(ql, qh, true) !== a / b || fromPair(rl, rh, true) !== a % b) {{
-      throw new Error(`fast_sdivrem mismatch ${{a}} / ${{b}}`);
-    }}
-  }}
 }}"#
         );
         let out = std::process::Command::new("node")
@@ -5942,446 +4952,7 @@ for (const a of sEdges) {{
             .expect("node must run");
         assert!(
             out.status.success(),
-            "div fast-path Node test failed:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    #[test]
-    fn elides_dead_bigint_unpack_repack_cell_and_nonzero_u64_safely() {
-        // 1. Canonical u64 field unpack-repack (`yaml-rust2` foldhash) folds to bare `a.seed`.
-        let (lo_e, hi_e) = unpack_bigint_exprs(jsast::member(jsast::id("a"), "seed"));
-        let mut canon_body = vec![
-            jsast::lets(vec![
-                ("e".into(), None),
-                ("f".into(), None),
-                ("out".into(), None),
-            ]),
-            jsast::assign_stmt(jsast::id("e"), lo_e),
-            jsast::assign_stmt(jsast::id("f"), hi_e),
-            jsast::assign_stmt(
-                jsast::id("out"),
-                pack_bigint(false, jsast::id("e"), jsast::id("f")),
-            ),
-            Stmt::Return(Some(jsast::id("out"))),
-        ];
-        let mut facts = LoweringFacts::default();
-        facts.u64_only_fields.insert("seed".into());
-        elide_dead_bigint_unpack_repack(&mut canon_body, &facts);
-        let canon_js = jsast::stmt_to_string(&jsast::function("f", vec!["a".into()], canon_body));
-        assert!(
-            canon_js.contains("out = a.seed;"),
-            "canonical u64 field unpack-repack must fold to bare `a.seed`:\n{canon_js}"
-        );
-
-        // 2. Unproved signed-to-unsigned (`i64 as u64`) MUST fail closed to `BigInt.asUintN(64, x)`
-        //    so negative BigInt `-1n` becomes `0xffff_ffff_ffff_ffffn`, NOT `-1n`.
-        let (lo_x, hi_x) = unpack_bigint_exprs(jsast::id("x"));
-        let mut unproved_body = vec![
-            jsast::lets(vec![
-                ("e".into(), None),
-                ("f".into(), None),
-                ("out".into(), None),
-            ]),
-            jsast::assign_stmt(jsast::id("e"), lo_x),
-            jsast::assign_stmt(jsast::id("f"), hi_x),
-            jsast::assign_stmt(
-                jsast::id("out"),
-                pack_bigint(false, jsast::id("e"), jsast::id("f")),
-            ),
-            Stmt::Return(Some(jsast::id("out"))),
-        ];
-        elide_dead_bigint_unpack_repack(&mut unproved_body, &LoweringFacts::default());
-        let unproved_js = jsast::stmt_to_string(&jsast::function(
-            "cast_u64",
-            vec!["x".into()],
-            unproved_body,
-        ));
-        assert!(
-            unproved_js.contains("BigInt.asUintN(64, x)"),
-            "unproved unpack-repack must fail closed to BigInt.asUintN(64, x):\n{unproved_js}"
-        );
-
-        // 3. Pack-then-unpack via single-slot cell `c[0]` and `NonZeroU64` niche IIFE.
-        let (cell_lo, cell_hi) = unpack_bigint_exprs(Expr::Index(
-            Box::new(jsast::id("c")),
-            Box::new(jsast::num(0.0)),
-        ));
-        let (nz_lo, nz_hi) = unpack_bigint_exprs(jsast::id("nz"));
-        let nz_iife = jsast::call(
-            Expr::Arrow(
-                vec!["d".into()],
-                ArrowBody::Expr(Box::new(jsast::cond(
-                    jsast::binary(JsBinOp::StrictEq, jsast::id("d"), jsast::bigint(0u32)),
-                    jsast::null(),
-                    jsast::id("d"),
-                ))),
-            ),
-            vec![pack_bigint(false, jsast::id("lo"), jsast::id("hi"))],
-        );
-        let mut cell_nz_body = vec![
-            jsast::lets(vec![
-                ("c".into(), Some(jsast::array(Vec::new()))),
-                ("nz".into(), None),
-                ("r1".into(), None),
-                ("r2".into(), None),
-            ]),
-            jsast::assign_stmt(
-                Expr::Index(Box::new(jsast::id("c")), Box::new(jsast::num(0.0))),
-                pack_bigint(false, jsast::id("lo"), jsast::id("hi")),
-            ),
-            jsast::assign_stmt(jsast::id("r1"), cell_lo),
-            jsast::assign_stmt(jsast::id("r2"), cell_hi),
-            jsast::assign_stmt(jsast::id("nz"), nz_iife),
-            Stmt::If(
-                jsast::binary(JsBinOp::StrictNe, jsast::id("nz"), jsast::null()),
-                vec![
-                    jsast::assign_stmt(jsast::id("r1"), nz_lo),
-                    jsast::assign_stmt(jsast::id("r2"), nz_hi),
-                ],
-                None,
-            ),
-            Stmt::Return(Some(jsast::array(vec![jsast::id("r1"), jsast::id("r2")]))),
-        ];
-        elide_dead_bigint_unpack_repack(&mut cell_nz_body, &LoweringFacts::default());
-        let cell_nz_js = jsast::stmt_to_string(&jsast::function(
-            "cell_nz",
-            vec!["lo".into(), "hi".into()],
-            cell_nz_body,
-        ));
-        assert!(
-            !cell_nz_js.contains("BigInt.asIntN"),
-            "cell[0] and NonZeroU64 niche unpacks should elide BigInt.asIntN:\n{cell_nz_js}"
-        );
-        assert!(
-            cell_nz_js.contains("(lo | hi) === 0 ? null : 1"),
-            "NonZeroU64 niche should lower to (lo | hi) === 0 ? null : 1:\n{cell_nz_js}"
-        );
-
-        // 4. Unsigned `>>> 0` wrapper around `Number(BigInt.asIntN(32, nz))` (as emitted inside
-        //    `pack_bigint(false, ...)`) must stay unsigned `>>> 0`, never degrading to `| 0`.
-        let (nz_lo2, nz_hi2) = unpack_bigint_exprs(jsast::id("nz"));
-        let nz_iife2 = jsast::call(
-            Expr::Arrow(
-                vec!["d".into()],
-                ArrowBody::Expr(Box::new(jsast::cond(
-                    jsast::binary(JsBinOp::StrictEq, jsast::id("d"), jsast::bigint(0u32)),
-                    jsast::null(),
-                    jsast::id("d"),
-                ))),
-            ),
-            vec![pack_bigint(false, jsast::id("lo"), jsast::id("hi"))],
-        );
-        let mut unsigned_nz_body = vec![
-            jsast::lets(vec![("nz".into(), None), ("out".into(), None)]),
-            jsast::assign_stmt(jsast::id("nz"), nz_iife2),
-            Stmt::If(
-                jsast::binary(JsBinOp::StrictNe, jsast::id("nz"), jsast::null()),
-                vec![jsast::assign_stmt(
-                    jsast::id("out"),
-                    pack_bigint(false, nz_lo2, nz_hi2),
-                )],
-                None,
-            ),
-            Stmt::Return(Some(jsast::id("out"))),
-        ];
-        elide_dead_bigint_unpack_repack(&mut unsigned_nz_body, &LoweringFacts::default());
-        let unsigned_nz_js = jsast::stmt_to_string(&jsast::function(
-            "unsigned_nz",
-            vec!["lo".into(), "hi".into()],
-            unsigned_nz_body,
-        ));
-        assert!(
-            unsigned_nz_js.contains("BigInt(lo >>> 0)")
-                && unsigned_nz_js.contains("BigInt(hi >>> 0)"),
-            "NonZeroU64 repack must preserve unsigned >>> 0 inside BigInt(...):\n{unsigned_nz_js}"
-        );
-    }
-
-    #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "regression suite covering MIRES-ECO-028 spill-global invalidation, NonZeroU64 niche guards, and control-flow soundness"
-    )]
-    fn bigint_elide_invalidates_spill_globals_and_control_flow_across_calls() {
-        // 1. MIRES-ECO-028 (`ropey` RopeSlice::new_with_range): unpacking a non-local flat-ABI
-        //    spill global `$r1` into locals `(s_lo, s_hi)` BEFORE a second call that overwrites
-        //    `$r1` MUST NOT rewrite the post-call repack back to `$r1`, while a genuine local `r`
-        //    unpacked across the same call still elides safely!
-        let (r_lo, r_hi) = unpack_bigint_exprs(jsast::id("r"));
-        let (sp_lo, sp_hi) = unpack_bigint_exprs(jsast::id("$r1"));
-        let mut spill_body = vec![
-            jsast::lets(vec![
-                ("r".into(), None),
-                ("r_lo".into(), None),
-                ("r_hi".into(), None),
-                ("s_lo".into(), None),
-                ("s_hi".into(), None),
-                ("r2".into(), None),
-            ]),
-            jsast::assign_stmt(
-                jsast::id("r"),
-                jsast::call(jsast::id("get_pair"), vec![jsast::num(1.0)]),
-            ),
-            jsast::assign_stmt(jsast::id("r_lo"), r_lo),
-            jsast::assign_stmt(jsast::id("r_hi"), r_hi),
-            jsast::assign_stmt(jsast::id("s_lo"), sp_lo),
-            jsast::assign_stmt(jsast::id("s_hi"), sp_hi),
-            jsast::assign_stmt(
-                jsast::id("r2"),
-                jsast::call(jsast::id("get_pair"), vec![jsast::num(2.0)]),
-            ),
-            Stmt::Return(Some(jsast::array(vec![
-                pack_bigint(false, jsast::id("r_lo"), jsast::id("r_hi")),
-                pack_bigint(false, jsast::id("s_lo"), jsast::id("s_hi")),
-                jsast::id("r2"),
-                jsast::id("$r1"),
-            ]))),
-        ];
-        let u64_facts = LoweringFacts {
-            all_bigints_u64: true,
-            ..Default::default()
-        };
-        elide_dead_bigint_unpack_repack(&mut spill_body, &u64_facts);
-        let spill_js = jsast::stmt_to_string(&jsast::function("two_calls", vec![], spill_body));
-        assert!(
-            spill_js.contains("return [r,"),
-            "true local `r` should still elide across call:\n{spill_js}"
-        );
-        assert!(
-            !spill_js.contains("return [r, $r1,"),
-            "non-local spill global `$r1` MUST NOT be reused across overwriting call:\n{spill_js}"
-        );
-
-        // 2. Non-local spill atom inside `packed_var`: `p = pack($r1, hi); clobber(); unpack(p)`
-        //    must NOT replace `unpack(p)` with `$r1` after `clobber()`.
-        let (p_lo, _p_hi) = unpack_bigint_exprs(jsast::id("p"));
-        let mut packed_spill_body = vec![
-            jsast::lets(vec![("p".into(), None), ("out".into(), None)]),
-            jsast::assign_stmt(
-                jsast::id("p"),
-                pack_bigint(false, jsast::id("$r1"), jsast::num(0.0)),
-            ),
-            Stmt::ExprStmt(jsast::call(jsast::id("clobber_r1"), vec![])),
-            jsast::assign_stmt(jsast::id("out"), p_lo),
-            Stmt::Return(Some(jsast::id("out"))),
-        ];
-        elide_dead_bigint_unpack_repack(&mut packed_spill_body, &LoweringFacts::default());
-        let packed_spill_js =
-            jsast::stmt_to_string(&jsast::function("packed_spill", vec![], packed_spill_body));
-        assert!(
-            packed_spill_js.contains("BigInt.asIntN(32, p)"),
-            "packed_var referencing `$r1` must be invalidated by intervening call:\n{packed_spill_js}"
-        );
-
-        // 3. `NonZeroU64` niche pack whose `lo` is a spill global `$r1` must NOT elide.
-        let (nz_lo, nz_hi) = unpack_bigint_exprs(jsast::id("nz"));
-        let nz_spill_iife = jsast::call(
-            Expr::Arrow(
-                vec!["d".into()],
-                ArrowBody::Expr(Box::new(jsast::cond(
-                    jsast::binary(JsBinOp::StrictEq, jsast::id("d"), jsast::bigint(0u32)),
-                    jsast::null(),
-                    jsast::id("d"),
-                ))),
-            ),
-            vec![pack_bigint(false, jsast::id("$r1"), jsast::num(0.0))],
-        );
-        let mut nz_spill_body = vec![
-            jsast::lets(vec![("nz".into(), None), ("out".into(), None)]),
-            jsast::assign_stmt(jsast::id("nz"), nz_spill_iife),
-            Stmt::ExprStmt(jsast::call(jsast::id("clobber_r1"), vec![])),
-            Stmt::If(
-                jsast::binary(JsBinOp::StrictNe, jsast::id("nz"), jsast::null()),
-                vec![jsast::assign_stmt(
-                    jsast::id("out"),
-                    pack_bigint(false, nz_lo, nz_hi),
-                )],
-                None,
-            ),
-            Stmt::Return(Some(jsast::id("out"))),
-        ];
-        elide_dead_bigint_unpack_repack(&mut nz_spill_body, &LoweringFacts::default());
-        let nz_spill_js =
-            jsast::stmt_to_string(&jsast::function("nz_spill", vec![], nz_spill_body));
-        assert!(
-            !nz_spill_js.contains("($r1 | 0) === 0 ? null : 1"),
-            "NonZeroU64 niche pack reading `$r1` must not elide across call:\n{nz_spill_js}"
-        );
-
-        // 4. `Stmt::Labeled` with early `break` after mutating a local must invalidate that local
-        //    at label exit so a following repack does not use a stale pre-label source.
-        let (l_lo, l_hi) = unpack_bigint_exprs(jsast::id("x"));
-        let mut labeled_body = vec![
-            jsast::lets(vec![("lo".into(), None), ("hi".into(), None)]),
-            jsast::assign_stmt(jsast::id("lo"), l_lo),
-            jsast::assign_stmt(jsast::id("hi"), l_hi),
-            Stmt::Labeled(
-                "blk".into(),
-                Box::new(Stmt::Block(vec![Stmt::If(
-                    jsast::id("flag"),
-                    vec![
-                        jsast::assign_stmt(jsast::id("lo"), jsast::num(7.0)),
-                        Stmt::Break(Some("blk".into())),
-                    ],
-                    None,
-                )])),
-            ),
-            Stmt::Return(Some(pack_bigint(false, jsast::id("lo"), jsast::id("hi")))),
-        ];
-        elide_dead_bigint_unpack_repack(&mut labeled_body, &u64_facts);
-        let labeled_js = jsast::stmt_to_string(&jsast::function(
-            "labeled_break",
-            vec!["x".into(), "flag".into()],
-            labeled_body,
-        ));
-        assert!(
-            !labeled_js.contains("return x;"),
-            "labeled block break writing `lo` must prevent folding repack to `x`:\n{labeled_js}"
-        );
-
-        // Execute all 4 scenarios in Node to prove exact runtime semantics!
-        let script = format!(
-            "let $r1 = 0n;\n\
-             function get_pair(k) {{ $r1 = k === 1 ? 100n : 200n; return k === 1 ? 10n : 20n; }}\n\
-             function clobber_r1() {{ $r1 = 999; }}\n\
-             {spill_js}\n{packed_spill_js}\n{nz_spill_js}\n{labeled_js}\n\
-             const [a, b, c, d] = two_calls();\n\
-             if (a !== 10n || b !== 100n || c !== 20n || d !== 200n) throw new Error('two_calls: ' + [a,b,c,d]);\n\
-             $r1 = 42;\n\
-             if (packed_spill() !== 42) throw new Error('packed_spill: ' + packed_spill());\n\
-             $r1 = 77;\n\
-             if (nz_spill() !== 77n) throw new Error('nz_spill: ' + nz_spill());\n\
-             if (labeled_break(0x0000000100000005n, true) !== 0x0000000100000007n) throw new Error('labeled_break true');\n\
-             if (labeled_break(0x0000000100000005n, false) !== 0x0000000100000005n) throw new Error('labeled_break false');\n\
-             console.log('OK');\n"
-        );
-        let out = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .expect("node must run");
-        assert!(
-            out.status.success(),
-            "Node verification failed:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
-    }
-
-    #[test]
-    fn specializes_loop_i64_divrem_with_hoisted_reciprocal_and_guards_shadowed_math() {
-        let make_loop_body = || -> Vec<Stmt> {
-            vec![
-                jsast::lets(vec![
-                    ("acc".into(), Some(jsast::num(0.0))),
-                    ("qlo".into(), None),
-                    ("qhi".into(), None),
-                    ("rlo".into(), None),
-                    ("rhi".into(), None),
-                ]),
-                Stmt::While(
-                    jsast::binary(
-                        JsBinOp::StrictNe,
-                        jsast::binary(JsBinOp::BitOr, jsast::id("al"), jsast::id("ah")),
-                        jsast::num(0.0),
-                    ),
-                    vec![
-                        jsast::assign_stmt(
-                            jsast::id("qlo"),
-                            jsast::call(
-                                jsast::id(HELPER_UDIVREM),
-                                vec![
-                                    jsast::id("al"),
-                                    jsast::id("ah"),
-                                    jsast::id("bl"),
-                                    jsast::id("bh"),
-                                ],
-                            ),
-                        ),
-                        jsast::assign_stmt(jsast::id("qhi"), jsast::id(HELPER_HI)),
-                        jsast::assign_stmt(jsast::id("rlo"), jsast::id(HELPER_RL)),
-                        jsast::assign_stmt(jsast::id("rhi"), jsast::id(HELPER_RH)),
-                        jsast::assign_stmt(
-                            jsast::id("acc"),
-                            jsast::binary(
-                                JsBinOp::BitOr,
-                                jsast::binary(JsBinOp::Add, jsast::id("acc"), jsast::id("rlo")),
-                                jsast::num(0.0),
-                            ),
-                        ),
-                        jsast::assign_stmt(jsast::id("al"), jsast::id("qlo")),
-                        jsast::assign_stmt(jsast::id("ah"), jsast::id("qhi")),
-                    ],
-                ),
-                Stmt::Return(Some(jsast::id("acc"))),
-            ]
-        };
-
-        // Positive: unshadowed Math hoists `1 / bl` before the loop and emits Math.imul fast path.
-        let mut body = make_loop_body();
-        specialize_i64_div_fast_paths(&mut body);
-        let js = jsast::stmt_to_string(&jsast::function(
-            "sum_digits",
-            vec!["al".into(), "ah".into(), "bl".into(), "bh".into()],
-            body,
-        ));
-        assert!(
-            js.contains("1 / bl") && js.contains("Math.imul") && js.contains("ah === 0"),
-            "expected loop-invariant 1/bl reciprocal hoist and inline Math.imul fast path:\n{js}"
-        );
-
-        // Negative: locally shadowed `Math` must NOT emit `Math.imul`.
-        let mut shadowed_body = vec![Stmt::Let("Math".into(), Some(jsast::object_of(Vec::new())))];
-        shadowed_body.extend(make_loop_body());
-        specialize_i64_div_fast_paths(&mut shadowed_body);
-        let shadowed_js = jsast::stmt_to_string(&jsast::function(
-            "shadowed_sum",
-            vec!["al".into(), "ah".into(), "bl".into(), "bh".into()],
-            shadowed_body,
-        ));
-        assert!(
-            !shadowed_js.contains("Math.imul"),
-            "shadowed local `Math` must suppress `Math.imul` emission:\n{shadowed_js}"
-        );
-
-        // Execute the specialized loop in Node against BigInt reference across edge cases.
-        let referenced: BTreeSet<JsName> = [HELPER_UDIVREM]
-            .into_iter()
-            .map(|n| JsName::new(n.to_owned()))
-            .collect();
-        let helpers: String = needed_helper_items(&referenced, &BTreeSet::new())
-            .into_iter()
-            .map(|it| it.js)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let script = format!(
-            "{helpers}\n{js}\n\
-             function refSum(a, b) {{\n\
-               let acc = 0;\n\
-               while (a !== 0n) {{ acc = (acc + Number(a % b)) | 0; a = a / b; }}\n\
-               return acc;\n\
-             }}\n\
-             for (const a of [0n, 1n, 999999n, 0xffffffffn, 0x100000000n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{\n\
-               for (const b of [2n, 3n, 7n, 10n, 16n, 36n, 2097151n, 2097152n, 0x100000001n]) {{\n\
-                 const al = Number(a & 0xffffffffn) | 0, ah = Number((a >> 32n) & 0xffffffffn) | 0;\n\
-                 const bl = Number(b & 0xffffffffn) | 0, bh = Number((b >> 32n) & 0xffffffffn) | 0;\n\
-                 const got = sum_digits(al, ah, bl, bh);\n\
-                 const exp = refSum(a, b);\n\
-                 if (got !== exp) throw new Error(`mismatch a=${{a}} b=${{b}} got=${{got}} exp=${{exp}}`);\n\
-               }}\n\
-             }}\n"
-        );
-        let out = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .expect("node must run");
-        assert!(
-            out.status.success(),
-            "loop i64 divrem Node test failed:\n{}\n{}",
+            "small const div/rem Node test failed:\n{}\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -6398,5 +4969,1330 @@ for (const a of sEdges) {{
             jsast::expr_to_string(&bool_to_i32(cond)),
             "a >>> 0 < b >>> 0 ? 1 : 0"
         );
+    }
+}
+
+#[cfg(test)]
+mod workstream_b_tests {
+    use std::collections::BTreeSet;
+
+    use mires_jir_ssa::repr::{
+        Func, FuncBuilder, OpKind, Proj, RAssertMessage, RTerm, Root, ValueId,
+    };
+    use mires_jsast::jsast;
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, BinaryOp, Body, BodyKind, BodySemantic, CallSemantic, Callee, ConstTree,
+        DefinitionId, InlineHint, ItemId, Signature, TypeId,
+    };
+    use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
+    use rcgjs_object::jir::types::{
+        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
+        PointerForm, TypeDescriptor, TypeKind, TypeMeta, VariantDescriptor,
+    };
+    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
+    use rcgjs_object::opts::{OptimizerMode, Opts, Profile};
+
+    use super::*;
+    use crate::lower::{fuse, js::function, structure, LowerInput};
+
+    const NO_ORIGIN: OriginId = OriginId(0);
+    const UNIT: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const USIZE: TypeId = TypeId(3);
+    const U64: TypeId = TypeId(4);
+    const I64: TypeId = TypeId(5);
+    const REF_U64: TypeId = TypeId(6);
+    const MUT_U64: TypeId = TypeId(7);
+    const ARR_U64_16: TypeId = TypeId(8);
+    const REF_ARR16: TypeId = TypeId(9);
+    const MUT_ARR16: TypeId = TypeId(10);
+    const STRUCT_U64: TypeId = TypeId(11);
+    const ARR_U64_4: TypeId = TypeId(12);
+    const MUT_ARR4: TypeId = TypeId(13);
+
+    fn item(id: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: id,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn sig(arguments: Vec<TypeId>, result: TypeId) -> Signature {
+        Signature {
+            abi: AbiSignature {
+                parameters: arguments.len() as u16,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments,
+            result,
+        }
+    }
+
+    fn base_desc(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size: Some(size),
+                unsized_prefix: None,
+                align: Some(size.clamp(1, 8)),
+                sized: true,
+                zst: size == 0,
+                one_zst: size == 0,
+                needs_drop: false,
+                has_own_drop: false,
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: size == 0,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn int_desc(id: TypeId, signed: bool, bits: u32, repr: IntRepr) -> TypeDescriptor {
+        let mut d = base_desc(id, TypeKind::Integer { signed, bits }, u64::from(bits / 8));
+        d.js.int = Some(IntFacts { signed, bits, repr });
+        d
+    }
+
+    fn ref_desc(id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm) -> TypeDescriptor {
+        let mut d = base_desc(id, TypeKind::Reference { pointee, mutable }, 4);
+        d.js.pointer_form = Some(form);
+        d
+    }
+
+    fn array_desc(id: TypeId, element: TypeId, length: u64) -> TypeDescriptor {
+        let mut d = base_desc(id, TypeKind::Array { element, length }, length * 8);
+        d.js.is_indirect = true;
+        d.js.needs_clone = true;
+        d.js.fields = vec![FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: element,
+            offset: 0,
+        }];
+        d
+    }
+
+    fn test_interns() -> Interns {
+        let mut interns = Interns::new();
+        let f_val = interns.intern_str("val");
+        let f_out = interns.intern_str("out");
+        let s_name = interns.intern_str("PairBox");
+        interns.intern_type(base_desc(UNIT, TypeKind::Tuple(Vec::new()), 0));
+        interns.intern_type(base_desc(BOOL, TypeKind::Bool, 1));
+        interns.intern_type(int_desc(USIZE, false, 32, IntRepr::Number));
+        interns.intern_type(int_desc(U64, false, 64, IntRepr::BigInt));
+        interns.intern_type(int_desc(I64, true, 64, IntRepr::BigInt));
+        interns.intern_type(ref_desc(REF_U64, U64, false, PointerForm::Slot));
+        interns.intern_type(ref_desc(MUT_U64, U64, true, PointerForm::Slot));
+        interns.intern_type(array_desc(ARR_U64_16, U64, 16));
+        interns.intern_type(ref_desc(REF_ARR16, ARR_U64_16, false, PointerForm::Thin));
+        interns.intern_type(ref_desc(MUT_ARR16, ARR_U64_16, true, PointerForm::Thin));
+        let fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_val),
+                ty: U64,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_out),
+                ty: U64,
+                offset: 8,
+            },
+        ];
+        let mut st = base_desc(
+            STRUCT_U64,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 999,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_name,
+                    fields: fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            16,
+        );
+        st.js.is_indirect = true;
+        st.js.needs_clone = true;
+        st.js.fields = fields;
+        interns.intern_type(st);
+        interns.intern_type(array_desc(ARR_U64_4, U64, 4));
+        interns.intern_type(ref_desc(MUT_ARR4, ARR_U64_4, true, PointerForm::Thin));
+        interns
+    }
+
+    fn lower_fn(name: &str, func: &Func, interns: &Interns, profile: Profile) -> String {
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(profile),
+            ..Opts::default()
+        };
+        let plan = fuse::plan(func, None, &interns.types, interns, &opts);
+        let structured =
+            structure::structure(func, &plan, &interns.types, false).expect("structure");
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: name.to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let body = Body {
+            item: func.item,
+            kind: BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        };
+        let js_name = JsName::new(name.to_owned());
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: &body,
+            origins: None,
+            interns,
+            table: &interns.types,
+            opts: &opts,
+            items: super::super::host::EMPTY_ITEMS,
+            drop_glue: super::super::host::EMPTY_DROP_GLUE,
+            vtables: &super::super::unsize::EMPTY_VTABLES,
+            spills: &[],
+            abi: None,
+            final_lowering: false,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            bigints: None,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            heap: None,
+            nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
+            track_panic_unwind: false,
+        };
+        let item = function::lower(&input, func, &plan, structured.region)
+            .unwrap_or_else(|d| panic!("lowering `{name}` declined: {d}"));
+        jsast::stmt_to_string(&item.decl)
+    }
+
+    fn helper_preamble(names: &[&str]) -> String {
+        let refs: BTreeSet<JsName> = names.iter().map(|n| JsName::new((*n).to_owned())).collect();
+        needed_helper_items(&refs, &BTreeSet::new())
+            .into_iter()
+            .map(|item| item.js)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn run_node(label: &str, script: &str) {
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "{label} Node verification failed:\nstdout: {}\nstderr: {}\nscript:\n{script}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    fn u64_const(b: &mut FuncBuilder, bb: RBlockId, v: u64) -> ValueId {
+        b.op(
+            bb,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(v),
+                bytes: 8,
+            }),
+            U64,
+            NO_ORIGIN,
+        )
+    }
+
+    fn usize_const(b: &mut FuncBuilder, bb: RBlockId, v: u32) -> ValueId {
+        b.op(
+            bb,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(v),
+                bytes: 4,
+            }),
+            USIZE,
+            NO_ORIGIN,
+        )
+    }
+
+    fn direct_call(
+        b: &mut FuncBuilder,
+        bb: RBlockId,
+        callee_item: ItemId,
+        link_name: rcgjs_object::jir::interns::StrId,
+        args: Vec<ValueId>,
+        ret: TypeId,
+    ) -> ValueId {
+        b.op(
+            bb,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: callee_item,
+                    link_name,
+                },
+                function: None,
+                args,
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            ret,
+            NO_ORIGIN,
+        )
+    }
+
+    #[test]
+    fn bigint_native_passthrough_elides_unpack_and_repack_end_to_end() {
+        let mut interns = test_interns();
+        let sink_sym = interns.intern_str("sink_u64");
+        let get_sym = interns.intern_str("get_u64");
+
+        // Function 1: BigInt-native end-to-end across load, call, block param join, store & return.
+        let mut b = FuncBuilder::new(item(1), sig(vec![BOOL, STRUCT_U64, U64], U64));
+        let flag = b.param(BOOL, NO_ORIGIN);
+        let st = b.param(STRUCT_U64, NO_ORIGIN);
+        let p = b.param(U64, NO_ORIGIN);
+        let bb_then = b.block();
+        let bb_else = b.block();
+        let bb_join = b.block();
+        let joined = b.block_param(bb_join, U64, NO_ORIGIN);
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: BOOL,
+                cases: vec![(1, bb_then, Vec::new())],
+                default: (bb_else, Vec::new()),
+            },
+        );
+        let loaded = b.op(
+            bb_then,
+            OpKind::Field {
+                base: st,
+                variant: None,
+                field: 0,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_then, RTerm::Goto(bb_join, vec![loaded]));
+        let from_call = direct_call(&mut b, bb_else, item(2), get_sym, vec![p], U64);
+        b.terminate(bb_else, RTerm::Goto(bb_join, vec![from_call]));
+        let _ = direct_call(&mut b, bb_join, item(3), sink_sym, vec![joined], UNIT);
+        b.effect(
+            bb_join,
+            OpKind::SetField {
+                base: st,
+                variant: None,
+                field: 1,
+                v: joined,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_join, RTerm::Return(Some(joined)));
+        let func_native = b.finish();
+        let js_native = lower_fn("passthrough", &func_native, &interns, Profile::ReleaseSpeed);
+
+        assert!(
+            !js_native.contains("asIntN") && !js_native.contains("<< 32n"),
+            "BigInt-native passthrough must emit zero unpack/repack:\n{js_native}"
+        );
+
+        // Function 2 (negative): arithmetic forces (lo, hi) pair lowering.
+        let mut b2 = FuncBuilder::new(item(4), sig(vec![U64], U64));
+        let x = b2.param(U64, NO_ORIGIN);
+        let one = u64_const(&mut b2, FuncBuilder::ENTRY, 1);
+        let sum = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: one,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+        let js_arith = lower_fn("add_one", &b2.finish(), &interns, Profile::ReleaseSpeed);
+        assert!(
+            js_arith.contains("asIntN"),
+            "arithmetic on BigInt param should still unpack to (lo, hi) pair:\n{js_arith}"
+        );
+
+        let script = format!(
+            r#"let seen = null;
+function sink_u64(v) {{ seen = v; }}
+function get_u64(v) {{ return v; }}
+{js_native}
+{js_arith}
+const obj = {{ val: 0x123456789abcdef0n, out: 0n }};
+const r1 = passthrough(true, obj, 0xffffffffffffffffn);
+if (r1 !== 0x123456789abcdef0n || seen !== r1 || obj.out !== r1) throw new Error("branch1");
+const r2 = passthrough(false, obj, 0xffffffffffffffffn);
+if (r2 !== 0xffffffffffffffffn || seen !== r2 || obj.out !== r2) throw new Error("branch2");
+if (add_one(0xffffffffn) !== 0x100000000n) throw new Error("add_one");"#
+        );
+        run_node("bigint_native_passthrough", &script);
+    }
+
+    fn build_divrem_func(
+        id: u64,
+        ty: TypeId,
+        rem_first: bool,
+        const_divisor: Option<u64>,
+        different_rhs: bool,
+        intervening_call: Option<rcgjs_object::jir::interns::StrId>,
+    ) -> Func {
+        let mut args = vec![ty];
+        if const_divisor.is_none() {
+            args.push(ty);
+        }
+        if different_rhs {
+            args.push(ty);
+        }
+        let mut b = FuncBuilder::new(item(id), sig(args, ty));
+        let a = b.param(ty, NO_ORIGIN);
+        let rhs1 = match const_divisor {
+            Some(c) => b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(c),
+                    bytes: 8,
+                }),
+                ty,
+                NO_ORIGIN,
+            ),
+            None => b.param(ty, NO_ORIGIN),
+        };
+        let rhs2 = if different_rhs {
+            b.param(ty, NO_ORIGIN)
+        } else {
+            rhs1
+        };
+        let op1 = if rem_first {
+            BinaryOp::Rem
+        } else {
+            BinaryOp::Div
+        };
+        let op2 = if rem_first {
+            BinaryOp::Div
+        } else {
+            BinaryOp::Rem
+        };
+        let v1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: op1,
+                l: a,
+                r: rhs1,
+                ty,
+            },
+            ty,
+            NO_ORIGIN,
+        );
+        if let Some(sym) = intervening_call {
+            let _ = direct_call(&mut b, FuncBuilder::ENTRY, item(99), sym, Vec::new(), UNIT);
+        } else {
+            // Intervening non-clobbering assert (models MIR's DivisionByZero/RemainderByZero check).
+            let ok = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Assert {
+                    cond: ok,
+                    expected: true,
+                    msg: RAssertMessage::DivisionByZero(a),
+                    track_caller: CallerLocation::None,
+                },
+                NO_ORIGIN,
+            );
+        }
+        let v2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: op2,
+                l: a,
+                r: rhs2,
+                ty,
+            },
+            ty,
+            NO_ORIGIN,
+        );
+        let (q, r) = if rem_first { (v2, v1) } else { (v1, v2) };
+        let combined = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l: q,
+                r,
+                ty,
+            },
+            ty,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(combined)));
+        b.finish()
+    }
+
+    #[test]
+    fn same_block_div_rem_fusion_emits_single_helper_and_is_bit_exact() {
+        let mut interns = test_interns();
+        let clobber_sym = interns.intern_str("may_clobber");
+
+        let js_u_dr = lower_fn(
+            "u_div_rem",
+            &build_divrem_func(10, U64, false, None, false, None),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        let js_u_rd = lower_fn(
+            "u_rem_div",
+            &build_divrem_func(11, U64, true, None, false, None),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        let js_s_rd = lower_fn(
+            "s_rem_div",
+            &build_divrem_func(12, I64, true, None, false, None),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        let js_10k_speed = lower_fn(
+            "u_10k_speed",
+            &build_divrem_func(13, U64, true, Some(10_000), false, None),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        let js_10k_size = lower_fn(
+            "u_10k_size",
+            &build_divrem_func(14, U64, true, Some(10_000), false, None),
+            &interns,
+            Profile::ReleaseSize,
+        );
+        let js_diff = lower_fn(
+            "u_diff_rhs",
+            &build_divrem_func(15, U64, false, None, true, None),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        let js_clobber = lower_fn(
+            "u_clobber",
+            &build_divrem_func(16, U64, false, None, false, Some(clobber_sym)),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+
+        assert_eq!(js_u_dr.matches(HELPER_UDIVREM).count(), 1, "{js_u_dr}");
+        assert!(
+            !js_u_dr.contains(&format!("{HELPER_UDIV}("))
+                && !js_u_dr.contains(&format!("{HELPER_UREM}(")),
+            "{js_u_dr}"
+        );
+        assert_eq!(js_u_rd.matches(HELPER_UDIVREM).count(), 1, "{js_u_rd}");
+        assert!(
+            !js_u_rd.contains(&format!("{HELPER_UDIV}("))
+                && !js_u_rd.contains(&format!("{HELPER_UREM}(")),
+            "{js_u_rd}"
+        );
+        assert_eq!(js_s_rd.matches(HELPER_SDIVREM).count(), 1, "{js_s_rd}");
+        assert!(
+            !js_s_rd.contains(&format!("{HELPER_SDIV}("))
+                && !js_s_rd.contains(&format!("{HELPER_SREM}(")),
+            "{js_s_rd}"
+        );
+        assert!(
+            !js_10k_speed.contains("$__mires_i64_"),
+            "ReleaseSpeed const 10000 div+rem should inline fused:\n{js_10k_speed}"
+        );
+        assert_eq!(
+            js_10k_size.matches(HELPER_UDIVREM).count(),
+            1,
+            "{js_10k_size}"
+        );
+        assert_eq!(js_diff.matches(HELPER_UDIVREM).count(), 0, "{js_diff}");
+        assert!(
+            js_diff.contains(&format!("{HELPER_UDIV}("))
+                && js_diff.contains(&format!("{HELPER_UREM}(")),
+            "{js_diff}"
+        );
+        assert_eq!(
+            js_clobber.matches(HELPER_UDIVREM).count(),
+            0,
+            "{js_clobber}"
+        );
+        assert!(
+            js_clobber.contains(&format!("{HELPER_UDIV}("))
+                && js_clobber.contains(&format!("{HELPER_UREM}(")),
+            "{js_clobber}"
+        );
+
+        let preamble = helper_preamble(&[HELPER_UDIVREM, HELPER_SDIVREM, HELPER_UDIV, HELPER_UREM]);
+        let script = format!(
+            r#"const __rt = {{ js_abort(m) {{ throw new Error(m); }} }};
+function may_clobber() {{}}
+{preamble}
+{js_u_dr}
+{js_u_rd}
+{js_s_rd}
+{js_10k_speed}
+{js_10k_size}
+const uVals = [0n, 1n, 9999n, 10000n, 10001n, 0xffffffffn, 0x100000000n, 0xdeadbeefcafebaben, 0xffffffffffffffffn];
+const uDivs = [1n, 2n, 7n, 10000n, 0x100000001n, 0xffffffffffffffffn];
+for (const a of uVals) {{
+  const exp10k = (a / 10000n) ^ (a % 10000n);
+  if (u_10k_speed(a) !== exp10k) throw new Error("10k_speed " + a);
+  if (u_10k_size(a) !== exp10k) throw new Error("10k_size " + a);
+  for (const b of uDivs) {{
+    const exp = (a / b) ^ (a % b);
+    if (u_div_rem(a, b) !== exp) throw new Error("u_div_rem " + a + "," + b);
+    if (u_rem_div(a, b) !== exp) throw new Error("u_rem_div " + a + "," + b);
+  }}
+}}
+const sVals = [0n, 1n, -1n, 1000000000000n, -1000000000000n, 0x7fffffffffffffffn, -0x8000000000000000n];
+const sDivs = [1n, -1n, 7n, -7n, 0x100000001n, -0x100000001n];
+for (const a of sVals) {{
+  for (const b of sDivs) {{
+    if (a === -0x8000000000000000n && b === -1n) continue;
+    const exp = BigInt.asIntN(64, (a / b) ^ (a % b));
+    if (s_rem_div(a, b) !== exp) throw new Error("s_rem_div " + a + "," + b);
+  }}
+}}"#
+        );
+        run_node("same_block_div_rem_fusion", &script);
+    }
+
+    #[test]
+    fn const_indexed_pair_array_scalarizes_to_int32_slots_with_zero_bigints() {
+        let mut interns = test_interns();
+        let init_sym = interns.intern_str("make_block16");
+
+        // Function 1: `[u64; 16]` initialized by external `Call`, read & mutated via constant
+        // indices inside a counted loop (`w[k] = w[k] + (w[(k+1)&15] ^ w[(k+14)&15])`).
+        let mut b = FuncBuilder::new(item(20), sig(vec![USIZE], U64));
+        let rounds = b.param(USIZE, NO_ORIGIN);
+        let w = direct_call(
+            &mut b,
+            FuncBuilder::ENTRY,
+            item(21),
+            init_sym,
+            Vec::new(),
+            ARR_U64_16,
+        );
+        let zero_u = usize_const(&mut b, FuncBuilder::ENTRY, 0);
+        let bb_loop = b.block();
+        let iter = b.block_param(bb_loop, USIZE, NO_ORIGIN);
+        let bb_body = b.block();
+        let bb_exit = b.block();
+        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(bb_loop, vec![zero_u]));
+        let cond = b.op(
+            bb_loop,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: iter,
+                r: rounds,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb_loop,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![(1, bb_body, Vec::new())],
+                default: (bb_exit, Vec::new()),
+            },
+        );
+        for k in 0..4u64 {
+            let p_k = b.op(
+                bb_body,
+                OpKind::BorrowView {
+                    root: Root::Value(w),
+                    path: vec![Proj::ConstantIndex {
+                        offset: k,
+                        min_length: 16,
+                        from_end: false,
+                    }],
+                    mutable: true,
+                },
+                MUT_U64,
+                NO_ORIGIN,
+            );
+            let p_n = b.op(
+                bb_body,
+                OpKind::BorrowView {
+                    root: Root::Value(w),
+                    path: vec![Proj::ConstantIndex {
+                        offset: (k + 1) & 15,
+                        min_length: 16,
+                        from_end: false,
+                    }],
+                    mutable: false,
+                },
+                REF_U64,
+                NO_ORIGIN,
+            );
+            let v_k = b.op(bb_body, OpKind::Deref(p_k), U64, NO_ORIGIN);
+            let v_n = b.op(bb_body, OpKind::Deref(p_n), U64, NO_ORIGIN);
+            let upd = b.op(
+                bb_body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: v_k,
+                    r: v_n,
+                    ty: U64,
+                },
+                U64,
+                NO_ORIGIN,
+            );
+            b.effect(
+                bb_body,
+                OpKind::StoreThrough { ptr: p_k, v: upd },
+                NO_ORIGIN,
+            );
+        }
+        let one_u = usize_const(&mut b, bb_body, 1);
+        let next = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: iter,
+                r: one_u,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_body, RTerm::Goto(bb_loop, vec![next]));
+        let p_out = b.op(
+            bb_exit,
+            OpKind::BorrowView {
+                root: Root::Value(w),
+                path: vec![Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 16,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        let out_v = b.op(bb_exit, OpKind::Deref(p_out), U64, NO_ORIGIN);
+        b.terminate(bb_exit, RTerm::Return(Some(out_v)));
+        let js_call_init = lower_fn(
+            "const_from_call",
+            &b.finish(),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+
+        let loop_pos = js_call_init
+            .find("for (;;)")
+            .or_else(|| js_call_init.find("while"))
+            .expect("loop must exist");
+        let ret_pos = js_call_init.rfind("return").expect("return must exist");
+        let loop_slice = &js_call_init[loop_pos..ret_pos];
+        assert!(
+            !loop_slice.contains("asIntN") && !loop_slice.contains("BigInt"),
+            "scalarized constant-indexed loop body must contain ZERO BigInts:\n{js_call_init}"
+        );
+
+        // Function 2: `[u64; 4]` initialized from `Repeat` + overwritten via whole-array
+        // `BorrowView` + `Aggregate` (`*s = [s[1] + k, s[2], s[3], s[0]]`) — ZERO BigInts until return!
+        let mut b2 = FuncBuilder::new(item(22), sig(vec![], U64));
+        let z64 = u64_const(&mut b2, FuncBuilder::ENTRY, 0x1000_0000_0000_0005);
+        let arr = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Repeat { v: z64, count: 4 },
+            ARR_U64_4,
+            NO_ORIGIN,
+        );
+        let whole = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: Vec::new(),
+                mutable: true,
+            },
+            MUT_ARR4,
+            NO_ORIGIN,
+        );
+        let mut vals = Vec::new();
+        for k in 0..4u64 {
+            let ep = b2.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(whole),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: k,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U64,
+                NO_ORIGIN,
+            );
+            vals.push(b2.op(FuncBuilder::ENTRY, OpKind::Deref(ep), U64, NO_ORIGIN));
+        }
+        let delta = u64_const(&mut b2, FuncBuilder::ENTRY, 0x0000_0000_ffff_ffff);
+        let n0 = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: vals[1],
+                r: delta,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let agg = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: ARR_U64_4,
+                variant: 0,
+                active_field: None,
+                fields: vec![n0, vals[2], vals[3], vals[0]],
+            },
+            ARR_U64_4,
+            NO_ORIGIN,
+        );
+        b2.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: whole, v: agg },
+            NO_ORIGIN,
+        );
+        let ep0 = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(whole),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 4,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        let r0 = b2.op(FuncBuilder::ENTRY, OpKind::Deref(ep0), U64, NO_ORIGIN);
+        b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r0)));
+        let js_rot = lower_fn(
+            "const_rotate_agg",
+            &b2.finish(),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        assert!(
+            !js_rot.contains("asIntN") && !js_rot.contains("Int32Array"),
+            "Repeat+Aggregate constant-indexed array must use pure scalar slots:\n{js_rot}"
+        );
+
+        let script = format!(
+            r#"function make_block16() {{
+  return Array.from({{ length: 16 }}, (_, i) => (BigInt(i + 1) << 33n) | BigInt(i * 17 + 3));
+}}
+{js_call_init}
+{js_rot}
+const blk = make_block16();
+for (let r = 0; r < 5; r++) {{
+  for (let k = 0; k < 4; k++) blk[k] = BigInt.asUintN(64, blk[k] + blk[(k + 1) & 15]);
+}}
+if (const_from_call(5) !== blk[0]) throw new Error("const_from_call mismatch");
+if (const_rotate_agg() !== 0x1000000100000004n) throw new Error("const_rotate_agg mismatch");"#
+        );
+        run_node("const_indexed_pair_array", &script);
+    }
+
+    #[test]
+    fn dynamic_indexed_pair_array_lowers_to_int32array_pairs_with_zero_bigints_in_loop() {
+        let mut interns = test_interns();
+        let init_sym = interns.intern_str("make_block16");
+
+        let mut b = FuncBuilder::new(item(30), sig(vec![USIZE], U64));
+        let count = b.param(USIZE, NO_ORIGIN);
+        let w = direct_call(
+            &mut b,
+            FuncBuilder::ENTRY,
+            item(31),
+            init_sym,
+            Vec::new(),
+            ARR_U64_16,
+        );
+        let zero_u = usize_const(&mut b, FuncBuilder::ENTRY, 0);
+        let bb_loop = b.block();
+        let i = b.block_param(bb_loop, USIZE, NO_ORIGIN);
+        let bb_body = b.block();
+        let bb_exit = b.block();
+        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(bb_loop, vec![zero_u]));
+        let cond = b.op(
+            bb_loop,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: count,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb_loop,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![(1, bb_body, Vec::new())],
+                default: (bb_exit, Vec::new()),
+            },
+        );
+        let mask15 = usize_const(&mut b, bb_body, 15);
+        let one_u = usize_const(&mut b, bb_body, 1);
+        let idx = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: i,
+                r: mask15,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let i_plus_1 = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one_u,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let idx2 = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: i_plus_1,
+                r: mask15,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        // Named dynamic pointer used for both read and write (`let p = &mut w[idx]; *p = *p + w[idx2]`)
+        let p_dst = b.op(
+            bb_body,
+            OpKind::BorrowView {
+                root: Root::Value(w),
+                path: vec![Proj::Index(idx)],
+                mutable: true,
+            },
+            MUT_U64,
+            NO_ORIGIN,
+        );
+        let p_src = b.op(
+            bb_body,
+            OpKind::BorrowView {
+                root: Root::Value(w),
+                path: vec![Proj::Index(idx2)],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        let lhs = b.op(bb_body, OpKind::Deref(p_dst), U64, NO_ORIGIN);
+        let rhs = b.op(bb_body, OpKind::Deref(p_src), U64, NO_ORIGIN);
+        let sum = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: lhs,
+                r: rhs,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.effect(
+            bb_body,
+            OpKind::StoreThrough { ptr: p_dst, v: sum },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_body, RTerm::Goto(bb_loop, vec![i_plus_1]));
+        let p_last = b.op(
+            bb_exit,
+            OpKind::BorrowView {
+                root: Root::Value(w),
+                path: vec![Proj::ConstantIndex {
+                    offset: 15,
+                    min_length: 16,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        let out_v = b.op(bb_exit, OpKind::Deref(p_last), U64, NO_ORIGIN);
+        b.terminate(bb_exit, RTerm::Return(Some(out_v)));
+        let js_dyn = lower_fn("dyn_pair_arr", &b.finish(), &interns, Profile::ReleaseSpeed);
+
+        assert!(
+            js_dyn.contains("new Int32Array(16)"),
+            "dynamic-indexed [u64; 16] must lower to paired Int32Array(16):\n{js_dyn}"
+        );
+        let user_loop_start = js_dyn.find("for (;;)").expect("user loop must exist");
+        let ret_pos = js_dyn.rfind("return").expect("return must exist");
+        let user_loop = &js_dyn[user_loop_start..ret_pos];
+        assert!(
+            !user_loop.contains("asIntN") && !user_loop.contains("BigInt"),
+            "dynamic-indexed loop body must contain ZERO BigInts:\n{js_dyn}"
+        );
+
+        let script = format!(
+            r#"function make_block16() {{
+  return Array.from({{ length: 16 }}, (_, i) => (BigInt(i + 1) << 33n) | BigInt(0x80000001 + i));
+}}
+{js_dyn}
+const blk = make_block16();
+for (let i = 0; i < 64; i++) {{
+  blk[i & 15] = BigInt.asUintN(64, blk[i & 15] + blk[(i + 1) & 15]);
+}}
+if (dyn_pair_arr(64) !== blk[15]) throw new Error("dyn_pair_arr mismatch");"#
+        );
+        run_node("dynamic_indexed_pair_array", &script);
+    }
+
+    #[test]
+    fn escaping_pair_array_falls_back_cleanly_without_scalarizing() {
+        let mut interns = test_interns();
+        let esc_sym = interns.intern_str("escape_arr");
+
+        // Case 1: `&mut w` escapes to an external call.
+        let mut b = FuncBuilder::new(item(40), sig(vec![], U64));
+        let z = u64_const(&mut b, FuncBuilder::ENTRY, 7);
+        let w = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Repeat { v: z, count: 16 },
+            ARR_U64_16,
+            NO_ORIGIN,
+        );
+        let w_ref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(w),
+                path: Vec::new(),
+                mutable: true,
+            },
+            MUT_ARR16,
+            NO_ORIGIN,
+        );
+        let _ = direct_call(
+            &mut b,
+            FuncBuilder::ENTRY,
+            item(41),
+            esc_sym,
+            vec![w_ref],
+            UNIT,
+        );
+        let p0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(w),
+                path: vec![Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 16,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        let out = b.op(FuncBuilder::ENTRY, OpKind::Deref(p0), U64, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        let js_esc = lower_fn("escaping_arr", &b.finish(), &interns, Profile::ReleaseSpeed);
+        assert!(
+            !js_esc.contains("Int32Array") && !js_esc.contains("$0$lo"),
+            "escaping array must fall back without scalarizing:\n{js_esc}"
+        );
+
+        // Case 2: array returned directly.
+        let mut b2 = FuncBuilder::new(item(42), sig(vec![], ARR_U64_16));
+        let z2 = u64_const(&mut b2, FuncBuilder::ENTRY, 9);
+        let w2 = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Repeat { v: z2, count: 16 },
+            ARR_U64_16,
+            NO_ORIGIN,
+        );
+        let p0 = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(w2),
+                path: vec![Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 16,
+                    from_end: false,
+                }],
+                mutable: true,
+            },
+            MUT_U64,
+            NO_ORIGIN,
+        );
+        let v1 = u64_const(&mut b2, FuncBuilder::ENTRY, 42);
+        b2.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: p0, v: v1 },
+            NO_ORIGIN,
+        );
+        b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(w2)));
+        let js_ret = lower_fn(
+            "returned_arr",
+            &b2.finish(),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        assert!(
+            !js_ret.contains("Int32Array") && !js_ret.contains("$0$lo"),
+            "returned array must fall back without scalarizing:\n{js_ret}"
+        );
+    }
+
+    #[test]
+    fn cell_backed_pair_array_const_and_dynamic_lower_without_bigints() {
+        let interns = test_interns();
+
+        // Case 1: unboxed `Cell([u64; 4])` initialized by `CellStore(ConstTree::Aggregate)` with
+        // constant indexing -> pure scalar `(lo, hi)` locals, ZERO `BigInt`s before return!
+        let mut b = FuncBuilder::new(item(50), sig(vec![], U64));
+        let cell = b.cell(ARR_U64_4, false, NO_ORIGIN);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+        let init_const = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Aggregate(vec![
+                ConstTree::Scalar {
+                    bits: 0x0000_0001_0000_0002,
+                    bytes: 8,
+                },
+                ConstTree::Scalar {
+                    bits: 0x0000_0003_0000_0004,
+                    bytes: 8,
+                },
+                ConstTree::Scalar {
+                    bits: 0x0000_0005_0000_0006,
+                    bytes: 8,
+                },
+                ConstTree::Scalar {
+                    bits: 0x0000_0007_0000_0008,
+                    bytes: 8,
+                },
+            ])),
+            ARR_U64_4,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore {
+                cell,
+                v: init_const,
+            },
+            NO_ORIGIN,
+        );
+        let p0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: vec![Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 4,
+                    from_end: false,
+                }],
+                mutable: true,
+            },
+            MUT_U64,
+            NO_ORIGIN,
+        );
+        let p3 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: vec![Proj::ConstantIndex {
+                    offset: 3,
+                    min_length: 4,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        let v0 = b.op(FuncBuilder::ENTRY, OpKind::Deref(p0), U64, NO_ORIGIN);
+        let v3 = b.op(FuncBuilder::ENTRY, OpKind::Deref(p3), U64, NO_ORIGIN);
+        let sum = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v0,
+                r: v3,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: p0, v: sum },
+            NO_ORIGIN,
+        );
+        let out = b.op(FuncBuilder::ENTRY, OpKind::Deref(p0), U64, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        let js_cell_const = lower_fn(
+            "cell_const_arr",
+            &b.finish(),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        assert!(
+            !js_cell_const.contains("asIntN") && !js_cell_const.contains("Int32Array"),
+            "const-initialized Cell([u64; 4]) must scalarize with zero BigInt unpack:\n{js_cell_const}"
+        );
+
+        // Case 2: unboxed `Cell([u64; 16])` initialized element-by-element (no CellStore) with
+        // dynamic index read/write -> paired `Int32Array(16)` initialized at CellAlloc!
+        let mut b2 = FuncBuilder::new(item(51), sig(vec![USIZE, U64], U64));
+        let idx = b2.param(USIZE, NO_ORIGIN);
+        let val = b2.param(U64, NO_ORIGIN);
+        let cell2 = b2.cell(ARR_U64_16, false, NO_ORIGIN);
+        b2.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell2), NO_ORIGIN);
+        let mask15 = usize_const(&mut b2, FuncBuilder::ENTRY, 15);
+        let slot = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: idx,
+                r: mask15,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let ep = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(cell2),
+                path: vec![Proj::Index(slot)],
+                mutable: true,
+            },
+            MUT_U64,
+            NO_ORIGIN,
+        );
+        b2.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: ep, v: val },
+            NO_ORIGIN,
+        );
+        let read_back = b2.op(FuncBuilder::ENTRY, OpKind::Deref(ep), U64, NO_ORIGIN);
+        let one64 = u64_const(&mut b2, FuncBuilder::ENTRY, 1);
+        let plus1 = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: read_back,
+                r: one64,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(plus1)));
+        let js_cell_dyn = lower_fn(
+            "cell_dyn_arr",
+            &b2.finish(),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        assert!(
+            js_cell_dyn.contains("new Int32Array(16)"),
+            "dynamic Cell([u64; 16]) without CellStore must allocate Int32Array(16):\n{js_cell_dyn}"
+        );
+
+        let script = format!(
+            r#"{js_cell_const}
+{js_cell_dyn}
+if (cell_const_arr() !== 0x000000080000000an) throw new Error("cell_const_arr mismatch");
+if (cell_dyn_arr(21, 0xabcdef01ffffffffn) !== 0xabcdef0200000000n) throw new Error("cell_dyn_arr mismatch");"#
+        );
+        run_node("cell_backed_pair_array", &script);
     }
 }

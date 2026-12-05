@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, VisitMut};
+use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, VisitMut};
 
 use super::super::ast_util::{
     exact_i32, exact_int_lit, exact_u32, expr_has_side_effect, has_unlabeled_switch_break,
@@ -330,7 +330,7 @@ fn strip_zero_add_index(idx: &mut Expr) -> bool {
 
 /// Folds subexpressions of an assignment LHS without turning the LHS itself into a non-lvalue
 /// (e.g. never collapsing `[a, b][0] = v` into `a = v` or `({ a }).a = v` into `a = v`).
-pub(super) fn fold_lvalue_expr(lhs: &mut Expr) -> bool {
+fn fold_lvalue_expr(lhs: &mut Expr) -> bool {
     match lhs {
         Expr::Member(obj, _) => fold_expr(obj),
         Expr::Index(arr, idx) => {
@@ -396,8 +396,7 @@ fn fold_expr_children(expr: &mut Expr) -> bool {
 
 /// Whether a discarded sibling element in `[e0, e1, ...][k]` or `({ a: e0, b: e1 }).a` can be
 /// dropped without observable side effects. Extends `!expr_has_side_effect` with pure 2-arg
-/// `__rt.sfp(p, len)` slice-record construction (eliminating wasted `split_at` half allocations
-/// in `d3-hierarchy/$d`) while explicitly rejecting `Expr::Spread`.
+/// `__rt.sfp(p, len)` slice-record construction while explicitly rejecting `Expr::Spread`.
 fn is_pure_discardable_elem(expr: &Expr) -> bool {
     match expr {
         Expr::Num(_)
@@ -955,8 +954,8 @@ impl VisitMut for StmtFolder<'_> {
         while i < stmts.len() {
             self.visit_stmt_mut(&mut stmts[i]);
             match &stmts[i] {
-                // Eliminate no-op local self-assignments `x = x;` (exposes empty `then`/`else` arms
-                // such as `if (F < y) { F = F; } else F = y;` in `earcut`).
+                // Eliminate no-op local self-assignments `x = x;` (exposing empty `then`/`else`
+                // arms such as `if (x < y) { x = x; } else x = y;`).
                 Stmt::ExprStmt(Expr::Assign(lhs, rhs))
                     if matches!(
                         (lhs.as_ref(), rhs.as_ref()),

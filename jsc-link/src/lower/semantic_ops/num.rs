@@ -10,12 +10,12 @@
 
 use std::collections::BTreeSet;
 
+use mires_jsast::jsast::{self, BinOp, Expr};
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::StandardOperation;
 use rcgjs_object::jir::types::{FieldKey, NominalForm, TypeId, TypeKind, TypeTable};
-use rcgjs_object::jsast::{self, BinOp, Expr};
 
 use crate::lower::js::value;
 use crate::lower::{LowerInput, LoweredItem};
@@ -123,9 +123,9 @@ pub(crate) fn lower_float_from_str(
         jsast::rt_call(
             "bytes_str",
             vec![
-                jsast::member(param_expr.clone(), rcgjs_object::ptr::BUF),
-                jsast::member(param_expr.clone(), rcgjs_object::ptr::OFF),
-                jsast::member(param_expr, rcgjs_object::ptr::LEN),
+                jsast::member(param_expr.clone(), mires_jsast::ptr::BUF),
+                jsast::member(param_expr.clone(), mires_jsast::ptr::OFF),
+                jsast::member(param_expr, mires_jsast::ptr::LEN),
             ],
         )
     } else {
@@ -220,7 +220,7 @@ fn build_parse_float_error(
     let empty_val = value::enum_value(table, interns, kind_ty, empty_idx?, Vec::new())?;
     let invalid_val = value::enum_value(table, interns, kind_ty, invalid_idx?, Vec::new())?;
     let len_prop = if fat_str {
-        rcgjs_object::ptr::LEN
+        mires_jsast::ptr::LEN
     } else {
         "length"
     };

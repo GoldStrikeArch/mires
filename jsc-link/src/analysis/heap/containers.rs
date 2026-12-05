@@ -1,0 +1,1006 @@
+//! `String` and `Vec<T, Global>` internal-access auditing, drop-glue classification,
+//! TypedArray element planning, `packed_arr_vec_types` planning, and post-SSA Smi `u32` field
+//! filtering.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+
+use mires_jir_ssa::repr::{Func, OpKind, Proj, Root, ValueId};
+use rcgjs_object::jir::decline::Decline;
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::semantic::{
+    BodySemantic, CallSemantic, Callee, CastKind, ConstTree, DropGlue,
+};
+use rcgjs_object::jir::types::{
+    AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, NominalForm, PinnedBoundary,
+    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
+};
+
+use crate::analysis::byte_views::reachable_blocks;
+use crate::item::{JsName, LinkItem};
+use crate::lower::js::value;
+
+use super::{peel_ptr_pointee, walk_place_fields, HeapPlan};
+
+/// Resolves the `(peeled_struct_ty, field_idx)` targeted by the final `Proj::Field` of a
+/// `BorrowView`/`RawView`, if any (and not preceded by a `Proj::Downcast` on the same struct).
+pub fn view_final_struct_field(
+    func: &Func,
+    table: &TypeTable,
+    root: &Root,
+    path: &[Proj],
+) -> Option<(TypeId, u32)> {
+    let mut cur_ty = func.root_ty(*root)?;
+    let mut last_field = None;
+    let mut downcast = false;
+    for proj in path {
+        last_field = None;
+        match proj {
+            Proj::Deref => {
+                downcast = false;
+                cur_ty = value::pointee_of(table, cur_ty)?;
+            }
+            Proj::Field { field, ty } => {
+                if !downcast {
+                    last_field = Some((table.peeled(cur_ty), *field));
+                }
+                downcast = false;
+                cur_ty = *ty;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                downcast = false;
+                cur_ty = match value::kind(table, cur_ty) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
+                    _ => return None,
+                };
+            }
+            Proj::Subslice { .. } => {
+                downcast = false;
+            }
+            Proj::Downcast { .. } => {
+                downcast = true;
+            }
+        }
+    }
+    last_field
+}
+
+/// Post-SSA defense-in-depth filter for `smi_u32_fields`: removes any `(struct_ty, field)` whose
+/// `BorrowView`/`RawView` in any live SSA `Func` ever escapes to a use other than direct
+/// `OpKind::Deref` / `OpKind::StoreThrough { ptr, .. }` / no-op `OpKind::Drop`.
+pub fn filter_smi_u32_fields_post_ssa(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    candidates: &BTreeSet<(TypeId, u32)>,
+) -> BTreeSet<(TypeId, u32)> {
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    let work: Vec<(&Func, &TypeTable)> = funcs
+        .iter()
+        .filter_map(|(name, res)| {
+            let func = res.as_ref().ok()?;
+            let interns = table.get(name)?.jir.interns()?;
+            Some((func, &interns.types))
+        })
+        .collect();
+    if work.is_empty() {
+        return candidates.clone();
+    }
+    let n_chunks = (crate::par::num_threads() * 4).clamp(1, work.len().max(1));
+    let chunk_size = work.len().div_ceil(n_chunks);
+    let chunks: Vec<std::ops::Range<usize>> = (0..work.len())
+        .step_by(chunk_size)
+        .map(|start| start..(start + chunk_size).min(work.len()))
+        .collect();
+    let work_ref = &work;
+    let disqualified: Vec<Vec<(TypeId, u32)>> = crate::par::map(&chunks, |range| {
+        let mut dropped = Vec::new();
+        for &(func, types) in &work_ref[range.clone()] {
+            let mut field_views: Vec<Option<(TypeId, u32)>> = Vec::new();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    let (
+                        Some(res_v),
+                        OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
+                    ) = (op.result, &op.kind)
+                    else {
+                        continue;
+                    };
+                    if let Some(pair) = view_final_struct_field(func, types, root, path) {
+                        if candidates.contains(&pair) {
+                            if field_views.is_empty() {
+                                field_views.resize(func.values.len(), None);
+                            }
+                            field_views[res_v.0 as usize] = Some(pair);
+                        }
+                    }
+                }
+            }
+            if field_views.is_empty() {
+                continue;
+            }
+            for block in &func.blocks {
+                block.term.for_each_use(|u| {
+                    if let Some(pair) = field_views[u.0 as usize] {
+                        dropped.push(pair);
+                    }
+                });
+                for op in block.all_ops() {
+                    op.kind.for_each_use(|u| {
+                        let Some(pair) = field_views[u.0 as usize] else {
+                            return;
+                        };
+                        let ok = match &op.kind {
+                            OpKind::Deref(ptr) => *ptr == u,
+                            OpKind::StoreThrough { ptr, v } => *ptr == u && *v != u,
+                            OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            } => true,
+                            _ => false,
+                        };
+                        if !ok {
+                            dropped.push(pair);
+                        }
+                    });
+                }
+            }
+        }
+        dropped
+    });
+    let mut surviving = candidates.clone();
+    for list in disqualified {
+        for pair in list {
+            surviving.remove(&pair);
+        }
+    }
+    surviving
+}
+
+fn is_string_ty(table: &TypeTable, ty: TypeId) -> bool {
+    table
+        .get(table.peeled(ty))
+        .is_some_and(|d| d.meta.candidate == RepresentationCandidate::String)
+}
+
+/// Whether `ty` is *directly* `alloc::string::String` without peeling `#[repr(transparent)]`
+/// wrappers (`MaybeUninit<String>`, `ManuallyDrop<String>`, newtype structs). Used when
+/// detecting direct `.vec` field access, `String` aggregate construction, or `String` drop glue
+/// so wrapper operations (like `MaybeUninit::<String>::write`) do not falsely block native String.
+fn is_direct_string_ty(table: &TypeTable, ty: TypeId) -> bool {
+    table
+        .get(ty)
+        .is_some_and(|d| d.meta.candidate == RepresentationCandidate::String)
+}
+
+pub fn is_string_drop_glue(item: Option<&LinkItem>) -> bool {
+    let Some(item) = item else {
+        return false;
+    };
+    match item.jir.body.as_ref().map(|b| b.semantic) {
+        Some(BodySemantic::Standard(
+            rcgjs_object::jir::semantic::StandardOperation::StringDrop,
+        )) => true,
+        Some(BodySemantic::DropGlue(ty)) => item
+            .jir
+            .interns()
+            .is_some_and(|interns| is_direct_string_ty(&interns.types, ty)),
+        _ => false,
+    }
+}
+
+fn place_ty_and_forbidden_field_proj(
+    func: &Func,
+    table: &TypeTable,
+    root: &Root,
+    path: &[Proj],
+    is_forbidden: impl Fn(TypeId, u32) -> bool,
+) -> (Option<TypeId>, bool) {
+    walk_place_fields(func, table, root, path, |cur, field| {
+        if is_forbidden(cur, field) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+}
+
+/// Whether `ty` contains a type matching `pred` directly by value (not behind a reference or raw pointer).
+fn ty_contains_by_value(
+    table: &TypeTable,
+    ty: TypeId,
+    pred: fn(&TypeTable, TypeId) -> bool,
+) -> bool {
+    let mut found = false;
+    table.visit_types(
+        ty,
+        rcgjs_object::jir::types::TypeWalk::ByValue,
+        &mut |cur| {
+            if !found && pred(table, table.peeled(cur)) {
+                found = true;
+            }
+        },
+    );
+    found
+}
+
+/// Whether transmuting `from -> to` could observe or forge the private layout of a container type
+/// matching `pred`.
+fn transmute_exposes_layout(
+    table: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+    pred: fn(&TypeTable, TypeId) -> bool,
+) -> bool {
+    let f = table.peeled(from);
+    let t = table.peeled(to);
+    if f == t {
+        return false;
+    }
+    if ty_contains_by_value(table, f, pred) || ty_contains_by_value(table, t, pred) {
+        return true;
+    }
+    // Check pointer/ref transmute between `&C`/`*const C` and a different concrete non-ZST
+    // pointee. Integer <-> pointer transmutes (e.g. `NonNull::<C>::dangling()`) have `None` on
+    // the integer side and do not expose `C`'s private fields.
+    let pt_f = peel_ptr_pointee(table, f);
+    let pt_t = peel_ptr_pointee(table, t);
+    match (pt_f, pt_t) {
+        (Some(a), Some(b)) if a != b => {
+            let a_hit = pred(table, a);
+            let b_hit = pred(table, b);
+            (a_hit && !table.is_zst(b)) || (b_hit && !table.is_zst(a))
+        }
+        _ => false,
+    }
+}
+
+fn const_is_zero_vec_string(tree: &ConstTree) -> bool {
+    match tree {
+        ConstTree::Unit => true,
+        ConstTree::Scalar { bits, .. } => *bits == 0,
+        ConstTree::Address(_) => true,
+        ConstTree::Aggregate(fields) => fields.iter().all(const_is_zero_vec_string),
+        _ => false,
+    }
+}
+
+fn const_has_nonempty_container(
+    table: &TypeTable,
+    tree: &ConstTree,
+    ty: TypeId,
+    pred: fn(&TypeTable, TypeId) -> bool,
+) -> bool {
+    let peeled = table.peeled(ty);
+    if pred(table, peeled) {
+        return !const_is_zero_vec_string(tree);
+    }
+    match (tree, table.get(peeled).map(|d| &d.kind)) {
+        (ConstTree::Aggregate(fields), Some(TypeKind::Adt { variants, .. })) => {
+            variants.first().is_some_and(|v| {
+                fields
+                    .iter()
+                    .zip(&v.fields)
+                    .any(|(f, fd)| const_has_nonempty_container(table, f, fd.ty, pred))
+            })
+        }
+        (ConstTree::Aggregate(fields), Some(TypeKind::Tuple(elems))) => fields
+            .iter()
+            .zip(elems)
+            .any(|(f, et)| const_has_nonempty_container(table, f, *et, pred)),
+        (ConstTree::Aggregate(fields), Some(TypeKind::Array { element, .. })) => fields
+            .iter()
+            .any(|f| const_has_nonempty_container(table, f, *element, pred)),
+        (ConstTree::Variant { variant, fields }, Some(TypeKind::Adt { variants, .. })) => {
+            variants.get(*variant as usize).is_some_and(|v| {
+                fields
+                    .iter()
+                    .zip(&v.fields)
+                    .any(|(f, fd)| const_has_nonempty_container(table, f, fd.ty, pred))
+            })
+        }
+        (
+            ConstTree::Reference(inner),
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }),
+        ) => const_has_nonempty_container(table, inner, *pointee, pred),
+        _ => false,
+    }
+}
+
+fn func_uses_container_internals(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    is_direct: fn(&TypeTable, TypeId) -> bool,
+    is_peeled: fn(&TypeTable, TypeId) -> bool,
+    is_forbidden_field: impl Fn(TypeId, u32) -> bool,
+) -> bool {
+    for b_id in reachable_blocks(func, table) {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
+                    if func
+                        .ty(*base)
+                        .is_some_and(|ty| is_forbidden_field(ty, *field))
+                    {
+                        return true;
+                    }
+                }
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    if place_ty_and_forbidden_field_proj(
+                        func,
+                        table,
+                        root,
+                        path,
+                        &is_forbidden_field,
+                    )
+                    .1
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Aggregate { ty, .. } => {
+                    if is_direct(table, *ty) {
+                        return true;
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    from,
+                    to,
+                    ..
+                } => {
+                    if transmute_exposes_layout(table, *from, *to, is_peeled) {
+                        return true;
+                    }
+                }
+                OpKind::Intrinsic { name, types, .. } => {
+                    if matches!(
+                        interns.str(*name),
+                        Some("transmute" | "transmute_unchecked")
+                    ) {
+                        if let [from, to] = types.as_slice() {
+                            if transmute_exposes_layout(table, *from, *to, is_peeled) {
+                                return true;
+                            }
+                        } else {
+                            for &t in types {
+                                if ty_contains_by_value(table, t, is_peeled) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                OpKind::Const(tree) => {
+                    if let Some(res) = op.result {
+                        if let Some(ty) = func.ty(res) {
+                            if const_has_nonempty_container(table, tree, ty, is_peeled) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether `OpKind::Drop { root, path, .. }` drops a native `String` directly or drops its
+/// rustc-elaborated `.vec` field (both are no-ops under universal native `{ s, cap }` `String`).
+pub fn drop_targets_native_string(
+    func: &Func,
+    table: &TypeTable,
+    root: &Root,
+    path: &[Proj],
+) -> bool {
+    let (ty, crosses_string_field) =
+        place_ty_and_forbidden_field_proj(func, table, root, path, |cur, _| {
+            is_direct_string_ty(table, cur)
+        });
+    crosses_string_field || ty.is_some_and(|t| is_direct_string_ty(table, t))
+}
+
+/// Returns `true` if `func` directly accesses `String`'s private `.vec` field, constructs a
+/// `String` aggregate literal, transmutes a type mentioning `String`, or embeds a non-empty
+/// constant `String`.
+pub(super) fn func_uses_string_internals(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> bool {
+    func_uses_container_internals(
+        func,
+        table,
+        interns,
+        is_direct_string_ty,
+        is_string_ty,
+        |cur, _| is_direct_string_ty(table, cur),
+    )
+}
+
+/// If `item` is `DropGlue(Vec<T, Global>)` under `heap.native_vec_enabled`, returns `Some(T)` so
+/// callers can follow only `DropGlue(T)` instead of the dead `RawVec::deallocate` fallback body.
+pub fn native_vec_drop_glue_elem(heap: &HeapPlan, item: &LinkItem) -> Option<TypeId> {
+    if !heap.native_vec_enabled || !is_global_vec_drop_glue(Some(item)) {
+        return None;
+    }
+    let BodySemantic::DropGlue(ty) = item.jir.body.as_ref()?.semantic else {
+        return None;
+    };
+    let table = &item.jir.interns()?.types;
+    let TypeKind::Adt { args, .. } = &table.get(table.peeled(ty))?.kind else {
+        return None;
+    };
+    args.first().copied()
+}
+
+/// Whether `ty` (after peeling transparent wrappers) is `alloc::vec::Vec<T, Global>`.
+pub fn is_global_vec_ty(table: &TypeTable, ty: TypeId) -> bool {
+    table.get(table.peeled(ty)).is_some_and(|d| {
+        d.meta.candidate == RepresentationCandidate::Vec
+            && d.meta.allocator == AllocatorIdentity::Global
+    })
+}
+
+/// Whether `ty` is *directly* `alloc::vec::Vec<T, Global>` without peeling transparent wrappers.
+pub fn is_direct_global_vec_ty(table: &TypeTable, ty: TypeId) -> bool {
+    table.get(ty).is_some_and(|d| {
+        d.meta.candidate == RepresentationCandidate::Vec
+            && d.meta.allocator == AllocatorIdentity::Global
+    })
+}
+
+/// Extracts the element `TypeId` `T` of a `Vec<T, Global>` (peeling transparent wrappers).
+pub fn global_vec_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if desc.meta.candidate != RepresentationCandidate::Vec
+        || desc.meta.allocator != AllocatorIdentity::Global
+    {
+        return None;
+    }
+    match &desc.kind {
+        TypeKind::Adt { args, .. } => args.first().copied(),
+        _ => None,
+    }
+}
+
+/// Whether `desc` is an `UnsafeCell` / `SyncUnsafeCell` interior-mutability wrapper (or a
+/// synthetic/malformed transparent struct descriptor lacking variant metadata).
+pub fn is_unsafe_cell_descriptor(desc: &TypeDescriptor, interns: &Interns) -> bool {
+    if desc
+        .name
+        .and_then(|s| interns.str(s))
+        .is_some_and(|n| n.contains("UnsafeCell"))
+    {
+        return true;
+    }
+    if let TypeKind::Adt {
+        form: NominalForm::Struct,
+        variants,
+        ..
+    } = &desc.kind
+    {
+        if variants.is_empty() {
+            return true;
+        }
+        if variants
+            .iter()
+            .any(|v| matches!(interns.str(v.name), Some("UnsafeCell" | "SyncUnsafeCell")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// ES2018 TypedArray kind tag (`0..8`) and element byte size `(kind, bytes)` for an element type
+/// `ty` after safely peeling transparent newtypes and `TypeKind::Pattern` wrappers.
+///
+/// Enforces fail-closed invariants at every peeling step (rejecting host/boundary/candidate types,
+/// transparent unions such as `MaybeUninit`, `UnsafeCell`, ZSTs, unsized types, and drop types)
+/// and requires `outer.layout.size == Some(bytes) && outer.layout.align == Some(bytes)` so linear
+/// TypedArray storage stays byte-exact for `copy_nonoverlapping`, `from_raw_parts`, `as_ptr`,
+/// `TypedRealloc`, and zero-Proxy byte views.
+pub fn peeled_typed_array_kind(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<(u8, u64)> {
+    let outer = table.get(ty)?;
+    let mut cur = ty;
+    let mut leaf = None;
+    for _ in 0..16 {
+        let desc = table.get(cur)?;
+        if desc.meta.boundary != PinnedBoundary::None
+            || desc.meta.boundary_kind != BoundaryKind::None
+            || desc.meta.candidate.is_special_repr()
+            || desc.js.crosses_transparent_union
+            || desc.layout.zst
+            || !desc.layout.sized
+            || desc.layout.needs_drop
+            || desc.layout.has_own_drop
+            || matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    form: NominalForm::Union,
+                    ..
+                }
+            )
+            || is_unsafe_cell_descriptor(desc, interns)
+        {
+            return None;
+        }
+        if let Some(inner) = desc.js.transparent {
+            if inner.ty == cur {
+                return None;
+            }
+            cur = inner.ty;
+            continue;
+        }
+        if let TypeKind::Pattern(base) = desc.kind {
+            if base == cur {
+                return None;
+            }
+            cur = base;
+            continue;
+        }
+        leaf = Some(desc);
+        break;
+    }
+    let desc = leaf?;
+    let (kind, bytes) = match (&desc.kind, desc.js.enum_repr) {
+        (
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            _,
+        ) => (0u8, 1u64),
+        (
+            TypeKind::Integer {
+                signed: true,
+                bits: 8,
+            },
+            _,
+        ) => (1u8, 1u64),
+        (
+            TypeKind::Integer {
+                signed: false,
+                bits: 16,
+            },
+            _,
+        ) => (2u8, 2u64),
+        (
+            TypeKind::Integer {
+                signed: true,
+                bits: 16,
+            },
+            _,
+        ) => (3u8, 2u64),
+        (
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            _,
+        ) => (4u8, 4u64),
+        (
+            TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            _,
+        ) => (5u8, 4u64),
+        (TypeKind::Float { bits: 32 }, _) => (6u8, 4u64),
+        (TypeKind::Float { bits: 64 }, _) => (7u8, 8u64),
+        (TypeKind::Char, _) => (4u8, 4u64),
+        (
+            TypeKind::Adt {
+                form: NominalForm::Enum,
+                ..
+            },
+            Some(EnumRepr::Number { bits, signed }),
+        ) => match (bits, signed) {
+            (8, false) => (0u8, 1u64),
+            (8, true) => (1u8, 1u64),
+            (16, false) => (2u8, 2u64),
+            (16, true) => (3u8, 2u64),
+            (32, false) => (4u8, 4u64),
+            (32, true) => (5u8, 4u64),
+            _ => return None,
+        },
+        (
+            TypeKind::Adt {
+                form: NominalForm::Enum,
+                variants,
+                ..
+            },
+            Some(EnumRepr::IntTag { fieldless: true }),
+        ) => match desc.layout.size {
+            Some(1) if variants.len() <= u8::MAX as usize + 1 => (0u8, 1u64),
+            Some(2) if variants.len() <= u16::MAX as usize + 1 => (2u8, 2u64),
+            Some(4) if variants.len() <= u32::MAX as usize => (4u8, 4u64),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if outer.layout.size == Some(bytes) && outer.layout.align == Some(bytes) {
+        Some((kind, bytes))
+    } else {
+        None
+    }
+}
+
+/// Whether all-zero bytes for TypedArray-eligible `elem` lowers to JavaScript numeric `+0`
+/// (always true for ints/floats/`char`; for `EnumRepr::Number`/`IntTag`, true only when the
+/// all-zero variant's JS value is numeric `0`).
+pub fn ta_zero_is_numeric_zero(table: &TypeTable, interns: &Interns, elem: TypeId) -> bool {
+    match value::zero_value_for_heap(table, interns, elem, false, false) {
+        Some(mires_jsast::jsast::Expr::Num(n)) => n == 0.0 && n.is_sign_positive(),
+        Some(mires_jsast::jsast::Expr::RawNum(s)) => s == "0",
+        _ => false,
+    }
+}
+
+/// ES2018 TypedArray kind tag (`0..8`) for a universal flat `Vec<T, Global>` element `T`.
+/// Safely peels transparent newtypes, `TypeKind::Pattern`, `char`, `EnumRepr::Number`, and
+/// fieldless `EnumRepr::IntTag` while keeping host-handle wrappers, `MaybeUninit`, `UnsafeCell`,
+/// drop types, and misaligned wrappers on plain JS `Array`s.
+pub fn native_vec_ta_kind(table: &TypeTable, interns: &Interns, elem: TypeId) -> Option<u8> {
+    peeled_typed_array_kind(table, interns, elem).map(|(k, _)| k)
+}
+
+/// Conservative check whether dropping `ty` can execute any observable drop effect when
+/// `native_string_enabled` / `native_vec_enabled` (with `!non_rc_raw_alloc_reachable`) hold.
+/// Recurses ONLY into built-in structural types (`Vec<T, Global>`, `String`, tuples, arrays,
+/// slices) known to have no user custom `Drop` implementation.
+pub fn ty_effectively_needs_drop(
+    table: &TypeTable,
+    ty: TypeId,
+    native_string: bool,
+    native_vec_no_raw: bool,
+) -> bool {
+    fn go(
+        table: &TypeTable,
+        ty: TypeId,
+        native_string: bool,
+        native_vec_no_raw: bool,
+        seen: &mut BTreeSet<TypeId>,
+    ) -> bool {
+        // Inspect the unpeeled descriptor first: single-field newtype erasure (e.g. `Box<T>`,
+        // `Rc<T>`, `Arc<T>`, or user `#[repr(transparent)]` wrappers with `impl Drop` or ZST
+        // drop fields) peels to an inner pointer/scalar with `needs_drop == false`, even though
+        // dropping the wrapper itself executes real drop glue.
+        let Some(desc) = table.get(ty) else {
+            return true;
+        };
+        if !desc.layout.needs_drop {
+            return false;
+        }
+        if !seen.insert(ty) {
+            return true;
+        }
+        if native_string && desc.meta.candidate == RepresentationCandidate::String {
+            return false;
+        }
+        if native_vec_no_raw
+            && desc.meta.candidate == RepresentationCandidate::Vec
+            && desc.meta.allocator == AllocatorIdentity::Global
+        {
+            return match &desc.kind {
+                TypeKind::Adt { args, .. } => args
+                    .first()
+                    .is_none_or(|&elem| go(table, elem, native_string, native_vec_no_raw, seen)),
+                _ => true,
+            };
+        }
+        if desc.layout.has_own_drop {
+            return true;
+        }
+        match &desc.kind {
+            TypeKind::Tuple(elems) => elems
+                .iter()
+                .any(|&e| go(table, e, native_string, native_vec_no_raw, seen)),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                go(table, *element, native_string, native_vec_no_raw, seen)
+            }
+            // Transparent / newtype-erased structs without their own `Drop` impl only run
+            // structural drop on their fields (check ALL fields, including ZST fields that may
+            // implement `Drop`).
+            TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            } if desc.js.transparent.is_some() => match variants.as_slice() {
+                [variant] => variant
+                    .fields
+                    .iter()
+                    .any(|f| go(table, f.ty, native_string, native_vec_no_raw, seen)),
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+    let mut seen = BTreeSet::new();
+    go(table, ty, native_string, native_vec_no_raw, &mut seen)
+}
+
+pub fn is_global_vec_drop_glue(item: Option<&LinkItem>) -> bool {
+    let Some(item) = item else {
+        return false;
+    };
+    match item.jir.body.as_ref().map(|b| b.semantic) {
+        Some(BodySemantic::DropGlue(ty)) => item
+            .jir
+            .interns()
+            .is_some_and(|interns| is_direct_global_vec_ty(&interns.types, ty)),
+        _ => false,
+    }
+}
+
+/// Whether `item` is `DropGlue(Vec<T, Global>)` whose element drop is a provable no-op.
+pub fn is_noop_global_vec_drop_glue(
+    item: Option<&LinkItem>,
+    native_string: bool,
+    native_vec_no_raw: bool,
+) -> bool {
+    let Some(item) = item else {
+        return false;
+    };
+    match item.jir.body.as_ref().map(|b| b.semantic) {
+        Some(BodySemantic::DropGlue(ty)) => item.jir.interns().is_some_and(|interns| {
+            is_direct_global_vec_ty(&interns.types, ty)
+                && !ty_effectively_needs_drop(&interns.types, ty, native_string, native_vec_no_raw)
+        }),
+        _ => false,
+    }
+}
+
+pub(super) fn is_raw_vec_drop_glue(item: Option<&LinkItem>) -> bool {
+    let Some(item) = item else {
+        return false;
+    };
+    if !matches!(
+        item.jir.body.as_ref().map(|b| b.semantic),
+        Some(BodySemantic::DropGlue(_))
+    ) {
+        return false;
+    }
+    item.debug_path.contains("raw_vec::RawVec") || item.name.as_str().contains("raw_vec$RawVec")
+}
+
+pub fn is_vec_len_field(table: &TypeTable, interns: &Interns, ty: TypeId, field: u32) -> bool {
+    table
+        .field(ty, None, field)
+        .is_some_and(|f| matches!(f.key, FieldKey::Name(id) if interns.str(id) == Some("len")))
+}
+
+/// Whether `OpKind::Drop` is a complete no-op under `native_vec_enabled` (either dropping `.buf`
+/// on `Vec<T, Global>` or dropping a `Vec<T, Global>` whose element `T` effectively needs no drop).
+pub fn drop_targets_noop_native_vec(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    root: &Root,
+    path: &[Proj],
+    native_string: bool,
+    native_vec_no_raw: bool,
+) -> bool {
+    let (ty, crosses_vec_buf) =
+        place_ty_and_forbidden_field_proj(func, table, root, path, |cur, field| {
+            is_direct_global_vec_ty(table, cur) && !is_vec_len_field(table, interns, cur, field)
+        });
+    if crosses_vec_buf {
+        return true;
+    }
+    ty.is_some_and(|t| {
+        is_direct_global_vec_ty(table, t)
+            && !ty_effectively_needs_drop(table, t, native_string, native_vec_no_raw)
+    })
+}
+
+pub(super) fn func_uses_vec_internals(func: &Func, table: &TypeTable, interns: &Interns) -> bool {
+    func_uses_container_internals(
+        func,
+        table,
+        interns,
+        is_direct_global_vec_ty,
+        is_global_vec_ty,
+        |cur, field| {
+            is_direct_global_vec_ty(table, cur) && !is_vec_len_field(table, interns, cur, field)
+        },
+    )
+}
+
+fn arr_global_vec_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<TypeId> {
+    let peeled = table.peeled(ty);
+    let elem = global_vec_elem_ty(table, peeled)?;
+    let elem_desc = table.get(elem)?;
+    if elem_desc.layout.zst || native_vec_ta_kind(table, interns, elem).is_some() {
+        return None;
+    }
+    Some(peeled)
+}
+
+pub(super) fn collect_embedded_arr_vecs(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    out: &mut BTreeSet<TypeId>,
+) {
+    table.visit_types(
+        ty,
+        rcgjs_object::jir::types::TypeWalk::ThroughPointers,
+        &mut |cur| {
+            if let Some(vec_ty) = arr_global_vec_ty(table, interns, cur) {
+                out.insert(vec_ty);
+            }
+        },
+    );
+}
+
+fn native_vec_call_vec_ty(
+    func: &Func,
+    table: &TypeTable,
+    op_result: Option<ValueId>,
+    std_op: rcgjs_object::jir::semantic::StandardOperation,
+    args: &[ValueId],
+) -> Option<TypeId> {
+    use rcgjs_object::jir::semantic::StandardOperation as SO;
+    match std_op {
+        SO::NativeVecNew
+        | SO::NativeVecWithCapacity
+        | SO::NativeVecFromElemZeroed
+        | SO::NativeVecFromArray
+        | SO::NativeVecFromRawParts => func.ty(op_result?),
+        SO::NativeVecIntoBoxedSlice => func.ty(*args.first()?),
+        _ => {
+            let arg_ty = func.ty(*args.first()?)?;
+            value::pointee_of(table, arg_ty)
+        }
+    }
+}
+
+fn record_place_arr_vec_field_crossings(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    root: &Root,
+    path: &[Proj],
+    disqualified: &mut BTreeSet<TypeId>,
+) {
+    walk_place_fields(func, table, root, path, |cur, _| {
+        if is_direct_global_vec_ty(table, cur) {
+            if let Some(vec_ty) = arr_global_vec_ty(table, interns, cur) {
+                disqualified.insert(vec_ty);
+            }
+        }
+        ControlFlow::Continue(())
+    });
+}
+
+pub(super) fn scan_func_for_packed_arr_vecs(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    candidates: &mut BTreeSet<TypeId>,
+    disqualified: &mut BTreeSet<TypeId>,
+) {
+    use rcgjs_object::jir::semantic::StandardOperation as SO;
+
+    for b_id in reachable_blocks(func, table) {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if let CallSemantic::Standard(std_op) = semantic {
+                        if std_op.is_native_vec() {
+                            if let Some(vec_ty) =
+                                native_vec_call_vec_ty(func, table, op.result, *std_op, args)
+                            {
+                                if let Some(peeled_vec) = arr_global_vec_ty(table, interns, vec_ty)
+                                {
+                                    candidates.insert(peeled_vec);
+                                    if matches!(
+                                        std_op,
+                                        SO::NativeVecCapacity
+                                            | SO::NativeVecFromRawParts
+                                            | SO::NativeVecAsPtr
+                                            | SO::NativeVecAsMutPtr
+                                            | SO::NativeVecGrowOne
+                                    ) {
+                                        disqualified.insert(peeled_vec);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matches!(
+                        callee,
+                        Callee::Foreign { .. } | Callee::Runtime { sysroot: false, .. }
+                    ) {
+                        for &arg in args {
+                            if let Some(ty) = func.ty(arg) {
+                                collect_embedded_arr_vecs(table, interns, ty, disqualified);
+                            }
+                        }
+                        if let Some(res) = op.result {
+                            if let Some(ty) = func.ty(res) {
+                                collect_embedded_arr_vecs(table, interns, ty, disqualified);
+                            }
+                        }
+                    }
+                }
+                OpKind::SetField { base, .. } => {
+                    if let Some(ty) = func.ty(*base) {
+                        if is_direct_global_vec_ty(table, ty) {
+                            if let Some(vec_ty) = arr_global_vec_ty(table, interns, ty) {
+                                disqualified.insert(vec_ty);
+                            }
+                        }
+                    }
+                }
+                OpKind::BorrowView {
+                    root,
+                    path,
+                    mutable: true,
+                }
+                | OpKind::RawView { root, path, .. } => {
+                    record_place_arr_vec_field_crossings(
+                        func,
+                        table,
+                        interns,
+                        root,
+                        path,
+                        disqualified,
+                    );
+                }
+                OpKind::Const(_) => {
+                    if let Some(res) = op.result {
+                        if let Some(ty) = func.ty(res) {
+                            collect_embedded_arr_vecs(table, interns, ty, disqualified);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(super) fn vec_resize_is_ta(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    args: &[ValueId],
+) -> bool {
+    let Some(&v0) = args.first() else {
+        return false;
+    };
+    let Some(arg_ty) = func.ty(v0) else {
+        return false;
+    };
+    let Some(vec_ty) = value::pointee_of(table, arg_ty) else {
+        return false;
+    };
+    let Some(elem_ty) = global_vec_elem_ty(table, vec_ty) else {
+        return false;
+    };
+    table.get(elem_ty).is_some_and(|d| !d.layout.zst)
+        && native_vec_ta_kind(table, interns, elem_ty).is_some()
+}

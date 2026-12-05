@@ -3,7 +3,7 @@ name = "rcgjs-object"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "The rustc-free JIR-S schema shared by the rustc_codegen_js producer and the jsc-link consumer"
+description = "The slim rustc-free JIR-S wire schema and object format shared by rustc_codegen_mires and jsc-link"
 
 [lib]
 crate-type = ["rlib"]
@@ -11,21 +11,12 @@ crate-type = ["rlib"]
 [dependencies]
 # Shared configuration enums and emit-arg normalization.
 mires-config = { path = "../mires-config", features = ["serde"] }
-# Shared wire format for `#[js_export]` class symbol encoding/parsing.
+# Shared wire format for `#[js_export]` class symbol encoding/parsing and JS lexer/reserved words.
 mires-marker-abi = { path = "../mires-marker-abi" }
-# The relooper, for the one `Payload` impl that says what a `jsast::Stmt` costs to duplicate.
-structurizer = { path = "../structurizer" }
 # The section codec: deflate for the content-addressed body blobs, the origins, and the interns.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 postcard.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-
-[dev-dependencies]
-# tests/try_catch.rs runs its JavaScript in reused node workers (RCGJS_TEST_NODE=spawn: one node
-# each). The unit tests in src/ spawn node themselves; see test-node's crate documentation.
-test-node = { path = "../test-node" }
 
 [lints]
 workspace = true

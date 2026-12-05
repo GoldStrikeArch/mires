@@ -160,6 +160,9 @@ dependencies = [
 name = "jsc-link"
 version = "0.1.0"
 dependencies = [
+ "jsc-runtime",
+ "mires-jir-ssa",
+ "mires-jsast",
  "mires-marker-abi",
  "object",
  "postcard",
@@ -169,6 +172,14 @@ dependencies = [
  "sha2",
  "structurizer",
  "test-node",
+]
+
+[[package]]
+name = "jsc-runtime"
+version = "0.1.0"
+dependencies = [
+ "mires-jsast",
+ "rcgjs-object",
 ]
 
 [[package]]
@@ -213,16 +224,12 @@ dependencies = [
 [[package]]
 name = "mires-bindgen"
 version = "0.1.0"
-dependencies = [
- "syn 2.0.119",
-]
 
 [[package]]
 name = "mires-build"
 version = "0.1.0"
 dependencies = [
  "mires-config",
- "rcgjs-object",
  "serde",
  "serde_json",
  "sha2",
@@ -238,6 +245,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mires-jir-ssa"
+version = "0.1.0"
+dependencies = [
+ "rcgjs-object",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mires-js"
 version = "0.1.0"
 dependencies = [
@@ -245,32 +261,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mires-jsast"
+version = "0.1.0"
+dependencies = [
+ "mires-marker-abi",
+ "postcard",
+ "rcgjs-object",
+ "serde",
+ "serde_json",
+ "sha2",
+ "test-node",
+]
+
+[[package]]
 name = "mires-marker-abi"
 version = "0.1.0"
-
-[[package]]
-name = "mires-react"
-version = "0.1.0"
-dependencies = [
- "mires",
- "mires-react-macro",
-]
-
-[[package]]
-name = "mires-react-macro"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "mires-web"
-version = "0.1.0"
-dependencies = [
- "mires",
-]
 
 [[package]]
 name = "object"
@@ -321,6 +326,7 @@ dependencies = [
 name = "rcgjs-interp"
 version = "0.1.0"
 dependencies = [
+ "mires-jir-ssa",
  "postcard",
  "rcgjs-object",
 ]
@@ -334,10 +340,6 @@ dependencies = [
  "mires-marker-abi",
  "postcard",
  "serde",
- "serde_json",
- "sha2",
- "structurizer",
- "test-node",
 ]
 
 [[package]]
@@ -345,7 +347,6 @@ name = "rustc_codegen_mires"
 version = "0.1.0"
 dependencies = [
  "mires-marker-abi",
- "object",
  "postcard",
  "rcgjs-object",
  "sha2",

@@ -24,8 +24,19 @@ use syn::{
     WhereClause, WherePredicate,
 };
 
-use crate::export::{rt_support_path, unwrap_type_group};
+use crate::attr_common::{
+    check_existing_clone_copy, parse_extends_arg, parse_rename_rule, parse_required_str,
+    parse_ts_attr, push_extends_bases, reject_flag_value, rt_support_path, set_once,
+    strip_raw_ident, try_parse_crate_attr, unwrap_type_parens, validate_and_set_ts,
+    where_clause_with_predicate, ExtendsAttrSyntax, TsEmptyPolicy,
+};
 use crate::{inline_marker, is_js_name, marker, opaque, JsAttr};
+
+const TYPE_EXTENDS_SYNTAX: ExtendsAttrSyntax = ExtendsAttrSyntax {
+    attr_name: "js",
+    example_single: "BaseWidget",
+    example_multi: "Element, Node",
+};
 
 /// A safe JavaScript bindings block parsed from `js_bindings! { ... }`.
 pub(crate) struct Bindings {
@@ -315,67 +326,6 @@ struct DeclaredTypeInfo {
     js_name: Option<String>,
 }
 
-/// Parses a single base type path inside `extends = <TypePath>` or `extends(<TypePath>, ..)`.
-fn parse_extends_base(input: ParseStream<'_>, fallback_span: Span) -> syn::Result<TypePath> {
-    if input.is_empty() || input.peek(Token![,]) {
-        return Err(syn::Error::new(
-            fallback_span,
-            "expected a Rust type path in `extends`, e.g. `#[js(extends = BaseWidget)]`",
-        ));
-    }
-    if input.peek(LitStr) {
-        let lit: LitStr = input.parse()?;
-        return Err(syn::Error::new(
-            lit.span(),
-            "`extends` expects a Rust type path, not a string literal, \
-             e.g. `#[js(extends = BaseWidget)]`",
-        ));
-    }
-    input.parse::<TypePath>()
-}
-
-/// Parses `extends = Base` or `extends(Base1, Base2)` inside a type's `#[js(..)]`.
-fn parse_extends_arg(key_span: Span, input: ParseStream<'_>) -> syn::Result<Vec<TypePath>> {
-    if input.peek(Token![=]) {
-        let eq = input.parse::<Token![=]>()?;
-        if input.peek(syn::token::Paren) {
-            let content;
-            let paren = syn::parenthesized!(content in input);
-            return Err(syn::Error::new(
-                paren.span.join(),
-                "use `extends(Base1, Base2)` without `=` for multiple base types",
-            ));
-        }
-        let base = parse_extends_base(input, eq.span())?;
-        Ok(vec![base])
-    } else if input.peek(syn::token::Paren) {
-        let content;
-        let paren = syn::parenthesized!(content in input);
-        let mut bases = Vec::new();
-        while !content.is_empty() {
-            bases.push(parse_extends_base(&content, paren.span.join())?);
-            if content.is_empty() {
-                break;
-            }
-            content.parse::<Token![,]>()?;
-        }
-        if bases.is_empty() {
-            return Err(syn::Error::new(
-                paren.span.join(),
-                "`extends(..)` in `#[js(..)]` requires at least one base type, \
-                 e.g. `#[js(extends(Element, Node))]`",
-            ));
-        }
-        Ok(bases)
-    } else {
-        Err(syn::Error::new(
-            key_span,
-            "`extends` in `#[js(..)]` requires a base type or parenthesized list, \
-             e.g. `#[js(extends = BaseWidget)]` or `#[js(extends(Element, Node))]`",
-        ))
-    }
-}
-
 /// One entry inside `#[js(..)]` on a `type Foo;` declaration.
 enum TypeJsEntry {
     Ts(Span, String),
@@ -388,28 +338,15 @@ enum TypeJsEntry {
 
 impl Parse for TypeJsEntry {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(Token![crate]) {
-            let kw = input.parse::<Token![crate]>()?;
-            if !input.peek(Token![=]) {
-                return Err(syn::Error::new(
-                    kw.span(),
-                    "`crate` in `#[js(..)]` requires a crate path, e.g. `#[js(crate = mires_js)]`",
-                ));
-            }
-            input.parse::<Token![=]>()?;
-            let path: Path = input.parse()?;
-            return Ok(Self::Crate(kw.span(), path));
+        if let Some((span, path)) = try_parse_crate_attr(input, "js")? {
+            return Ok(Self::Crate(span, path));
         }
 
         let key: Ident = input.parse()?;
         match key.to_string().as_str() {
             "ts" => {
-                let lit = parse_required_str(
-                    key.span(),
-                    input,
-                    "`ts` in `#[js(..)]` requires a TypeScript type string, e.g. `#[js(ts = \"Chart\")]`",
-                )?;
-                Ok(Self::Ts(lit.span(), lit.value()))
+                let (span, value) = parse_ts_attr(key.span(), input, "js", "Chart")?;
+                Ok(Self::Ts(span, value))
             }
             "module" => {
                 let lit = parse_required_str(
@@ -420,7 +357,7 @@ impl Parse for TypeJsEntry {
                 Ok(Self::Module(lit.span(), lit.value()))
             }
             "global" => {
-                reject_flag_value(key.span(), input, "global")?;
+                reject_flag_value(key.span(), input, "global", None)?;
                 Ok(Self::Global(key.span()))
             }
             "js_name" => {
@@ -431,7 +368,9 @@ impl Parse for TypeJsEntry {
                 )?;
                 Ok(Self::JsName(lit.span(), lit.value()))
             }
-            "extends" => parse_extends_arg(key.span(), input).map(Self::Extends),
+            "extends" => {
+                parse_extends_arg(key.span(), input, TYPE_EXTENDS_SYNTAX).map(Self::Extends)
+            }
             other => Err(syn::Error::new(
                 key.span(),
                 format!(
@@ -473,30 +412,18 @@ fn parse_type_attrs(attrs: &[Attribute]) -> syn::Result<(TypeAttr, Vec<&Attribut
             attr.parse_args_with(Punctuated::<TypeJsEntry, Token![,]>::parse_terminated)?;
         for entry in entries {
             match entry {
-                TypeJsEntry::Ts(span, value) => {
-                    if ts.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `ts` in `#[js(..)]`"));
-                    }
-                    if !value.is_empty() && value.trim().is_empty() {
-                        return Err(syn::Error::new(
-                            span,
-                            "`ts` in `#[js(ts = \"..\")]` must not be whitespace-only; use \
-                             `ts = \"\"` for a distinct branded opaque type",
-                        ));
-                    }
-                    ts = Some(value);
-                }
+                TypeJsEntry::Ts(span, value) => validate_and_set_ts(
+                    &mut ts,
+                    span,
+                    value,
+                    "js",
+                    TsEmptyPolicy::AllowEmptyForBranded,
+                )?,
                 TypeJsEntry::Module(span, value) => {
-                    if module.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `module` in `#[js(..)]`"));
-                    }
-                    module = Some((span, value));
+                    set_once(&mut module, span, (span, value), "module", "js")?;
                 }
                 TypeJsEntry::Global(span) => {
-                    if global.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `global` in `#[js(..)]`"));
-                    }
-                    global = Some(span);
+                    set_once(&mut global, span, span, "global", "js")?;
                 }
                 TypeJsEntry::JsName(span, value) => {
                     if js_name.is_some() {
@@ -511,23 +438,10 @@ fn parse_type_attrs(attrs: &[Attribute]) -> syn::Result<(TypeAttr, Vec<&Attribut
                     js_name = Some(value);
                 }
                 TypeJsEntry::Extends(bases) => {
-                    for base in bases {
-                        let key = quote!(#base).to_string();
-                        if seen_extends.contains(&key) {
-                            return Err(syn::Error::new(
-                                base.span(),
-                                "duplicate base type in `extends` of `#[js(..)]`",
-                            ));
-                        }
-                        seen_extends.push(key);
-                        extends.push(base);
-                    }
+                    push_extends_bases(&mut extends, &mut seen_extends, bases, "js")?;
                 }
                 TypeJsEntry::Crate(span, path) => {
-                    if crate_path.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `crate` in `#[js(..)]`"));
-                    }
-                    crate_path = Some(path);
+                    set_once(&mut crate_path, span, path, "crate", "js")?;
                 }
             }
         }
@@ -557,17 +471,8 @@ enum ImplJsEntry {
 
 impl Parse for ImplJsEntry {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(Token![crate]) {
-            let kw = input.parse::<Token![crate]>()?;
-            if !input.peek(Token![=]) {
-                return Err(syn::Error::new(
-                    kw.span(),
-                    "`crate` in `#[js(..)]` requires a crate path, e.g. `#[js(crate = mires_js)]`",
-                ));
-            }
-            input.parse::<Token![=]>()?;
-            let path: Path = input.parse()?;
-            return Ok(Self::Crate(kw.span(), path));
+        if let Some((span, path)) = try_parse_crate_attr(input, "js")? {
+            return Ok(Self::Crate(span, path));
         }
 
         let key: Ident = input.parse()?;
@@ -581,7 +486,7 @@ impl Parse for ImplJsEntry {
                 Ok(Self::Module(lit.span(), lit.value()))
             }
             "global" => {
-                reject_flag_value(key.span(), input, "global")?;
+                reject_flag_value(key.span(), input, "global", None)?;
                 Ok(Self::Global(key.span()))
             }
             "js_name" => {
@@ -639,16 +544,10 @@ fn parse_impl_attrs(attrs: &[Attribute]) -> syn::Result<(ImplAttr, Vec<&Attribut
         for entry in entries {
             match entry {
                 ImplJsEntry::Module(span, value) => {
-                    if module.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `module` in `#[js(..)]`"));
-                    }
-                    module = Some((span, value));
+                    set_once(&mut module, span, (span, value), "module", "js")?;
                 }
                 ImplJsEntry::Global(span) => {
-                    if global.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `global` in `#[js(..)]`"));
-                    }
-                    global = Some(span);
+                    set_once(&mut global, span, span, "global", "js")?;
                 }
                 ImplJsEntry::JsName(span, value) => {
                     if js_name.is_some() {
@@ -669,23 +568,10 @@ fn parse_impl_attrs(attrs: &[Attribute]) -> syn::Result<(ImplAttr, Vec<&Attribut
                             "duplicate `rename_all` in `#[js(..)]`",
                         ));
                     }
-                    let rule = RenameRule::parse(&value).ok_or_else(|| {
-                        syn::Error::new(
-                            span,
-                            format!(
-                                "unknown `rename_all` convention `{value}`; expected \
-                                 `\"camelCase\"`, `\"snake_case\"`, `\"PascalCase\"`, \
-                                 `\"kebab-case\"`, or `\"SCREAMING_SNAKE_CASE\"`"
-                            ),
-                        )
-                    })?;
-                    rename_all = Some(rule);
+                    rename_all = Some(parse_rename_rule(&value, span)?);
                 }
                 ImplJsEntry::Crate(span, path) => {
-                    if crate_path.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `crate` in `#[js(..)]`"));
-                    }
-                    crate_path = Some(path);
+                    set_once(&mut crate_path, span, path, "crate", "js")?;
                 }
             }
         }
@@ -758,19 +644,19 @@ impl Parse for MethodJsEntry {
         let key: Ident = input.parse()?;
         match key.to_string().as_str() {
             "nullable" => {
-                reject_flag_value(key.span(), input, "nullable")?;
+                reject_flag_value(key.span(), input, "nullable", None)?;
                 return Ok(Self::Nullable(key.span()));
             }
             "fallible" => {
-                reject_flag_value(key.span(), input, "fallible")?;
+                reject_flag_value(key.span(), input, "fallible", None)?;
                 return Ok(Self::Fallible(key.span()));
             }
             "variadic" => {
-                reject_flag_value(key.span(), input, "variadic")?;
+                reject_flag_value(key.span(), input, "variadic", None)?;
                 return Ok(Self::Variadic(key.span()));
             }
             "global" => {
-                reject_flag_value(key.span(), input, "global")?;
+                reject_flag_value(key.span(), input, "global", None)?;
                 return Ok(Self::Global(key.span()));
             }
             "module" => {
@@ -855,62 +741,25 @@ fn parse_method_attrs(attrs: &[Attribute]) -> syn::Result<(MethodAttr, Vec<&Attr
                     parsed.shape = Some((span, kind, value));
                 }
                 MethodJsEntry::Nullable(span) => {
-                    if parsed.nullable.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `nullable` in `#[js(..)]`"));
-                    }
-                    parsed.nullable = Some(span);
+                    set_once(&mut parsed.nullable, span, span, "nullable", "js")?;
                 }
                 MethodJsEntry::Fallible(span) => {
-                    if parsed.fallible.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `fallible` in `#[js(..)]`"));
-                    }
-                    parsed.fallible = Some(span);
+                    set_once(&mut parsed.fallible, span, span, "fallible", "js")?;
                 }
                 MethodJsEntry::Variadic(span) => {
-                    if parsed.variadic.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `variadic` in `#[js(..)]`"));
-                    }
-                    parsed.variadic = Some(span);
+                    set_once(&mut parsed.variadic, span, span, "variadic", "js")?;
                 }
                 MethodJsEntry::Global(span) => {
-                    if parsed.global.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `global` in `#[js(..)]`"));
-                    }
-                    parsed.global = Some(span);
+                    set_once(&mut parsed.global, span, span, "global", "js")?;
                 }
                 MethodJsEntry::Module(span, value) => {
-                    if parsed.module.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `module` in `#[js(..)]`"));
-                    }
-                    parsed.module = Some((span, value));
+                    set_once(&mut parsed.module, span, (span, value), "module", "js")?;
                 }
             }
         }
     }
 
     Ok((parsed, kept_attrs))
-}
-
-fn parse_required_str(
-    key_span: Span,
-    input: ParseStream<'_>,
-    message: &str,
-) -> syn::Result<LitStr> {
-    if !input.peek(Token![=]) {
-        return Err(syn::Error::new(key_span, message));
-    }
-    input.parse::<Token![=]>()?;
-    input.parse::<LitStr>()
-}
-
-fn reject_flag_value(key_span: Span, input: ParseStream<'_>, name: &str) -> syn::Result<()> {
-    if input.peek(Token![=]) {
-        return Err(syn::Error::new(
-            key_span,
-            format!("`{name}` takes no value"),
-        ));
-    }
-    Ok(())
 }
 
 /// Expands a `js_bindings! { ... }` block containing any mix of free functions, `type`
@@ -968,41 +817,6 @@ pub(crate) fn expand_bindings(bindings: &Bindings) -> syn::Result<TokenStream> {
         }
     }
     Ok(out)
-}
-
-/// Inspects existing `#[derive(..)]` attributes and returns `(has_clone, has_copy)`.
-fn check_existing_clone_copy(attrs: &[&Attribute]) -> (bool, bool) {
-    let mut has_clone = false;
-    let mut has_copy = false;
-    for attr in attrs {
-        if !attr.path().is_ident("derive") {
-            continue;
-        }
-        let Ok(paths) = attr.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
-        for path in paths {
-            if let Some(last) = path.segments.last() {
-                if last.ident == "Clone" {
-                    has_clone = true;
-                } else if last.ident == "Copy" {
-                    has_copy = true;
-                }
-            }
-        }
-    }
-    (has_clone, has_copy)
-}
-
-/// Appends one predicate to an optional `where` clause.
-fn where_clause_with_predicate(
-    base: Option<&WhereClause>,
-    predicate: WherePredicate,
-) -> WhereClause {
-    let mut clause = base.cloned().unwrap_or_else(|| syn::parse_quote!(where));
-    clause.predicates.push(predicate);
-    clause
 }
 
 /// Expands one `pub type Foo;` / `pub type Signal<T>;` declaration by delegating to
@@ -1071,7 +885,7 @@ fn expand_binding_type(
 
     let vis = &binding_type.visibility;
     let is_generic = !binding_type.generics.params.is_empty();
-    let (has_clone, has_copy) = check_existing_clone_copy(kept_attrs);
+    let (has_clone, has_copy) = check_existing_clone_copy(kept_attrs.iter().copied());
 
     let struct_tokens = if is_generic {
         let phantom_tuple = match phantom_elems.as_slice() {
@@ -1143,16 +957,7 @@ fn expand_binding_type(
 
 /// Extracts the trailing type identifier and whether the path is an unqualified single segment.
 fn extract_impl_type_ident(self_ty: &Type) -> syn::Result<(&Ident, bool)> {
-    let mut ty = self_ty;
-    loop {
-        ty = unwrap_type_group(ty);
-        if let Type::Paren(paren) = ty {
-            ty = &paren.elem;
-        } else {
-            break;
-        }
-    }
-    let Type::Path(type_path) = ty else {
+    let Type::Path(type_path) = unwrap_type_parens(self_ty) else {
         return Err(syn::Error::new(
             self_ty.span(),
             "expected a named type path in `impl` inside `js_bindings!`",
@@ -1957,11 +1762,6 @@ fn type_contains_impl_trait(ty: &Type) -> bool {
         }),
         _ => false,
     }
-}
-
-fn strip_raw_ident(ident: &Ident) -> String {
-    let text = ident.to_string();
-    text.strip_prefix("r#").unwrap_or(&text).to_owned()
 }
 
 fn strip_set_prefix(name: &str) -> &str {

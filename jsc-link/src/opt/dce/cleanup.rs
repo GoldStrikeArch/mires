@@ -453,7 +453,7 @@ pub(super) fn has_orphaned_values(func: &Func) -> bool {
 /// it, and `Func::verify` rejects that ("value vN is never defined"). Every one of them is
 /// unreferenced by construction: a deleted op's result was unused, a removed parameter's uses were
 /// substituted first, and only unreachable blocks can name a value an unreachable block defined.
-pub(super) fn compact_values(func: &mut Func) {
+pub(crate) fn compact_values(func: &mut Func) {
     let mut dead: BTreeSet<ValueId> = (0..func.values.len() as u32).map(ValueId).collect();
     for block in &func.blocks {
         for param in &block.params {

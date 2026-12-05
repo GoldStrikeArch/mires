@@ -38,33 +38,32 @@
 
 use std::collections::BTreeMap;
 
+use mires_jir_ssa::repr::{Carrier, Op, OpKind, ValueId};
+use mires_jsast::jsast::{self, BinOp, Expr, UnOp};
+use mires_jsast::ptr;
+use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
+pub use mires_marker_abi::host::{HOST_PREFIX, MAP_PREFIX};
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::repr::{Carrier, Op, OpKind, ValueId};
 use rcgjs_object::jir::semantic::{Callee, DefinitionId, HostPayload, ItemId, TypeId};
 use rcgjs_object::jir::types::{PointerForm, TypeKind, TypeTable};
-use rcgjs_object::jsast::{self, BinOp, Expr, UnOp};
-use rcgjs_object::ptr;
 
 use crate::block::{self, Block};
 use crate::descriptor::{Descriptor, ReturnKind, Root, Shape};
+use crate::rt_helper::RtHelper;
 
 use super::{decline, value, JsCx, Res};
-
-/// The `link_section` prefix every host marker carries (v1 `host.rs::HOST_PREFIX`).
-pub const HOST_PREFIX: &str = "rcgjs.host.";
-/// The `link_section` prefix every `mires-js` collection marker carries (v1 `map.rs`).
-pub const MAP_PREFIX: &str = "rcgjs.map.";
 
 /// The parameter that gives a loop-created thunk its own closure environment.
 const CAPTURED_ENVIRONMENT: &str = "$c";
 
 /// Whether a host marker has a safe Rust body that optimizer modes may replace
 /// (v1 `host.rs::is_async_marker`).
+#[allow(
+    dead_code,
+    reason = "predicate exposed for host lowering tests and diagnostics"
+)]
 pub fn is_async_marker(marker: &str) -> bool {
-    matches!(
-        marker,
-        "spawn" | "spawnscoped" | "futurepromise" | "futurenativepromise"
-    )
+    HostIntrinsic::from_host_marker(marker).is_some_and(HostIntrinsic::is_async_driver)
 }
 
 /// Whether a `Callee::Direct` link name is one of the marker functions W9 intercepts.
@@ -80,14 +79,24 @@ pub fn is_marker_name(name: &str) -> bool {
 enum Family<'a> {
     Extern(&'a [u8]),
     Block(&'a [u8]),
-    Host(String),
-    Map(String),
+    Host(HostIntrinsic),
+    Map(MapIntrinsic),
+    UnknownHost(&'a str),
+    UnknownMap(&'a str),
 }
 
 /// The payload family of a call, or `None` for a call this module does not own.
 fn family<'a>(cx: &JsCx<'a>, op: &Op) -> Option<Family<'a>> {
     let OpKind::Call { callee, host, .. } = &op.kind else {
         return None;
+    };
+    let classify_host = |marker: &'a str| match HostIntrinsic::from_host_marker(marker) {
+        Some(intrinsic) => Family::Host(intrinsic),
+        None => Family::UnknownHost(marker),
+    };
+    let classify_map = |marker: &'a str| match MapIntrinsic::from_marker(marker) {
+        Some(intrinsic) => Family::Map(intrinsic),
+        None => Family::UnknownMap(marker),
     };
     match host {
         Some(HostPayload::Extern(bytes)) => cx.interns.bytes(*bytes).map(Family::Extern),
@@ -96,10 +105,8 @@ fn family<'a>(cx: &JsCx<'a>, op: &Op) -> Option<Family<'a>> {
             .interns
             .str(*section)?
             .strip_prefix(HOST_PREFIX)
-            .map(|marker| Family::Host(marker.to_owned())),
-        Some(HostPayload::Map { marker }) => {
-            cx.interns.str(*marker).map(|m| Family::Map(m.to_owned()))
-        }
+            .map(classify_host),
+        Some(HostPayload::Map { marker }) => cx.interns.str(*marker).map(classify_map),
         // A marker the encoder did not recognize, reaching here through its link name alone.
         None => {
             let Callee::Direct { link_name, .. } = callee else {
@@ -107,10 +114,9 @@ fn family<'a>(cx: &JsCx<'a>, op: &Op) -> Option<Family<'a>> {
             };
             let name = cx.interns.str(*link_name)?;
             if let Some(marker) = name.strip_prefix(HOST_PREFIX) {
-                return Some(Family::Host(marker.to_owned()));
+                return Some(classify_host(marker));
             }
-            name.strip_prefix(MAP_PREFIX)
-                .map(|marker| Family::Map(marker.to_owned()))
+            name.strip_prefix(MAP_PREFIX).map(classify_map)
         }
     }
 }
@@ -119,23 +125,18 @@ fn family<'a>(cx: &JsCx<'a>, op: &Op) -> Option<Family<'a>> {
 /// body.
 pub fn intercepts(cx: &JsCx<'_>, op: &Op) -> bool {
     match family(cx, op) {
-        Some(Family::Host(marker)) if is_async_marker(&marker) => cx
+        Some(Family::Host(intrinsic)) if intrinsic.is_async_driver() => cx
             .opts
             .applies(rcgjs_object::opts::OptimizerPass::FuturePoller),
-        Some(Family::Host(marker)) if marker == "boxval" => {
-            super::host_box::can_intercept_boxval(cx, op)
-        }
-        Some(Family::Host(marker)) if matches!(marker.as_str(), "vecarr" | "ssrjoin") => {
-            can_intercept_native_vec_arr(cx, op)
-        }
+        Some(Family::Host(HostIntrinsic::BoxVal)) => super::host_box::can_intercept_boxval(cx, op),
+        Some(Family::Host(HostIntrinsic::VecArr)) => can_intercept_native_vec_arr(cx, op),
         Some(_) => true,
         None => false,
     }
 }
 
-/// Whether `rcgjs.host.vecarr` / `rcgjs.host.ssrjoin` can lower directly to `__rt.nv_to_arr` /
-/// `__rt.nv_ssr_join` on a JS-Array-backed `NativeVec<T, Global>` whose elements need no string
-/// boundary conversion.
+/// Whether `rcgjs.host.vecarr` can lower directly to `__rt.nv_to_arr` on a JS-Array-backed
+/// `NativeVec<T, Global>` whose elements need no string boundary conversion.
 fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
     if !cx.heap().native_vec_enabled {
         return false;
@@ -181,8 +182,18 @@ pub fn lower_call(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
     match family {
         Family::Extern(bytes) => js_extern(cx, op, bytes, args),
         Family::Block(bytes) => js_block(cx, op, bytes, args),
-        Family::Host(marker) => host_marker(cx, op, &marker, args),
-        Family::Map(marker) => map_marker(cx, op, &marker, args),
+        Family::Host(intrinsic) => host_marker(cx, op, intrinsic, args),
+        Family::Map(intrinsic) => map_marker(cx, op, intrinsic, args),
+        Family::UnknownHost(other) => Err(decline(
+            OpClass::Host,
+            format!("`{HOST_PREFIX}{other}` is not a host marker this backend knows"),
+        )),
+        Family::UnknownMap(other) => Err(decline(
+            OpClass::Host,
+            format!(
+                "`{MAP_PREFIX}{other}` is not a `mires-js` collection marker this backend knows"
+            ),
+        )),
     }
 }
 
@@ -199,8 +210,11 @@ pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
     let operation = cx
         .interns
         .str(*section)
-        .and_then(|section| section.strip_prefix(HOST_PREFIX))
-        .and_then(rcgjs_object::host::HostOperation::from_marker)
+        .and_then(HostIntrinsic::from_section)
+        .filter(|intrinsic| !intrinsic.is_map())
+        .and_then(|intrinsic| {
+            mires_jsast::host::HostOperation::from_marker(intrinsic.marker_name())
+        })
         .ok_or_else(invalid)?;
     let array = args.last().ok_or_else(invalid)?;
     let Some(TypeKind::Array { length, .. }) = cx.table.get(cx.ty_of(*array)?).map(|ty| &ty.kind)
@@ -229,26 +243,29 @@ pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
 // ---------------------------------------------------------------------------------------------
 
 /// Lowers one `mires-js` host marker (v1 `host.rs::codegen_host_marker`).
-fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
+fn host_marker(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    intrinsic: HostIntrinsic,
+    args: &[ValueId],
+) -> Res<Expr> {
     // The async markers keep the ordinary safe Rust bodies they have unless the optimizer's
     // future-poller pass applies, exactly as v1's `abi.rs::codegen_call` decides; `intercepts`
     // is what gates that, so reaching here means the pass applies.
-    if is_async_marker(marker) {
-        return future_driver(cx, op, marker, args);
+    if intrinsic.is_async_driver() {
+        return future_driver(cx, op, intrinsic, args);
     }
-    if super::host_box::is_marker(marker) {
-        return super::host_box::lower_marker(cx, op, marker, args);
+    if intrinsic.is_host_box() {
+        return super::host_box::lower_marker(cx, op, intrinsic, args);
     }
-    if super::module_ops::is_marker(marker) {
-        return super::module_ops::lower_marker(cx, op, marker, args);
+    if intrinsic.is_module_op() {
+        return super::module_ops::lower_marker(cx, op, intrinsic, args);
+    }
+    if let HostIntrinsic::Map(map) = intrinsic {
+        return map_marker(cx, op, map, args);
     }
 
-    let wrong = |what: &str| {
-        Err(decline(
-            OpClass::Host,
-            format!("`{HOST_PREFIX}{marker}` {what}"),
-        ))
-    };
+    let wrong = |what: &str| Err(decline(OpClass::Host, format!("`{intrinsic}` {what}")));
     let values = |cx: &mut JsCx<'_>| -> Res<Vec<Expr>> {
         args.iter()
             .map(|arg| {
@@ -260,41 +277,57 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
 
     // The markers that read a closure rather than a value come first: their argument is a Rust
     // closure environment and what the host is handed is a thunk that calls its body.
-    match marker {
-        "callback0" | "callback1" | "callback2" | "callback3" | "callback4" | "callbackmut"
-        | "promise" | "localwaker" | "microtask" | "task" => {
+    match intrinsic {
+        HostIntrinsic::Callback0
+        | HostIntrinsic::Callback1
+        | HostIntrinsic::Callback2
+        | HostIntrinsic::Callback3
+        | HostIntrinsic::Callback4
+        | HostIntrinsic::CallbackMut
+        | HostIntrinsic::Promise
+        | HostIntrinsic::LocalWaker
+        | HostIntrinsic::Microtask
+        | HostIntrinsic::Task => {
             let [closure] = args else {
                 return wrong("takes one closure");
             };
             let (setup, arrow, _) = closure_thunk(cx, *closure)?;
-            let value = match marker {
-                "callbackmut" => jsast::rt_call("cb_mut", vec![arrow]),
-                "promise" => jsast::new(jsast::id("Promise"), vec![arrow]),
-                "localwaker" => jsast::rt_call("host_local_waker", vec![arrow]),
-                "microtask" => jsast::rt_call("microtask", vec![arrow]),
-                "task" => jsast::rt_call("host_task", vec![arrow]),
+            let value = match intrinsic {
+                HostIntrinsic::CallbackMut => {
+                    jsast::rt_call(RtHelper::CbMut.js_name(), vec![arrow])
+                }
+                HostIntrinsic::Promise => jsast::new(jsast::id("Promise"), vec![arrow]),
+                HostIntrinsic::LocalWaker => {
+                    jsast::rt_call(RtHelper::HostLocalWaker.js_name(), vec![arrow])
+                }
+                HostIntrinsic::Microtask => {
+                    jsast::rt_call(RtHelper::Microtask.js_name(), vec![arrow])
+                }
+                HostIntrinsic::Task => jsast::rt_call(RtHelper::HostTask.js_name(), vec![arrow]),
                 _ => arrow,
             };
             return Ok(super::ptr::sequenced(setup, value));
         }
-        "callbackonce" | "callbackdisposable" => {
+        HostIntrinsic::CallbackOnce | HostIntrinsic::CallbackDisposable => {
             let [closure] = args else {
                 return wrong("takes one closure");
             };
             let (setup, arrow, drop) = closure_thunk_and_drop(cx, *closure, true)?;
             let mut arguments = vec![arrow];
             arguments.extend(drop);
-            let rt_name = match marker {
-                "callbackonce" => "cb_once",
-                "callbackdisposable" => "cb_disposable",
+            let rt_helper = match intrinsic {
+                HostIntrinsic::CallbackOnce => RtHelper::CbOnce,
+                HostIntrinsic::CallbackDisposable => RtHelper::CbDisposable,
                 _ => unreachable!(),
             };
             return Ok(super::ptr::sequenced(
                 setup,
-                jsast::rt_call(rt_name, arguments),
+                jsast::rt_call(rt_helper.js_name(), arguments),
             ));
         }
-        "callbackscoped" | "callbackscopedmut" | "callbackscopedonce" => {
+        HostIntrinsic::CallbackScoped
+        | HostIntrinsic::CallbackScopedMut
+        | HostIntrinsic::CallbackScopedOnce => {
             let [closure, scope] = args else {
                 return wrong("takes a closure and a scope closure");
             };
@@ -302,13 +335,13 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
             // `scope` receives the wrapped JS callback and returns `Out` straight back to Rust
             // (`return scope(wrapped)`), so its result never crosses the JS host boundary.
             let (setup_scope, scope_arrow, _) = closure_thunk_with(cx, *scope, false, false)?;
-            let rt_name = match marker {
-                "callbackscoped" => "cb_scoped",
-                "callbackscopedmut" => "cb_scoped_mut",
-                "callbackscopedonce" => "cb_scoped_once",
+            let rt_helper = match intrinsic {
+                HostIntrinsic::CallbackScoped => RtHelper::CbScoped,
+                HostIntrinsic::CallbackScopedMut => RtHelper::CbScopedMut,
+                HostIntrinsic::CallbackScopedOnce => RtHelper::CbScopedOnce,
                 _ => unreachable!(),
             };
-            let call = jsast::rt_call(rt_name, vec![f_arrow, scope_arrow]);
+            let call = jsast::rt_call(rt_helper.js_name(), vec![f_arrow, scope_arrow]);
             let mut seq = Vec::with_capacity(3);
             seq.extend(setup_f);
             seq.extend(setup_scope);
@@ -318,7 +351,7 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
             seq.push(call);
             return Ok(jsast::seq(seq));
         }
-        "try" => {
+        HostIntrinsic::Try => {
             let [closure] = args else {
                 return wrong("takes one closure");
             };
@@ -327,10 +360,10 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
             arguments.extend(drop);
             return Ok(super::ptr::sequenced(
                 setup,
-                jsast::rt_call("host_try", arguments),
+                jsast::rt_call(RtHelper::HostTry.js_name(), arguments),
             ));
         }
-        "settled" => {
+        HostIntrinsic::Settled => {
             let [value, closure] = args else {
                 return wrong("takes a value and a closure");
             };
@@ -338,54 +371,50 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
             let (setup, arrow, _) = closure_thunk(cx, *closure)?;
             return Ok(super::ptr::sequenced(
                 setup,
-                jsast::rt_call("settled", vec![value, arrow]),
+                jsast::rt_call(RtHelper::Settled.js_name(), vec![value, arrow]),
             ));
         }
-        "objlit" => return lower_obj_lit(cx, args),
-        "arrlit" => return lower_arr_lit(cx, args),
-        "slotget" => return lower_slot_get(cx, args),
-        "slotset" => return lower_slot_set(cx, args),
-        "propget" => return lower_prop_get(cx, args),
-        "propset" => return lower_prop_set(cx, args),
-        "vecarr" => {
+        HostIntrinsic::ObjLit => return lower_obj_lit(cx, args),
+        HostIntrinsic::ArrLit => return lower_arr_lit(cx, args),
+        HostIntrinsic::SlotGet => return lower_slot_get(cx, args),
+        HostIntrinsic::SlotSet => return lower_slot_set(cx, args),
+        HostIntrinsic::PropGet => return lower_prop_get(cx, args),
+        HostIntrinsic::PropSet => return lower_prop_set(cx, args),
+        HostIntrinsic::VecArr => {
             let [vec_id] = args else {
                 return wrong("takes one Vec argument");
             };
-            return Ok(jsast::rt_call("nv_to_arr", vec![cx.expr_of(*vec_id)?]));
-        }
-        "ssrjoin" => {
-            let [vec_id] = args else {
-                return wrong("takes one Vec argument");
-            };
-            return Ok(jsast::rt_call("nv_ssr_join", vec![cx.expr_of(*vec_id)?]));
-        }
-        "ssresc" => {
-            let [s_id] = args else {
-                return wrong("takes one string argument");
-            };
-            return Ok(jsast::rt_call("ssr_esc", vec![lower_host_arg(cx, *s_id)?]));
+            return Ok(jsast::rt_call(
+                RtHelper::NvToArr.js_name(),
+                vec![cx.expr_of(*vec_id)?],
+            ));
         }
         _ => {}
     }
 
     let values = values(cx)?;
-    if let Some(operation) = rcgjs_object::host::HostOperation::from_marker(marker) {
+    if let Some(operation) = mires_jsast::host::HostOperation::from_marker(intrinsic.marker_name())
+    {
         return operation
             .lower(values)
             .map_err(|error| decline(OpClass::Host, error.to_string()));
     }
     let one = || -> Res<Expr> {
-        values.first().cloned().ok_or_else(|| {
-            decline(
-                OpClass::Host,
-                format!("`{HOST_PREFIX}{marker}` takes one argument"),
-            )
-        })
+        values
+            .first()
+            .cloned()
+            .ok_or_else(|| decline(OpClass::Host, format!("`{intrinsic}` takes one argument")))
     };
-    match marker {
-        "iserror" => Ok(jsast::rt_call("host_is_error", vec![one()?])),
-        "base64url" => Ok(jsast::rt_call("host_base64url", vec![one()?])),
-        "base64urlnative" => Ok(jsast::method_call(
+    match intrinsic {
+        HostIntrinsic::IsError => Ok(jsast::rt_call(
+            RtHelper::HostIsError.js_name(),
+            vec![one()?],
+        )),
+        HostIntrinsic::Base64Url => Ok(jsast::rt_call(
+            RtHelper::HostBase64Url.js_name(),
+            vec![one()?],
+        )),
+        HostIntrinsic::Base64UrlNative => Ok(jsast::method_call(
             one()?,
             "toBase64",
             vec![jsast::object(vec![
@@ -393,7 +422,7 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
                 ("omitPadding".to_owned(), jsast::boolean(true)),
             ])],
         )),
-        "base64urlsupported" => {
+        HostIntrinsic::Base64UrlSupported => {
             if !values.is_empty() {
                 return wrong("takes no arguments");
             }
@@ -409,7 +438,7 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
                 jsast::string("function"),
             ))
         }
-        "badread" => {
+        HostIntrinsic::BadRead => {
             if !values.is_empty() {
                 return wrong("takes no arguments");
             }
@@ -422,17 +451,17 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
         }
         // A JavaScript Number has f64 precision. Reading one as Rust `f32` must round at the
         // boundary, before a comparison or move can observe extra precision.
-        "read" => {
+        HostIntrinsic::Read => {
             let value = one()?;
             let Some(result) = op.result else {
                 return Ok(value);
             };
             boundary_value(cx, cx.ty_of(result)?, value)
         }
-        "throw" => Ok(throw_expr(one()?)),
+        HostIntrinsic::Throw => Ok(throw_expr(one()?)),
         other => Err(decline(
             OpClass::Host,
-            format!("`{HOST_PREFIX}{other}` is not a host marker this backend knows"),
+            format!("`{other}` is not a host marker this backend knows"),
         )),
     }
 }
@@ -779,7 +808,7 @@ fn function_has_cycle(cx: &JsCx<'_>) -> bool {
         stack.push((start, 0));
         while let Some((block, next)) = stack.pop() {
             let successors: Vec<usize> = cx.func.blocks
-                [rcgjs_object::jir::repr::RBlockId(block as u32)]
+                [mires_jir_ssa::repr::RBlockId(block as u32)]
             .term
             .successors()
             .into_iter()
@@ -972,16 +1001,24 @@ fn closure_drop_with_env(
 /// The poller and the drop callback are the concrete future's own: `poll_once::<F>` /
 /// `poll_result::<F>` are the marker's sibling instances the encoder recorded on the payload
 /// (`HostPayload::helper`), and the glue comes from the program's drop glue index.
-fn future_driver(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
-    let promise = matches!(marker, "futurepromise" | "futurenativepromise");
-    let native = marker == "futurenativepromise";
-    let (future, scoped_args) = match marker {
-        "spawnscoped" => {
+fn future_driver(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    intrinsic: HostIntrinsic,
+    args: &[ValueId],
+) -> Res<Expr> {
+    let promise = matches!(
+        intrinsic,
+        HostIntrinsic::FuturePromise | HostIntrinsic::FutureNativePromise
+    );
+    let native = intrinsic == HostIntrinsic::FutureNativePromise;
+    let (future, scoped_args) = match intrinsic {
+        HostIntrinsic::SpawnScoped => {
             let [future, defer, owner, run, cleanup] = args else {
                 return Err(decline(
                     OpClass::Host,
                     format!(
-                        "`{HOST_PREFIX}{marker}` takes five arguments (future, defer, owner, run, cleanup)"
+                        "`{intrinsic}` takes five arguments (future, defer, owner, run, cleanup)"
                     ),
                 ));
             };
@@ -991,7 +1028,7 @@ fn future_driver(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> 
             let [future] = args else {
                 return Err(decline(
                     OpClass::Host,
-                    format!("`{HOST_PREFIX}{marker}` takes one future"),
+                    format!("`{intrinsic}` takes one future"),
                 ));
             };
             (*future, None)
@@ -1010,7 +1047,7 @@ fn future_driver(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> 
     let Some(poll_name) = helper.and_then(|helper| cx.interns.str(helper.link_name)) else {
         return Err(decline(
             OpClass::Host,
-            format!("`{HOST_PREFIX}{marker}` records no `poll_once`/`poll_result` helper instance"),
+            format!("`{intrinsic}` records no `poll_once`/`poll_result` helper instance"),
         ));
     };
 
@@ -1038,12 +1075,13 @@ fn future_driver(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> 
     };
     let future = cx.expr_of(future)?;
     if promise {
+        let rt_helper = if native {
+            RtHelper::HostFutureAsync
+        } else {
+            RtHelper::HostFuturePromise
+        };
         return Ok(jsast::rt_call(
-            if native {
-                "host_future_async"
-            } else {
-                "host_future_promise"
-            },
+            rt_helper.js_name(),
             vec![future, poll, drop],
         ));
     }
@@ -1066,7 +1104,7 @@ fn future_driver(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> 
             jsast::undefined(),
         ],
     };
-    Ok(jsast::rt_call("host_spawn", arguments))
+    Ok(jsast::rt_call(RtHelper::HostSpawn.js_name(), arguments))
 }
 
 /// Applies the representation rules a typed JavaScript result must satisfy before Rust sees it
@@ -1100,8 +1138,8 @@ fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
         .values
         .get(arg)
         .map(|v| v.carrier)
-        .unwrap_or(rcgjs_object::jir::repr::Carrier::Baseline);
-    if carrier == rcgjs_object::jir::repr::Carrier::HostString {
+        .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
+    if carrier == mires_jir_ssa::repr::Carrier::HostString {
         return Ok(crate::lower::bstr::host_out_for(value, mode));
     }
     let ty = cx.ty_of(arg)?;
@@ -1239,7 +1277,7 @@ fn classify_variadic_slice(cx: &JsCx<'_>, last_val: ValueId) -> Res<Option<TypeI
         .values
         .get(last_val)
         .map_or(Carrier::Baseline, |v| v.carrier);
-    if !matches!(carrier, Carrier::Baseline | Carrier::SliceView) {
+    if carrier != Carrier::Baseline {
         return Err(decline(
             OpClass::Host,
             "a `#[js_extern]` `variadic` slice argument has an unsupported carrier",
@@ -1352,7 +1390,7 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
             }
         })
         .collect::<Res<Vec<Expr>>>()?;
-    let (mut setup, mut arguments) = rcgjs_object::evaluation::OperandEvaluation::Materialize
+    let (mut setup, mut arguments) = mires_jsast::evaluation::OperandEvaluation::Materialize
         .capture(lowered, |value| cx.temp(value));
 
     if descriptor.variadic {
@@ -1471,7 +1509,7 @@ fn js_extern_value(
             }
             let value = boundary_value(cx, ok_ty, value)?;
             Ok(jsast::rt_call(
-                "host_try",
+                RtHelper::HostTry.js_name(),
                 vec![jsast::arrow(Vec::new(), value)],
             ))
         }
@@ -1494,7 +1532,7 @@ fn js_binding(descriptor: &Descriptor) -> Expr {
         .to_owned();
     match (descriptor.root(), descriptor.module()) {
         (Root::Module, Some(module)) => {
-            jsast::id(rcgjs_object::host::extern_import_name(module, &head))
+            jsast::id(mires_jsast::host::extern_import_name(module, &head))
         }
         _ => jsast::id(head),
     }
@@ -1590,39 +1628,46 @@ fn fallible_error_is_host_value(cx: &JsCx<'_>, result_ty: TypeId) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// Expected arity of each `mires-js` collection marker (v1 `map.rs::marker_arity`).
-fn map_arity(marker: &str) -> Option<usize> {
-    Some(match marker {
-        "new" => 0,
-        "len" | "clear" | "keys" | "values" => 1,
-        "has" | "get" | "getmut" | "try_get" | "try_getmut" | "del" => 2,
-        "set" => 3,
-        _ => return None,
-    })
+const fn map_arity(intrinsic: MapIntrinsic) -> usize {
+    match intrinsic {
+        MapIntrinsic::New => 0,
+        MapIntrinsic::Len | MapIntrinsic::Clear | MapIntrinsic::Keys | MapIntrinsic::Values => 1,
+        MapIntrinsic::Has
+        | MapIntrinsic::Get
+        | MapIntrinsic::GetMut
+        | MapIntrinsic::TryGet
+        | MapIntrinsic::TryGetMut
+        | MapIntrinsic::Del => 2,
+        MapIntrinsic::Set => 3,
+    }
 }
 
 /// Which argument of a marker is the key (v1 `map.rs::key_argument`).
-fn map_key_argument(marker: &str) -> Option<usize> {
-    match marker {
-        "has" | "set" | "get" | "getmut" | "try_get" | "try_getmut" | "del" => Some(1),
-        _ => None,
+const fn map_key_argument(intrinsic: MapIntrinsic) -> Option<usize> {
+    match intrinsic {
+        MapIntrinsic::Has
+        | MapIntrinsic::Set
+        | MapIntrinsic::Get
+        | MapIntrinsic::GetMut
+        | MapIntrinsic::TryGet
+        | MapIntrinsic::TryGetMut
+        | MapIntrinsic::Del => Some(1),
+        MapIntrinsic::New
+        | MapIntrinsic::Len
+        | MapIntrinsic::Clear
+        | MapIntrinsic::Keys
+        | MapIntrinsic::Values => None,
     }
 }
 
 /// Lowers a call to one of the `mires-js` collection markers (v1 `map.rs::codegen_map_marker`).
-fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
-    let Some(arity) = map_arity(marker) else {
-        return Err(decline(
-            OpClass::Host,
-            format!(
-                "`{MAP_PREFIX}{marker}` is not a `mires-js` collection marker this backend knows"
-            ),
-        ));
-    };
+fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[ValueId]) -> Res<Expr> {
+    let arity = map_arity(intrinsic);
     let wrong_arity = || {
         decline(
             OpClass::Host,
             format!(
-                "`{MAP_PREFIX}{marker}` expects {arity} arguments, got {}",
+                "`{intrinsic}` expects {arity} arguments, got {}",
                 args.len()
             ),
         )
@@ -1630,7 +1675,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res
     if args.len() != arity {
         return Err(wrong_arity());
     }
-    let key = map_key_argument(marker);
+    let key = map_key_argument(intrinsic);
     let mut lowered = Vec::with_capacity(args.len());
     for (index, arg) in args.iter().enumerate() {
         if Some(index) != key {
@@ -1653,35 +1698,35 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res
             lowered.push(cx.expr_of(*arg)?);
         }
     }
-    Ok(match marker {
-        "new" => jsast::new(jsast::id("Map"), Vec::new()),
-        "len" => {
+    Ok(match intrinsic {
+        MapIntrinsic::New => jsast::new(jsast::id("Map"), Vec::new()),
+        MapIntrinsic::Len => {
             let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::member(map, "size")
         }
-        "clear" => {
+        MapIntrinsic::Clear => {
             let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "clear"), Vec::new())
         }
-        "has" => {
+        MapIntrinsic::Has => {
             let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "has"), vec![k])
         }
-        "get" | "getmut" => {
+        MapIntrinsic::Get | MapIntrinsic::GetMut => {
             let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "get"), vec![k])
         }
-        "set" => {
+        MapIntrinsic::Set => {
             let [map, k, v] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "set"), vec![k, v])
         }
-        "del" => {
+        MapIntrinsic::Del => {
             let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "delete"), vec![k])
         }
-        "keys" => {
+        MapIntrinsic::Keys => {
             let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
-            let call = jsast::rt_call("map_keys", vec![map]);
+            let call = jsast::rt_call(RtHelper::MapKeys.js_name(), vec![map]);
             if cx.fat_str {
                 if let Some(res_id) = op.result {
                     let res_ty = cx.ty_of(res_id)?;
@@ -1692,16 +1737,16 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res
             }
             call
         }
-        "values" => {
+        MapIntrinsic::Values => {
             let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
-            jsast::rt_call("map_values", vec![map])
+            jsast::rt_call(RtHelper::MapValues.js_name(), vec![map])
         }
-        "try_get" | "try_getmut" => {
+        MapIntrinsic::TryGet | MapIntrinsic::TryGetMut => {
             let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
             let res_id = op.result.ok_or_else(|| {
                 decline(
                     OpClass::Host,
-                    format!("`{MAP_PREFIX}{marker}` requires an `Option` result"),
+                    format!("`{intrinsic}` requires an `Option` result"),
                 )
             })?;
             let res_ty = cx.ty_of(res_id)?;
@@ -1710,7 +1755,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res
             if variants.len() != 2 {
                 return Err(decline(
                     OpClass::Host,
-                    format!("`{MAP_PREFIX}{marker}` result must be an `Option`-shaped enum"),
+                    format!("`{intrinsic}` result must be an `Option`-shaped enum"),
                 ));
             }
             let (none_idx, some_idx, some_field) =
@@ -1733,7 +1778,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res
                 } else {
                     return Err(decline(
                         OpClass::Host,
-                        format!("`{MAP_PREFIX}{marker}` result must be an `Option`-shaped enum"),
+                        format!("`{intrinsic}` result must be an `Option`-shaped enum"),
                     ));
                 };
             let (_, tmp) = cx.temp(Expr::Undefined);
@@ -1767,7 +1812,6 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res
                 ),
             ])
         }
-        _ => unreachable!(),
     })
 }
 
@@ -1783,7 +1827,7 @@ fn direct_unboxed_slot_key(cx: &mut JsCx<'_>, arg: ValueId) -> Res<Option<Expr>>
         match &def.kind {
             OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
             OpKind::BorrowView {
-                root: rcgjs_object::jir::repr::Root::Value(inner),
+                root: mires_jir_ssa::repr::Root::Value(inner),
                 path,
                 mutable: false,
             } if path.is_empty() => {
@@ -1804,7 +1848,7 @@ fn direct_unboxed_slot_key(cx: &mut JsCx<'_>, arg: ValueId) -> Res<Option<Expr>>
                 if cx.is_inline(inner) || cx.is_i64_value(inner) {
                     return Ok(None);
                 }
-                let entry = rcgjs_object::jir::repr::RBlockId(0);
+                let entry = mires_jir_ssa::repr::RBlockId(0);
                 let Some(entry_block) = cx.func.blocks.get(entry) else {
                     return Ok(None);
                 };
@@ -1943,9 +1987,9 @@ pub static EMPTY_DROP_GLUE: &DropGlueIndex = &BTreeMap::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mires_jir_ssa::repr::{FuncBuilder, RBlockId, RTerm};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::CallerLocation;
-    use rcgjs_object::jir::repr::{FuncBuilder, RBlockId, RTerm};
     use rcgjs_object::jir::semantic::{
         AbiSignature, CallSemantic, DirectItemRef, InlineHint, Signature,
     };
@@ -3045,7 +3089,7 @@ mod tests {
         };
         let react_create_element = format!(
             "{}(tag, props, ...children.$b.slice(children.$o, children.$o + children.$l))",
-            rcgjs_object::host::extern_import_name("react", "createElement")
+            mires_jsast::host::extern_import_name("react", "createElement")
         );
 
         type VariadicCase<'a> = (&'a str, Vec<(&'a str, TypeId)>, ExternCaseOpts<'a>, String);
@@ -3059,16 +3103,6 @@ mod tests {
                 ],
                 ExternCaseOpts::plain(&opts_utf16),
                 "createElement(tag, props, ...children.$b.slice(children.$o, children.$o + children.$l))".to_owned(),
-            ),
-            (
-                "3.cv.-.0,11.console.log",
-                vec![("args", ids.ref_slice_js_val)],
-                ExternCaseOpts {
-                    opts: &opts_utf16,
-                    fat_str: false,
-                    last_carrier: Some(Carrier::SliceView),
-                },
-                "console.log(...args.$b.slice(args.$o, args.$o + args.$l))".to_owned(),
             ),
             (
                 "3.cv.-.5,13.reactcreateElement",
@@ -3216,7 +3250,7 @@ mod tests {
             ExternCaseOpts {
                 opts: &opts,
                 fat_str: false,
-                last_carrier: Some(Carrier::Virtual),
+                last_carrier: Some(Carrier::HostString),
             },
         )
         .expect_err("unsupported slice carrier must decline");
@@ -3460,7 +3494,7 @@ console.log("VARIADIC_EXTERN_NODE_OK");
 
     #[test]
     fn map_marker_unboxes_slot_keys_without_array_alloc_or_double_eval() {
-        use rcgjs_object::jir::repr::Root;
+        use mires_jir_ssa::repr::Root;
         use rcgjs_object::jir::semantic::ConstTree;
         use rcgjs_object::jir::types::{IntFacts, IntRepr, PointerForm};
         use test_node::Node;
@@ -3682,7 +3716,7 @@ console.log("HOST_MAP_UNBOX_OK");
         );
     }
 
-    fn build_fast_ast_fixture() -> (Interns, rcgjs_object::jir::repr::Func, Plan, Vec<usize>) {
+    fn build_fast_ast_fixture() -> (Interns, mires_jir_ssa::repr::Func, Plan, Vec<usize>) {
         use rcgjs_object::jir::semantic::ConstTree;
         use rcgjs_object::jir::types::{IntFacts, IntRepr};
 
@@ -4074,7 +4108,7 @@ console.log("FAST_AST_MARKERS_OK");
     }
 
     #[test]
-    fn vecarr_ssrjoin_and_ssresc_markers_lower_cleanly() {
+    fn vecarr_marker_lowers_cleanly() {
         use rcgjs_object::jir::types::{AllocatorIdentity, NominalForm, RepresentationCandidate};
 
         use crate::analysis::heap::HeapPlan;
@@ -4082,8 +4116,6 @@ console.log("FAST_AST_MARKERS_OK");
         let mut interns = Interns::default();
         const JS_VAL: TypeId = TypeId(1);
         const VEC_EL: TypeId = TypeId(2);
-        const STR_REF: TypeId = TypeId(3);
-        const STR_SLICE: TypeId = TypeId(4);
         const GLOBAL_ALLOC: TypeId = TypeId(5);
         const U32_TY: TypeId = TypeId(6);
         const VEC_U32: TypeId = TypeId(7);
@@ -4101,7 +4133,7 @@ console.log("FAST_AST_MARKERS_OK");
         u32_desc.layout.align = Some(4);
         interns.intern_type(u32_desc);
 
-        // Opaque host handle ADT (like `Element(HostHandle)`): backed by plain JS Array, not TypedArray.
+        // Opaque host handle ADT: backed by plain JS Array, not TypedArray.
         let mut el_desc = type_desc(
             JS_VAL,
             TypeKind::Adt {
@@ -4155,42 +4187,23 @@ console.log("FAST_AST_MARKERS_OK");
         vec_u32_desc.meta.allocator = AllocatorIdentity::Global;
         interns.intern_type(vec_u32_desc);
 
-        interns.intern_type(type_desc(STR_SLICE, TypeKind::Str, true, false));
-        interns.intern_type(type_desc(
-            STR_REF,
-            TypeKind::Reference {
-                pointee: STR_SLICE,
-                mutable: false,
-            },
-            false,
-            false,
-        ));
-
         let s_vecarr = interns.intern_str("rcgjs.host.vecarr");
-        let s_ssrjoin = interns.intern_str("rcgjs.host.ssrjoin");
-        let s_ssresc = interns.intern_str("rcgjs.host.ssresc");
         let s_fn = interns.intern_str("dummy");
 
         let sig = Signature {
             abi: AbiSignature {
-                parameters: 3,
+                parameters: 2,
                 spread: None,
                 caller_location: false,
                 inline: InlineHint::None,
             },
-            arguments: vec![VEC_EL, STR_REF, VEC_U32],
+            arguments: vec![VEC_EL, VEC_U32],
             result: JS_VAL,
         };
         let mut b = FuncBuilder::new(item(910), sig);
         let p_vec = b.param(VEC_EL, NO_ORIGIN);
-        let p_str = b.param(STR_REF, NO_ORIGIN);
         let p_ta = b.param(VEC_U32, NO_ORIGIN);
-        for (sec, arg) in [
-            (s_vecarr, p_vec),
-            (s_ssrjoin, p_vec),
-            (s_ssresc, p_str),
-            (s_vecarr, p_ta),
-        ] {
+        for arg in [p_vec, p_ta] {
             b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
@@ -4203,7 +4216,7 @@ console.log("FAST_AST_MARKERS_OK");
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: Some(HostPayload::Marker {
-                        section: sec,
+                        section: s_vecarr,
                         def: def(911),
                         helpers: Vec::new(),
                     }),
@@ -4216,7 +4229,6 @@ console.log("FAST_AST_MARKERS_OK");
         let func = b.finish();
         let mut plan = Plan::default();
         plan.names.insert(p_vec, "v".to_owned());
-        plan.names.insert(p_str, "s".to_owned());
         plan.names.insert(p_ta, "ta".to_owned());
         let opts = Opts {
             str_repr: rcgjs_object::opts::StrRepr::Utf16,
@@ -4224,7 +4236,7 @@ console.log("FAST_AST_MARKERS_OK");
         };
         let summary = empty_summary();
 
-        // Without native_vec_enabled, vecarr & ssrjoin do NOT intercept (use Rust fallback).
+        // Without native_vec_enabled, vecarr does NOT intercept (uses Rust fallback).
         let cx_off = JsCx::new(
             &func,
             &plan,
@@ -4237,8 +4249,6 @@ console.log("FAST_AST_MARKERS_OK");
         let ops = &func.blocks[RBlockId(0)].plain_ops;
         assert!(!intercepts(&cx_off, &ops[0]));
         assert!(!intercepts(&cx_off, &ops[1]));
-        assert!(intercepts(&cx_off, &ops[2]));
-        assert!(!intercepts(&cx_off, &ops[3]));
 
         // With native_vec_enabled, JS-Array NativeVec intercepts, while TypedArray Vec<u32> does not.
         let heap_on = HeapPlan {
@@ -4260,19 +4270,10 @@ console.log("FAST_AST_MARKERS_OK");
             },
         );
         assert!(intercepts(&cx_on, &ops[0]));
-        assert!(intercepts(&cx_on, &ops[1]));
-        assert!(!intercepts(&cx_on, &ops[3]));
+        assert!(!intercepts(&cx_on, &ops[1]));
         assert_eq!(
             jsast::expr_to_string(&lower_call(&mut cx_on, &ops[0]).unwrap()),
             "__rt.nv_to_arr(v)"
-        );
-        assert_eq!(
-            jsast::expr_to_string(&lower_call(&mut cx_on, &ops[1]).unwrap()),
-            "__rt.nv_ssr_join(v)"
-        );
-        assert_eq!(
-            jsast::expr_to_string(&lower_call(&mut cx_on, &ops[2]).unwrap()),
-            "__rt.ssr_esc(s)"
         );
     }
 }

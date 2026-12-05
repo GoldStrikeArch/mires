@@ -152,73 +152,6 @@ impl Context<'_> {
 impl Body {
     /// Verifies the body against its tables. See the module documentation for what is checked.
     pub fn verify(&self, types: &TypeTable, interns: &Interns) -> Result<(), VerifyError> {
-        self.verify_inner(types, interns, false)
-    }
-
-    /// Verifies a semantic header: a `BodySemantic::Standard` body whose CFG was not encoded
-    /// (locals and signature only, blocks empty).
-    pub fn verify_semantic_header(
-        &self,
-        types: &TypeTable,
-        interns: &Interns,
-    ) -> Result<(), VerifyError> {
-        if !matches!(self.semantic, BodySemantic::Standard(_)) {
-            return Err(VerifyError::new(
-                "semantic late-IR header is not a canonical standard operation",
-            ));
-        }
-        self.verify_inner(types, interns, true)
-    }
-
-    /// Checks that an origin table's positional vectors match this body.
-    pub fn verify_origins(&self, origins: &OriginTable) -> Result<(), VerifyError> {
-        let blocks = self.function_blocks();
-        let locals = self.function_locals();
-        if origins.statements.len() != self.statement_count() {
-            return Err(VerifyError::new(format!(
-                "late-IR origin table has {} statement origins for {} statements",
-                origins.statements.len(),
-                self.statement_count()
-            )));
-        }
-        if origins.terminators.len() != blocks.len() {
-            return Err(VerifyError::new(format!(
-                "late-IR origin table has {} terminator origins for {} blocks",
-                origins.terminators.len(),
-                blocks.len()
-            )));
-        }
-        if origins.locals.len() != locals.len() {
-            return Err(VerifyError::new(format!(
-                "late-IR origin table has {} local origins for {} locals",
-                origins.locals.len(),
-                locals.len()
-            )));
-        }
-        let count = origins.origins.len();
-        let in_range =
-            |ids: &[super::origin::OriginId]| ids.iter().all(|id| (id.0 as usize) < count);
-        if !in_range(&origins.statements)
-            || !in_range(&origins.terminators)
-            || !in_range(&origins.locals)
-            || !origins
-                .origins
-                .iter()
-                .all(|origin| in_range(&origin.inline_stack))
-        {
-            return Err(VerifyError::new(
-                "late-IR origin table references a missing origin",
-            ));
-        }
-        Ok(())
-    }
-
-    fn verify_inner(
-        &self,
-        types: &TypeTable,
-        interns: &Interns,
-        semantic_header: bool,
-    ) -> Result<(), VerifyError> {
         if !interns.export_schemas.is_empty() {
             interns.verify_export_schemas()?;
         }
@@ -253,7 +186,7 @@ impl Body {
                         "late-IR function local 0 is not the return place",
                     ));
                 }
-                if blocks.is_empty() && !semantic_header {
+                if blocks.is_empty() {
                     return Err(VerifyError::new("late-IR function has no entry block"));
                 }
                 let arguments: Vec<_> = locals
@@ -329,6 +262,49 @@ impl Body {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Checks that an origin table's positional vectors match this body.
+    pub fn verify_origins(&self, origins: &OriginTable) -> Result<(), VerifyError> {
+        let blocks = self.function_blocks();
+        let locals = self.function_locals();
+        if origins.statements.len() != self.statement_count() {
+            return Err(VerifyError::new(format!(
+                "late-IR origin table has {} statement origins for {} statements",
+                origins.statements.len(),
+                self.statement_count()
+            )));
+        }
+        if origins.terminators.len() != blocks.len() {
+            return Err(VerifyError::new(format!(
+                "late-IR origin table has {} terminator origins for {} blocks",
+                origins.terminators.len(),
+                blocks.len()
+            )));
+        }
+        if origins.locals.len() != locals.len() {
+            return Err(VerifyError::new(format!(
+                "late-IR origin table has {} local origins for {} locals",
+                origins.locals.len(),
+                locals.len()
+            )));
+        }
+        let count = origins.origins.len();
+        let in_range =
+            |ids: &[super::origin::OriginId]| ids.iter().all(|id| (id.0 as usize) < count);
+        if !in_range(&origins.statements)
+            || !in_range(&origins.terminators)
+            || !in_range(&origins.locals)
+            || !origins
+                .origins
+                .iter()
+                .all(|origin| in_range(&origin.inline_stack))
+        {
+            return Err(VerifyError::new(
+                "late-IR origin table references a missing origin",
+            ));
         }
         Ok(())
     }

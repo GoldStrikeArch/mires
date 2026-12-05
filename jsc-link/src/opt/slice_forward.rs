@@ -7,12 +7,146 @@
 
 use std::collections::BTreeMap;
 
-use crate::jir::repr::{Func, Op, OpKind, Proj, Root, ValueId};
-use crate::jir::semantic::{BinaryOp, TypeId};
+use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, Root, ValueId};
+use crate::jir::semantic::{BinaryOp, CastKind, TypeId};
 use crate::jir::types::{PointerForm, TypeKind};
 use crate::jir::TypeTable;
 
-use super::cfg::Cfg;
+use super::cfg::{Cfg, DefUse};
+
+/// Extracts the slice element type `T` when `ty` is a reference or raw pointer to `[T]`.
+pub(crate) fn slice_pointee_elem(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let pointee = table.pointee(ty)?;
+    match table.get(table.peeled(pointee))?.kind {
+        TypeKind::Slice(elem) => Some(elem),
+        _ => None,
+    }
+}
+
+/// Configuration for [`propagate_slice_views`].
+pub(crate) struct SliceViewPropagation<'a> {
+    /// Restrict propagated values and parameters to `Carrier::Baseline`.
+    pub baseline_only: bool,
+    /// Propagate through immutable `RawView(_, [Proj::Deref])` in addition to `BorrowView`.
+    pub allow_raw_reborrow: bool,
+    /// Optional [`DefUse`] index enabling propagation through `Field(Aggregate)` projections.
+    pub def_use: Option<&'a DefUse>,
+}
+
+/// Runs a 4-round RPO monotone fixpoint propagating slice-view metadata across `SliceView`
+/// constructors, `Copy`/`Move` aliases, immutable `[Proj::Deref]` slice reborrows, optional
+/// `Field(Aggregate)` projections, and agreeing block parameters.
+pub(crate) fn propagate_slice_views<T: Copy + Eq>(
+    func: &Func,
+    table: &TypeTable,
+    cfg: &Cfg,
+    opts: SliceViewPropagation<'_>,
+    mut on_slice_view: impl FnMut(ValueId, ValueId, ValueId, &BTreeMap<ValueId, T>) -> Option<T>,
+) -> BTreeMap<ValueId, T> {
+    let incoming = cfg.reachable_incoming_args(func);
+    let mut views: BTreeMap<ValueId, T> = BTreeMap::new();
+    for _ in 0..4 {
+        let before = views.len();
+        for &bb in &cfg.doms.rpo {
+            if bb.0 != 0 {
+                let edges = &incoming[bb.0 as usize];
+                if !edges.is_empty() {
+                    for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
+                        if views.contains_key(&param)
+                            || (opts.baseline_only
+                                && func.values[param].carrier != Carrier::Baseline)
+                        {
+                            continue;
+                        }
+                        let mut agreed: Option<T> = None;
+                        let mut ok = true;
+                        for args in edges {
+                            let Some(&arg) = args.get(pos) else {
+                                ok = false;
+                                break;
+                            };
+                            if arg == param {
+                                continue;
+                            }
+                            let Some(&info) = views.get(&arg) else {
+                                ok = false;
+                                break;
+                            };
+                            match agreed {
+                                None => agreed = Some(info),
+                                Some(prev) if prev == info => {}
+                                Some(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            if let Some(info) = agreed {
+                                views.insert(param, info);
+                            }
+                        }
+                    }
+                }
+            }
+            for op in func.blocks[bb].all_ops() {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                if views.contains_key(&res)
+                    || (opts.baseline_only && func.values[res].carrier != Carrier::Baseline)
+                {
+                    continue;
+                }
+                let info = match &op.kind {
+                    OpKind::SliceView { ptr, len } => on_slice_view(res, *ptr, *len, &views),
+                    OpKind::Copy(x) | OpKind::Move(x) => views.get(x).copied(),
+                    OpKind::BorrowView {
+                        root: Root::Value(x),
+                        path,
+                        mutable: false,
+                    } if path.as_slice() == [Proj::Deref]
+                        && slice_pointee_elem(table, func.values[res].ty).is_some() =>
+                    {
+                        views.get(x).copied()
+                    }
+                    OpKind::RawView {
+                        root: Root::Value(x),
+                        path,
+                        mutable: false,
+                    } if opts.allow_raw_reborrow
+                        && path.as_slice() == [Proj::Deref]
+                        && slice_pointee_elem(table, func.values[res].ty).is_some() =>
+                    {
+                        views.get(x).copied()
+                    }
+                    OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    } => opts.def_use.and_then(|du| match du.def_kind(func, *base) {
+                        Some(OpKind::Aggregate {
+                            variant: agg_v,
+                            fields,
+                            ..
+                        }) if variant.unwrap_or(0) == *agg_v => fields
+                            .get(*field as usize)
+                            .and_then(|fv| views.get(fv).copied()),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if let Some(info) = info {
+                    views.insert(res, info);
+                }
+            }
+        }
+        if views.len() == before {
+            break;
+        }
+    }
+    views
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct View {
@@ -22,87 +156,35 @@ struct View {
 
 /// Rewrites indexed borrows and returns their count.
 pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
-    let cfg = Cfg::of(func);
-    let mut views: BTreeMap<ValueId, View> = BTreeMap::new();
-
-    {
-        let incoming = Cfg::incoming_args(func);
-        // Copies, whole-view reborrows, and block parameters can form short chains. A small monotone
-        // fixpoint discovers them all without changing the function.
-        for _ in 0..4 {
-            let before = views.len();
-            for &block in &cfg.doms.rpo {
-                if block.0 != 0 {
-                    for (position, param) in func.blocks[block].params.iter().enumerate() {
-                        let mut agreed: Option<View> = None;
-                        let mut valid = true;
-                        for args in &incoming[block.0 as usize] {
-                            let Some(arg) = args.get(position) else {
-                                valid = false;
-                                break;
-                            };
-                            if arg == param {
-                                continue;
-                            }
-                            let Some(view) = views.get(arg).copied() else {
-                                valid = false;
-                                break;
-                            };
-                            match agreed {
-                                None => agreed = Some(view),
-                                Some(known) if known == view => {}
-                                Some(_) => {
-                                    valid = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if valid {
-                            if let Some(view) = agreed {
-                                views.insert(*param, view);
-                            }
-                        }
-                    }
-                }
-                for op in func.blocks[block].all_ops() {
-                    let Some(result) = op.result else {
-                        continue;
-                    };
-                    let view = match &op.kind {
-                        OpKind::SliceView { ptr, len }
-                            if slice_view_ptr_matches_element(
-                                table,
-                                func.values[*ptr].ty,
-                                func.values[result].ty,
-                            ) =>
-                        {
-                            Some(View {
-                                ptr: *ptr,
-                                len: *len,
-                            })
-                        }
-                        OpKind::Copy(value) | OpKind::Move(value) => views.get(value).copied(),
-                        OpKind::BorrowView {
-                            root: Root::Value(value),
-                            path,
-                            mutable: false,
-                        } if matches!(path.as_slice(), [Proj::Deref])
-                            && super::range::is_slice_pointer(table, func.values[result].ty) =>
-                        {
-                            views.get(value).copied()
-                        }
-                        _ => None,
-                    };
-                    if let Some(view) = view {
-                        views.insert(result, view);
-                    }
-                }
-            }
-            if views.len() == before {
-                break;
-            }
-        }
+    if !func.blocks.iter().any(|b| {
+        b.all_ops()
+            .any(|op| matches!(op.kind, OpKind::SliceView { .. }))
+    }) {
+        return 0;
     }
+    let cfg = Cfg::of(func);
+    let du = DefUse::of(func);
+    let views = propagate_slice_views(
+        func,
+        table,
+        &cfg,
+        SliceViewPropagation {
+            baseline_only: false,
+            allow_raw_reborrow: false,
+            def_use: None,
+        },
+        |res, ptr, len, _| {
+            (slice_view_ptr_matches_element(table, func.values[ptr].ty, func.values[res].ty)
+                && !byte_slice_ptr_reinterprets_non_byte(
+                    func,
+                    table,
+                    &du,
+                    ptr,
+                    func.values[res].ty,
+                ))
+            .then_some(View { ptr, len })
+        },
+    );
     if views.is_empty() {
         return 0;
     }
@@ -169,14 +251,52 @@ fn slice_view_ptr_matches_element(table: &TypeTable, ptr_ty: TypeId, result_ty: 
     let Some(ptr_pointee) = table.pointee(ptr_ty) else {
         return false;
     };
-    let Some(result_pointee) = table.pointee(result_ty) else {
+    let Some(element) = slice_pointee_elem(table, result_ty) else {
         return false;
     };
-    let Some(TypeKind::Slice(element)) = table.get(table.peeled(result_pointee)).map(|d| &d.kind)
-    else {
+    !table.is_zst(element) && table.peeled(ptr_pointee) == table.peeled(element)
+}
+
+/// Returns `true` when `result_ty` is a 1-byte slice (`&[u8]` / `&[i8]`) built from a pointer
+/// originating from a `PtrToPtr` cast out of a non-1-byte pointee (for example `*const Padded as
+/// *const u8`). Bypassing `OpKind::SliceView` would skip `__rt.slice_from_parts`'s fail-closed
+/// non-POD byte-view guard.
+fn byte_slice_ptr_reinterprets_non_byte(
+    func: &Func,
+    table: &TypeTable,
+    du: &DefUse,
+    mut ptr: ValueId,
+    result_ty: TypeId,
+) -> bool {
+    let Some(elem) = slice_pointee_elem(table, result_ty) else {
         return false;
     };
-    !table.is_zst(*element) && table.peeled(ptr_pointee) == table.peeled(*element)
+    if table.get(table.peeled(elem)).and_then(|d| d.layout.size) != Some(1) {
+        return false;
+    }
+    for _ in 0..8 {
+        match du.def_kind(func, ptr) {
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => ptr = *src,
+            Some(OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                ..
+            }) => ptr = *l,
+            Some(OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                from,
+                ..
+            }) => {
+                let from_size = table
+                    .pointee(*from)
+                    .and_then(|pt| table.get(table.peeled(pt)))
+                    .and_then(|d| d.layout.size);
+                return from_size != Some(1);
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]

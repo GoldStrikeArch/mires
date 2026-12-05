@@ -144,8 +144,6 @@ impl Js {
         let raw_span = text.span();
         let extracted = lexer::extract_raw_holes(&text.value())
             .map_err(|why| syn::Error::new(raw_span, why))?;
-        lexer::validate(&extracted.text, &extracted.slot_ranges)
-            .map_err(|why| syn::Error::new(raw_span, why))?;
 
         let mut captures = Vec::with_capacity(extracted.holes.len());
         for hole_src in extracted.holes {
@@ -312,7 +310,6 @@ fn is_hole_at(tokens: &[TokenTree], index: usize) -> bool {
 /// space before `#{expr}`, whereas a preceding word does (`return #{x}` -> `return _$js0`).
 struct SourceBuilder {
     out: String,
-    char_len: usize,
     captures: Vec<syn::Expr>,
     slot_ranges: Vec<(usize, usize)>,
     word: bool,
@@ -322,21 +319,10 @@ impl SourceBuilder {
     fn new() -> Self {
         Self {
             out: String::new(),
-            char_len: 0,
             captures: Vec::new(),
             slot_ranges: Vec::new(),
             word: false,
         }
-    }
-
-    fn push_char(&mut self, ch: char) {
-        self.out.push(ch);
-        self.char_len += 1;
-    }
-
-    fn push_str(&mut self, text: &str) {
-        self.out.push_str(text);
-        self.char_len += text.chars().count();
     }
 
     fn push_hole(&mut self, stream: TokenStream, span: Span) -> syn::Result<()> {
@@ -348,12 +334,12 @@ impl SourceBuilder {
         }
         let expr: syn::Expr = syn::parse2(stream)?;
         if self.word {
-            self.push_char(' ');
+            self.out.push(' ');
         }
-        let slot_start = self.char_len;
+        let slot_start = self.out.len();
         let slot = block::slot_name(self.captures.len());
-        self.push_str(&slot);
-        let slot_end = self.char_len;
+        self.out.push_str(&slot);
+        let slot_end = self.out.len();
         self.slot_ranges.push((slot_start, slot_end));
         self.captures.push(expr);
         self.word = true;
@@ -381,38 +367,38 @@ impl SourceBuilder {
                         Delimiter::Bracket => ("[", "]"),
                         Delimiter::None => ("", ""),
                     };
-                    self.push_str(open);
+                    self.out.push_str(open);
                     if group.delimiter() != Delimiter::None {
                         self.word = false;
                     }
                     self.write_tokens(group.stream())?;
-                    self.push_str(close);
+                    self.out.push_str(close);
                     if group.delimiter() != Delimiter::None {
                         self.word = false;
                     }
                 }
                 TokenTree::Ident(ident) => {
                     if self.word {
-                        self.push_char(' ');
+                        self.out.push(' ');
                     }
-                    self.push_str(&ident.to_string());
+                    self.out.push_str(&ident.to_string());
                     self.word = true;
                 }
                 TokenTree::Literal(literal) => {
                     if self.word {
-                        self.push_char(' ');
+                        self.out.push(' ');
                     }
-                    self.push_str(&literal.to_string());
+                    self.out.push_str(&literal.to_string());
                     self.word = true;
                 }
                 TokenTree::Punct(punct) => {
-                    self.push_char(punct.as_char());
+                    self.out.push(punct.as_char());
                     let apart = punct.spacing() == Spacing::Alone;
                     let next_is_js_punct = tokens.get(index + 1).is_some_and(|next| {
                         matches!(next, TokenTree::Punct(_)) && !is_hole_at(&tokens, index + 1)
                     });
                     if apart && next_is_js_punct {
-                        self.push_char(' ');
+                        self.out.push(' ');
                     }
                     self.word = false;
                 }

@@ -50,9 +50,6 @@ counters! {
     // `lower::fuse::plan`'s catch-binding reservation of every interned string.
     CatchReserveCalls => "catch_reserve.calls",
     CatchReserveStrings => "catch_reserve.strings",
-    // Re-parses of the bundled `runtime/shim.js`.
-    ShimMembers => "shim.members_parses",
-    ShimClosure => "shim.closure_calls",
 }
 
 static COUNTS: [AtomicU64; KEYS.len()] = [const { AtomicU64::new(0) }; KEYS.len()];
@@ -118,6 +115,9 @@ fn figures() -> Vec<(String, String)> {
     for (key, count) in KEYS.iter().zip(&COUNTS) {
         figures.push(((*key).to_owned(), count.load(Ordering::Relaxed).to_string()));
     }
+    let (shim_members, shim_closures) = crate::runtime_shim::shim_counts();
+    figures.push(("shim.members_parses".to_owned(), shim_members.to_string()));
+    figures.push(("shim.closure_calls".to_owned(), shim_closures.to_string()));
     if let Some((key, kib)) = resident_kib() {
         figures.push((key.to_owned(), kib.to_string()));
     }

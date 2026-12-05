@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::interns::{SigId, StrId};
+use super::interns::{InternPool, SigId, StrId};
 use super::semantic::DefinitionId;
 use super::verify::VerifyError;
 
@@ -461,20 +461,8 @@ pub enum RepresentationCandidate {
     Vec,
     String,
     BTreeMap,
-    /// `hashlink::linked_hash_map::LinkedHashMap<K, V, S>`.
-    /// `AllocatorIdentity::Global` records that `S` is `hashlink::DefaultHashBuilder`.
-    LinkedHashMap,
-    /// `indexmap::map::IndexMap<K, V, S>`.
-    /// `AllocatorIdentity::Global` records that `S` is `std`/`mires_std` `RandomState`.
-    IndexMap,
-    /// `indexmap::set::IndexSet<T, S>`.
-    /// `AllocatorIdentity::Global` records that `S` is `std`/`mires_std` `RandomState`.
-    IndexSet,
-    /// Iterator struct belonging to a candidate `LinkedHashMap`, `IndexMap`, or `IndexSet`
-    /// (`Iter`, `Keys`, `Values`, `IntoIter`).
-    MapIter,
     /// ADT enum whose `PartialEq`, `Eq`, and `Hash` impls are `#[automatically_derived]` and
-    /// recursively pure structural over all variant fields (e.g. `yaml_rust2::Yaml`).
+    /// recursively pure structural over all variant fields.
     StructuralEqEnum,
 }
 
@@ -737,12 +725,32 @@ pub enum SigAbi {
 /// The signature table, indexed by [`SigId`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SigTable {
-    pub descriptors: Vec<SigDescriptor>,
+    pub descriptors: InternPool<SigId, SigDescriptor>,
 }
 
 impl SigTable {
     pub fn get(&self, id: SigId) -> Option<&SigDescriptor> {
-        self.descriptors.get(id.0 as usize)
+        self.descriptors.get_id(id)
+    }
+
+    /// Interns `sig`, returning its existing [`SigId`] if already present.
+    pub fn intern(&mut self, sig: SigDescriptor) -> SigId {
+        self.descriptors.intern(sig)
+    }
+
+    /// Number of interned signatures.
+    pub fn len(&self) -> usize {
+        self.descriptors.len()
+    }
+
+    /// Whether the signature table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.descriptors.is_empty()
+    }
+
+    /// Truncates the signature table to `len` entries, keeping its lookup index in sync.
+    pub fn truncate(&mut self, len: usize) {
+        self.descriptors.truncate(len);
     }
 }
 
@@ -1473,22 +1481,6 @@ impl TypeTable {
             | RepresentationCandidate::Vec
             | RepresentationCandidate::String
             | RepresentationCandidate::BTreeMap => {}
-            RepresentationCandidate::LinkedHashMap
-            | RepresentationCandidate::IndexMap
-            | RepresentationCandidate::IndexSet
-            | RepresentationCandidate::MapIter => {
-                if !matches!(
-                    descriptor.kind,
-                    TypeKind::Adt {
-                        form: NominalForm::Struct,
-                        ..
-                    }
-                ) {
-                    return Err(VerifyError::new(
-                        "late-IR map/iterator representation candidate attached to a non-struct type",
-                    ));
-                }
-            }
             RepresentationCandidate::StructuralEqEnum => {
                 if !matches!(
                     descriptor.kind,

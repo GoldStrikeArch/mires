@@ -4,11 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jsast::ptr;
+
 use crate::jsast::{
-    self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, Expr, Stmt, Visit, VisitMut,
+    self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, BinOp, Expr, Stmt, Visit, VisitMut,
 };
 
-use super::{collect_fn_locals, unwrap_bstr_bytes_call};
+use super::super::super::js::ast_util::ident_member;
+use super::unwrap_rt_unary;
 
 #[derive(Default)]
 struct Usage {
@@ -17,45 +20,27 @@ struct Usage {
     slice_bad: bool,
     buf_from_slice: Vec<String>,
     buf_from_buf: Vec<String>,
-    buf_reads: usize,
     buf_bad: bool,
 }
 
-fn is_var_member<'a>(expr: &'a Expr, prop: &str) -> Option<&'a str> {
-    match expr {
-        Expr::Member(obj, p) if p == prop => match obj.as_ref() {
-            Expr::Ident(n) => Some(n.as_str()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn match_var_index(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
+/// Matches `v.$b[idx]`, simplifying `v.$o` -> `None` (offset 0) and `v.$o + e` / `e + v.$o` -> `Some(e)`.
+fn match_slice_buf_read(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
     let Expr::Index(obj, idx) = expr else {
         return None;
     };
-    let name = is_var_member(obj, rcgjs_object::ptr::BUF)?;
-    if is_var_member(idx, rcgjs_object::ptr::OFF) == Some(name) {
+    let name = ident_member(obj, ptr::BUF)?;
+    if ident_member(idx, ptr::OFF) == Some(name) {
         return Some((name, None));
     }
-    if let Expr::Binary(jsast::BinOp::Add, l, r) = idx.as_ref() {
-        if is_var_member(l, rcgjs_object::ptr::OFF) == Some(name) {
+    if let Expr::Binary(BinOp::Add, l, r) = idx.as_ref() {
+        if ident_member(l, ptr::OFF) == Some(name) {
             return Some((name, Some(r.as_ref())));
         }
-        if is_var_member(r, rcgjs_object::ptr::OFF) == Some(name) {
+        if ident_member(r, ptr::OFF) == Some(name) {
             return Some((name, Some(l.as_ref())));
         }
     }
-    None
-}
-
-fn match_var_buf_index(expr: &Expr) -> Option<(&str, &Expr)> {
-    let Expr::Index(obj, idx) = expr else {
-        return None;
-    };
-    let name = is_var_member(obj, rcgjs_object::ptr::BUF)?;
-    Some((name, idx.as_ref()))
+    Some((name, Some(idx.as_ref())))
 }
 
 struct BytesScan<'a> {
@@ -73,35 +58,29 @@ impl BytesScan<'_> {
     }
 
     fn record_write(&mut self, n: &str, init: &Expr) {
-        if let Some(arg) = unwrap_bstr_bytes_call(init) {
+        if let Some(arg) = unwrap_rt_unary(init, "bstr_bytes") {
             let u = self.usage.entry(n.to_owned()).or_default();
             u.bstr_writes += 1;
             u.buf_bad = true;
             self.visit_expr(arg);
             return;
         }
-        if let Some(src) = is_var_member(init, rcgjs_object::ptr::BUF) {
+        if let Some(src) = ident_member(init, ptr::BUF) {
             if self.locals.contains(src) && src != n {
-                {
-                    let dst_u = self.usage.entry(n.to_owned()).or_default();
-                    dst_u.buf_from_slice.push(src.to_owned());
-                    dst_u.slice_bad = true;
-                }
-                {
-                    let src_u = self.usage.entry(src.to_owned()).or_default();
-                    src_u.safe_reads += 1;
-                    src_u.buf_bad = true;
-                }
+                let dst_u = self.usage.entry(n.to_owned()).or_default();
+                dst_u.buf_from_slice.push(src.to_owned());
+                dst_u.slice_bad = true;
+                let src_u = self.usage.entry(src.to_owned()).or_default();
+                src_u.safe_reads += 1;
+                src_u.buf_bad = true;
                 return;
             }
         }
         if let Expr::Ident(src) = init {
             if self.locals.contains(src) && src != n {
-                {
-                    let dst_u = self.usage.entry(n.to_owned()).or_default();
-                    dst_u.buf_from_buf.push(src.clone());
-                    dst_u.slice_bad = true;
-                }
+                let dst_u = self.usage.entry(n.to_owned()).or_default();
+                dst_u.buf_from_buf.push(src.clone());
+                dst_u.slice_bad = true;
                 self.usage.entry(src.clone()).or_default().slice_bad = true;
                 return;
             }
@@ -111,6 +90,15 @@ impl BytesScan<'_> {
         u.buf_bad = true;
         self.visit_expr(init);
     }
+
+    fn visit_decl_init(&mut self, n: &str, init: &Expr) {
+        if !self.in_closure && self.locals.contains(n) {
+            self.record_write(n, init);
+        } else {
+            self.visit_expr(init);
+        }
+    }
+
     fn visit_discarded_expr(&mut self, expr: &Expr) {
         if !self.in_closure {
             match expr {
@@ -142,19 +130,11 @@ impl Visit for BytesScan<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::ExprStmt(expr) => self.visit_discarded_expr(expr),
-            Stmt::Let(n, Some(init)) | Stmt::Const(n, init)
-                if !self.in_closure && self.locals.contains(n) =>
-            {
-                self.record_write(n, init);
-            }
+            Stmt::Let(n, Some(init)) | Stmt::Const(n, init) => self.visit_decl_init(n, init),
             Stmt::Lets(decls) => {
                 for (n, init) in decls {
                     if let Some(init) = init {
-                        if !self.in_closure && self.locals.contains(n) {
-                            self.record_write(n, init);
-                        } else {
-                            self.visit_expr(init);
-                        }
+                        self.visit_decl_init(n, init);
                     }
                 }
             }
@@ -183,7 +163,7 @@ impl Visit for BytesScan<'_> {
 
     fn visit_expr(&mut self, expr: &Expr) {
         if !self.in_closure {
-            if let Some((name, idx_opt)) = match_var_index(expr) {
+            if let Some((name, idx_opt)) = match_slice_buf_read(expr) {
                 if self.locals.contains(name) {
                     let u = self.usage.entry(name.to_owned()).or_default();
                     u.safe_reads += 1;
@@ -194,17 +174,8 @@ impl Visit for BytesScan<'_> {
                     return;
                 }
             }
-            if let Some((name, idx)) = match_var_buf_index(expr) {
-                if self.locals.contains(name) {
-                    let u = self.usage.entry(name.to_owned()).or_default();
-                    u.safe_reads += 1;
-                    u.buf_bad = true;
-                    self.visit_expr(idx);
-                    return;
-                }
-            }
-            if let Some(name) = is_var_member(expr, rcgjs_object::ptr::LEN)
-                .or_else(|| is_var_member(expr, rcgjs_object::ptr::OFF))
+            if let Some(name) =
+                ident_member(expr, ptr::LEN).or_else(|| ident_member(expr, ptr::OFF))
             {
                 if self.locals.contains(name) {
                     let u = self.usage.entry(name.to_owned()).or_default();
@@ -216,9 +187,7 @@ impl Visit for BytesScan<'_> {
             if let Expr::Index(obj, idx) = expr {
                 if let Expr::Ident(name) = obj.as_ref() {
                     if self.locals.contains(name) {
-                        let u = self.usage.entry(name.clone()).or_default();
-                        u.buf_reads += 1;
-                        u.slice_bad = true;
+                        self.usage.entry(name.clone()).or_default().slice_bad = true;
                         self.visit_expr(idx);
                         return;
                     }
@@ -226,12 +195,10 @@ impl Visit for BytesScan<'_> {
             }
         }
         match expr {
-            Expr::Ident(n) => {
-                if self.locals.contains(n) {
-                    let u = self.usage.entry(n.clone()).or_default();
-                    u.slice_bad = true;
-                    u.buf_bad = true;
-                }
+            Expr::Ident(n) if self.locals.contains(n) => {
+                let u = self.usage.entry(n.clone()).or_default();
+                u.slice_bad = true;
+                u.buf_bad = true;
             }
             Expr::Seq(items) if !self.in_closure => {
                 if let Some((last, prefix)) = items.split_last() {
@@ -242,7 +209,7 @@ impl Visit for BytesScan<'_> {
                 }
             }
             Expr::Assign(lhs, rhs) if !self.in_closure => {
-                // Value-producing assignment (e.g. `foo(b = v.$b)`): result escapes!
+                // Value-producing assignment (e.g. `foo(b = v.$b)`): result escapes.
                 self.mark_bad_expr(lhs);
                 self.mark_bad_expr(rhs);
             }
@@ -270,49 +237,36 @@ fn solve_elidable_sets(usage: &BTreeMap<String, Usage>) -> (BTreeSet<String>, BT
 
     // Only buffer aliases grounded in at least one `v.$b` write (transitively through `b2 = b1`)
     // can participate; pure cycles with no slice source are excluded.
-    let mut grounded_bufs: BTreeSet<String> = usage
+    let mut bufs: BTreeSet<String> = usage
         .iter()
         .filter(|(n, u)| !u.buf_bad && !slices.contains(*n) && !u.buf_from_slice.is_empty())
         .map(|(n, _)| n.clone())
         .collect();
-    loop {
+    while {
         let mut grew = false;
         for (n, u) in usage {
             if !u.buf_bad
                 && !slices.contains(n)
-                && !grounded_bufs.contains(n)
-                && u.buf_from_buf.iter().any(|src| grounded_bufs.contains(src))
+                && !bufs.contains(n)
+                && u.buf_from_buf.iter().any(|src| bufs.contains(src))
             {
-                grounded_bufs.insert(n.clone());
+                bufs.insert(n.clone());
                 grew = true;
             }
         }
-        if !grew {
-            break;
-        }
-    }
+        grew
+    } {}
 
-    let mut bufs = grounded_bufs;
-
-    // Bidirectional fixed point:
-    // - If a buffer alias `b` is NOT in `bufs` (bad, escaped, mutated, or mixed with non-bstr),
-    //   then any slice `v` feeding `b = v.$b` must be removed from `slices`, and any alias feeding
-    //   `b = src` must be removed from `bufs`.
-    // - If a slice `v` is NOT in `slices`, any buffer alias `b` reading `v.$b` must be removed
-    //   from `bufs`.
-    loop {
+    // Bidirectional fixed point between elidable slices and their buffer aliases.
+    while {
         let mut changed = false;
         for (n, u) in usage {
             if !bufs.contains(n) {
                 for src_slice in &u.buf_from_slice {
-                    if slices.remove(src_slice) {
-                        changed = true;
-                    }
+                    changed |= slices.remove(src_slice);
                 }
                 for src_buf in &u.buf_from_buf {
-                    if bufs.remove(src_buf) {
-                        changed = true;
-                    }
+                    changed |= bufs.remove(src_buf);
                 }
             }
         }
@@ -326,14 +280,10 @@ fn solve_elidable_sets(usage: &BTreeMap<String, Usage>) -> (BTreeSet<String>, BT
             .cloned()
             .collect();
         for b in drop_bufs {
-            if bufs.remove(&b) {
-                changed = true;
-            }
+            changed |= bufs.remove(&b);
         }
-        if !changed {
-            break;
-        }
-    }
+        changed
+    } {}
 
     (slices, bufs)
 }
@@ -344,20 +294,19 @@ struct BytesRewriter<'a> {
 }
 
 impl BytesRewriter<'_> {
-    fn unwrap_slice_init(&mut self, init: &mut Expr) {
-        if let Some(mut arg) = unwrap_bstr_bytes_call(init).cloned() {
-            self.visit_expr_mut(&mut arg);
-            *init = arg;
-        } else {
-            self.visit_expr_mut(init);
-        }
-    }
-
-    fn unwrap_buf_init(&mut self, init: &mut Expr) {
-        if let Some(src) = is_var_member(init, rcgjs_object::ptr::BUF) {
-            if self.slices.contains(src) {
-                *init = jsast::id(src.to_owned());
+    fn rewrite_init(&mut self, name: &str, init: &mut Expr) {
+        if self.slices.contains(name) {
+            if let Some(mut arg) = unwrap_rt_unary(init, "bstr_bytes").cloned() {
+                self.visit_expr_mut(&mut arg);
+                *init = arg;
                 return;
+            }
+        } else if self.bufs.contains(name) {
+            if let Some(src) = ident_member(init, ptr::BUF) {
+                if self.slices.contains(src) {
+                    *init = jsast::id(src.to_owned());
+                    return;
+                }
             }
         }
         self.visit_expr_mut(init);
@@ -367,22 +316,11 @@ impl BytesRewriter<'_> {
 impl VisitMut for BytesRewriter<'_> {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
         match stmt {
-            Stmt::Let(n, Some(init)) | Stmt::Const(n, init) if self.slices.contains(n) => {
-                self.unwrap_slice_init(init);
-            }
-            Stmt::Let(n, Some(init)) | Stmt::Const(n, init) if self.bufs.contains(n) => {
-                self.unwrap_buf_init(init);
-            }
+            Stmt::Let(n, Some(init)) | Stmt::Const(n, init) => self.rewrite_init(n, init),
             Stmt::Lets(decls) => {
                 for (n, init) in decls {
                     if let Some(init) = init {
-                        if self.slices.contains(n) {
-                            self.unwrap_slice_init(init);
-                        } else if self.bufs.contains(n) {
-                            self.unwrap_buf_init(init);
-                        } else {
-                            self.visit_expr_mut(init);
-                        }
+                        self.rewrite_init(n, init);
                     }
                 }
             }
@@ -392,7 +330,7 @@ impl VisitMut for BytesRewriter<'_> {
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        if let Some((name, idx_opt)) = match_var_index(expr) {
+        if let Some((name, idx_opt)) = match_slice_buf_read(expr) {
             if self.slices.contains(name) {
                 let name = name.to_owned();
                 let mut idx_expr = idx_opt.cloned().unwrap_or_else(|| jsast::num(0));
@@ -401,22 +339,13 @@ impl VisitMut for BytesRewriter<'_> {
                 return;
             }
         }
-        if let Some((name, idx)) = match_var_buf_index(expr) {
-            if self.slices.contains(name) {
-                let name = name.to_owned();
-                let mut idx_expr = idx.clone();
-                self.visit_expr_mut(&mut idx_expr);
-                *expr = jsast::method_call(jsast::id(name), "charCodeAt", vec![idx_expr]);
-                return;
-            }
-        }
-        if let Some(name) = is_var_member(expr, rcgjs_object::ptr::LEN) {
+        if let Some(name) = ident_member(expr, ptr::LEN) {
             if self.slices.contains(name) {
                 *expr = jsast::member(jsast::id(name.to_owned()), "length");
                 return;
             }
         }
-        if let Some(name) = is_var_member(expr, rcgjs_object::ptr::OFF) {
+        if let Some(name) = ident_member(expr, ptr::OFF) {
             if self.slices.contains(name) {
                 *expr = jsast::num(0.0);
                 return;
@@ -436,12 +365,8 @@ impl VisitMut for BytesRewriter<'_> {
         match expr {
             Expr::Assign(lhs, rhs) => {
                 if let Expr::Ident(n) = lhs.as_ref() {
-                    if self.slices.contains(n) {
-                        self.unwrap_slice_init(rhs);
-                        return;
-                    }
-                    if self.bufs.contains(n) {
-                        self.unwrap_buf_init(rhs);
+                    if self.slices.contains(n) || self.bufs.contains(n) {
+                        self.rewrite_init(n, rhs);
                         return;
                     }
                 }
@@ -456,17 +381,13 @@ impl VisitMut for BytesRewriter<'_> {
 
 /// Elides `__rt.bstr_bytes(S)` for local variables whose every assignment is `__rt.bstr_bytes(...)`
 /// and whose every read is strictly `.len`, `.off`, `.buf[v.off]`, `.buf[v.off + idx]`,
-/// `.buf[idx]`, or a read-only buffer alias `b = v.buf` only indexed as `b[idx]`: rewrites the
-/// assignment to `v = S` (and `b = v`) and reads to `v.length` / `0` / `v.charCodeAt(...)` /
-/// `b.charCodeAt(idx)`.
-pub(in crate::lower::bstr) fn elide_readonly_bstr_bytes(body: &mut [Stmt]) {
-    let mut locals = BTreeSet::new();
-    collect_fn_locals(body, &mut locals);
+/// `.buf[idx]`, or a read-only buffer alias `b = v.buf` only indexed as `b[idx]`.
+pub(super) fn elide_readonly_bstr_bytes_in(body: &mut [Stmt], locals: &BTreeSet<String>) {
     if locals.is_empty() {
         return;
     }
     let mut scan = BytesScan {
-        locals: &locals,
+        locals,
         in_closure: false,
         usage: BTreeMap::new(),
     };
@@ -479,4 +400,11 @@ pub(in crate::lower::bstr) fn elide_readonly_bstr_bytes(body: &mut [Stmt]) {
         }
         .visit_stmts_mut(body);
     }
+}
+
+#[cfg(test)]
+pub(in crate::lower::bstr) fn elide_readonly_bstr_bytes(body: &mut [Stmt]) {
+    let mut locals = BTreeSet::new();
+    super::collect_fn_locals(body, &mut locals);
+    elide_readonly_bstr_bytes_in(body, &locals);
 }

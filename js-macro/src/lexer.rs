@@ -1,29 +1,30 @@
 //! JavaScript lexical scanner and expression validator for `js!{}` blocks.
 //!
 //! A `js!{}` block does not run a full ECMAScript parser. Instead, explicit `#{expr}` holes mark
-//! every Rust value crossing into JavaScript, and this module handles two small, well-defined jobs:
+//! every Rust value crossing into JavaScript, and this module drives a single unified pass over
+//! [`mires_marker_abi::jslex::Lexer`] for both entry points:
 //!
 //! 1. [`extract_raw_holes`] scans a verbatim raw-string block (`js!(r#"..."#)`) in JavaScript
 //!    lexical context, extracting every `#{expr}` hole outside strings, comments, regexes, and
-//!    template literal text (while honoring `#{expr}` inside template `${ ... }` substitutions)
-//!    and replacing each hole with its slot name (`_$js0`, `_$js1`, ...).
-//! 2. [`validate`] checks the reconstructed JavaScript expression (for both token-stream and
-//!    raw-string blocks): non-empty body, balanced brackets, terminated literals/comments/regexes,
-//!    no top-level `;` or statement keywords, and no user-written reserved slot names (`_$jsN`).
+//!    template literal text (while honoring `#{expr}` inside template `${ ... }` substitutions),
+//!    replacing each hole with its slot name (`_$js0`, `_$js1`, ...), and validating the
+//!    expression in the same pass.
+//! 2. [`validate`] checks a token-stream block's reconstructed JavaScript expression: non-empty
+//!    body, balanced brackets, terminated literals/comments/regexes, no top-level `;` or
+//!    statement keywords, and no user-written reserved slot names (`_$jsN`).
 
 use std::fmt;
 
-use mires_marker_abi::{block, export};
+use mires_marker_abi::block;
+use mires_marker_abi::jslex::{self, Lexer, Token, TokenKind};
 
-/// Result of extracting explicit `#{expr}` holes from a raw-string `js!{}` block.
+/// Result of extracting and validating explicit `#{expr}` holes from a raw-string `js!{}` block.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawExtract {
     /// The JavaScript source with every `#{expr}` replaced by its emitted slot name (`_$js0`, ...).
     pub text: String,
     /// The raw Rust expression source text inside each `#{...}` hole, in order.
     pub holes: Vec<String>,
-    /// Character `(start, end)` ranges in [`RawExtract::text`] occupied by each substituted slot.
-    pub slot_ranges: Vec<(usize, usize)>,
 }
 
 /// Error returned by [`extract_raw_holes`] or [`validate`].
@@ -88,75 +89,12 @@ impl fmt::Display for LexError {
 
 impl std::error::Error for LexError {}
 
-/// Reserved words that END a value, which is what decides whether a following `/` divides.
-const VALUE_WORDS: [&str; 6] = ["this", "super", "true", "false", "null", "yield"];
-
 /// Keywords that open a statement. A `js!{}` block is one expression, so any of these at the
 /// outermost depth (outside property names and `import(...)` / `import.meta`) is refused.
 const STATEMENT_WORDS: [&str; 17] = [
     "break", "const", "continue", "debugger", "do", "export", "for", "if", "import", "let",
     "return", "switch", "throw", "try", "var", "while", "with",
 ];
-
-/// Multi-character operators, longest first so munching is greedy. `/` and `/=` are excluded
-/// because `/` is classified as regex vs division before operator munching.
-const OPERATORS: [&str; 25] = [
-    ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=",
-    "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=",
-];
-
-/// Remaining multi-character operators (split for line-width readability).
-const OPERATORS_REST: [&str; 7] = ["%=", "&=", "|=", "^=", "**", "<<", ">>"];
-
-/// Whether `character` can start a JavaScript identifier.
-fn is_ident_start(character: char) -> bool {
-    character == '_' || character == '$' || character.is_alphabetic()
-}
-
-/// Whether `character` can continue a JavaScript identifier.
-fn is_ident_continue(character: char) -> bool {
-    character == '_' || character == '$' || character.is_alphanumeric()
-}
-
-/// The last significant token read, used to classify `/` (regex vs division) and property names.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Prev {
-    Start,
-    Word(String),
-    Property,
-    Literal,
-    Regex,
-    Slot,
-    Open(char),
-    Close(char),
-    Op(&'static str),
-    Punct(char),
-}
-
-impl Prev {
-    /// Whether the previous token ends a VALUE, making a following `/` a division operator.
-    fn ends_a_value(&self) -> bool {
-        match self {
-            Self::Word(word) => {
-                !export::is_js_reserved_word(word) || VALUE_WORDS.contains(&word.as_str())
-            }
-            Self::Property | Self::Literal | Self::Regex | Self::Slot | Self::Close(_) => true,
-            Self::Op("++" | "--") => true,
-            Self::Start | Self::Open(_) | Self::Op(_) | Self::Punct(_) => false,
-        }
-    }
-
-    fn is_property_prefix(&self) -> bool {
-        matches!(self, Self::Punct('.' | '#') | Self::Op("?."))
-    }
-}
-
-/// Which mode the scanner is in inside a template literal stack.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TemplateMode {
-    Text,
-    Substitution,
-}
 
 /// Open bracket kinds tracked during validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,185 +123,275 @@ impl Bracket {
     }
 }
 
-/// Matches the longest multi-character operator at `at`, or the single character there.
-fn munch_operator(chars: &[char], at: usize) -> (Prev, usize) {
-    for &operator in OPERATORS.iter().chain(OPERATORS_REST.iter()) {
-        if starts_with(chars, at, operator) {
-            return (Prev::Op(operator), operator.len());
+/// Operating mode for the single-pass [`Scanner`].
+enum Mode<'a> {
+    /// Validate pre-substituted JS whose emitted slot names occupy `slot_ranges` (byte offsets).
+    Validate { slot_ranges: &'a [(usize, usize)] },
+    /// Extract `#{expr}` holes from a verbatim raw-string block while validating in the same pass.
+    ExtractRaw { out: String, holes: Vec<String> },
+}
+
+/// Unified single-pass scanner and expression validator backed by [`jslex::Lexer`].
+struct Scanner<'a> {
+    source: &'a str,
+    lexer: Lexer<'a>,
+    mode: Mode<'a>,
+    brackets: Vec<Bracket>,
+    after_member_prefix: bool,
+    has_token: bool,
+}
+
+impl<'a> Scanner<'a> {
+    fn new(source: &'a str, mode: Mode<'a>) -> Self {
+        Self {
+            source,
+            lexer: Lexer::new(source),
+            mode,
+            brackets: Vec::new(),
+            after_member_prefix: false,
+            has_token: false,
         }
     }
-    (Prev::Punct(chars[at]), 1)
-}
 
-fn starts_with(chars: &[char], at: usize, needle: &str) -> bool {
-    (at..)
-        .zip(needle.chars())
-        .all(|(index, expected)| chars.get(index) == Some(&expected))
-}
+    fn emit(&mut self, text: &str) {
+        if let Mode::ExtractRaw { out, .. } = &mut self.mode {
+            out.push_str(text);
+        }
+    }
 
-/// Returns the next character at or after `at` that is neither whitespace nor a comment.
-fn next_significant(chars: &[char], mut at: usize) -> Option<char> {
-    loop {
-        let character = *chars.get(at)?;
-        if character.is_whitespace() {
-            at += 1;
-            continue;
+    fn mark_non_member_token(&mut self) {
+        self.has_token = true;
+        self.after_member_prefix = false;
+    }
+
+    fn close_bracket(&mut self, ch: char) -> Result<(), LexError> {
+        let Some(open) = self.brackets.pop() else {
+            return Err(LexError::UnopenedBracket(ch));
+        };
+        if ch != open.close_char() {
+            return Err(LexError::MismatchedBracket {
+                open: open.open_char(),
+                close: ch,
+            });
         }
-        if character == '/' && chars.get(at + 1) == Some(&'/') {
-            at += 2;
-            while chars.get(at).is_some_and(|c| *c != '\n') {
-                at += 1;
-            }
-            continue;
-        }
-        if character == '/' && chars.get(at + 1) == Some(&'*') {
-            at += 2;
-            while at < chars.len() {
-                if chars[at] == '*' && chars.get(at + 1) == Some(&'/') {
-                    at += 2;
-                    break;
+        Ok(())
+    }
+
+    fn run(mut self) -> Result<Mode<'a>, LexError> {
+        while let Some(tok) = self.lexer.next() {
+            let text = tok.text(self.source);
+            match tok.kind {
+                TokenKind::Whitespace | TokenKind::Newline | TokenKind::LineComment => {
+                    self.emit(text);
                 }
-                at += 1;
-            }
-            continue;
-        }
-        return Some(character);
-    }
-}
-
-/// Scans past a single- or double-quoted JS string starting at `start`, returning the index
-/// immediately after its closing quote.
-fn skip_js_string(chars: &[char], start: usize, quote: char) -> Result<usize, LexError> {
-    let mut at = start + 1;
-    while let Some(&ch) = chars.get(at) {
-        if ch == '\\' {
-            at = (at + 2).min(chars.len());
-        } else if ch == quote {
-            return Ok(at + 1);
-        } else {
-            at += 1;
-        }
-    }
-    Err(LexError::UnterminatedString(quote))
-}
-
-/// Scans past a JS block comment starting at `/*`, returning the index after `*/`.
-fn skip_js_block_comment(chars: &[char], start: usize) -> Result<usize, LexError> {
-    let mut at = start + 2;
-    while at < chars.len() {
-        if chars[at] == '*' && chars.get(at + 1) == Some(&'/') {
-            return Ok(at + 2);
-        }
-        at += 1;
-    }
-    Err(LexError::UnterminatedBlockComment)
-}
-
-/// Scans past a JS regex literal starting at `/`, returning the index after its flags.
-fn skip_js_regex(chars: &[char], start: usize) -> Result<usize, LexError> {
-    let mut at = start + 1;
-    let mut in_class = false;
-    while let Some(&ch) = chars.get(at) {
-        match ch {
-            '\n' => return Err(LexError::UnterminatedRegex),
-            '\\' => {
-                if chars.get(at + 1) == Some(&'\n') {
-                    return Err(LexError::UnterminatedRegex);
+                TokenKind::BlockComment => {
+                    if !self.lexer.last_token_terminated() {
+                        return Err(LexError::UnterminatedBlockComment);
+                    }
+                    self.emit(text);
                 }
-                at = (at + 2).min(chars.len());
-            }
-            '[' => {
-                in_class = true;
-                at += 1;
-            }
-            ']' => {
-                in_class = false;
-                at += 1;
-            }
-            '/' if !in_class => {
-                at += 1;
-                while chars.get(at).copied().is_some_and(is_ident_continue) {
-                    at += 1;
+                TokenKind::String => {
+                    if !self.lexer.last_token_terminated() {
+                        let quote = text.chars().next().unwrap_or('"');
+                        return Err(LexError::UnterminatedString(quote));
+                    }
+                    self.emit(text);
+                    self.mark_non_member_token();
                 }
-                return Ok(at);
+                TokenKind::Regex => {
+                    if !self.lexer.last_token_terminated() {
+                        return Err(LexError::UnterminatedRegex);
+                    }
+                    self.emit(text);
+                    self.mark_non_member_token();
+                }
+                TokenKind::TemplateNoSub => {
+                    if !self.lexer.last_token_terminated() {
+                        return Err(LexError::UnterminatedTemplate);
+                    }
+                    self.emit(text);
+                    self.mark_non_member_token();
+                }
+                TokenKind::TemplateHead => {
+                    self.brackets.push(Bracket::TemplateSubstitution);
+                    self.emit(text);
+                    self.mark_non_member_token();
+                }
+                TokenKind::TemplateMiddle => {
+                    self.close_bracket('}')?;
+                    self.brackets.push(Bracket::TemplateSubstitution);
+                    self.emit(text);
+                    self.mark_non_member_token();
+                }
+                TokenKind::TemplateTail => {
+                    self.close_bracket('}')?;
+                    if !self.lexer.last_token_terminated() {
+                        return Err(LexError::UnterminatedTemplate);
+                    }
+                    self.emit(text);
+                    self.mark_non_member_token();
+                }
+                TokenKind::Number => {
+                    self.emit(text);
+                    self.mark_non_member_token();
+                }
+                TokenKind::Ident => self.handle_ident(tok, text)?,
+                TokenKind::Punct => self.handle_punct(tok, text)?,
             }
-            _ => at += 1,
         }
+
+        if let Some(open) = self.brackets.last() {
+            return Err(LexError::UnclosedBracket(open.open_char()));
+        }
+        if !self.has_token {
+            return Err(LexError::Empty);
+        }
+        Ok(self.mode)
     }
-    Err(LexError::UnterminatedRegex)
+
+    fn handle_ident(&mut self, tok: Token, text: &str) -> Result<(), LexError> {
+        self.has_token = true;
+        if block::is_slot_name(text) {
+            let is_emitted_slot = match &self.mode {
+                Mode::Validate { slot_ranges } => slot_ranges.contains(&(tok.start, tok.end)),
+                Mode::ExtractRaw { .. } => false,
+            };
+            if !is_emitted_slot {
+                return Err(LexError::ReservedSlotName(text.to_owned()));
+            }
+            self.after_member_prefix = false;
+            return Ok(());
+        }
+
+        if self.brackets.is_empty() && !self.after_member_prefix && STATEMENT_WORDS.contains(&text)
+        {
+            let is_dynamic_import =
+                text == "import" && next_non_trivia_is_open_paren_or_dot(&self.source[tok.end..]);
+            if !is_dynamic_import {
+                return Err(LexError::StatementKeyword(text.to_owned()));
+            }
+        }
+
+        self.emit(text);
+        self.after_member_prefix = false;
+        Ok(())
+    }
+
+    fn handle_punct(&mut self, tok: Token, text: &str) -> Result<(), LexError> {
+        if text == "#"
+            && matches!(self.mode, Mode::ExtractRaw { .. })
+            && self.source.as_bytes().get(tok.end) == Some(&b'{')
+        {
+            return self.extract_hole(tok.end + 1);
+        }
+
+        self.has_token = true;
+        match text {
+            "(" => self.brackets.push(Bracket::Paren),
+            "[" => self.brackets.push(Bracket::Square),
+            "{" => self.brackets.push(Bracket::Brace),
+            ")" => self.close_bracket(')')?,
+            "]" => self.close_bracket(']')?,
+            "}" => self.close_bracket('}')?,
+            ";" if self.brackets.is_empty() => return Err(LexError::TopLevelSemicolon),
+            _ => {}
+        }
+        self.emit(text);
+        self.after_member_prefix = matches!(text, "." | "?." | "#");
+        Ok(())
+    }
+
+    fn extract_hole(&mut self, content_start: usize) -> Result<(), LexError> {
+        let (hole_src, after_close) = scan_rust_hole(self.source, content_start)?;
+        let Mode::ExtractRaw { out, holes } = &mut self.mode else {
+            unreachable!("extract_hole is only called in ExtractRaw mode");
+        };
+        if out.chars().last().is_some_and(jslex::is_ident_continue) {
+            out.push(' ');
+        }
+        out.push_str(&block::slot_name(holes.len()));
+        holes.push(hole_src.to_owned());
+        if self.source[after_close..]
+            .chars()
+            .next()
+            .is_some_and(jslex::is_ident_continue)
+        {
+            out.push(' ');
+        }
+        self.lexer.skip_to_as_ident(after_close);
+        self.mark_non_member_token();
+        Ok(())
+    }
 }
 
-/// Scans past a JS number literal starting at `start`, returning the index immediately after it.
-fn skip_js_number(chars: &[char], start: usize) -> usize {
-    let mut at = start;
-    let mut seen_point = false;
-    while let Some(&ch) = chars.get(at) {
-        if ch == '.' && !seen_point {
-            seen_point = true;
-            at += 1;
-            continue;
-        }
-        if matches!(ch, 'e' | 'E' | 'p' | 'P') && matches!(chars.get(at + 1), Some('+' | '-')) {
-            at += 2;
-            continue;
-        }
-        if ch.is_alphanumeric() || ch == '_' {
-            at += 1;
-            continue;
-        }
-        break;
-    }
-    at
+/// Returns whether the next non-trivia JavaScript token in `rest` is `(` or `.` (identifying
+/// `import(...)` dynamic imports and `import.meta`).
+fn next_non_trivia_is_open_paren_or_dot(rest: &str) -> bool {
+    Lexer::new(rest)
+        .find(|tok| !tok.is_trivia())
+        .is_some_and(|tok| tok.kind == TokenKind::Punct && matches!(tok.text(rest), "(" | "."))
 }
 
-/// Scans a Rust `#{...}` interpolation hole starting at `content_start` (the index immediately
-/// after `#{`). Respects nested braces, Rust strings, Rust raw strings, char literals (without
-/// misreading lifetimes), and line/nested block comments.
+// ---------------------------------------------------------------------------------------------
+// Embedded Rust `#{...}` hole scanner (UTF-8 byte cursor, zero `Vec<char>` allocation)
+// ---------------------------------------------------------------------------------------------
+
+fn next_char_end(source: &str, at: usize) -> usize {
+    source[at..]
+        .chars()
+        .next()
+        .map_or(source.len(), |ch| at + ch.len_utf8())
+}
+
+/// Scans a Rust `#{...}` interpolation hole starting at `content_start` (the byte offset
+/// immediately after `#{`). Respects nested braces, Rust strings, Rust raw strings, char literals
+/// (without misreading lifetimes), and line/nested block comments.
 ///
-/// Returns `(inner_rust_source, index_after_closing_brace)`.
-fn scan_rust_hole(chars: &[char], content_start: usize) -> Result<(String, usize), LexError> {
+/// Returns `(inner_rust_source, byte_offset_after_closing_brace)`.
+fn scan_rust_hole(source: &str, content_start: usize) -> Result<(&str, usize), LexError> {
+    let bytes = source.as_bytes();
     let mut at = content_start;
     let mut depth = 1usize;
 
-    while at < chars.len() {
-        let ch = chars[at];
-        if ch == '/' && chars.get(at + 1) == Some(&'/') {
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b == b'/' && bytes.get(at + 1) == Some(&b'/') {
             at += 2;
-            while chars.get(at).is_some_and(|c| *c != '\n') {
+            while at < bytes.len() && bytes[at] != b'\n' {
                 at += 1;
             }
             continue;
         }
-        if ch == '/' && chars.get(at + 1) == Some(&'*') {
-            at = skip_rust_block_comment(chars, at)?;
+        if b == b'/' && bytes.get(at + 1) == Some(&b'*') {
+            at = skip_rust_block_comment(bytes, at)?;
             continue;
         }
-        if let Some(after_raw) = try_skip_rust_raw_string(chars, content_start, at)? {
+        if let Some(after_raw) = try_skip_rust_raw_string(source, content_start, at)? {
             at = after_raw;
             continue;
         }
-        if ch == '"' {
-            at = skip_rust_string(chars, at)?;
+        if b == b'"' {
+            at = skip_rust_string(source, at)?;
             continue;
         }
-        if ch == '\'' {
-            at = skip_rust_char_or_lifetime(chars, at);
+        if b == b'\'' {
+            at = skip_rust_char_or_lifetime(source, at);
             continue;
         }
-        match ch {
-            '{' => {
+        match b {
+            b'{' => {
                 depth += 1;
                 at += 1;
             }
-            '}' => {
+            b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    let inner: String = chars[content_start..at].iter().collect();
-                    return Ok((inner, at + 1));
+                    return Ok((&source[content_start..at], at + 1));
                 }
                 at += 1;
             }
-            _ => at += 1,
+            _ if b < 0x80 => at += 1,
+            _ => at = next_char_end(source, at),
         }
     }
 
@@ -371,14 +399,14 @@ fn scan_rust_hole(chars: &[char], content_start: usize) -> Result<(String, usize
 }
 
 /// Skips a Rust nested `/* ... */` block comment inside a `#{...}` hole.
-fn skip_rust_block_comment(chars: &[char], start: usize) -> Result<usize, LexError> {
+fn skip_rust_block_comment(bytes: &[u8], start: usize) -> Result<usize, LexError> {
     let mut at = start + 2;
     let mut depth = 1usize;
-    while at < chars.len() {
-        if chars[at] == '/' && chars.get(at + 1) == Some(&'*') {
+    while at < bytes.len() {
+        if bytes[at] == b'/' && bytes.get(at + 1) == Some(&b'*') {
             depth += 1;
             at += 2;
-        } else if chars[at] == '*' && chars.get(at + 1) == Some(&'/') {
+        } else if bytes[at] == b'*' && bytes.get(at + 1) == Some(&b'/') {
             depth -= 1;
             at += 2;
             if depth == 0 {
@@ -392,49 +420,62 @@ fn skip_rust_block_comment(chars: &[char], start: usize) -> Result<usize, LexErr
 }
 
 /// Skips a Rust double-quoted string literal (`"..."`) inside a `#{...}` hole.
-fn skip_rust_string(chars: &[char], start: usize) -> Result<usize, LexError> {
+fn skip_rust_string(source: &str, start: usize) -> Result<usize, LexError> {
+    let bytes = source.as_bytes();
     let mut at = start + 1;
-    while let Some(&ch) = chars.get(at) {
-        if ch == '\\' {
-            at = (at + 2).min(chars.len());
-        } else if ch == '"' {
-            return Ok(at + 1);
-        } else {
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b == b'\\' {
             at += 1;
+            if at < bytes.len() {
+                at = next_char_end(source, at);
+            }
+        } else if b == b'"' {
+            return Ok(at + 1);
+        } else if b < 0x80 {
+            at += 1;
+        } else {
+            at = next_char_end(source, at);
         }
     }
     Err(LexError::UnclosedHole)
 }
 
 /// If `at` starts a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) not preceded
-/// by an identifier character, skips past it and returns `Ok(Some(end_index))`.
+/// by an identifier character, skips past it and returns `Ok(Some(end_byte_offset))`.
 fn try_skip_rust_raw_string(
-    chars: &[char],
+    source: &str,
     content_start: usize,
     at: usize,
 ) -> Result<Option<usize>, LexError> {
-    if at > content_start && (chars[at - 1].is_alphanumeric() || chars[at - 1] == '_') {
+    let bytes = source.as_bytes();
+    if at > content_start
+        && source[content_start..at]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+    {
         return Ok(None);
     }
-    let after_prefix = match chars[at] {
-        'r' => at + 1,
-        'b' | 'c' if chars.get(at + 1) == Some(&'r') => at + 2,
+    let after_prefix = match bytes[at] {
+        b'r' => at + 1,
+        b'b' | b'c' if bytes.get(at + 1) == Some(&b'r') => at + 2,
         _ => return Ok(None),
     };
     let mut cursor = after_prefix;
     let mut hashes = 0usize;
-    while chars.get(cursor) == Some(&'#') {
+    while bytes.get(cursor) == Some(&b'#') {
         hashes += 1;
         cursor += 1;
     }
-    if chars.get(cursor) != Some(&'"') {
+    if bytes.get(cursor) != Some(&b'"') {
         return Ok(None);
     }
     cursor += 1;
-    while cursor < chars.len() {
-        if chars[cursor] == '"' {
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'"' {
             let mut matched = 0usize;
-            while matched < hashes && chars.get(cursor + 1 + matched) == Some(&'#') {
+            while matched < hashes && bytes.get(cursor + 1 + matched) == Some(&b'#') {
                 matched += 1;
             }
             if matched == hashes {
@@ -446,231 +487,40 @@ fn try_skip_rust_raw_string(
     Err(LexError::UnclosedHole)
 }
 
-/// Advances past a Rust char literal (`'a'`, `'{'`, `'\''`, `'\u{7d}'`), or a single `'` if it
-/// introduces a lifetime (`'a`, `'static`).
-fn skip_rust_char_or_lifetime(chars: &[char], start: usize) -> usize {
-    if chars.get(start + 1) == Some(&'\\') {
+/// Advances past a Rust char literal (`'a'`, `'{'`, `'é'`, `'\''`, `'\u{7d}'`), or a single `'`
+/// if it introduces a lifetime (`'a`, `'static`).
+fn skip_rust_char_or_lifetime(source: &str, start: usize) -> usize {
+    let bytes = source.as_bytes();
+    if bytes.get(start + 1) == Some(&b'\\') {
         let mut at = start + 1;
-        while let Some(&ch) = chars.get(at) {
-            if ch == '\\' {
-                at = (at + 2).min(chars.len());
-            } else if ch == '\'' {
-                return at + 1;
-            } else {
+        while at < bytes.len() {
+            let b = bytes[at];
+            if b == b'\\' {
                 at += 1;
+                if at < bytes.len() {
+                    at = next_char_end(source, at);
+                }
+            } else if b == b'\'' {
+                return at + 1;
+            } else if b < 0x80 {
+                at += 1;
+            } else {
+                at = next_char_end(source, at);
             }
         }
         return at;
     }
-    if chars.get(start + 1).is_some_and(|&c| c != '\'') && chars.get(start + 2) == Some(&'\'') {
-        return start + 3;
+    if let Some(ch) = source[start + 1..].chars().next() {
+        let after_ch = start + 1 + ch.len_utf8();
+        if ch != '\'' && bytes.get(after_ch) == Some(&b'\'') {
+            return after_ch + 1;
+        }
     }
     start + 1
 }
 
-/// Scanner that extracts `#{expr}` holes from a verbatim raw-string block while respecting JS
-/// lexical context (strings, comments, regexes, template literals and nested `${...}`).
-struct RawExtractor<'a> {
-    chars: &'a [char],
-    at: usize,
-    out: String,
-    out_char_len: usize,
-    holes: Vec<String>,
-    slot_ranges: Vec<(usize, usize)>,
-    templates: Vec<TemplateMode>,
-    braces: Vec<Bracket>,
-    prev: Prev,
-}
-
-impl<'a> RawExtractor<'a> {
-    fn new(chars: &'a [char]) -> Self {
-        Self {
-            chars,
-            at: 0,
-            out: String::with_capacity(chars.len()),
-            out_char_len: 0,
-            holes: Vec::new(),
-            slot_ranges: Vec::new(),
-            templates: Vec::new(),
-            braces: Vec::new(),
-            prev: Prev::Start,
-        }
-    }
-
-    fn peek(&self, ahead: usize) -> Option<char> {
-        self.chars.get(self.at + ahead).copied()
-    }
-
-    fn push_char(&mut self, ch: char) {
-        self.out.push(ch);
-        self.out_char_len += 1;
-    }
-
-    fn push_str(&mut self, text: &str) {
-        self.out.push_str(text);
-        self.out_char_len += text.chars().count();
-    }
-
-    fn copy_range(&mut self, start: usize, end: usize) {
-        for &ch in &self.chars[start..end] {
-            self.push_char(ch);
-        }
-    }
-
-    fn step_template_text(&mut self) {
-        match self.chars[self.at] {
-            '\\' => {
-                let end = (self.at + 2).min(self.chars.len());
-                self.copy_range(self.at, end);
-                self.at = end;
-            }
-            '`' => {
-                self.push_char('`');
-                self.at += 1;
-                self.templates.pop();
-                self.prev = Prev::Literal;
-            }
-            '$' if self.peek(1) == Some('{') => {
-                self.push_str("${");
-                self.at += 2;
-                self.templates.push(TemplateMode::Substitution);
-                self.braces.push(Bracket::TemplateSubstitution);
-                self.prev = Prev::Op("${");
-            }
-            ch => {
-                self.push_char(ch);
-                self.at += 1;
-            }
-        }
-    }
-
-    fn step_code(&mut self) -> Result<(), LexError> {
-        let ch = self.chars[self.at];
-        if ch.is_whitespace() {
-            self.push_char(ch);
-            self.at += 1;
-            return Ok(());
-        }
-        if ch == '/' && self.peek(1) == Some('/') {
-            let start = self.at;
-            while self.peek(0).is_some_and(|c| c != '\n') {
-                self.at += 1;
-            }
-            self.copy_range(start, self.at);
-            return Ok(());
-        }
-        if ch == '/' && self.peek(1) == Some('*') {
-            let end = skip_js_block_comment(self.chars, self.at)?;
-            self.copy_range(self.at, end);
-            self.at = end;
-            return Ok(());
-        }
-        if ch == '/' && !self.prev.ends_a_value() {
-            let end = skip_js_regex(self.chars, self.at)?;
-            self.copy_range(self.at, end);
-            self.at = end;
-            self.prev = Prev::Regex;
-            return Ok(());
-        }
-        if ch == '"' || ch == '\'' {
-            let end = skip_js_string(self.chars, self.at, ch)?;
-            self.copy_range(self.at, end);
-            self.at = end;
-            self.prev = Prev::Literal;
-            return Ok(());
-        }
-        if ch == '`' {
-            self.push_char('`');
-            self.at += 1;
-            self.templates.push(TemplateMode::Text);
-            return Ok(());
-        }
-        if ch == '#' && self.peek(1) == Some('{') {
-            return self.extract_hole();
-        }
-        if ch.is_ascii_digit() || (ch == '.' && self.peek(1).is_some_and(|c| c.is_ascii_digit())) {
-            let end = skip_js_number(self.chars, self.at);
-            self.copy_range(self.at, end);
-            self.at = end;
-            self.prev = Prev::Literal;
-            return Ok(());
-        }
-        if is_ident_start(ch) {
-            let start = self.at;
-            while self.peek(0).is_some_and(is_ident_continue) {
-                self.at += 1;
-            }
-            self.copy_range(start, self.at);
-            self.prev = if self.prev.is_property_prefix() {
-                Prev::Property
-            } else {
-                Prev::Word(self.chars[start..self.at].iter().collect())
-            };
-            return Ok(());
-        }
-        self.step_punctuation();
-        Ok(())
-    }
-
-    fn extract_hole(&mut self) -> Result<(), LexError> {
-        let (hole_src, after_close) = scan_rust_hole(self.chars, self.at + 2)?;
-        if self.out.chars().last().is_some_and(is_ident_continue) {
-            self.push_char(' ');
-        }
-        let slot_start = self.out_char_len;
-        let slot = block::slot_name(self.holes.len());
-        self.push_str(&slot);
-        let slot_end = self.out_char_len;
-        self.slot_ranges.push((slot_start, slot_end));
-        self.holes.push(hole_src);
-        self.at = after_close;
-        if self.peek(0).is_some_and(is_ident_continue) {
-            self.push_char(' ');
-        }
-        self.prev = Prev::Slot;
-        Ok(())
-    }
-
-    fn step_punctuation(&mut self) {
-        match self.chars[self.at] {
-            '{' => {
-                self.braces.push(Bracket::Brace);
-                self.push_char('{');
-                self.at += 1;
-                self.prev = Prev::Open('{');
-            }
-            '}' => {
-                self.push_char('}');
-                self.at += 1;
-                match self.braces.pop() {
-                    Some(Bracket::TemplateSubstitution) => {
-                        self.templates.pop();
-                        self.prev = Prev::Literal;
-                    }
-                    _ => self.prev = Prev::Close('}'),
-                }
-            }
-            ch @ ('(' | '[') => {
-                self.push_char(ch);
-                self.at += 1;
-                self.prev = Prev::Open(ch);
-            }
-            ch @ (')' | ']') => {
-                self.push_char(ch);
-                self.at += 1;
-                self.prev = Prev::Close(ch);
-            }
-            _ => {
-                let (prev, len) = munch_operator(self.chars, self.at);
-                self.copy_range(self.at, self.at + len);
-                self.at += len;
-                self.prev = prev;
-            }
-        }
-    }
-}
-
-/// Extracts explicit `#{expr}` holes from a verbatim raw-string block (`js!(r#"..."#)`).
+/// Extracts explicit `#{expr}` holes from a verbatim raw-string block (`js!(r#"..."#)`) and
+/// validates the JavaScript expression in a single pass.
 ///
 /// Holes inside quoted JS strings, JS comments, JS regex literals, and literal template text are
 /// left untouched; holes in JS code positions — including inside template `${ ... }` substitutions
@@ -678,235 +528,29 @@ impl<'a> RawExtractor<'a> {
 ///
 /// # Errors
 ///
-/// Returns a [`LexError`] if a `#{...}` hole, string, comment, or regex is unterminated.
+/// Returns a [`LexError`] if a `#{...}` hole is unclosed or the JavaScript expression is empty,
+/// unbalanced, unterminated, opens a statement, contains a top-level `;`, or spells a reserved
+/// slot name (`_$js0`, ...).
 pub fn extract_raw_holes(source: &str) -> Result<RawExtract, LexError> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut extractor = RawExtractor::new(&chars);
-    while extractor.at < chars.len() {
-        match extractor.templates.last() {
-            Some(TemplateMode::Text) => extractor.step_template_text(),
-            Some(TemplateMode::Substitution) | None => extractor.step_code()?,
-        }
-    }
-    Ok(RawExtract {
-        text: extractor.out,
-        holes: extractor.holes,
-        slot_ranges: extractor.slot_ranges,
-    })
+    let mode = Mode::ExtractRaw {
+        out: String::with_capacity(source.len()),
+        holes: Vec::new(),
+    };
+    let Mode::ExtractRaw { out, holes } = Scanner::new(source, mode).run()? else {
+        unreachable!("ExtractRaw mode always returns ExtractRaw");
+    };
+    Ok(RawExtract { text: out, holes })
 }
 
-/// Validates a reconstructed JavaScript expression (after `#{expr}` substitution).
-struct Validator<'a> {
-    chars: &'a [char],
-    slot_ranges: &'a [(usize, usize)],
-    at: usize,
-    templates: Vec<TemplateMode>,
-    brackets: Vec<Bracket>,
-    prev: Prev,
-    has_token: bool,
-}
-
-impl<'a> Validator<'a> {
-    fn new(chars: &'a [char], slot_ranges: &'a [(usize, usize)]) -> Self {
-        Self {
-            chars,
-            slot_ranges,
-            at: 0,
-            templates: Vec::new(),
-            brackets: Vec::new(),
-            prev: Prev::Start,
-            has_token: false,
-        }
-    }
-
-    fn peek(&self, ahead: usize) -> Option<char> {
-        self.chars.get(self.at + ahead).copied()
-    }
-
-    fn depth(&self) -> usize {
-        self.brackets.len()
-    }
-
-    fn step_template_text(&mut self) {
-        match self.chars[self.at] {
-            '\\' => self.at = (self.at + 2).min(self.chars.len()),
-            '`' => {
-                self.at += 1;
-                self.templates.pop();
-                self.prev = Prev::Literal;
-            }
-            '$' if self.peek(1) == Some('{') => {
-                self.at += 2;
-                self.templates.push(TemplateMode::Substitution);
-                self.brackets.push(Bracket::TemplateSubstitution);
-                self.prev = Prev::Op("${");
-            }
-            _ => self.at += 1,
-        }
-    }
-
-    fn step_code(&mut self) -> Result<(), LexError> {
-        let ch = self.chars[self.at];
-        if ch.is_whitespace() {
-            self.at += 1;
-            return Ok(());
-        }
-        if ch == '/' && self.peek(1) == Some('/') {
-            while self.peek(0).is_some_and(|c| c != '\n') {
-                self.at += 1;
-            }
-            return Ok(());
-        }
-        if ch == '/' && self.peek(1) == Some('*') {
-            self.at = skip_js_block_comment(self.chars, self.at)?;
-            return Ok(());
-        }
-        self.has_token = true;
-        if ch == '/' && !self.prev.ends_a_value() {
-            self.at = skip_js_regex(self.chars, self.at)?;
-            self.prev = Prev::Regex;
-            return Ok(());
-        }
-        if ch == '"' || ch == '\'' {
-            self.at = skip_js_string(self.chars, self.at, ch)?;
-            self.prev = Prev::Literal;
-            return Ok(());
-        }
-        if ch == '`' {
-            self.at += 1;
-            self.templates.push(TemplateMode::Text);
-            return Ok(());
-        }
-        if ch.is_ascii_digit() || (ch == '.' && self.peek(1).is_some_and(|c| c.is_ascii_digit())) {
-            self.at = skip_js_number(self.chars, self.at);
-            self.prev = Prev::Literal;
-            return Ok(());
-        }
-        if is_ident_start(ch) {
-            return self.step_identifier();
-        }
-        self.step_punctuation()
-    }
-
-    fn step_identifier(&mut self) -> Result<(), LexError> {
-        let start = self.at;
-        while self.peek(0).is_some_and(is_ident_continue) {
-            self.at += 1;
-        }
-        let end = self.at;
-        let word: String = self.chars[start..end].iter().collect();
-
-        if block::is_slot_name(&word) {
-            if self.slot_ranges.contains(&(start, end)) {
-                self.prev = Prev::Slot;
-                return Ok(());
-            }
-            return Err(LexError::ReservedSlotName(word));
-        }
-
-        let after_dot = self.prev.is_property_prefix();
-        if self.depth() == 0 && !after_dot && STATEMENT_WORDS.contains(&word.as_str()) {
-            let is_dynamic_import =
-                word == "import" && matches!(next_significant(self.chars, end), Some('(' | '.'));
-            if !is_dynamic_import {
-                return Err(LexError::StatementKeyword(word));
-            }
-        }
-
-        self.prev = if after_dot {
-            Prev::Property
-        } else {
-            Prev::Word(word)
-        };
-        Ok(())
-    }
-
-    fn step_punctuation(&mut self) -> Result<(), LexError> {
-        match self.chars[self.at] {
-            '(' => {
-                self.brackets.push(Bracket::Paren);
-                self.at += 1;
-                self.prev = Prev::Open('(');
-                Ok(())
-            }
-            '[' => {
-                self.brackets.push(Bracket::Square);
-                self.at += 1;
-                self.prev = Prev::Open('[');
-                Ok(())
-            }
-            '{' => {
-                self.brackets.push(Bracket::Brace);
-                self.at += 1;
-                self.prev = Prev::Open('{');
-                Ok(())
-            }
-            ch @ (')' | ']' | '}') => self.close_bracket(ch),
-            ';' => {
-                if self.depth() == 0 {
-                    return Err(LexError::TopLevelSemicolon);
-                }
-                self.at += 1;
-                self.prev = Prev::Punct(';');
-                Ok(())
-            }
-            _ => {
-                let (prev, len) = munch_operator(self.chars, self.at);
-                self.at += len;
-                self.prev = prev;
-                Ok(())
-            }
-        }
-    }
-
-    fn close_bracket(&mut self, ch: char) -> Result<(), LexError> {
-        let Some(open) = self.brackets.pop() else {
-            return Err(LexError::UnopenedBracket(ch));
-        };
-        if ch != open.close_char() {
-            return Err(LexError::MismatchedBracket {
-                open: open.open_char(),
-                close: ch,
-            });
-        }
-        self.at += 1;
-        if open == Bracket::TemplateSubstitution {
-            self.templates.pop();
-            self.prev = Prev::Literal;
-        } else {
-            self.prev = Prev::Close(ch);
-        }
-        Ok(())
-    }
-}
-
-/// Validates a JavaScript expression string whose emitted slot names occupy `slot_ranges`.
+/// Validates a JavaScript expression string whose emitted slot names occupy `slot_ranges` (UTF-8
+/// byte `(start, end)` ranges).
 ///
 /// # Errors
 ///
 /// Rejects empty expressions, unbalanced brackets, unterminated strings/templates/comments/regexes,
 /// top-level `;` or statement keywords, and user-written reserved slot names (`_$js0`, ...).
 pub fn validate(source: &str, slot_ranges: &[(usize, usize)]) -> Result<(), LexError> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut validator = Validator::new(&chars, slot_ranges);
-
-    while validator.at < chars.len() {
-        match validator.templates.last() {
-            Some(TemplateMode::Text) => validator.step_template_text(),
-            Some(TemplateMode::Substitution) | None => validator.step_code()?,
-        }
-    }
-
-    if let Some(open) = validator.brackets.last() {
-        return Err(LexError::UnclosedBracket(open.open_char()));
-    }
-    if validator.templates.last() == Some(&TemplateMode::Text) {
-        return Err(LexError::UnterminatedTemplate);
-    }
-    if !validator.has_token {
-        return Err(LexError::Empty);
-    }
-
+    Scanner::new(source, Mode::Validate { slot_ranges }).run()?;
     Ok(())
 }
 
@@ -915,17 +559,11 @@ mod tests {
     use super::*;
 
     fn extract(source: &str) -> RawExtract {
-        let extracted = extract_raw_holes(source).expect("raw extraction succeeds");
-        validate(&extracted.text, &extracted.slot_ranges).expect("validation succeeds");
-        extracted
+        extract_raw_holes(source).expect("raw extraction and validation succeed")
     }
 
     fn raw_error(source: &str) -> LexError {
-        match extract_raw_holes(source) {
-            Err(err) => err,
-            Ok(extracted) => validate(&extracted.text, &extracted.slot_ranges)
-                .expect_err("expected validation failure"),
-        }
+        extract_raw_holes(source).expect_err("expected raw extraction/validation failure")
     }
 
     #[test]
@@ -997,6 +635,11 @@ mod tests {
                 "|s: &'a str| s",
             ]
         );
+
+        // Multi-byte UTF-8 before and inside holes preserves exact byte boundaries.
+        let utf8 = extract(r#""café" + #{format!("é}")} + #{'é'}"#);
+        assert_eq!(utf8.text, r#""café" + _$js0 + _$js1"#);
+        assert_eq!(utf8.holes, [r#"format!("é}")"#, "'é'"]);
     }
 
     #[test]
@@ -1024,6 +667,7 @@ mod tests {
     fn empty_and_comment_only_blocks_are_refused() {
         for source in ["", "   \n\t ", "// just a comment", "/* only a comment */"] {
             assert_eq!(validate(source, &[]), Err(LexError::Empty), "`{source}`");
+            assert_eq!(raw_error(source), LexError::Empty, "`{source}`");
         }
     }
 
@@ -1041,8 +685,11 @@ mod tests {
             raw_error("(_$js1) => 1"),
             LexError::ReservedSlotName("_$js1".to_owned())
         );
-        // Emitted slots inside `slot_ranges` pass cleanly.
+        // Emitted slots inside `slot_ranges` pass cleanly (ASCII and after multi-byte UTF-8).
         assert_eq!(validate("_$js0 + _$js1", &[(0, 5), (8, 13)]), Ok(()));
+        let utf8 = "\"café\" + _$js0";
+        let start = utf8.find("_$js0").unwrap();
+        assert_eq!(validate(utf8, &[(start, start + 5)]), Ok(()));
     }
 
     #[test]
@@ -1095,10 +742,22 @@ mod tests {
             ("\"a", LexError::UnterminatedString('"')),
             ("'a", LexError::UnterminatedString('\'')),
             ("\"a\\", LexError::UnterminatedString('"')),
+            ("\"a\\\"", LexError::UnterminatedString('"')),
             ("'a\\", LexError::UnterminatedString('\'')),
             ("`a", LexError::UnterminatedTemplate),
             ("`a\\", LexError::UnterminatedTemplate),
+            ("`a\\`", LexError::UnterminatedTemplate),
+            ("`${a}", LexError::UnterminatedTemplate),
+            ("`${a", LexError::UnclosedBracket('{')),
+            (
+                "`${f(a}`",
+                LexError::MismatchedBracket {
+                    open: '(',
+                    close: '}',
+                },
+            ),
             ("/* a", LexError::UnterminatedBlockComment),
+            ("/*/", LexError::UnterminatedBlockComment),
             ("f(a", LexError::UnclosedBracket('(')),
             (
                 "f(a]",
@@ -1110,8 +769,11 @@ mod tests {
             ("a)", LexError::UnopenedBracket(')')),
             ("/a", LexError::UnterminatedRegex),
             ("/a\nb/", LexError::UnterminatedRegex),
+            ("/a\\/", LexError::UnterminatedRegex),
+            ("/[a/", LexError::UnterminatedRegex),
         ] {
-            assert_eq!(validate(source, &[]), Err(expected), "`{source}`");
+            assert_eq!(validate(source, &[]), Err(expected.clone()), "`{source}`");
+            assert_eq!(raw_error(source), expected, "raw `{source}`");
         }
     }
 }

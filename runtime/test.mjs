@@ -170,7 +170,7 @@ test("box_val and box_val_nstr check borrows/liveness and avoid closures", () =>
   });
 });
 
-test("nv_to_arr, nv_ssr_join, and ssr_esc handle empty, over-capacity, and HTML escaping", () => {
+test("nv_to_arr handles empty, exact, and over-capacity NativeVecs", () => {
   const rt = makeRuntime();
   const empty = rt.nv_to_arr({ buf: Object.freeze([]), len: 0 });
   assert.equal(empty.length, 0);
@@ -180,13 +180,6 @@ test("nv_to_arr, nv_ssr_join, and ssr_esc handle empty, over-capacity, and HTML 
   const shrunk = rt.nv_to_arr({ buf: over, len: 2 });
   assert.equal(shrunk, over);
   assert.deepEqual(Array.from(shrunk), [1, 2]);
-
-  assert.equal(rt.nv_ssr_join({ buf: Object.freeze([]), len: 0 }), "");
-  assert.equal(rt.nv_ssr_join({ buf: ["<a>", "<b>", undefined], len: 2 }), "<a><b>");
-
-  assert.equal(rt.ssr_esc("plain text 123"), "plain text 123");
-  assert.equal(rt.ssr_esc(`Hi & <"x">'`), "Hi &amp; &lt;&quot;x&quot;&gt;&#x27;");
-  assert.equal(rt.ssr_esc(42), "42");
 });
 
 test("slice_from_parts, sfp, and pod_elem_view handle field slots and elemOff", () => {
@@ -300,4 +293,67 @@ test("unscale returns a lazy refuse view for non-heap sentinel buffers and unwin
   assert.equal(rt.pod_window_slot(null, 4), null);
   const dangling = rt.unwindow({ $b: 16, $o: 0 }, 8);
   assert.equal(rt.addr(dangling, 1), 16);
+});
+
+test("addr_diff(a, b, es) matches addr(a, es) - addr(b, es) without minting same-buffer addresses", () => {
+  const rt = makeRuntime();
+  const expectAddrDiff = (a, b, es) =>
+    (((rt.addr(a, es) >>> 0) - (rt.addr(b, es) >>> 0)) >>> 0);
+
+  // 1. Plain Array of 12-byte structs (es = 12): forward, reverse wrapping, and zero diff without minting
+  const structs = [{ a: 0 }, { a: 1 }, { a: 2 }, { a: 3 }, { a: 4 }, { a: 5 }];
+  const s5 = { $b: structs, $o: 5 };
+  const s2 = { $b: structs, $o: 2 };
+  assert.equal(rt.addr_diff(s5, s2, 12), 36);
+  assert.equal(rt.addr_diff(s2, s5, 12), (-36) >>> 0);
+  assert.equal(rt.addr_diff(s2, s2, 12), 0);
+  assert.equal(rt.addr_diff(s2, { $b: structs, $o: 2 }, 12), 0);
+  assert.equal(rt._addrs.has(structs), false, "same-buffer struct array must not mint address");
+  assert.equal(rt.addr_diff(s5, s2, 12), expectAddrDiff(s5, s2, 12));
+  assert.equal(rt.addr_diff(s2, s5, 12), expectAddrDiff(s2, s5, 12));
+
+  // 2. TypedArrays (Uint16Array / Uint32Array / Float64Array) with es = 2 / 4 / 8
+  const u16 = new Uint16Array(16);
+  const u32 = new Uint32Array(16);
+  const f64 = new Float64Array(8);
+  assert.equal(rt.addr_diff({ $b: u16, $o: 9 }, { $b: u16, $o: 4 }, 2), 10);
+  assert.equal(rt.addr_diff({ $b: u32, $o: 10 }, { $b: u32, $o: 3 }, 4), 28);
+  assert.equal(rt.addr_diff({ $b: f64, $o: 6 }, { $b: f64, $o: 1 }, 8), 40);
+  assert.equal(rt._addrs.has(u16), false);
+  assert.equal(rt._addrs.has(u32), false);
+  assert.equal(rt._addrs.has(f64), false);
+  assert.equal(
+    rt.addr_diff({ $b: u32, $o: 10 }, { $b: u32, $o: 3 }, 4),
+    expectAddrDiff({ $b: u32, $o: 10 }, { $b: u32, $o: 3 }, 4),
+  );
+
+  // 3. Default 2-arg call (es === undefined -> step = 1)
+  const u8 = new Uint8Array(32);
+  assert.equal(rt.addr_diff({ $b: u8, $o: 20 }, { $b: u8, $o: 7 }), 13);
+  assert.equal(rt._addrs.has(u8), false);
+
+  // 4. Byte-scaled pointers ($s !== undefined): offsets are already in bytes regardless of es
+  const scA = { $b: u32, $o: 20, $s: 4 };
+  const scB = { $b: u32, $o: 8, $s: 4 };
+  assert.equal(rt.addr_diff(scA, scB, 4), 12);
+  assert.equal(rt.addr_diff(scA, scB, 12), 12);
+  assert.equal(rt.addr_diff(scA, scB, 12), expectAddrDiff(scA, scB, 12));
+
+  // 5. Retyped heap block: old raw byte pointers vs typed pointers with es = 12
+  const rawAlloc = rt.alloc_zeroed(48, 4);
+  const typedAlloc = rt.retype(rawAlloc, 12, () => ({ x: 0, y: 0, z: 0 }));
+  const rawHi = { $b: rawAlloc.$b, $o: 24 };
+  const rawLo = { $b: rawAlloc.$b, $o: 12 };
+  const typedHi = { $b: typedAlloc.$b, $o: 3 };
+  const typedLo = { $b: typedAlloc.$b, $o: 1 };
+  assert.equal(rt.addr_diff(typedHi, typedLo, 12), 24);
+  assert.equal(rt._addrs.has(typedAlloc.$b), false, "retyped typed-buf fast path must not mint");
+  assert.equal(rt.addr_diff(rawHi, rawLo, 12), expectAddrDiff(rawHi, rawLo, 12));
+  assert.equal(rt.addr_diff(rawHi, rawLo, 12), 12);
+  assert.equal(rt.addr_diff(typedHi, typedLo, 12), expectAddrDiff(typedHi, typedLo, 12));
+
+  // 6. Cross-buffer fallback with es = 12
+  const otherStructs = [{ a: 10 }, { a: 11 }, { a: 12 }];
+  const o2 = { $b: otherStructs, $o: 2 };
+  assert.equal(rt.addr_diff(o2, s2, 12), expectAddrDiff(o2, s2, 12));
 });

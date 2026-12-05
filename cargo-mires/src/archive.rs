@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use mires_config::SafeRelPath;
 
 use crate::error::{io_err, MiresError, Result};
 
@@ -630,17 +631,16 @@ fn extract_single_entry<R: Read>(
     mode: u32,
     size: u64,
 ) -> Result<()> {
-    let rel_path = sanitize_archive_path(entry_path_raw)?;
-
-    // Root directory entry (e.g. `./` or `.`): nothing to create.
-    if rel_path.as_os_str().is_empty() {
+    let Some(rel_safe) = sanitize_archive_path(entry_path_raw)? else {
+        // Root directory entry (e.g. `./` or `.`): nothing to create.
         if size > 0 {
             drain_entry(reader, size)?;
         }
         return Ok(());
-    }
+    };
+    let rel_path = rel_safe.as_path();
 
-    let out_path = dest_dir.join(&rel_path);
+    let out_path = rel_safe.join_onto(dest_dir);
     match typeflag {
         b'5' => {
             fs::create_dir_all(&out_path).map_err(|err| {
@@ -666,23 +666,22 @@ fn extract_single_entry<R: Read>(
             apply_unix_mode(&out_path, mode)?;
         }
         b'2' => {
-            validate_symlink_target(&rel_path, link_target_raw)?;
+            validate_symlink_target(rel_path, link_target_raw)?;
             if size > 0 {
                 drain_entry(reader, size)?;
             }
             create_safe_symlink(&out_path, link_target_raw)?;
         }
         b'1' => {
-            let link_rel = sanitize_archive_path(link_target_raw)?;
-            if link_rel.as_os_str().is_empty() {
-                return Err(MiresError::Archive(format!(
+            let link_rel = sanitize_archive_path(link_target_raw)?.ok_or_else(|| {
+                MiresError::Archive(format!(
                     "unsafe empty hardlink target for `{entry_path_raw}`"
-                )));
-            }
+                ))
+            })?;
             if size > 0 {
                 drain_entry(reader, size)?;
             }
-            let target_full = dest_dir.join(&link_rel);
+            let target_full = link_rel.join_onto(dest_dir);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|err| {
                     io_err(format!("failed to create dir `{}`", parent.display()), err)
@@ -709,56 +708,11 @@ fn extract_single_entry<R: Read>(
     Ok(())
 }
 
-/// Strictly validate an archive member path, rejecting absolute paths, drive prefixes,
-/// backslashes, NUL bytes, and any `..` traversal components.
-fn sanitize_archive_path(raw: &str) -> Result<PathBuf> {
-    if raw.is_empty() {
-        return Err(MiresError::Archive(
-            "archive contains an entry with an empty path".to_owned(),
-        ));
-    }
-    if raw.contains('\0') {
-        return Err(MiresError::Archive(
-            "archive path contains a NUL byte".to_owned(),
-        ));
-    }
-    if raw.starts_with('/') || raw.starts_with('\\') {
-        return Err(MiresError::Archive(format!(
-            "archive path `{raw}` rejected: absolute paths are forbidden"
-        )));
-    }
-    if raw.contains('\\') {
-        return Err(MiresError::Archive(format!(
-            "archive path `{raw}` rejected: backslashes are forbidden"
-        )));
-    }
-
-    let mut clean = PathBuf::new();
-    for segment in raw.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if segment == ".." {
-            return Err(MiresError::Archive(format!(
-                "archive path `{raw}` rejected: path traversal (`..`) is forbidden"
-            )));
-        }
-        if segment.contains(':') {
-            return Err(MiresError::Archive(format!(
-                "archive path `{raw}` rejected: drive/prefix specifier is forbidden"
-            )));
-        }
-        clean.push(segment);
-    }
-
-    for component in clean.components() {
-        if !matches!(component, Component::Normal(_)) {
-            return Err(MiresError::Archive(format!(
-                "archive path `{raw}` rejected: unsafe path component"
-            )));
-        }
-    }
-    Ok(clean)
+/// Strictly validate an archive member path via [`SafeRelPath`], rejecting absolute paths,
+/// drive prefixes, backslashes, NUL bytes, and any `..` traversal components.
+fn sanitize_archive_path(raw: &str) -> Result<Option<SafeRelPath>> {
+    SafeRelPath::parse_normalized(raw)
+        .map_err(|err| MiresError::Archive(format!("archive path `{raw}` rejected: {err}")))
 }
 
 /// Verify that a symlink at `entry_rel` pointing to `target` stays strictly inside `dest_dir`.

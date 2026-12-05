@@ -25,10 +25,10 @@
 //! it adds one per field of every live object and this deletes the ones nothing varies.
 
 mod checked_arith;
-mod cleanup;
+pub(crate) mod cleanup;
 mod const_fold;
 mod copy_elide;
-mod jump_thread;
+pub(crate) mod jump_thread;
 #[cfg(test)]
 mod tests;
 
@@ -69,12 +69,12 @@ pub struct Options<'a> {
 ///
 /// Passes that only inspect or rewrite ops, value types, block parameters, or edge arguments keep
 /// the cache warm. Passes that modify CFG edges or block membership call [`CfgCache::invalidate`].
-pub(super) struct CfgCache {
+pub(crate) struct CfgCache {
     cfg: Option<Cfg>,
 }
 
 impl CfgCache {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { cfg: None }
     }
 
@@ -135,7 +135,7 @@ pub(crate) fn run(func: &mut Func, table: &TypeTable) -> bool {
     run_with(func, table, &Options::default(), &mut Vec::new())
 }
 
-/// [`run`] with pass options and a witness log for the rewrites that carry one.
+/// Runs `ast-dce` with pass options and a witness log for the rewrites that carry one.
 pub fn run_with(
     func: &mut Func,
     table: &TypeTable,
@@ -160,7 +160,7 @@ pub fn run_with(
         round |= const_fold::fold_constant_comparisons(func, table, witnesses);
         if !options.no_deletions {
             round |= checked_arith::fold_signed_lt_step_overflow(func, table, &mut cfg);
-            round |= copy_elide::elide_redundant_copies(func, table);
+            round |= copy_elide::elide_redundant_copies(func, table, &mut cfg);
             round |= copy_elide::cse_ptr_metadata(func, table, &mut cfg);
         }
         round |= const_fold::remove_settled_asserts(func);

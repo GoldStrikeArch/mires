@@ -1,7 +1,27 @@
 //! Standard library floating-point math methods on `f32` and `f64`, backed by
-//! `core::intrinsics` which `mires` lowers directly to JS `Math.*`.
+//! `core::intrinsics` and direct compiler-lowered ES6 `Math.*` builtins.
 
 use core_crate::intrinsics;
+
+// Compiler-lowered ES6 `Math.*` builtins (lowered directly to `Math.<fn>(...)` by `jsc-link`
+// with zero runtime shim overhead; never throw on JS numbers).
+unsafe extern "C" {
+    fn __mires_math_tan(x: f64) -> f64;
+    fn __mires_math_atan(x: f64) -> f64;
+    fn __mires_math_atan2(y: f64, x: f64) -> f64;
+    fn __mires_math_asin(x: f64) -> f64;
+    fn __mires_math_acos(x: f64) -> f64;
+    fn __mires_math_sinh(x: f64) -> f64;
+    fn __mires_math_cosh(x: f64) -> f64;
+    fn __mires_math_tanh(x: f64) -> f64;
+    fn __mires_math_asinh(x: f64) -> f64;
+    fn __mires_math_acosh(x: f64) -> f64;
+    fn __mires_math_atanh(x: f64) -> f64;
+    fn __mires_math_cbrt(x: f64) -> f64;
+    fn __mires_math_expm1(x: f64) -> f64;
+    fn __mires_math_log1p(x: f64) -> f64;
+    fn __mires_math_hypot(x: f64, y: f64) -> f64;
+}
 
 impl f32 {
     /// Returns the largest integer less than or equal to `self`.
@@ -497,7 +517,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn tan(self) -> f64 {
-        tan_f64(self)
+        // SAFETY: Lowered directly to pure ES6 `Math.tan(x)`.
+        unsafe { __mires_math_tan(self) }
     }
 
     /// Calculates the Euclidean distance `sqrt(self^2 + other^2)`.
@@ -505,7 +526,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn hypot(self, other: f64) -> f64 {
-        hypot_f64(self, other)
+        // SAFETY: Lowered directly to pure ES6 `Math.hypot(x, y)`.
+        unsafe { __mires_math_hypot(self, other) }
     }
 
     /// Returns the cube root of a number.
@@ -513,23 +535,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn cbrt(self) -> f64 {
-        if self == 0.0 || !self.is_finite() {
-            return self;
-        }
-        let neg = self.is_sign_negative();
-        let mut ax = self.abs();
-        let mut unscale = 1.0_f64;
-        if ax < 2.2250738585072014e-308_f64 {
-            // Scale subnormals by 2^54 and divide the result by 2^18.
-            ax *= 18014398509481984.0_f64;
-            unscale = 1.0_f64 / 262144.0_f64;
-        }
-        let mut y = ax.powf(1.0_f64 / 3.0_f64);
-        // Two Newton iterations avoid y^3 overflow up to f64::MAX and reach <1 ULP.
-        y = (2.0_f64 * y + ax / (y * y)) / 3.0_f64;
-        y = (2.0_f64 * y + ax / (y * y)) / 3.0_f64;
-        y *= unscale;
-        if neg { -y } else { y }
+        // SAFETY: Lowered directly to pure ES6 `Math.cbrt(x)`.
+        unsafe { __mires_math_cbrt(self) }
     }
 
     /// The positive difference of two numbers (`fdim`).
@@ -549,26 +556,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn exp_m1(self) -> f64 {
-        if self == 0.0 || self.is_nan() {
-            return self;
-        }
-        let ax = self.abs();
-        if ax < 1e-5_f64 {
-            let x = self;
-            return x
-                * (1.0_f64
-                    + x * (0.5_f64
-                        + x * ((1.0_f64 / 6.0_f64)
-                            + x * ((1.0_f64 / 24.0_f64) + x * (1.0_f64 / 120.0_f64)))));
-        }
-        if ax < 0.5_f64 {
-            let u = self.exp();
-            if u == 1.0_f64 {
-                return self;
-            }
-            return (u - 1.0_f64) * self / u.ln();
-        }
-        self.exp() - 1.0_f64
+        // SAFETY: Lowered directly to pure ES6 `Math.expm1(x)`.
+        unsafe { __mires_math_expm1(self) }
     }
 
     /// Returns `ln(1 + self)` more accurately than if the operations were performed separately.
@@ -576,30 +565,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn ln_1p(self) -> f64 {
-        if self == 0.0 || self.is_nan() {
-            return self;
-        }
-        if self < -1.0_f64 {
-            return f64::NAN;
-        }
-        if self == -1.0_f64 {
-            return f64::NEG_INFINITY;
-        }
-        if self.is_infinite() {
-            return f64::INFINITY;
-        }
-        let u = 1.0_f64 + self;
-        if u == 1.0_f64 {
-            return self;
-        }
-        if self.abs() < 1e-4_f64 {
-            let c = (u - 1.0_f64) - self;
-            return u.ln() - c / u;
-        }
-        if self.abs() < 0.5_f64 {
-            return u.ln() * (self / (u - 1.0_f64));
-        }
-        u.ln()
+        // SAFETY: Lowered directly to pure ES6 `Math.log1p(x)`.
+        unsafe { __mires_math_log1p(self) }
     }
 
     /// Computes the arctangent of a number (in radians).
@@ -607,73 +574,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn atan(self) -> f64 {
-        // Range-reduced fdlibm/Sun `atan` polynomial on [0, 7/16] (< 1 ULP over all f64).
-        const ATAN_HI: [f64; 4] = [
-            4.63647609000806093515e-01, // atan(0.5) hi
-            7.85398163397448278999e-01, // atan(1.0) hi
-            9.82793723247329054082e-01, // atan(1.5) hi
-            1.57079632679489655800e+00, // atan(inf) hi
-        ];
-        const ATAN_LO: [f64; 4] = [
-            2.26987774529616870924e-17,
-            3.06161699786838301793e-17,
-            1.39033110312309984516e-17,
-            6.12323399573676603587e-17,
-        ];
-        const AT: [f64; 11] = [
-            3.33333333333329318027e-01,
-            -1.99999999998764832476e-01,
-            1.42857142725034663711e-01,
-            -1.11111104054623557880e-01,
-            9.09088713343650656196e-02,
-            -7.69187620504482999495e-02,
-            6.66107313738753120669e-02,
-            -5.83357013379057348645e-02,
-            4.97687799461593236017e-02,
-            -3.65315727442169155270e-02,
-            1.62858201153657823623e-02,
-        ];
-        if self == 0.0 || self.is_nan() {
-            return self;
-        }
-        let neg = self.is_sign_negative();
-        let mut x = self.abs();
-        if x.is_infinite() {
-            let r = core_crate::f64::consts::FRAC_PI_2;
-            return if neg { -r } else { r };
-        }
-        let id: i32;
-        if x < 0.4375_f64 {
-            if x < 1.4901161193847656e-8_f64 {
-                return self;
-            }
-            id = -1;
-        } else if x < 1.1875_f64 {
-            if x < 0.6875_f64 {
-                id = 0;
-                x = (2.0_f64 * x - 1.0_f64) / (2.0_f64 + x);
-            } else {
-                id = 1;
-                x = (x - 1.0_f64) / (x + 1.0_f64);
-            }
-        } else if x < 2.4375_f64 {
-            id = 2;
-            x = (x - 1.5_f64) / (1.0_f64 + 1.5_f64 * x);
-        } else {
-            id = 3;
-            x = -1.0_f64 / x;
-        }
-        let z = x * x;
-        let w = z * z;
-        let s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))));
-        let s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))));
-        let r = if id < 0 {
-            x - x * (s1 + s2)
-        } else {
-            let i = id as usize;
-            ATAN_HI[i] - ((x * (s1 + s2) - ATAN_LO[i]) - x)
-        };
-        if neg { -r } else { r }
+        // SAFETY: Lowered directly to pure ES6 `Math.atan(x)`.
+        unsafe { __mires_math_atan(self) }
     }
 
     /// Computes the four quadrant arctangent of `self` (`y`) and `other` (`x`) in radians.
@@ -681,52 +583,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn atan2(self, other: f64) -> f64 {
-        use core_crate::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-        let y = self;
-        let x = other;
-        if y.is_nan() || x.is_nan() {
-            return f64::NAN;
-        }
-        let y_neg = y.is_sign_negative();
-        let x_neg = x.is_sign_negative();
-        if y == 0.0_f64 {
-            return if x_neg {
-                if y_neg { -PI } else { PI }
-            } else {
-                y
-            };
-        }
-        if x == 0.0_f64 {
-            return if y_neg { -FRAC_PI_2 } else { FRAC_PI_2 };
-        }
-        if x.is_infinite() {
-            if y.is_infinite() {
-                let a = if x_neg {
-                    3.0_f64 * FRAC_PI_4
-                } else {
-                    FRAC_PI_4
-                };
-                return if y_neg { -a } else { a };
-            }
-            return if x_neg {
-                if y_neg { -PI } else { PI }
-            } else if y_neg {
-                -0.0_f64
-            } else {
-                0.0_f64
-            };
-        }
-        if y.is_infinite() {
-            return if y_neg { -FRAC_PI_2 } else { FRAC_PI_2 };
-        }
-        let z = (y / x).atan();
-        if x > 0.0_f64 {
-            z
-        } else if y_neg {
-            z - PI
-        } else {
-            z + PI
-        }
+        // SAFETY: Lowered directly to pure ES6 `Math.atan2(y, x)`.
+        unsafe { __mires_math_atan2(self, other) }
     }
 
     /// Computes the arcsine of a number (in radians).
@@ -734,19 +592,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn asin(self) -> f64 {
-        if self == 0.0_f64 || self.is_nan() {
-            return self;
-        }
-        let ax = self.abs();
-        if ax > 1.0_f64 {
-            return f64::NAN;
-        }
-        let denom = if ax <= 0.5_f64 {
-            (1.0_f64 - self * self).sqrt()
-        } else {
-            ((1.0_f64 - ax) * (1.0_f64 + ax)).sqrt()
-        };
-        self.atan2(denom)
+        // SAFETY: Lowered directly to pure ES6 `Math.asin(x)`.
+        unsafe { __mires_math_asin(self) }
     }
 
     /// Computes the arccosine of a number (in radians).
@@ -754,16 +601,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn acos(self) -> f64 {
-        if self.is_nan() || self < -1.0_f64 || self > 1.0_f64 {
-            return f64::NAN;
-        }
-        if self == 1.0_f64 {
-            return 0.0_f64;
-        }
-        if self == -1.0_f64 {
-            return core_crate::f64::consts::PI;
-        }
-        2.0_f64 * (1.0_f64 - self).sqrt().atan2((1.0_f64 + self).sqrt())
+        // SAFETY: Lowered directly to pure ES6 `Math.acos(x)`.
+        unsafe { __mires_math_acos(self) }
     }
 
     /// Hyperbolic sine function.
@@ -771,20 +610,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn sinh(self) -> f64 {
-        if self == 0.0_f64 || !self.is_finite() {
-            return self;
-        }
-        let ax = self.abs();
-        let r = if ax < 1.0_f64 {
-            let t = ax.exp_m1();
-            0.5_f64 * (t + t / (t + 1.0_f64))
-        } else if ax > 709.78_f64 {
-            let h = (ax * 0.5_f64).exp();
-            (0.5_f64 * h) * h
-        } else {
-            0.5_f64 * (ax.exp() - (-ax).exp())
-        };
-        if self.is_sign_negative() { -r } else { r }
+        // SAFETY: Lowered directly to pure ES6 `Math.sinh(x)`.
+        unsafe { __mires_math_sinh(self) }
     }
 
     /// Hyperbolic cosine function.
@@ -792,19 +619,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn cosh(self) -> f64 {
-        if self.is_nan() {
-            return f64::NAN;
-        }
-        if self.is_infinite() {
-            return f64::INFINITY;
-        }
-        let ax = self.abs();
-        if ax > 709.78_f64 {
-            let h = (ax * 0.5_f64).exp();
-            (0.5_f64 * h) * h
-        } else {
-            0.5_f64 * (ax.exp() + (-ax).exp())
-        }
+        // SAFETY: Lowered directly to pure ES6 `Math.cosh(x)`.
+        unsafe { __mires_math_cosh(self) }
     }
 
     /// Hyperbolic tangent function.
@@ -812,18 +628,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn tanh(self) -> f64 {
-        if self == 0.0_f64 || self.is_nan() {
-            return self;
-        }
-        if self > 22.0_f64 {
-            return 1.0_f64;
-        }
-        if self < -22.0_f64 {
-            return -1.0_f64;
-        }
-        let t = (2.0_f64 * self.abs()).exp_m1();
-        let r = t / (t + 2.0_f64);
-        if self.is_sign_negative() { -r } else { r }
+        // SAFETY: Lowered directly to pure ES6 `Math.tanh(x)`.
+        unsafe { __mires_math_tanh(self) }
     }
 
     /// Inverse hyperbolic sine function.
@@ -831,18 +637,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn asinh(self) -> f64 {
-        if self == 0.0_f64 || !self.is_finite() {
-            return self;
-        }
-        let ax = self.abs();
-        let r = if ax > 1e8_f64 {
-            ax.ln() + core_crate::f64::consts::LN_2
-        } else if ax > 2.0_f64 {
-            (2.0_f64 * ax + 1.0_f64 / (ax + (ax * ax + 1.0_f64).sqrt())).ln()
-        } else {
-            (ax + ax * ax / (1.0_f64 + (1.0_f64 + ax * ax).sqrt())).ln_1p()
-        };
-        if self.is_sign_negative() { -r } else { r }
+        // SAFETY: Lowered directly to pure ES6 `Math.asinh(x)`.
+        unsafe { __mires_math_asinh(self) }
     }
 
     /// Inverse hyperbolic cosine function.
@@ -850,20 +646,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn acosh(self) -> f64 {
-        if self.is_nan() || self < 1.0_f64 {
-            return f64::NAN;
-        }
-        if self.is_infinite() {
-            return f64::INFINITY;
-        }
-        if self > 1e8_f64 {
-            self.ln() + core_crate::f64::consts::LN_2
-        } else if self > 2.0_f64 {
-            (2.0_f64 * self - 1.0_f64 / (self + (self * self - 1.0_f64).sqrt())).ln()
-        } else {
-            let t = self - 1.0_f64;
-            (t + (2.0_f64 * t + t * t).sqrt()).ln_1p()
-        }
+        // SAFETY: Lowered directly to pure ES6 `Math.acosh(x)`.
+        unsafe { __mires_math_acosh(self) }
     }
 
     /// Inverse hyperbolic tangent function.
@@ -871,22 +655,8 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn atanh(self) -> f64 {
-        if self == 0.0_f64 || self.is_nan() {
-            return self;
-        }
-        let ax = self.abs();
-        if ax > 1.0_f64 {
-            return f64::NAN;
-        }
-        if ax == 1.0_f64 {
-            return if self.is_sign_negative() {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
-        }
-        let r = 0.5_f64 * (2.0_f64 * ax / (1.0_f64 - ax)).ln_1p();
-        if self.is_sign_negative() { -r } else { r }
+        // SAFETY: Lowered directly to pure ES6 `Math.atanh(x)`.
+        unsafe { __mires_math_atanh(self) }
     }
 }
 
@@ -1044,377 +814,4 @@ pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
     }
     let hr = round_to_odd_f64(hi, lo);
     (hr * pow2_f64(e_ab + 1022)) * f64::MIN_POSITIVE
-}
-
-/// Compensated FMA Euclidean distance `sqrt(x^2 + y^2)` (Borges 2020), accurate to
-/// `<= 0.51 ULP` across normal, subnormal, near-overflow, and `x ≈ y` inputs.
-pub(crate) fn hypot_f64(x: f64, y: f64) -> f64 {
-    let ax_raw = x.abs();
-    let ay_raw = y.abs();
-    if ax_raw.is_infinite() || ay_raw.is_infinite() {
-        return f64::INFINITY;
-    }
-    if ax_raw.is_nan() || ay_raw.is_nan() {
-        return f64::NAN;
-    }
-    let (mut ax, mut ay) = if ax_raw >= ay_raw {
-        (ax_raw, ay_raw)
-    } else {
-        (ay_raw, ax_raw)
-    };
-    if ay == 0.0 {
-        return ax;
-    }
-
-    const BIG_THRESH: f64 = f64::from_bits(0x5f30_0000_0000_0000); // 2^500
-    const SMALL_THRESH: f64 = f64::from_bits(0x23d0_0000_0000_0000); // 2^-450
-    const SCALE_DOWN: f64 = f64::from_bits(0x1a70_0000_0000_0000); // 2^-600
-    const SCALE_UP: f64 = f64::from_bits(0x6570_0000_0000_0000); // 2^600
-    const TINY_RATIO: f64 = f64::from_bits(0x3e30_0000_0000_0000); // 2^-28
-
-    let unscale = if ax > BIG_THRESH {
-        ax *= SCALE_DOWN;
-        ay *= SCALE_DOWN;
-        SCALE_UP
-    } else if ax < SMALL_THRESH {
-        ax *= SCALE_UP;
-        ay *= SCALE_UP;
-        SCALE_DOWN
-    } else {
-        1.0
-    };
-
-    if ay <= ax * TINY_RATIO {
-        return ax * unscale;
-    }
-
-    let ax2 = ax * ax;
-    let ay2 = ay * ay;
-    let h = (ax2 + ay2).sqrt();
-    let h2 = h * h;
-    let e_ax = fma_f64(ax, ax, -ax2);
-    let e_ay = fma_f64(ay, ay, -ay2);
-    let e_h = fma_f64(h, h, -h2);
-    // `ax2 - h2` is exact by Sterbenz's lemma because `0.5 * h^2 <= ax^2 <= h^2`.
-    let residual = ((ax2 - h2) + ay2) + ((e_ax - e_h) + e_ay);
-    let h_corr = h + residual / (2.0 * h);
-    h_corr * unscale
-}
-
-/// First 1344 fractional bits of `2 / pi` in big-endian 32-bit words for Payne-Hanek reduction.
-const TWO_OVER_PI_WORDS: [u32; 42] = [
-    0xa2f9_836e,
-    0x4e44_1529,
-    0xfc27_57d1,
-    0xf534_ddc0,
-    0xdb62_9599,
-    0x3c43_9041,
-    0xfe51_63ab,
-    0xdebb_c561,
-    0xb724_6e3a,
-    0x424d_d2e0,
-    0x0649_2eea,
-    0x09d1_921c,
-    0xfe1d_eb1c,
-    0xb129_a73e,
-    0xe882_35f5,
-    0x2ebb_4484,
-    0xe99c_7026,
-    0xb45f_7e41,
-    0x3991_d639,
-    0x8353_39f4,
-    0x9c84_5f8b,
-    0xbdf9_283b,
-    0x1ff8_97ff,
-    0xde05_980f,
-    0xef2f_118b,
-    0x5a0a_6d1f,
-    0x6d36_7ecf,
-    0x27cb_09b7,
-    0x4f46_3f66,
-    0x9e5f_ea2d,
-    0x7527_bac7,
-    0xebe5_f17b,
-    0x3d07_39f7,
-    0x8a52_92ea,
-    0x6bfb_5fb1,
-    0x1f8d_5d08,
-    0x5603_3046,
-    0xfc7b_6bab,
-    0xf0cf_bc20,
-    0x9af4_361d,
-    0xa9e3_9161,
-    0x5ee6_1b08,
-];
-
-/// Payne-Hanek range reduction for positive `ax >= pi/4`, returning `(quadrant_mod_4, y0, y1)`
-/// with `ax = n * (pi/2) + (y0 + y1)` and `|y0 + y1| <= pi/4`.
-fn rem_pio2_large(ax: f64) -> (i32, f64, f64) {
-    const PIO2_HI: f64 = 1.57079632679489655800e+00; // 0x3ff921fb54442d18
-    const PIO2_LO: f64 = 6.12323399573676603587e-17; // 0x3c91a62633145c07
-
-    let u = ax.to_bits();
-    let e = ((u >> 52) & 0x7ff) as i32 - 1023;
-    let m = (u & ((1u64 << 52) - 1)) | (1u64 << 52);
-    let m_lo = m & 0xffff_ffff;
-    let m_hi = m >> 32;
-    let s = e - 52;
-    let k0: usize = if s <= 2 { 0 } else { ((s - 2) / 32) as usize };
-    const NWORDS: usize = 9;
-    let mut acc = [0u64; NWORDS + 2];
-    let mut j = 0usize;
-    while j < NWORDS {
-        let k = k0 + (NWORDS - 1 - j);
-        let w = if k < TWO_OVER_PI_WORDS.len() {
-            u64::from(TWO_OVER_PI_WORDS[k])
-        } else {
-            0
-        };
-        let p0 = m_lo * w;
-        let p1 = m_hi * w;
-        acc[j] += p0 & 0xffff_ffff;
-        acc[j + 1] += (p0 >> 32) + (p1 & 0xffff_ffff);
-        acc[j + 2] += p1 >> 32;
-        j += 1;
-    }
-
-    let mut limbs = [0u32; NWORDS + 2];
-    let mut carry = 0u64;
-    let mut i = 0usize;
-    while i < limbs.len() {
-        let v = acc[i] + carry;
-        limbs[i] = v as u32;
-        carry = v >> 32;
-        i += 1;
-    }
-
-    let frac_bits = (32 * (k0 + NWORDS) as i32) - s;
-    let get_bit = |limbs: &[u32; NWORDS + 2], pos: i32| -> u32 {
-        if pos < 0 {
-            return 0;
-        }
-        let idx = (pos / 32) as usize;
-        if idx >= limbs.len() {
-            return 0;
-        }
-        (limbs[idx] >> ((pos % 32) as u32)) & 1
-    };
-
-    let mut n = ((get_bit(&limbs, frac_bits + 1) << 1) | get_bit(&limbs, frac_bits)) as i32;
-    let mut neg = false;
-
-    let top_limb = (frac_bits / 32) as usize;
-    let top_rem = (frac_bits % 32) as u32;
-    if top_limb < limbs.len() {
-        let mask = if top_rem == 0 {
-            0
-        } else {
-            (1u32 << top_rem) - 1
-        };
-        limbs[top_limb] &= mask;
-        let mut idx = top_limb + 1;
-        while idx < limbs.len() {
-            limbs[idx] = 0;
-            idx += 1;
-        }
-    }
-
-    if get_bit(&limbs, frac_bits - 1) == 1 {
-        n = (n + 1) & 3;
-        neg = true;
-        let mut c = 1u64;
-        let end = if top_limb < limbs.len() {
-            top_limb
-        } else {
-            limbs.len() - 1
-        };
-        let mut idx = 0usize;
-        while idx <= end {
-            let mask = if idx == top_limb {
-                if top_rem == 0 {
-                    0u64
-                } else {
-                    (1u64 << top_rem) - 1
-                }
-            } else {
-                0xffff_ffffu64
-            };
-            let v = ((!u64::from(limbs[idx])) & mask) + c;
-            limbs[idx] = (v & mask) as u32;
-            c = if idx == top_limb {
-                if top_rem == 0 { 0 } else { v >> top_rem }
-            } else {
-                v >> 32
-            };
-            idx += 1;
-        }
-    }
-
-    let mut top: i32 = -1;
-    let mut idx = if top_limb < limbs.len() {
-        top_limb
-    } else {
-        limbs.len() - 1
-    };
-    loop {
-        if limbs[idx] != 0 {
-            top = (idx as i32) * 32 + (31 - limbs[idx].leading_zeros() as i32);
-            break;
-        }
-        if idx == 0 {
-            break;
-        }
-        idx -= 1;
-    }
-    if top < 0 {
-        return (n, 0.0, 0.0);
-    }
-
-    let extract53 = |hi_bit: i32| -> u64 {
-        let mut out = 0u64;
-        let mut k = 0i32;
-        while k < 53 {
-            out = (out << 1) | u64::from(get_bit(&limbs, hi_bit - k));
-            k += 1;
-        }
-        out
-    };
-    let hi53 = extract53(top);
-    let lo53 = extract53(top - 53);
-    let mut f_hi = (hi53 as f64) * pow2_f64(top - 52 - frac_bits);
-    let mut f_lo = (lo53 as f64) * pow2_f64(top - 105 - frac_bits);
-    if neg {
-        f_hi = -f_hi;
-        f_lo = -f_lo;
-    }
-    let p_hi = f_hi * PIO2_HI;
-    let p_lo = fma_f64(f_hi, PIO2_HI, -p_hi) + f_hi * PIO2_LO + f_lo * PIO2_HI;
-    let y0 = p_hi + p_lo;
-    let y1 = (p_hi - y0) + p_lo;
-    (n, y0, y1)
-}
-
-/// fdlibm/Sun `kernel_tan(x, y, iy)` on `[-pi/4, pi/4]` (`iy = 1` for `tan`, `-1` for `-cot`).
-fn kernel_tan(mut x: f64, mut y: f64, iy: i32) -> f64 {
-    const PIO4: f64 = 7.85398163397448278999e-01;
-    const PIO4LO: f64 = 3.06161699786838301793e-17;
-    const T: [f64; 13] = [
-        3.33333333333334091986e-01,
-        1.33333333333201242699e-01,
-        5.39682539762260521377e-02,
-        2.18694882948595424599e-02,
-        8.86323982359930005737e-03,
-        3.59207910759131235356e-03,
-        1.45620945432529025516e-03,
-        5.88041240820264096874e-04,
-        2.46463134818469906812e-04,
-        7.81794442939557092300e-05,
-        7.14072491382608190305e-05,
-        -1.85586374855275456654e-05,
-        2.59073051863633712884e-05,
-    ];
-
-    let hx = x.to_bits();
-    let ix = ((hx >> 32) as u32) & 0x7fff_ffff;
-    if ix < 0x3e30_0000 {
-        // |x| < 2^-28
-        if iy == 1 {
-            return x;
-        }
-        let z = f64::from_bits(x.to_bits() & 0xffff_ffff_0000_0000);
-        let v = y - (z - x);
-        let a = -1.0 / x;
-        let t = f64::from_bits(a.to_bits() & 0xffff_ffff_0000_0000);
-        let s = 1.0 + t * z;
-        return t + a * (s + t * v);
-    }
-    if ix >= 0x3fe5_9428 {
-        // |x| >= 0.6744: reflect across pi/4 for high precision near pi/4.
-        if x < 0.0 {
-            x = -x;
-            y = -y;
-        }
-        x = (PIO4 - x) + (PIO4LO - y);
-        y = 0.0;
-    }
-    let z = x * x;
-    let w = z * z;
-    let r = T[1] + w * (T[3] + w * (T[5] + w * (T[7] + w * (T[9] + w * T[11]))));
-    let v = z * (T[2] + w * (T[4] + w * (T[6] + w * (T[8] + w * (T[10] + w * T[12])))));
-    let s = z * x;
-    let r = (y + z * (s * (r + v) + y)) + T[0] * s;
-    let w = x + r;
-    if ix >= 0x3fe5_9428 {
-        let vf = iy as f64;
-        let res = vf - 2.0 * (x - (w * w / (w + vf) - r));
-        return if (hx >> 63) != 0 { -res } else { res };
-    }
-    if iy == 1 {
-        return w;
-    }
-    // Extra-precision `-1 / (x + r)` for odd quadrants near `±pi/2`.
-    let z = f64::from_bits(w.to_bits() & 0xffff_ffff_0000_0000);
-    let v = r - (z - x);
-    let a = -1.0 / w;
-    let t = f64::from_bits(a.to_bits() & 0xffff_ffff_0000_0000);
-    let s = 1.0 + t * z;
-    t + a * (s + t * v)
-}
-
-/// Accurate `f64::tan` using fdlibm `kernel_tan` with Cody-Waite fast path and
-/// Payne-Hanek large-argument range reduction (`<= 1 ULP` across all finite `f64`).
-pub(crate) fn tan_f64(x: f64) -> f64 {
-    const PIO4: f64 = 7.85398163397448278999e-01;
-    const INV_PIO2: f64 = 6.36619772367581382433e-01; // 2 / pi
-    const PIO2_1: f64 = 1.57079632673412561417e+00;
-    const PIO2_1T: f64 = 6.07710050650619224932e-11;
-    const PIO2_2: f64 = 6.07710050630396597660e-11;
-    const PIO2_2T: f64 = 2.02226624879595063154e-21;
-    const PIO2_3: f64 = 2.02226624871116645580e-21;
-    const PIO2_3T: f64 = 8.47842766036889956997e-32;
-    const CW_LIMIT: f64 = 823_549.0; // ~2^19 * (pi/2)
-
-    if x == 0.0 || x.is_nan() {
-        return x;
-    }
-    if x.is_infinite() {
-        return f64::NAN;
-    }
-    let ax = x.abs();
-    if ax <= PIO4 {
-        return kernel_tan(x, 0.0, 1);
-    }
-    let neg = x.is_sign_negative();
-    let (n, y0, y1) = if ax < CW_LIMIT {
-        let fn_val = (ax * INV_PIO2 + 0.5).floor();
-        let n = fn_val as i32;
-        let mut t = ax - fn_val * PIO2_1;
-        let mut w = fn_val * PIO2_1T;
-        let mut r = t - w;
-        if r.abs() < ax * pow2_f64(-19) {
-            let prev_t = t;
-            w = fn_val * PIO2_2;
-            t = prev_t - w;
-            w = fn_val * PIO2_2T - ((prev_t - t) - w);
-            r = t - w;
-            if r.abs() < prev_t.abs() * pow2_f64(-19) {
-                let prev_t2 = t;
-                w = fn_val * PIO2_3;
-                t = prev_t2 - w;
-                w = fn_val * PIO2_3T - ((prev_t2 - t) - w);
-                r = t - w;
-            }
-        }
-        let y0 = r;
-        let y1 = (t - y0) - w;
-        if y0.abs() < pow2_f64(-35) {
-            rem_pio2_large(ax)
-        } else {
-            (n, y0, y1)
-        }
-    } else {
-        rem_pio2_large(ax)
-    };
-    let res = kernel_tan(y0, y1, 1 - ((n & 1) << 1));
-    if neg { -res } else { res }
 }

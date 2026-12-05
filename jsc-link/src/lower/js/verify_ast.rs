@@ -27,8 +27,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use mires_jsast::jsast::{ArrowBody, BinOp, Expr, Stmt, SwitchCase};
 use rcgjs_object::item::JsName;
-use rcgjs_object::jsast::{ArrowBody, BinOp, Expr, Stmt, SwitchCase};
 
 use super::i64_pair::{
     HELPER_BITS_TO_F64, HELPER_DIV, HELPER_DIVREM, HELPER_F2I, HELPER_F64_TO_BITS, HELPER_HI,
@@ -1350,7 +1350,9 @@ fn is_pure_leaf_rt_helper(member: &str) -> bool {
             | "deref"
             | "write"
             | "addr"
+            | "addr_diff"
             | "ptr_align_mask"
+            | "ptr_is_null"
             | "tail_ref"
             | "sfp"
             | "slice_from_parts"
@@ -1395,7 +1397,7 @@ fn is_pure_leaf_rt_helper(member: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgjs_object::jsast;
+    use mires_jsast::jsast;
 
     fn verify(stmt: &Stmt) -> Result<(), Vec<AstVerifyError>> {
         verify_decl(stmt, &VerifyConfig::default())

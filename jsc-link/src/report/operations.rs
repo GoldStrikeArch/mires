@@ -45,7 +45,7 @@ fn type_id(ty: TypeId) -> String {
 }
 
 fn location(out: &mut String, interns: &Interns, source: Option<SourceFactId>) {
-    let Some(source) = source.and_then(|id| interns.source_facts.get(id.0 as usize)) else {
+    let Some(source) = source.and_then(|id| interns.source_fact(id)) else {
         out.push_str("null");
         return;
     };

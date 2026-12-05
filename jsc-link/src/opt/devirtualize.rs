@@ -757,8 +757,8 @@ impl<'a> PlanCx<'a> {
     /// Reuses an existing `StrId` in `caller_interns` if present, or schedules `target` to be
     /// interned into the caller's universe when applying the rewrite (cross-crate devirtualization).
     fn resolve_target_name(&self, target: &str) -> TargetName {
-        match self.caller_interns.strings.iter().position(|s| s == target) {
-            Some(position) => TargetName::Existing(StrId(position as u32)),
+        match self.caller_interns.str_id(target) {
+            Some(id) => TargetName::Existing(id),
             None => TargetName::Intern(target.to_owned()),
         }
     }
@@ -1159,7 +1159,7 @@ mod tests {
             .get(&JsName::new("f".to_owned()))
             .and_then(|f| f.as_ref().ok())
             .expect("f");
-        let g = interns.strings.iter().position(|s| s == "g").unwrap() as u32;
+        let g = interns.str_id("g").unwrap().0;
         let direct = f.blocks.iter().flat_map(|b| b.all_ops()).any(|op| {
             matches!(
                 &op.kind,
@@ -1249,7 +1249,7 @@ mod tests {
             .expect("f after")
             .clone();
 
-        let g_str = StrId(interns.strings.iter().position(|s| s == "g").unwrap() as u32);
+        let g_str = interns.str_id("g").unwrap();
         let callees = BTreeMap::from([(g_str, &g_func)]);
         let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
             Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
@@ -1421,10 +1421,7 @@ mod tests {
     fn cross_crate_virtual_call_interns_target_into_caller() {
         // Caller's `Interns` does NOT intern `concrete_method` beforehand.
         let caller_interns = Arc::new(dyn_interns());
-        assert!(!caller_interns
-            .strings
-            .iter()
-            .any(|s| s == "concrete_method"));
+        assert!(!caller_interns.contains_str("concrete_method"));
 
         let mut b = FuncBuilder::new(
             item(10),

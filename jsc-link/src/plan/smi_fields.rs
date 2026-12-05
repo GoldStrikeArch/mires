@@ -18,15 +18,13 @@ use rcgjs_object::jir::types::{
     TypeTable,
 };
 
-use super::enum_repr::{lookup_desc, peel_global, walk_type_id};
+use crate::analysis::type_escape::{lookup_desc, peel_global, TypeEscapeAudit, TypeEscapeFlags};
 
 /// Mutable scan state accumulated across live MIR items for `smi_u32_fields` selection.
 #[derive(Default)]
 pub(crate) struct SmiScanState {
-    bad_structs: BTreeSet<TypeId>,
     bad_fields: BTreeSet<(TypeId, u32)>,
     high_bit_structs: BTreeSet<TypeId>,
-    visited_bad: BTreeSet<TypeId>,
     /// Pointer+length identity of the currently scanned function's `locals` slice.
     cur_locals: Option<(usize, usize)>,
     /// Pointer identity of the currently scanned item's `TypeTable`.
@@ -200,18 +198,12 @@ impl SmiScanState {
 
     /// Marks every struct reachable from a `Static` item's type as ineligible for Smi storage.
     pub(crate) fn record_static(
-        &mut self,
         ty: TypeId,
         interns: &Interns,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
+        audit: &mut TypeEscapeAudit,
     ) {
-        walk_type_id(
-            ty,
-            interns,
-            global_types,
-            &mut self.bad_structs,
-            &mut self.visited_bad,
-        );
+        audit.mark_closure(ty, TypeEscapeFlags::STATIC_INIT, interns, global_types);
     }
 
     /// Disqualifies structs participating in non-trivial `Transmute` or `PtrToPtr` casts.
@@ -220,10 +212,11 @@ impl SmiScanState {
         kind: CastKind,
         op: &Operand,
         result: TypeId,
-        local: &TypeTable,
         interns: &Interns,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
+        audit: &mut TypeEscapeAudit,
     ) {
+        let local = &interns.types;
         self.sync_table(local);
         self.record_const_memory_operand(op, local, global_types);
         let bad_cast = match kind {
@@ -236,20 +229,8 @@ impl SmiScanState {
             _ => false,
         };
         if bad_cast {
-            walk_type_id(
-                op.ty,
-                interns,
-                global_types,
-                &mut self.bad_structs,
-                &mut self.visited_bad,
-            );
-            walk_type_id(
-                result,
-                interns,
-                global_types,
-                &mut self.bad_structs,
-                &mut self.visited_bad,
-            );
+            audit.mark_closure(op.ty, TypeEscapeFlags::TRANSMUTED, interns, global_types);
+            audit.mark_closure(result, TypeEscapeFlags::TRANSMUTED, interns, global_types);
         }
     }
 
@@ -304,8 +285,10 @@ impl SmiScanState {
         locals: &[Local],
         local: &TypeTable,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
+        audit: &mut TypeEscapeAudit,
     ) {
         self.sync_function(locals, local);
+        audit.mark_direct(place.ty, TypeEscapeFlags::RAW_PTR_TAKEN);
         walk_place_struct_fields(place, locals, local, global_types, |struct_ty, field| {
             self.bad_fields.insert((struct_ty, field));
         });
@@ -315,10 +298,11 @@ impl SmiScanState {
     pub(crate) fn record_call(
         &mut self,
         call: &Call,
-        local: &TypeTable,
         interns: &Interns,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
+        audit: &mut TypeEscapeAudit,
     ) {
+        let local = &interns.types;
         self.sync_table(local);
         if call.destination.projection.is_empty() {
             self.high_bit_locals.remove(&call.destination.local);
@@ -350,20 +334,13 @@ impl SmiScanState {
                 )));
         if is_smi_raw_call {
             for arg in &call.arguments {
-                walk_type_id(
-                    arg.ty,
-                    interns,
-                    global_types,
-                    &mut self.bad_structs,
-                    &mut self.visited_bad,
-                );
+                audit.mark_closure(arg.ty, TypeEscapeFlags::TRANSMUTED, interns, global_types);
             }
-            walk_type_id(
+            audit.mark_closure(
                 call.destination.ty,
+                TypeEscapeFlags::TRANSMUTED,
                 interns,
                 global_types,
-                &mut self.bad_structs,
-                &mut self.visited_bad,
             );
         }
     }
@@ -372,14 +349,13 @@ impl SmiScanState {
     pub(crate) fn select(
         &self,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
-        excluded_enums: &BTreeSet<TypeId>,
+        audit: &TypeEscapeAudit,
     ) -> BTreeSet<(TypeId, u32)> {
         let mut out = BTreeSet::new();
         for (&id, desc) in global_types {
             if desc.js.peeled != id
                 || !self.high_bit_structs.contains(&id)
-                || excluded_enums.contains(&id)
-                || self.bad_structs.contains(&id)
+                || audit.is_smi_disqualified(id)
                 || desc.meta.abi == NominalAbi::C
                 || desc.meta.boundary != PinnedBoundary::None
                 || desc.meta.candidate.is_special_repr()
@@ -760,8 +736,12 @@ mod tests {
             &local,
             &global,
         );
-        let selected = state.select(&global, &BTreeSet::new());
+        let selected = state.select(&global, &TypeEscapeAudit::default());
         assert_eq!(selected, BTreeSet::from([(NODE, 0), (NODE, 1)]));
+
+        let mut transmuted = TypeEscapeAudit::default();
+        transmuted.mark_direct(NODE, TypeEscapeFlags::TRANSMUTED);
+        assert!(state.select(&global, &transmuted).is_empty());
 
         // Overwriting `_1 = 0u32` clears its high-bit status; subsequent field assign does not mark.
         let mut overwritten = SmiScanState::default();
@@ -802,7 +782,9 @@ mod tests {
             &local,
             &global,
         );
-        assert!(overwritten.select(&global, &BTreeSet::new()).is_empty());
+        assert!(overwritten
+            .select(&global, &TypeEscapeAudit::default())
+            .is_empty());
     }
 
     #[test]
@@ -830,7 +812,7 @@ mod tests {
             &local,
             &global,
         );
-        let selected = state.select(&global, &BTreeSet::new());
+        let selected = state.select(&global, &TypeEscapeAudit::default());
         assert_eq!(selected, BTreeSet::from([(NODE, 0), (NODE, 1)]));
     }
 }

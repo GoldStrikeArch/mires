@@ -487,7 +487,6 @@ fn body_round_trips_and_verifies() {
         postcard::from_bytes(&table_bytes).expect("deserialize interns");
     assert_eq!(decoded_interns.types, interns.types);
     assert_eq!(decoded_interns.strings, interns.strings);
-    decoded_interns.rebuild_indices();
     assert_eq!(
         decoded_interns.intern_str("callee$h1"),
         interns.intern_str("callee$h1")
@@ -895,7 +894,7 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
 
 #[test]
 fn schema_v26_boundary_kind_verifies_and_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 29);
+    assert_eq!(super::JIR_SCHEMA, 30);
 
     let mut table = TypeTable::new();
     let i32_desc = scalar(
@@ -1186,10 +1185,10 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
     };
 
     for (id, cand) in [
-        (2, RepresentationCandidate::LinkedHashMap),
-        (3, RepresentationCandidate::IndexMap),
-        (4, RepresentationCandidate::IndexSet),
-        (5, RepresentationCandidate::MapIter),
+        (2, RepresentationCandidate::Box),
+        (3, RepresentationCandidate::Vec),
+        (4, RepresentationCandidate::String),
+        (5, RepresentationCandidate::BTreeMap),
     ] {
         table.insert(mk_struct(id, cand));
     }
@@ -1252,9 +1251,9 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
     bad_enum_cand.insert(mk_struct(10, RepresentationCandidate::StructuralEqEnum));
     assert!(bad_enum_cand.verify().is_err());
 
-    // Negative: LinkedHashMap on a primitive must be rejected.
+    // Negative: StructuralEqEnum on a primitive must be rejected.
     let mut bad_prim = i32_desc;
-    bad_prim.meta.candidate = RepresentationCandidate::LinkedHashMap;
+    bad_prim.meta.candidate = RepresentationCandidate::StructuralEqEnum;
     let mut bad_prim_table = TypeTable::new();
     bad_prim_table.insert(bad_prim);
     assert!(bad_prim_table.verify().is_err());
@@ -1263,11 +1262,6 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
 impl Interns {
     /// The id already interned for `value`, for tests that hold an immutable table.
     fn string_index_for_test(&self, value: &str) -> super::interns::StrId {
-        let position = self
-            .strings
-            .iter()
-            .position(|candidate| candidate == value)
-            .expect("string was interned");
-        super::interns::StrId(position as u32)
+        self.str_id(value).expect("string was interned")
     }
 }

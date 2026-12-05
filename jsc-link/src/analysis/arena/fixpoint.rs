@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::jir::repr::{CellId, Func, OpKind, RBlockId, RTerm, ValueId};
+use mires_jir_ssa::repr::{CellId, Func, OpKind, RBlockId, RTerm, ValueId};
 use rcgjs_object::jir::semantic::{
     CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, ItemId, StandardOperation,
 };

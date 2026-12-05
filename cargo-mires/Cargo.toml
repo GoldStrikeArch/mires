@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 flate2.workspace = true
-mires-bindgen = { path = "../mires-bindgen" }
+mires-bindgen = { path = "../ecosystem/mires-bindgen" }
 mires-config = { path = "../mires-config", features = ["serde", "sysroot"] }
 serde.workspace = true
 serde_json.workspace = true

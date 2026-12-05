@@ -45,7 +45,6 @@ macro_rules! reasons {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Decline {
     Boundary(BoundaryDecline),
-    Cost(CostDecline),
     Version(VersionDecline),
     Proof(ProofDecline),
     Encode(EncodeDecline),
@@ -58,7 +57,6 @@ impl Decline {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Boundary(inner) => inner.code(),
-            Self::Cost(inner) => inner.code(),
             Self::Version(inner) => inner.code(),
             Self::Proof(inner) => inner.code(),
             Self::Encode(inner) => inner.code(),
@@ -71,7 +69,6 @@ impl Decline {
     pub fn category(&self) -> &'static str {
         match self {
             Self::Boundary(_) => "boundary",
-            Self::Cost(_) => "cost",
             Self::Version(_) => "version",
             Self::Proof(_) => "proof",
             Self::Encode(_) => "encode",
@@ -84,7 +81,6 @@ impl Decline {
     pub fn catalog() -> Vec<Decline> {
         let mut all = Vec::new();
         all.extend(BoundaryDecline::ALL.iter().copied().map(Decline::Boundary));
-        all.extend(CostDecline::catalog().into_iter().map(Decline::Cost));
         all.extend(VersionDecline::catalog().into_iter().map(Decline::Version));
         all.extend(ProofDecline::ALL.iter().copied().map(Decline::Proof));
         all.extend(EncodeDecline::catalog().into_iter().map(Decline::Encode));
@@ -98,7 +94,6 @@ impl fmt::Display for Decline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Boundary(inner) => inner.fmt(f),
-            Self::Cost(inner) => inner.fmt(f),
             Self::Version(inner) => inner.fmt(f),
             Self::Proof(inner) => inner.fmt(f),
             Self::Encode(inner) => inner.fmt(f),
@@ -135,76 +130,6 @@ reasons! {
 pub enum SignatureSlot {
     Result,
     Argument(u16),
-}
-
-/// A cost gate declined.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum CostDecline {
-    RegionNoShrink,
-    RegionNoShrinkBytes {
-        members: Vec<String>,
-        old_bytes: u64,
-        new_bytes: u64,
-    },
-    NoImprovement {
-        before: u64,
-        after: u64,
-    },
-    Budget {
-        budget: String,
-    },
-}
-
-impl CostDecline {
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::RegionNoShrink => "cost.region-no-shrink",
-            Self::RegionNoShrinkBytes { .. } => "cost.region-no-shrink-bytes",
-            Self::NoImprovement { .. } => "cost.no-improvement",
-            Self::Budget { .. } => "cost.budget",
-        }
-    }
-
-    pub fn catalog() -> Vec<CostDecline> {
-        vec![
-            CostDecline::RegionNoShrink,
-            CostDecline::RegionNoShrinkBytes {
-                members: vec!["a".to_owned(), "b".to_owned()],
-                old_bytes: 1,
-                new_bytes: 1,
-            },
-            CostDecline::NoImprovement {
-                before: 1,
-                after: 1,
-            },
-            CostDecline::Budget {
-                budget: "inline-bytes".to_owned(),
-            },
-        ]
-    }
-}
-
-impl fmt::Display for CostDecline {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RegionNoShrink => {
-                f.write_str("native region does not shrink the complete reachable item graph")
-            }
-            Self::RegionNoShrinkBytes {
-                members,
-                old_bytes,
-                new_bytes,
-            } => write!(
-                f,
-                "native region [{}] does not shrink the complete reachable item graph ({old_bytes} -> {new_bytes} bytes)",
-                members.join(", ")
-            ),
-            Self::NoImprovement { before, after } => {
-                write!(f, "does not improve ({before} -> {after})")
-            }
-            Self::Budget { budget } => write!(f, "the `{budget}` budget is exhausted"),
-        }
-    }
 }
 
 /// Clone and ABI versioning declines.
@@ -670,7 +595,6 @@ pub enum OpClass {
     Drop,
     Cast,
     Host,
-    Template,
     Unsize,
     Vtable,
     Static,
@@ -692,7 +616,6 @@ impl OpClass {
         Self::Drop,
         Self::Cast,
         Self::Host,
-        Self::Template,
         Self::Unsize,
         Self::Vtable,
         Self::Static,
@@ -713,7 +636,6 @@ impl OpClass {
             Self::Drop => "lower.jir-drop",
             Self::Cast => "lower.jir-cast",
             Self::Host => "lower.jir-host",
-            Self::Template => "lower.jir-template",
             Self::Unsize => "lower.jir-unsize",
             Self::Vtable => "lower.jir-vtable",
             Self::Static => "lower.jir-static",
@@ -735,7 +657,6 @@ impl OpClass {
             Self::Drop => "drop",
             Self::Cast => "cast",
             Self::Host => "host",
-            Self::Template => "template",
             Self::Unsize => "unsize",
             Self::Vtable => "vtable",
             Self::Static => "static",
@@ -831,15 +752,6 @@ mod tests {
             })
             .to_string(),
             "block 1 terminator: unsupported `Yield` terminator"
-        );
-        assert_eq!(
-            Decline::Cost(CostDecline::RegionNoShrinkBytes {
-                members: vec!["a".to_owned(), "b".to_owned()],
-                old_bytes: 966890,
-                new_bytes: 966890,
-            })
-            .to_string(),
-            "native region [a, b] does not shrink the complete reachable item graph (966890 -> 966890 bytes)"
         );
     }
 

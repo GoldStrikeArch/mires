@@ -17,19 +17,19 @@
 
 use std::collections::BTreeMap;
 
+use mires_jir_ssa::repr::{
+    CellId, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
+};
+use mires_jsast::jsast::{self, BinOp, Expr, Loc, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::repr::{
-    CellId, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
-};
 use rcgjs_object::jir::semantic::{BinaryOp, CoroutineDesugaring, CoroutineKind, TypeId};
 use rcgjs_object::jir::types::{EnumRepr, FieldKey, IntRepr, NominalForm, PointerForm, TypeKind};
-use rcgjs_object::jsast::{self, BinOp, Expr, Loc, Stmt};
-use rcgjs_object::ptr;
 use structurizer::{Label, Region, Scrut, Test, TmpId};
 
-use super::super::plan::{self, BlockPayload, CopyOperand, OpRef, RScrut};
+use super::super::plan::{self, BlockPayload, CopyOperand, RScrut};
 use super::call::Lowered;
 use super::place::JsPlace;
 use super::value::{self, resign};
@@ -162,16 +162,18 @@ impl Emitter<'_, '_> {
                 let ty = self.cx.scrut_ty(&value);
                 if self.cx.is_i64_ty(ty.ty) && ty.tag_enum.is_none() {
                     if let RScrut::Value { value: val_id, .. } = value {
-                        let (lo, hi) = self.cx.pair_of(val_id)?;
-                        self.tmps.insert(tmp.0, Some(ty));
-                        let (dst_lo, dst_hi) = super::i64_pair::pair_names(&tmp_name(tmp));
-                        return Ok(with_loc(
-                            loc,
-                            vec![
-                                jsast::assign_stmt(jsast::id(dst_lo), lo),
-                                jsast::assign_stmt(jsast::id(dst_hi), hi),
-                            ],
-                        ));
+                        if self.cx.is_i64_pair_value(val_id) {
+                            let (lo, hi) = self.cx.pair_of(val_id)?;
+                            self.tmps.insert(tmp.0, Some(ty));
+                            let (dst_lo, dst_hi) = super::i64_pair::pair_names(&tmp_name(tmp));
+                            return Ok(with_loc(
+                                loc,
+                                vec![
+                                    jsast::assign_stmt(jsast::id(dst_lo), lo),
+                                    jsast::assign_stmt(jsast::id(dst_hi), hi),
+                                ],
+                            ));
+                        }
                     }
                 }
                 let (expr, ty) = self.cx.scrutinee(&value)?;
@@ -256,7 +258,12 @@ impl Emitter<'_, '_> {
             return Ok(None);
         }
         let pair = match scrut {
-            Scrut::Payload(RScrut::Value { value, .. }) => self.cx.pair_of(*value)?,
+            Scrut::Payload(RScrut::Value { value, .. }) => {
+                if !self.cx.is_i64_pair_value(*value) {
+                    return Ok(None);
+                }
+                self.cx.pair_of(*value)?
+            }
             Scrut::Tmp(tmp) => {
                 let (lo, hi) = super::i64_pair::pair_names(&tmp_name(*tmp));
                 (jsast::id(lo), jsast::id(hi))
@@ -982,12 +989,14 @@ impl<'a> JsCx<'a> {
                 {
                     if let Some(OpKind::Discriminant(base)) = self.def_of(value).map(|op| &op.kind)
                     {
-                        if let Some(shape) = self.virtual_sentinel_shape(*base) {
-                            Some((shape.ty, shape.err_variant, shape.ok_variant))
-                        } else if let Some(shape) = self.virtual_niche_product_shape(*base) {
-                            Some((shape.ty, shape.none_variant, shape.some_variant))
-                        } else {
-                            None
+                        match self.special_value(*base) {
+                            Some(super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                                Some((vs.shape.ty, vs.shape.err_variant, vs.shape.ok_variant))
+                            }
+                            Some(super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                                Some((vnp.shape.ty, vnp.shape.none_variant, vnp.shape.some_variant))
+                            }
+                            _ => None,
                         }
                     } else {
                         None
@@ -1014,7 +1023,21 @@ impl<'a> JsCx<'a> {
     /// The expression a scrutinee tests and its type.
     pub fn scrutinee(&mut self, scrutinee: &RScrut) -> Res<(Expr, ScrutTy)> {
         let expr = match *scrutinee {
-            RScrut::Value { value, .. } => self.expr_of(value)?,
+            RScrut::Value { value, .. } => {
+                if let Some(&(source, scrut_signed)) = self.ptr_to_int().switch_zero_eqs.get(&value)
+                {
+                    let ptr_expr = self.expr_of(source.ptr)?;
+                    let addr_call =
+                        jsast::rt_call("addr", vec![ptr_expr, jsast::num(source.stride as f64)]);
+                    if scrut_signed {
+                        jsast::i32_wrap(addr_call)
+                    } else {
+                        jsast::u32_wrap(addr_call)
+                    }
+                } else {
+                    self.expr_of(value)?
+                }
+            }
             RScrut::Invoke(block) => jsast::id(
                 self.plan
                     .invoke_names
@@ -1036,73 +1059,65 @@ impl<'a> JsCx<'a> {
     pub fn payload(&mut self, payload: &BlockPayload) -> Res<Vec<Stmt>> {
         let mut out = Vec::new();
         let mut last: Option<Loc> = None;
-        for op_ref in &payload.ops {
-            let op = self.op(*op_ref)?;
-            self.at(op.origin);
-            let mut stmts = match op.kind {
-                OpKind::CellAlloc(cell)
-                    if self
-                        .plan
-                        .fresh_allocs
-                        .contains(&(op_ref.block, op_ref.index)) =>
-                {
-                    self.fresh_container(cell)?
-                }
-                _ => self.op_stmts(op)?,
-            };
-            let block = &self.func.blocks[op_ref.block];
-            if block.is_invoke_op(op_ref.index as usize) {
-                let success =
-                    self.plan.invoke_names.get(&block.id).ok_or_else(|| {
+        if let BlockPayload::Block { id, op_count, .. } = *payload {
+            for index in 0..op_count {
+                let op = self.op(id, index)?;
+                self.at(op.origin);
+                let mut stmts = match op.kind {
+                    OpKind::CellAlloc(cell) if self.plan.fresh_allocs.contains(&(id, index)) => {
+                        self.fresh_container(cell)?
+                    }
+                    _ => self.op_stmts(op)?,
+                };
+                let block = &self.func.blocks[id];
+                if block.is_invoke_op(index as usize) {
+                    let success = self.plan.invoke_names.get(&block.id).ok_or_else(|| {
                         decline(OpClass::Terminator, "invoke control name missing")
                     })?;
-                let exception =
-                    self.plan.exception_name.as_ref().ok_or_else(|| {
+                    let exception = self.plan.exception_name.as_ref().ok_or_else(|| {
                         decline(OpClass::Terminator, "invoke exception name missing")
                     })?;
-                let binding = self
-                    .plan
-                    .catch_name
-                    .as_ref()
-                    .ok_or_else(|| decline(OpClass::Terminator, "invoke catch name missing"))?;
-                let mut body = Vec::new();
-                self.mark(&mut body, &mut None, self.op_loc(op));
-                body.append(&mut stmts);
-                body.push(jsast::assign_stmt(jsast::id(success), jsast::num(1.0)));
-                let mut handler = vec![jsast::if_(
-                    jsast::rt_call("is_abort", vec![jsast::id(binding)]),
-                    vec![jsast::throw(jsast::id(binding))],
-                )];
-                if self.track_panic_unwind {
-                    handler.push(jsast::expr_stmt(jsast::rt_call(
-                        "unwind_enter",
-                        vec![jsast::id(binding)],
-                    )));
+                    let binding =
+                        self.plan.catch_name.as_ref().ok_or_else(|| {
+                            decline(OpClass::Terminator, "invoke catch name missing")
+                        })?;
+                    let mut body = Vec::new();
+                    self.mark(&mut body, &mut None, self.op_loc(op));
+                    body.append(&mut stmts);
+                    body.push(jsast::assign_stmt(jsast::id(success), jsast::num(1.0)));
+                    let mut handler = vec![jsast::if_(
+                        jsast::rt_call("is_abort", vec![jsast::id(binding)]),
+                        vec![jsast::throw(jsast::id(binding))],
+                    )];
+                    if self.track_panic_unwind {
+                        handler.push(jsast::expr_stmt(jsast::rt_call(
+                            "unwind_enter",
+                            vec![jsast::id(binding)],
+                        )));
+                    }
+                    handler.push(jsast::assign_stmt(jsast::id(exception), jsast::id(binding)));
+                    handler.push(jsast::assign_stmt(jsast::id(success), jsast::num(0.0)));
+                    stmts.push(Stmt::TryCatch {
+                        body,
+                        binding: binding.clone(),
+                        handler,
+                    });
                 }
-                handler.push(jsast::assign_stmt(jsast::id(exception), jsast::id(binding)));
-                handler.push(jsast::assign_stmt(jsast::id(success), jsast::num(0.0)));
-                stmts.push(Stmt::TryCatch {
-                    body,
-                    binding: binding.clone(),
-                    handler,
-                });
+                if stmts.is_empty() {
+                    continue;
+                }
+                self.mark(&mut out, &mut last, self.op_loc(op));
+                out.extend(stmts);
             }
-            if stmts.is_empty() {
-                continue;
-            }
-            self.mark(&mut out, &mut last, self.op_loc(op));
-            out.extend(stmts);
-        }
-        // What the block's terminator runs before it transfers control: a thrown value, and the
-        // returned value parked for the `Region::Return` that follows.
-        if let Some(block) = payload.block {
-            let stmts = self.term_stmts(block)?;
+            // What the block's terminator runs before it transfers control: a thrown value, and the
+            // returned value parked for the `Region::Return` that follows.
+            let stmts = self.term_stmts(id)?;
             if !stmts.is_empty() {
-                self.mark(&mut out, &mut last, self.term_loc(block));
+                self.mark(&mut out, &mut last, self.term_loc(id));
                 out.extend(stmts);
             }
         }
-        if let Some(edge) = payload.edge {
+        if let Some(edge) = payload.edge() {
             if let Some(copies) = self.plan.copies.get(&edge) {
                 for copy in copies {
                     // An expression fused into an edge assignment has no standalone op marker.
@@ -1123,7 +1138,7 @@ impl<'a> JsCx<'a> {
         // An empty self-loop still executes its backedge. Its marker belongs
         // on the recovered loop header rather than an absent body statement.
         if out.is_empty() {
-            if let Some(block) = payload.block {
+            if let BlockPayload::Block { id: block, .. } = *payload {
                 if matches!(self.func.blocks[block].term, RTerm::Goto(target, _) if target == block)
                 {
                     self.mark(&mut out, &mut last, self.term_loc(block));
@@ -1146,7 +1161,7 @@ impl<'a> JsCx<'a> {
             if self.plan.physical_slots.contains(&value) {
                 let src = if let Some(bv) = self.byte_view(value) {
                     match copy.src {
-                        CopyOperand::Value(v) => rcgjs_object::ptr::slot(
+                        CopyOperand::Value(v) => mires_jsast::ptr::slot(
                             self.byte_view_base_expr(bv, value)?,
                             self.byte_view_off_expr(v)?,
                         ),
@@ -1163,11 +1178,11 @@ impl<'a> JsCx<'a> {
             }
         }
         let dst_is_i64 = match copy.dst {
-            CopyOperand::Value(v) => self.is_i64_value(v),
+            CopyOperand::Value(v) => self.is_i64_pair_value(v),
             CopyOperand::Temp(_) => false,
         };
         let src_is_i64 = match copy.src {
-            CopyOperand::Value(v) => self.is_i64_value(v),
+            CopyOperand::Value(v) => self.is_i64_pair_value(v),
             CopyOperand::Temp(_) => false,
         };
         if dst_is_i64 || src_is_i64 {
@@ -1192,110 +1207,105 @@ impl<'a> JsCx<'a> {
             out.extend(pair_stmts);
             return Ok(());
         }
-        match (copy.dst, copy.src) {
-            (CopyOperand::Value(dst_v), CopyOperand::Value(src_v))
-                if self.virtual_sentinel_shape(dst_v).is_some() =>
-            {
-                let super::VirtualSentinelRep::Slot { val_var, err_var } =
-                    self.virtual_sentinel(dst_v).expect("checked").rep
-                else {
-                    return Err(decline(
-                        OpClass::Terminator,
-                        "virtual sentinel edge copy target has no slot",
-                    ));
-                };
-                out.extend(self.emit_assign_virtual_sentinel(
-                    &val_var,
-                    err_var.as_deref(),
-                    src_v,
-                )?);
-                return Ok(());
-            }
-            (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v))
-                if self.virtual_sentinel_shape(src_v).is_some() =>
-            {
-                let vs = self.virtual_sentinel(src_v).expect("checked");
-                let dst_val = self.copy_operand_name(copy.dst)?;
-                let dst_err = vs.shape.err_field.map(|_| self.copy_temp_err_var(tmp_idx));
-                out.extend(self.emit_assign_virtual_sentinel(
-                    &dst_val,
-                    dst_err.as_deref(),
-                    src_v,
-                )?);
-                return Ok(());
-            }
-            (CopyOperand::Value(dst_v), CopyOperand::Temp(tmp_idx))
-                if self.virtual_sentinel_shape(dst_v).is_some() =>
-            {
-                let super::VirtualSentinelRep::Slot { val_var, err_var } =
-                    self.virtual_sentinel(dst_v).expect("checked").rep
-                else {
-                    return Err(decline(
-                        OpClass::Terminator,
-                        "virtual sentinel edge copy target has no slot",
-                    ));
-                };
-                let src_val = jsast::id(self.copy_operand_name(copy.src)?);
-                out.push(jsast::assign_stmt(jsast::id(val_var), src_val));
-                if let Some(de) = err_var {
-                    let src_err = jsast::id(self.copy_temp_err_var(tmp_idx));
-                    out.push(jsast::assign_stmt(jsast::id(de), src_err));
+        let anchor = match (copy.dst, copy.src) {
+            (CopyOperand::Value(v), _) | (CopyOperand::Temp(_), CopyOperand::Value(v)) => Some(v),
+            (CopyOperand::Temp(_), CopyOperand::Temp(_)) => None,
+        };
+        if let Some(anchor) = anchor {
+            match self.special_value(anchor).cloned() {
+                Some(super::SpecialValueRepr::VirtualSentinel(vs)) => match (copy.dst, copy.src) {
+                    (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
+                        let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual sentinel edge copy target has no slot",
+                            ));
+                        };
+                        out.extend(self.emit_assign_virtual_sentinel(
+                            &val_var,
+                            err_var.as_deref(),
+                            src_v,
+                        )?);
+                        return Ok(());
+                    }
+                    (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
+                        let dst_val = self.copy_operand_name(copy.dst)?;
+                        let dst_err = vs
+                            .shape
+                            .err_field
+                            .map(|_| self.copy_temp_lane_var(tmp_idx, 1));
+                        out.extend(self.emit_assign_virtual_sentinel(
+                            &dst_val,
+                            dst_err.as_deref(),
+                            src_v,
+                        )?);
+                        return Ok(());
+                    }
+                    (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
+                        let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual sentinel edge copy target has no slot",
+                            ));
+                        };
+                        let src_val = jsast::id(self.copy_operand_name(copy.src)?);
+                        out.push(jsast::assign_stmt(jsast::id(val_var), src_val));
+                        if let Some(de) = err_var {
+                            let src_err = jsast::id(self.copy_temp_lane_var(tmp_idx, 1));
+                            out.push(jsast::assign_stmt(jsast::id(de), src_err));
+                        }
+                        return Ok(());
+                    }
+                    (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
+                },
+                Some(super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                    match (copy.dst, copy.src) {
+                        (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
+                            let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep else {
+                                return Err(decline(
+                                    OpClass::Terminator,
+                                    "virtual niche product edge copy target has no slot",
+                                ));
+                            };
+                            out.extend(self.emit_assign_virtual_niche_product(&lane_vars, src_v)?);
+                            return Ok(());
+                        }
+                        (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
+                            let lane_count = vnp.shape.fields() as usize;
+                            let mut dst_lanes = Vec::with_capacity(lane_count);
+                            dst_lanes.push(self.copy_operand_name(copy.dst)?);
+                            for lane_idx in 1..lane_count {
+                                dst_lanes.push(self.copy_temp_lane_var(tmp_idx, lane_idx));
+                            }
+                            out.extend(self.emit_assign_virtual_niche_product(&dst_lanes, src_v)?);
+                            return Ok(());
+                        }
+                        (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
+                            let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep else {
+                                return Err(decline(
+                                    OpClass::Terminator,
+                                    "virtual niche product edge copy target has no slot",
+                                ));
+                            };
+                            let src_primary = jsast::id(self.copy_operand_name(copy.src)?);
+                            out.push(jsast::assign_stmt(
+                                jsast::id(lane_vars[0].clone()),
+                                src_primary,
+                            ));
+                            for (lane_idx, dst_var) in lane_vars.iter().enumerate().skip(1) {
+                                let src_var = self.copy_temp_lane_var(tmp_idx, lane_idx);
+                                out.push(jsast::assign_stmt(
+                                    jsast::id(dst_var.clone()),
+                                    jsast::id(src_var),
+                                ));
+                            }
+                            return Ok(());
+                        }
+                        (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
+                    }
                 }
-                return Ok(());
+                _ => {}
             }
-            (CopyOperand::Value(dst_v), CopyOperand::Value(src_v))
-                if self.virtual_niche_product_shape(dst_v).is_some() =>
-            {
-                let super::VirtualNicheProductRep::Slot { lane_vars } =
-                    self.virtual_niche_product(dst_v).expect("checked").rep
-                else {
-                    return Err(decline(
-                        OpClass::Terminator,
-                        "virtual niche product edge copy target has no slot",
-                    ));
-                };
-                out.extend(self.emit_assign_virtual_niche_product(&lane_vars, src_v)?);
-                return Ok(());
-            }
-            (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v))
-                if self.virtual_niche_product_shape(src_v).is_some() =>
-            {
-                let vnp = self.virtual_niche_product(src_v).expect("checked");
-                let lane_count = vnp.shape.fields() as usize;
-                let mut dst_lanes = Vec::with_capacity(lane_count);
-                dst_lanes.push(self.copy_operand_name(copy.dst)?);
-                for lane_idx in 1..lane_count {
-                    dst_lanes.push(self.copy_temp_niche_lane_var(tmp_idx, lane_idx));
-                }
-                out.extend(self.emit_assign_virtual_niche_product(&dst_lanes, src_v)?);
-                return Ok(());
-            }
-            (CopyOperand::Value(dst_v), CopyOperand::Temp(tmp_idx))
-                if self.virtual_niche_product_shape(dst_v).is_some() =>
-            {
-                let super::VirtualNicheProductRep::Slot { lane_vars } =
-                    self.virtual_niche_product(dst_v).expect("checked").rep
-                else {
-                    return Err(decline(
-                        OpClass::Terminator,
-                        "virtual niche product edge copy target has no slot",
-                    ));
-                };
-                let src_primary = jsast::id(self.copy_operand_name(copy.src)?);
-                out.push(jsast::assign_stmt(
-                    jsast::id(lane_vars[0].clone()),
-                    src_primary,
-                ));
-                for (lane_idx, dst_var) in lane_vars.iter().enumerate().skip(1) {
-                    let src_var = self.copy_temp_niche_lane_var(tmp_idx, lane_idx);
-                    out.push(jsast::assign_stmt(
-                        jsast::id(dst_var.clone()),
-                        jsast::id(src_var),
-                    ));
-                }
-                return Ok(());
-            }
-            _ => {}
         }
         let dst = self.copy_operand_name(copy.dst)?;
         let src = match (copy.dst, copy.src) {
@@ -1350,19 +1360,16 @@ impl<'a> JsCx<'a> {
         self.loc_of(op.origin)
     }
 
-    /// The op an `OpRef` names.
-    fn op(&self, op_ref: OpRef) -> Res<&'a Op> {
+    /// The op at `(block, index)`.
+    fn op(&self, block: RBlockId, index: u32) -> Res<&'a Op> {
         self.func
             .blocks
-            .get(op_ref.block)
-            .and_then(|block| block.op(op_ref.index as usize))
+            .get(block)
+            .and_then(|block| block.op(index as usize))
             .ok_or_else(|| {
                 decline(
                     OpClass::Other,
-                    format!(
-                        "op {} of block {} is out of range",
-                        op_ref.index, op_ref.block.0
-                    ),
+                    format!("op {index} of block {} is out of range", block.0),
                 )
             })
     }
@@ -1581,10 +1588,16 @@ impl<'a> JsCx<'a> {
         if let Some(stmts) = self.try_sentinel_or_virtual_op_stmts(op)? {
             return Ok(stmts);
         }
+        if let Some(stmts) = self.try_pair_array_op_stmts(op)? {
+            return Ok(stmts);
+        }
         if let Some(stmts) = self.try_i64_op_stmts(op)? {
             return Ok(stmts);
         }
         if let Some(stmts) = self.try_physical_lane_op_stmts(op)? {
+            return Ok(stmts);
+        }
+        if let Some(stmts) = self.try_ptr_to_int_op_stmts(op)? {
             return Ok(stmts);
         }
         // A call, an intrinsic, a host operation and a drop are lowered as statements plus a
@@ -1605,6 +1618,137 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    fn try_ptr_to_int_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        let Some(result) = op.result else {
+            return Ok(None);
+        };
+        if self.ptr_to_int().skipped_aliases.contains(&result) {
+            return Ok(Some(Vec::new()));
+        }
+        if let Some(&root_plan) = self.ptr_to_int().roots.get(&result) {
+            return match root_plan {
+                super::ptr::PtrToIntRootPlan::Deferred(_) => Ok(Some(Vec::new())),
+                super::ptr::PtrToIntRootPlan::AlignMask {
+                    source,
+                    mask,
+                    eager_temp,
+                } => {
+                    if self.is_inline(result) {
+                        if !matches!(op.kind, OpKind::Intrinsic { .. }) {
+                            return Ok(Some(Vec::new()));
+                        }
+                        let expr = self.emit_ptr_align_mask_expr(source, mask)?;
+                        if eager_temp {
+                            let (bind, tmp) = self.temp(expr);
+                            self.cache_expr(result, tmp);
+                            return Ok(Some(vec![bind]));
+                        }
+                        self.cache_expr(result, expr);
+                        return Ok(Some(Vec::new()));
+                    }
+                    let expr = self.emit_ptr_align_mask_expr(source, mask)?;
+                    self.bind_scalar_result(result, Vec::new(), expr, false)
+                        .map(Some)
+                }
+            };
+        }
+        if let Some(&info) = self.ptr_to_int().addr_diffs.get(&result) {
+            if self.is_inline(result) {
+                if info.eager_temp {
+                    let expr = self.emit_addr_diff_expr(info)?;
+                    let (bind, tmp) = self.temp(expr);
+                    self.cache_expr(result, tmp);
+                    return Ok(Some(vec![bind]));
+                }
+                if matches!(op.kind, OpKind::Intrinsic { .. }) {
+                    let expr = self.emit_addr_diff_expr(info)?;
+                    self.cache_expr(result, expr);
+                    return Ok(Some(Vec::new()));
+                }
+                return Ok(Some(Vec::new()));
+            }
+            let expr = self.emit_addr_diff_expr(info)?;
+            return self
+                .bind_scalar_result(result, Vec::new(), expr, false)
+                .map(Some);
+        }
+        if let Some(&info) = self.ptr_to_int().addr_zero_eqs.get(&result) {
+            if self.is_inline(result) {
+                if info.eager_temp {
+                    let expr = self.emit_addr_zero_eq_expr(info)?;
+                    let (bind, tmp) = self.temp(expr);
+                    self.cache_expr(result, tmp);
+                    return Ok(Some(vec![bind]));
+                }
+                return Ok(Some(Vec::new()));
+            }
+            let expr = self.emit_addr_zero_eq_expr(info)?;
+            return self
+                .bind_scalar_result(result, Vec::new(), expr, false)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    fn emit_ptr_align_mask_expr(
+        &mut self,
+        source: super::ptr::PtrToIntSource,
+        mask: u32,
+    ) -> Res<Expr> {
+        let ptr_expr = self.expr_of(source.ptr)?;
+        Ok(jsast::rt_call(
+            "ptr_align_mask",
+            vec![
+                ptr_expr,
+                jsast::num(source.stride as f64),
+                jsast::num(f64::from(mask)),
+            ],
+        ))
+    }
+
+    fn emit_addr_diff_expr(&mut self, info: super::ptr::AddrDiffLowering) -> Res<Expr> {
+        let lhs_ptr = self.expr_of(info.lhs_ptr)?;
+        let rhs_ptr = self.expr_of(info.rhs_ptr)?;
+        let mut args = vec![lhs_ptr, rhs_ptr];
+        if info.stride > 1 {
+            args.push(jsast::num(info.stride as f64));
+        }
+        let call = jsast::rt_call("addr_diff", args);
+        Ok(if info.signed {
+            value::simplify_i32_wrap(call)
+        } else {
+            call
+        })
+    }
+
+    fn emit_addr_zero_eq_expr(&mut self, info: super::ptr::AddrZeroEqLowering) -> Res<Expr> {
+        let ptr_expr = self.expr_of(info.ptr)?;
+        let (setup, dup_ptr) = if info.const_u32 == 0 || super::ptr::is_duplicable_ptr(&ptr_expr) {
+            (None, ptr_expr)
+        } else {
+            self.reread(ptr_expr, &[])
+        };
+        let addr_call = jsast::rt_call("addr", vec![dup_ptr, jsast::num(info.stride as f64)]);
+        let wrapped = if info.cmp_signed {
+            jsast::i32_wrap(addr_call)
+        } else {
+            jsast::u32_wrap(addr_call)
+        };
+        let const_expr = if info.cmp_signed {
+            jsast::num(f64::from(info.const_u32 as i32))
+        } else {
+            jsast::num(f64::from(info.const_u32))
+        };
+        let check = super::ptr::simplify_addr_zero_eq(&wrapped, &const_expr)
+            .unwrap_or_else(|| jsast::binary(BinOp::StrictEq, wrapped, const_expr));
+        let result = if info.negated {
+            jsast::not(check)
+        } else {
+            check
+        };
+        Ok(super::ptr::sequenced(setup, result))
+    }
+
     fn try_sentinel_or_virtual_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
         if let OpKind::Drop {
             root: Root::Value(v),
@@ -1613,8 +1757,13 @@ impl<'a> JsCx<'a> {
         } = &op.kind
         {
             if path.is_empty()
-                && (self.virtual_sentinel_shape(*v).is_some()
-                    || self.virtual_niche_product_shape(*v).is_some())
+                && matches!(
+                    self.special_value(*v),
+                    Some(
+                        super::SpecialValueRepr::VirtualSentinel(_)
+                            | super::SpecialValueRepr::VirtualNicheProduct(_)
+                    )
+                )
             {
                 return Ok(Some(Vec::new()));
             }
@@ -1626,8 +1775,8 @@ impl<'a> JsCx<'a> {
             return self.niche_product_call_stmts(op, &shape).map(Some);
         }
         if let Some(result) = op.result {
-            if let Some(vs) = self.virtual_sentinel(result) {
-                match vs.rep {
+            match self.special_value(result).cloned() {
+                Some(super::SpecialValueRepr::VirtualSentinel(vs)) => match vs.rep {
                     super::VirtualSentinelRep::InlineAlias(_)
                     | super::VirtualSentinelRep::InlineConstruct => return Ok(Some(Vec::new())),
                     super::VirtualSentinelRep::Slot { val_var, err_var } => match &op.kind {
@@ -1651,10 +1800,8 @@ impl<'a> JsCx<'a> {
                         }
                         _ => {}
                     },
-                }
-            }
-            if let Some(vnp) = self.virtual_niche_product(result) {
-                match vnp.rep {
+                },
+                Some(super::SpecialValueRepr::VirtualNicheProduct(vnp)) => match vnp.rep {
                     super::VirtualNicheProductRep::InlineAlias(_)
                     | super::VirtualNicheProductRep::InlineConstruct => {
                         return Ok(Some(Vec::new()));
@@ -1675,51 +1822,52 @@ impl<'a> JsCx<'a> {
                         }
                         _ => {}
                     },
-                }
-            }
-            if self.is_virtual_niche_payload(result) {
-                if let OpKind::Field { base, .. } = &op.kind {
-                    let resolved = self.resolve_virtual_niche_product(*base);
-                    if let Some(vnp) = self.virtual_niche_product(resolved) {
-                        if let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep {
-                            let primary = self
-                                .name_of(result)
-                                .ok_or_else(|| {
-                                    decline(
+                },
+                Some(super::SpecialValueRepr::VirtualNichePayload) => {
+                    if let OpKind::Field { base, .. } = &op.kind {
+                        let resolved = self.resolve_virtual_niche_product(*base);
+                        if let Some(vnp) = self.virtual_niche_product(resolved) {
+                            if let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep {
+                                let primary = self
+                                    .name_of(result)
+                                    .ok_or_else(|| {
+                                        decline(
+                                            OpClass::Place,
+                                            "virtual niche payload unwrap has no local name",
+                                        )
+                                    })?
+                                    .to_owned();
+                                let mut dst_lanes = Vec::with_capacity(lane_vars.len());
+                                dst_lanes.push(primary);
+                                for _ in 1..lane_vars.len() {
+                                    dst_lanes.push(self.alloc_temp());
+                                }
+                                let mut stmts = Vec::with_capacity(lane_vars.len());
+                                for (dst, src) in dst_lanes.iter().zip(lane_vars.iter()) {
+                                    stmts.push(jsast::assign_stmt(
+                                        jsast::id(dst.clone()),
+                                        jsast::id(src.clone()),
+                                    ));
+                                }
+                                let lane_exprs = dst_lanes.into_iter().map(jsast::id).collect();
+                                let Some(virt_expr) = value::niche_payload_value(
+                                    self.table,
+                                    self.interns,
+                                    &vnp.shape.payload,
+                                    lane_exprs,
+                                ) else {
+                                    return Err(decline(
                                         OpClass::Place,
-                                        "virtual niche payload unwrap has no local name",
-                                    )
-                                })?
-                                .to_owned();
-                            let mut dst_lanes = Vec::with_capacity(lane_vars.len());
-                            dst_lanes.push(primary);
-                            for _ in 1..lane_vars.len() {
-                                dst_lanes.push(self.alloc_temp());
+                                        "virtual niche payload rebuild failed",
+                                    ));
+                                };
+                                self.bind_tagged_expr(result, virt_expr);
+                                return Ok(Some(stmts));
                             }
-                            let mut stmts = Vec::with_capacity(lane_vars.len());
-                            for (dst, src) in dst_lanes.iter().zip(lane_vars.iter()) {
-                                stmts.push(jsast::assign_stmt(
-                                    jsast::id(dst.clone()),
-                                    jsast::id(src.clone()),
-                                ));
-                            }
-                            let lane_exprs = dst_lanes.into_iter().map(jsast::id).collect();
-                            let Some(virt_expr) = value::niche_payload_value(
-                                self.table,
-                                self.interns,
-                                &vnp.shape.payload,
-                                lane_exprs,
-                            ) else {
-                                return Err(decline(
-                                    OpClass::Place,
-                                    "virtual niche payload rebuild failed",
-                                ));
-                            };
-                            self.bind_tagged_expr(result, virt_expr);
-                            return Ok(Some(stmts));
                         }
                     }
                 }
+                _ => {}
             }
         }
         // A tagged result is a virtual canonical object backed by captured scalar locals. Its
@@ -1728,14 +1876,16 @@ impl<'a> JsCx<'a> {
         // `Object.assign` with no observable copy semantics. Propagate the virtual description
         // instead; a true escape was refused by the ABI planner and never reaches this path.
         if let (Some(result), OpKind::Move(source) | OpKind::Copy(source)) = (op.result, &op.kind) {
-            if let Some(value) = self.tagged_expr(*source) {
-                self.bind_tagged_expr(result, value);
-                return Ok(Some(Vec::new()));
-            }
-            let carried = self.state.carried_i64_overflow.get(source).cloned();
-            if let Some(carried) = carried {
-                self.state.carried_i64_overflow.insert(result, carried);
-                return Ok(Some(Vec::new()));
+            match self.state.special_values.get(source).cloned() {
+                Some(super::SpecialValueRepr::TaggedExpr(value)) => {
+                    self.bind_tagged_expr(result, value);
+                    return Ok(Some(Vec::new()));
+                }
+                Some(super::SpecialValueRepr::I64Overflow { lo, hi, ovf }) => {
+                    self.state.bind_i64_overflow(result, lo, hi, ovf);
+                    return Ok(Some(Vec::new()));
+                }
+                _ => {}
             }
         }
         if let (
@@ -1747,7 +1897,11 @@ impl<'a> JsCx<'a> {
             },
         ) = (op.result, &op.kind)
         {
-            if let Some((lo, hi, ovf)) = self.state.carried_i64_overflow.get(base).cloned() {
+            if let Some((lo, hi, ovf)) = self
+                .state
+                .i64_overflow(*base)
+                .map(|(lo, hi, ovf)| (lo.clone(), hi.clone(), ovf.clone()))
+            {
                 return match field {
                     0 => self
                         .bind_i64_pair_result(result, Vec::new(), (lo, hi))
@@ -1765,6 +1919,522 @@ impl<'a> JsCx<'a> {
         Ok(None)
     }
 
+    fn try_pair_array_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        if self.pair_arrays().arrays.is_empty() {
+            return Ok(None);
+        }
+        if let OpKind::Drop {
+            root,
+            path,
+            glue: rcgjs_object::jir::semantic::DropGlue::None,
+        } = &op.kind
+        {
+            let tracked = match root {
+                Root::Cell(c) => self
+                    .pair_arrays()
+                    .get(super::i64_pair::PairArrayRoot::Cell(*c))
+                    .is_some(),
+                Root::Value(v) if path.is_empty() => {
+                    let pa = self.pair_arrays();
+                    pa.arrays
+                        .contains_key(&super::i64_pair::PairArrayRoot::Value(*v))
+                        || pa.whole_val_aliases.contains_key(v)
+                        || pa.whole_ptrs.contains_key(v)
+                        || pa.elem_ptrs.contains_key(v)
+                        || pa.virtual_inits.contains(v)
+                }
+                _ => false,
+            };
+            if tracked {
+                return Ok(Some(Vec::new()));
+            }
+        }
+        if let Some(res) = op.result {
+            let pa = self.pair_arrays();
+            if pa.virtual_inits.contains(&res)
+                || pa.whole_val_aliases.contains_key(&res)
+                || pa.whole_ptrs.contains_key(&res)
+            {
+                return Ok(Some(Vec::new()));
+            }
+            if pa.elem_ptrs.contains_key(&res) {
+                if let Some(init) = pa.dyn_ptr_inits.get(&res).copied() {
+                    let idx_expr = match init {
+                        super::i64_pair::DynElemPtrInit::FromIndexValue(iv) => self.expr_of(iv)?,
+                        super::i64_pair::DynElemPtrInit::FromCapturedPtr(pv) => {
+                            let src_name = self.name_of(pv).ok_or_else(|| {
+                                decline(
+                                    OpClass::Place,
+                                    "captured dynamic pair-array pointer source has no name",
+                                )
+                            })?;
+                            jsast::id(src_name)
+                        }
+                    };
+                    let dst = self.name_of(res).ok_or_else(|| {
+                        decline(
+                            OpClass::Place,
+                            "captured dynamic pair-array pointer has no name",
+                        )
+                    })?;
+                    return Ok(Some(vec![jsast::assign_stmt(jsast::id(dst), idx_expr)]));
+                }
+                return Ok(Some(Vec::new()));
+            }
+            if let Some(info) = pa.get(super::i64_pair::PairArrayRoot::Value(res)).cloned() {
+                return self.emit_pair_array_init_from_op(&info, op, res).map(Some);
+            }
+            if let OpKind::Deref(ptr) = &op.kind {
+                if let Some(&elem_ptr) = self.pair_arrays().elem_ptrs.get(ptr) {
+                    return self.emit_pair_array_elem_read(res, elem_ptr).map(Some);
+                }
+            }
+            return Ok(None);
+        }
+        match &op.kind {
+            OpKind::CellAlloc(cell) => {
+                if let Some(info) = self
+                    .pair_arrays()
+                    .get(super::i64_pair::PairArrayRoot::Cell(*cell))
+                    .cloned()
+                {
+                    if !info.skip_alloc_init {
+                        if let super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } =
+                            &info.storage
+                        {
+                            let alloc = || {
+                                jsast::new(
+                                    jsast::id("Int32Array"),
+                                    vec![jsast::num(info.len as f64)],
+                                )
+                            };
+                            return Ok(Some(vec![
+                                jsast::assign_stmt(jsast::id(lo_arr), alloc()),
+                                jsast::assign_stmt(jsast::id(hi_arr), alloc()),
+                            ]));
+                        }
+                    }
+                    return Ok(Some(Vec::new()));
+                }
+            }
+            OpKind::CellStore { cell, v } => {
+                if let Some(info) = self
+                    .pair_arrays()
+                    .get(super::i64_pair::PairArrayRoot::Cell(*cell))
+                    .cloned()
+                {
+                    return self.emit_pair_array_whole_store(&info, *v).map(Some);
+                }
+            }
+            OpKind::StoreThrough { ptr, v } => {
+                if let Some(&elem_ptr) = self.pair_arrays().elem_ptrs.get(ptr) {
+                    return self.emit_pair_array_elem_write(elem_ptr, *v).map(Some);
+                }
+                if let Some(&root) = self.pair_arrays().whole_ptrs.get(ptr) {
+                    if let Some(info) = self.pair_arrays().get(root).cloned() {
+                        return self.emit_pair_array_whole_store(&info, *v).map(Some);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn pair_array_elem_index_expr(
+        &mut self,
+        index: super::i64_pair::PairArrayElemIndex,
+    ) -> Res<Expr> {
+        match index {
+            super::i64_pair::PairArrayElemIndex::Const(k) => Ok(jsast::num(k as f64)),
+            super::i64_pair::PairArrayElemIndex::InlineDynamic(iv) => self.expr_of(iv),
+            super::i64_pair::PairArrayElemIndex::CapturedDynamic(pv) => {
+                let name = self.name_of(pv).ok_or_else(|| {
+                    decline(
+                        OpClass::Place,
+                        "captured dynamic pair-array pointer has no name",
+                    )
+                })?;
+                Ok(jsast::id(name))
+            }
+        }
+    }
+
+    fn emit_pair_array_elem_read(
+        &mut self,
+        res: ValueId,
+        elem_ptr: super::i64_pair::PairArrayElemPtr,
+    ) -> Res<Vec<Stmt>> {
+        let info = self
+            .pair_arrays()
+            .get(elem_ptr.root)
+            .cloned()
+            .ok_or_else(|| decline(OpClass::Place, "missing pair-array root metadata"))?;
+        let mut stmts = Vec::new();
+        let pair = match &info.storage {
+            super::i64_pair::PairArrayStorage::ScalarSlots { slots } => {
+                let super::i64_pair::PairArrayElemIndex::Const(k) = elem_ptr.index else {
+                    return Err(decline(
+                        OpClass::Place,
+                        "dynamic index into scalar-slot pair array",
+                    ));
+                };
+                let (lo_name, hi_name) = slots
+                    .get(&k)
+                    .ok_or_else(|| decline(OpClass::Place, "missing scalar slot in pair array"))?;
+                (jsast::id(lo_name), jsast::id(hi_name))
+            }
+            super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } => {
+                let idx = self.pair_array_elem_index_expr(elem_ptr.index)?;
+                let idx = super::i64_pair::materialize(self, &mut stmts, idx);
+                (
+                    jsast::index(jsast::id(lo_arr), idx.clone()),
+                    jsast::index(jsast::id(hi_arr), idx),
+                )
+            }
+        };
+        self.bind_i64_pair_result(res, stmts, pair)
+    }
+
+    fn emit_pair_array_elem_write(
+        &mut self,
+        elem_ptr: super::i64_pair::PairArrayElemPtr,
+        val: ValueId,
+    ) -> Res<Vec<Stmt>> {
+        let info = self
+            .pair_arrays()
+            .get(elem_ptr.root)
+            .cloned()
+            .ok_or_else(|| decline(OpClass::Place, "missing pair-array root metadata"))?;
+        let (lo, hi) = self.pair_of(val)?;
+        let mut stmts = Vec::new();
+        match &info.storage {
+            super::i64_pair::PairArrayStorage::ScalarSlots { slots } => {
+                let super::i64_pair::PairArrayElemIndex::Const(k) = elem_ptr.index else {
+                    return Err(decline(
+                        OpClass::Place,
+                        "dynamic index into scalar-slot pair array",
+                    ));
+                };
+                if let Some((lo_name, hi_name)) = slots.get(&k) {
+                    super::i64_pair::emit_assign_pair(self, &mut stmts, lo_name, hi_name, (lo, hi));
+                }
+            }
+            super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } => {
+                let idx = self.pair_array_elem_index_expr(elem_ptr.index)?;
+                super::i64_pair::emit_assign_typed_array_pair(
+                    self,
+                    &mut stmts,
+                    lo_arr,
+                    hi_arr,
+                    idx,
+                    (lo, hi),
+                );
+            }
+        }
+        Ok(stmts)
+    }
+
+    fn emit_pair_array_unpack_expr(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        info: &super::i64_pair::PairArrayInfo,
+        src: Expr,
+    ) {
+        match &info.storage {
+            super::i64_pair::PairArrayStorage::ScalarSlots { slots } => {
+                super::i64_pair::emit_unpack_bigint_array_to_slots(
+                    self, stmts, src, info.len, slots,
+                );
+            }
+            super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } => {
+                super::i64_pair::emit_unpack_bigint_array_to_typed_arrays(
+                    self, stmts, src, info.len, lo_arr, hi_arr,
+                );
+            }
+        }
+    }
+
+    fn emit_pair_array_elems(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        info: &super::i64_pair::PairArrayInfo,
+        elem_pairs: Vec<(Expr, Expr)>,
+    ) {
+        match &info.storage {
+            super::i64_pair::PairArrayStorage::ScalarSlots { slots } => {
+                let mut assigns = Vec::with_capacity(slots.len() * 2);
+                for (k, (lo, hi)) in elem_pairs.into_iter().enumerate() {
+                    if let Some((lo_name, hi_name)) = slots.get(&k) {
+                        assigns.push((lo_name.clone(), lo));
+                        assigns.push((hi_name.clone(), hi));
+                    } else {
+                        if !jsast::is_droppable(&lo) {
+                            stmts.push(Stmt::ExprStmt(lo));
+                        }
+                        if !jsast::is_droppable(&hi) {
+                            stmts.push(Stmt::ExprStmt(hi));
+                        }
+                    }
+                }
+                super::i64_pair::emit_parallel_scalar_assigns(self, stmts, assigns);
+            }
+            super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } => {
+                let self_ref = elem_pairs.iter().any(|(lo, hi)| {
+                    super::ast_util::expr_mentions_ident(lo, lo_arr)
+                        || super::ast_util::expr_mentions_ident(lo, hi_arr)
+                        || super::ast_util::expr_mentions_ident(hi, lo_arr)
+                        || super::ast_util::expr_mentions_ident(hi, hi_arr)
+                });
+                let alloc =
+                    || jsast::new(jsast::id("Int32Array"), vec![jsast::num(info.len as f64)]);
+                let (dst_lo, dst_hi) = if self_ref {
+                    (self.alloc_temp(), self.alloc_temp())
+                } else {
+                    (lo_arr.clone(), hi_arr.clone())
+                };
+                stmts.push(jsast::assign_stmt(jsast::id(&dst_lo), alloc()));
+                stmts.push(jsast::assign_stmt(jsast::id(&dst_hi), alloc()));
+                for (k, (lo, hi)) in elem_pairs.into_iter().enumerate() {
+                    if super::i64_pair::const_i32(&lo) != Some(0) {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::index(jsast::id(&dst_lo), jsast::num(k as f64)),
+                            lo,
+                        ));
+                    }
+                    if super::i64_pair::const_i32(&hi) != Some(0) {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::index(jsast::id(&dst_hi), jsast::num(k as f64)),
+                            hi,
+                        ));
+                    }
+                }
+                if self_ref {
+                    stmts.push(jsast::assign_stmt(jsast::id(lo_arr), jsast::id(dst_lo)));
+                    stmts.push(jsast::assign_stmt(jsast::id(hi_arr), jsast::id(dst_hi)));
+                }
+            }
+        }
+    }
+
+    fn emit_pair_array_whole_store(
+        &mut self,
+        info: &super::i64_pair::PairArrayInfo,
+        src_v: ValueId,
+    ) -> Res<Vec<Stmt>> {
+        if self.pair_arrays().virtual_inits.contains(&src_v) {
+            let def = self.def_of(src_v).ok_or_else(|| {
+                decline(
+                    OpClass::Place,
+                    "virtual pair-array initializer has no defining op",
+                )
+            })?;
+            return self.emit_pair_array_init_from_op(info, def, src_v);
+        }
+        let src_expr = self.expr_of(src_v)?;
+        let mut stmts = Vec::new();
+        self.emit_pair_array_unpack_expr(&mut stmts, info, src_expr);
+        Ok(stmts)
+    }
+
+    fn emit_pair_array_init_from_op(
+        &mut self,
+        info: &super::i64_pair::PairArrayInfo,
+        op: &Op,
+        res: ValueId,
+    ) -> Res<Vec<Stmt>> {
+        let mut stmts = Vec::new();
+        match &op.kind {
+            OpKind::Repeat { v, count } if *count as usize == info.len => {
+                let (mut el_lo, mut el_hi) = self.pair_of(*v)?;
+                match &info.storage {
+                    super::i64_pair::PairArrayStorage::ScalarSlots { slots } => {
+                        if slots.len() > 1 {
+                            el_lo = super::i64_pair::materialize(self, &mut stmts, el_lo);
+                            el_hi = super::i64_pair::materialize(self, &mut stmts, el_hi);
+                        }
+                        let mut assigns = Vec::with_capacity(slots.len() * 2);
+                        for (lo_name, hi_name) in slots.values() {
+                            assigns.push((lo_name.clone(), el_lo.clone()));
+                            assigns.push((hi_name.clone(), el_hi.clone()));
+                        }
+                        super::i64_pair::emit_parallel_scalar_assigns(self, &mut stmts, assigns);
+                    }
+                    super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } => {
+                        if super::ast_util::expr_mentions_ident(&el_lo, lo_arr)
+                            || super::ast_util::expr_mentions_ident(&el_lo, hi_arr)
+                        {
+                            let (bind, tmp) = self.temp(el_lo);
+                            stmts.push(bind);
+                            el_lo = tmp;
+                        }
+                        if super::ast_util::expr_mentions_ident(&el_hi, lo_arr)
+                            || super::ast_util::expr_mentions_ident(&el_hi, hi_arr)
+                        {
+                            let (bind, tmp) = self.temp(el_hi);
+                            stmts.push(bind);
+                            el_hi = tmp;
+                        }
+                        let alloc = || {
+                            jsast::new(jsast::id("Int32Array"), vec![jsast::num(info.len as f64)])
+                        };
+                        stmts.push(jsast::assign_stmt(jsast::id(lo_arr), alloc()));
+                        stmts.push(jsast::assign_stmt(jsast::id(hi_arr), alloc()));
+                        if super::i64_pair::const_i32(&el_lo) != Some(0) {
+                            stmts.push(jsast::expr_stmt(jsast::call(
+                                jsast::member(jsast::id(lo_arr), "fill"),
+                                vec![el_lo],
+                            )));
+                        }
+                        if super::i64_pair::const_i32(&el_hi) != Some(0) {
+                            stmts.push(jsast::expr_stmt(jsast::call(
+                                jsast::member(jsast::id(hi_arr), "fill"),
+                                vec![el_hi],
+                            )));
+                        }
+                    }
+                }
+                Ok(stmts)
+            }
+            OpKind::Aggregate { fields, .. } if fields.len() == info.len => {
+                let mut elem_pairs = Vec::with_capacity(fields.len());
+                for &fv in fields {
+                    elem_pairs.push(self.pair_of(fv)?);
+                }
+                self.emit_pair_array_elems(&mut stmts, info, elem_pairs);
+                Ok(stmts)
+            }
+            OpKind::Const(tree) => {
+                let folded = match tree {
+                    rcgjs_object::jir::semantic::ConstTree::Aggregate(elems)
+                    | rcgjs_object::jir::semantic::ConstTree::Slice(elems)
+                        if elems.len() == info.len =>
+                    {
+                        elems
+                            .iter()
+                            .map(|e| self.const_i64_pair(e, info.elem_ty))
+                            .collect::<Option<Vec<_>>>()
+                    }
+                    rcgjs_object::jir::semantic::ConstTree::Unit => {
+                        Some(vec![(jsast::num(0.0), jsast::num(0.0)); info.len])
+                    }
+                    _ => None,
+                };
+                if let Some(elem_pairs) = folded {
+                    self.emit_pair_array_elems(&mut stmts, info, elem_pairs);
+                } else {
+                    let src = self.op_expr(op, res)?;
+                    self.emit_pair_array_unpack_expr(&mut stmts, info, src);
+                }
+                Ok(stmts)
+            }
+            OpKind::Copy(src) | OpKind::Move(src) => {
+                let src_expr = self.expr_of(*src)?;
+                self.emit_pair_array_unpack_expr(&mut stmts, info, src_expr);
+                Ok(stmts)
+            }
+            OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+                if !self.is_byte_view_intrinsic(op) =>
+            {
+                match self.lower_call_like(op)? {
+                    Lowered::Value(mut prelude, expr) | Lowered::Virtual(mut prelude, expr) => {
+                        self.emit_pair_array_unpack_expr(&mut prelude, info, expr);
+                        Ok(prelude)
+                    }
+                    Lowered::Done(stmts) => Ok(stmts),
+                    Lowered::Pair(..) => Err(decline(
+                        OpClass::Call,
+                        "pair-array call unexpectedly returned a scalar i64 pair",
+                    )),
+                }
+            }
+            _ => {
+                let src = self.op_expr(op, res)?;
+                self.emit_pair_array_unpack_expr(&mut stmts, info, src);
+                Ok(stmts)
+            }
+        }
+    }
+
+    fn emit_fused_divrem_op_stmts(
+        &mut self,
+        result: ValueId,
+        role: super::i64_pair::FusedDivRemRole,
+        ty: TypeId,
+        l: ValueId,
+        r: ValueId,
+    ) -> Res<Vec<Stmt>> {
+        match role {
+            super::i64_pair::FusedDivRemRole::Second { assigned_eagerly } => {
+                if assigned_eagerly {
+                    return Ok(Vec::new());
+                }
+                let pair = self
+                    .state
+                    .fused_divrem_pairs
+                    .remove(&result)
+                    .ok_or_else(|| {
+                        decline(
+                            OpClass::Rvalue,
+                            format!("missing fused divrem partner value for {}", result.0),
+                        )
+                    })?;
+                self.bind_i64_pair_result(result, Vec::new(), pair)
+            }
+            super::i64_pair::FusedDivRemRole::First(info) => {
+                let signed = super::i64_pair::i64_signedness(self.table, ty).unwrap_or(false);
+                let a = self.pair_of(l)?;
+                let b = self.pair_of(r)?;
+                let mut stmts = Vec::new();
+                let (div_pair, rem_pair) =
+                    super::i64_pair::div_rem_both_pair(self, &mut stmts, signed, a, b);
+                let (first_pair, mut second_pair) = if info.first_is_rem {
+                    (rem_pair, div_pair)
+                } else {
+                    (div_pair, rem_pair)
+                };
+                if !self.is_inline(result) {
+                    if let Some(first_name) = self.name_of(result) {
+                        let (first_lo, first_hi) = super::i64_pair::pair_names(first_name);
+                        if super::ast_util::expr_mentions_ident(&second_pair.0, &first_lo)
+                            || super::ast_util::expr_mentions_ident(&second_pair.0, &first_hi)
+                        {
+                            let (bind, tmp) = self.temp(second_pair.0);
+                            stmts.push(bind);
+                            second_pair.0 = tmp;
+                        }
+                        if super::ast_util::expr_mentions_ident(&second_pair.1, &first_lo)
+                            || super::ast_util::expr_mentions_ident(&second_pair.1, &first_hi)
+                        {
+                            let (bind, tmp) = self.temp(second_pair.1);
+                            stmts.push(bind);
+                            second_pair.1 = tmp;
+                        }
+                    }
+                }
+                if info.assign_partner_eagerly {
+                    let mut out = self.bind_i64_pair_result(result, stmts, first_pair)?;
+                    let partner_name = self.name_of(info.partner).ok_or_else(|| {
+                        decline(
+                            OpClass::Rvalue,
+                            "eagerly assigned fused divrem partner has no name",
+                        )
+                    })?;
+                    let (p_lo, p_hi) = super::i64_pair::pair_names(partner_name);
+                    super::i64_pair::emit_assign_pair(self, &mut out, &p_lo, &p_hi, second_pair);
+                    Ok(out)
+                } else {
+                    let sec_lo = snapshot_scratch(self, &mut stmts, second_pair.0);
+                    let sec_hi = snapshot_scratch(self, &mut stmts, second_pair.1);
+                    self.state
+                        .fused_divrem_pairs
+                        .insert(info.partner, (sec_lo, sec_hi));
+                    self.bind_i64_pair_result(result, stmts, first_pair)
+                }
+            }
+        }
+    }
+
     fn try_i64_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
         if let (Some(result), OpKind::Binary { op: bin, l, r, ty }) = (op.result, &op.kind) {
             if self.is_i64_ty(*ty) {
@@ -1778,13 +2448,16 @@ impl<'a> JsCx<'a> {
                     let lo = snapshot_scratch(self, &mut stmts, lo);
                     let hi = snapshot_scratch(self, &mut stmts, hi);
                     let ovf = snapshot_scratch(self, &mut stmts, ovf);
-                    self.state
-                        .carried_i64_overflow
-                        .insert(result, (lo, hi, ovf));
+                    self.state.bind_i64_overflow(result, lo, hi, ovf);
                     return Ok(Some(stmts));
                 }
                 let result_ty = self.ty_of(result)?;
                 if self.is_i64_ty(result_ty) {
+                    if let Some(role) = self.fused_divrem_role(result) {
+                        return self
+                            .emit_fused_divrem_op_stmts(result, role, *ty, *l, *r)
+                            .map(Some);
+                    }
                     let pair = self.i64_binary_pair_stmts(&mut stmts, *bin, *ty, *l, *r)?;
                     return self.bind_i64_pair_result(result, stmts, pair).map(Some);
                 }
@@ -1858,7 +2531,7 @@ impl<'a> JsCx<'a> {
                     }
                     _ => self.op_expr(op, result)?,
                 };
-                let value = rcgjs_object::ptr::slot(self.byte_view_base_expr(bv, result)?, off);
+                let value = mires_jsast::ptr::slot(self.byte_view_base_expr(bv, result)?, off);
                 self.record_allocation_origin(result, &value);
                 return self.assign_physical_slot(result, value).map(Some);
             }
@@ -1900,6 +2573,14 @@ impl<'a> JsCx<'a> {
                 Lowered::Value(prelude, value) => (prelude, value, false),
                 Lowered::Virtual(prelude, value) => (prelude, value, true),
                 Lowered::Pair(prelude, pair) => {
+                    if self.is_bigint_native(result) {
+                        let signed =
+                            super::i64_pair::i64_signedness(self.table, self.ty_of(result)?)
+                                .unwrap_or(false);
+                        let packed = super::i64_pair::pack_bigint(signed, pair.0, pair.1);
+                        self.cache_expr(result, packed);
+                        return Ok(prelude);
+                    }
                     return self.bind_i64_pair_result(result, prelude, pair);
                 }
                 Lowered::Done(_) => {
@@ -1909,7 +2590,7 @@ impl<'a> JsCx<'a> {
                     ));
                 }
             };
-            if self.is_i64_ty(self.ty_of(result)?) {
+            if self.is_i64_pair_value(result) {
                 let mut out = prelude;
                 let value = super::i64_pair::materialize(self, &mut out, value);
                 let pair = super::i64_pair::unpack_bigint_exprs(value);
@@ -1939,7 +2620,7 @@ impl<'a> JsCx<'a> {
 
     fn emit_value_op_stmts(&mut self, op: &Op, result: ValueId) -> Res<Vec<Stmt>> {
         let result_ty = self.ty_of(result)?;
-        if self.is_i64_ty(result_ty) {
+        if self.is_i64_pair_value(result) {
             return self.emit_i64_value_op_stmts(op, result, result_ty);
         }
         // An inline value is spelled at its use site (`JsCx::expr_of`).
@@ -2244,7 +2925,7 @@ impl<'a> JsCx<'a> {
                 .byte_view(base_id)
                 .is_some_and(|base_bv| base_bv.mode == super::ByteViewMode::VarSlice)
             {
-                return Ok(Self::member_or_field(base, rcgjs_object::ptr::BUF));
+                return Ok(Self::member_or_field(base, mires_jsast::ptr::BUF));
             }
             return Ok(base);
         }
@@ -2254,7 +2935,7 @@ impl<'a> JsCx<'a> {
         if bv.mode == super::ByteViewMode::VarSlice {
             return Ok(Self::member_or_field(
                 self.expr_of(v)?,
-                rcgjs_object::ptr::BUF,
+                mires_jsast::ptr::BUF,
             ));
         }
         if let Some(slice_id) = bv.borrow_slice {
@@ -2277,13 +2958,13 @@ impl<'a> JsCx<'a> {
             super::ByteViewMode::FullSlice => Ok(jsast::num(0)),
             super::ByteViewMode::VarSlice => Ok(Self::member_or_field(
                 self.expr_of(v)?,
-                rcgjs_object::ptr::OFF,
+                mires_jsast::ptr::OFF,
             )),
             super::ByteViewMode::ThinPtr => {
                 if self.plan.physical_slots.contains(&v) {
                     Ok(Self::member_or_field(
                         self.expr_of(v)?,
-                        rcgjs_object::ptr::OFF,
+                        mires_jsast::ptr::OFF,
                     ))
                 } else {
                     self.expr_of(v)
@@ -2301,7 +2982,7 @@ impl<'a> JsCx<'a> {
                 if self.plan.physical_slices.contains(&v) {
                     Ok(Self::member_or_field(
                         self.expr_of(v)?,
-                        rcgjs_object::ptr::LEN,
+                        mires_jsast::ptr::LEN,
                     ))
                 } else {
                     Ok(jsast::member(self.expr_of(v)?, "length"))
@@ -2309,7 +2990,7 @@ impl<'a> JsCx<'a> {
             }
             super::ByteViewMode::VarSlice => Ok(Self::member_or_field(
                 self.expr_of(v)?,
-                rcgjs_object::ptr::LEN,
+                mires_jsast::ptr::LEN,
             )),
             super::ByteViewMode::ThinPtr => Ok(jsast::num(0)),
         }
@@ -2370,7 +3051,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn byte_view_consumer_expr(&mut self, op: &Op, result: ValueId) -> Res<Option<Expr>> {
-        use rcgjs_object::jir::repr::Proj;
+        use mires_jir_ssa::repr::Proj;
         use rcgjs_object::jir::semantic::{BinaryOp, UnaryOp};
         match &op.kind {
             OpKind::Unary {
@@ -2586,11 +3267,9 @@ impl<'a> JsCx<'a> {
         let len = s.chars().count();
         Some(match mode {
             super::ByteViewMode::FullSlice => jsast::string(s),
-            super::ByteViewMode::VarSlice => rcgjs_object::ptr::fat_slice(
-                jsast::string(s),
-                jsast::num(0),
-                jsast::num(len as f64),
-            ),
+            super::ByteViewMode::VarSlice => {
+                mires_jsast::ptr::fat_slice(jsast::string(s), jsast::num(0), jsast::num(len as f64))
+            }
             super::ByteViewMode::ThinPtr => jsast::num(0),
         })
     }
@@ -2677,11 +3356,11 @@ impl<'a> JsCx<'a> {
     fn byte_view_index_or_subslice_expr(
         &mut self,
         v: ValueId,
-        path: &[rcgjs_object::jir::repr::Proj],
+        path: &[mires_jir_ssa::repr::Proj],
         res_bv: super::ByteView,
         result: ValueId,
     ) -> Res<Option<Expr>> {
-        use rcgjs_object::jir::repr::Proj;
+        use mires_jir_ssa::repr::Proj;
         let expr = match path {
             [Proj::Deref] => self.byte_view_cast_or_alias(v, res_bv, result)?,
             [Proj::Deref, Proj::Index(idx)] => {
@@ -2734,7 +3413,7 @@ impl<'a> JsCx<'a> {
                 } else {
                     jsast::num(to.saturating_sub(*from) as f64)
                 };
-                rcgjs_object::ptr::fat_slice(base, new_off, new_len)
+                mires_jsast::ptr::fat_slice(base, new_off, new_len)
             }
             _ => return Ok(None),
         };
@@ -2758,7 +3437,7 @@ impl<'a> JsCx<'a> {
         } else {
             let off = self.byte_view_off_expr(ptr)?;
             let len_expr = self.expr_of(len)?;
-            Ok(rcgjs_object::ptr::fat_slice(base, off, len_expr))
+            Ok(mires_jsast::ptr::fat_slice(base, off, len_expr))
         }
     }
 
@@ -2883,7 +3562,7 @@ impl<'a> JsCx<'a> {
                     } else {
                         jsast::member(base.clone(), "length")
                     };
-                    Ok(rcgjs_object::ptr::fat_slice(base, jsast::num(0), len))
+                    Ok(mires_jsast::ptr::fat_slice(base, jsast::num(0), len))
                 }
             }
             super::ByteViewMode::ThinPtr => self.byte_view_off_expr(src),
@@ -2958,7 +3637,7 @@ impl<'a> JsCx<'a> {
             } => {
                 if self.is_direct_ref_copy_cast(result) || self.is_direct_swap_bare_arg(result) {
                     match (root, path.as_slice()) {
-                        (Root::Value(v), [rcgjs_object::jir::repr::Proj::Deref]) => {
+                        (Root::Value(v), [mires_jir_ssa::repr::Proj::Deref]) => {
                             return self.expr_of(*v);
                         }
                         (Root::Value(v), []) if self.is_direct_swap_bare_arg(result) => {
@@ -2986,12 +3665,19 @@ impl<'a> JsCx<'a> {
                 self.unary(*un, *ty, operand, int32_only)
             }
             OpKind::Cast { kind, v, from, to } => {
-                if self.is_direct_ref_copy_cast(result) || self.is_direct_swap_bare_arg(result) {
+                if let Some(super::ptr::PtrToIntRootPlan::AlignMask { source, mask, .. }) =
+                    self.ptr_to_int().roots.get(&result).copied()
+                {
+                    self.emit_ptr_align_mask_expr(source, mask)
+                } else if self.is_direct_ref_copy_cast(result)
+                    || self.is_direct_swap_bare_arg(result)
+                {
                     self.expr_of(*v)
                 } else {
                     let operand = self.expr_of(*v)?;
                     let int32_only = self.is_int32_only(result);
-                    self.cast_with_int32_only(*kind, *from, *to, operand, int32_only)
+                    let smi_i31 = self.is_smi_i31_u32(result);
+                    self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
                 }
             }
             OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => {
@@ -2999,21 +3685,7 @@ impl<'a> JsCx<'a> {
             }
             // A spill register: a module-scope `let` the flat direct-call ABI writes on the way
             // out of a callee and the caller reads back (`jsc_link::plan::abi_flat`).
-            OpKind::SpillRead(index) => Ok(jsast::id(spill_name_of(self.spills, *index))),
-            OpKind::Materialize(_) => Err(decline(
-                OpClass::Rvalue,
-                "Materialize is a Phase 3 op with no baseline lowering",
-            )),
-            OpKind::Convert { v, from, to } => {
-                if from == to {
-                    self.expr_of(*v)
-                } else {
-                    Err(decline(
-                        OpClass::Rvalue,
-                        format!("unsupported carrier conversion {from:?} -> {to:?}"),
-                    ))
-                }
-            }
+            OpKind::SpillRead(index) => Ok(jsast::id(spill_name_of(self.spills, index.get()))),
             OpKind::SetField { .. }
             | OpKind::SetDiscriminant { .. }
             | OpKind::CellAlloc(_)
@@ -3039,8 +3711,9 @@ impl<'a> JsCx<'a> {
         // A committed carrier is cloned at its own shape: the baseline field-wise clone reads a
         // structure the value no longer has (Phase 4).
         match self.func.values[v].carrier {
-            rcgjs_object::jir::repr::Carrier::HostString
-            | rcgjs_object::jir::repr::Carrier::NativeMap => Ok(value),
+            mires_jir_ssa::repr::Carrier::HostString | mires_jir_ssa::repr::Carrier::NativeMap => {
+                Ok(value)
+            }
             _ => Ok(if self.table.needs_clone(ty) {
                 value::clone_expr_with(self.table, self.interns, ty, value, self.nested_clone)
             } else {
@@ -3166,71 +3839,75 @@ impl<'a> JsCx<'a> {
         if let Some(&pair) = self.carried_pairs.get(&base) {
             return self.carried_pair_field(pair, base, field);
         }
-        if let Some(vs) = self.virtual_sentinel(base) {
-            if table.is_zst(result_ty) {
-                return Ok(jsast::undefined());
-            }
-            let resolved = self.resolve_virtual_sentinel(base);
-            let super::VirtualSentinelRep::Slot { val_var, err_var } =
-                self.virtual_sentinel(resolved).expect("checked").rep
-            else {
-                return Err(decline(
-                    OpClass::Place,
-                    "virtual sentinel field read has no backing slot",
-                ));
-            };
-            let vi = variant.unwrap_or(0);
-            if vi == vs.shape.ok_variant && vs.shape.ok_field.is_some_and(|(f, _)| f == field) {
-                return Ok(jsast::id(val_var));
-            }
-            if vi == vs.shape.err_variant && vs.shape.err_field.is_some_and(|(f, _)| f == field) {
-                let Some(ev) = err_var else {
+        match self.special_value(base).cloned() {
+            Some(super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                if table.is_zst(result_ty) {
+                    return Ok(jsast::undefined());
+                }
+                let resolved = self.resolve_virtual_sentinel(base);
+                let super::VirtualSentinelRep::Slot { val_var, err_var } =
+                    self.virtual_sentinel(resolved).expect("checked").rep
+                else {
                     return Err(decline(
                         OpClass::Place,
-                        "virtual sentinel err payload slot missing",
+                        "virtual sentinel field read has no backing slot",
                     ));
                 };
-                return Ok(jsast::id(ev));
-            }
-            return Err(decline(
-                OpClass::Place,
-                format!("field {field} on variant {vi} of virtual sentinel result"),
-            ));
-        }
-        if let Some(vnp) = self.virtual_niche_product(base) {
-            if table.is_zst(result_ty) {
-                return Ok(jsast::undefined());
-            }
-            let resolved = self.resolve_virtual_niche_product(base);
-            let super::VirtualNicheProductRep::Slot { lane_vars } =
-                self.virtual_niche_product(resolved).expect("checked").rep
-            else {
+                let vi = variant.unwrap_or(0);
+                if vi == vs.shape.ok_variant && vs.shape.ok_field.is_some_and(|(f, _)| f == field) {
+                    return Ok(jsast::id(val_var));
+                }
+                if vi == vs.shape.err_variant && vs.shape.err_field.is_some_and(|(f, _)| f == field)
+                {
+                    let Some(ev) = err_var else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "virtual sentinel err payload slot missing",
+                        ));
+                    };
+                    return Ok(jsast::id(ev));
+                }
                 return Err(decline(
                     OpClass::Place,
-                    "virtual niche product field read has no backing slot",
+                    format!("field {field} on variant {vi} of virtual sentinel result"),
                 ));
-            };
-            let vi = variant.unwrap_or(0);
-            if vi == vnp.shape.some_variant && field == vnp.shape.some_field {
-                let lanes = lane_vars.into_iter().map(jsast::id).collect();
-                let Some(expr) = value::niche_payload_canonical_value(
-                    self.table,
-                    self.interns,
-                    &vnp.shape.payload,
-                    lanes,
-                    self.opts.is_optimized(),
-                ) else {
+            }
+            Some(super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                if table.is_zst(result_ty) {
+                    return Ok(jsast::undefined());
+                }
+                let resolved = self.resolve_virtual_niche_product(base);
+                let super::VirtualNicheProductRep::Slot { lane_vars } =
+                    self.virtual_niche_product(resolved).expect("checked").rep
+                else {
                     return Err(decline(
                         OpClass::Place,
-                        "virtual niche product payload reconstruction failed",
+                        "virtual niche product field read has no backing slot",
                     ));
                 };
-                return Ok(expr);
+                let vi = variant.unwrap_or(0);
+                if vi == vnp.shape.some_variant && field == vnp.shape.some_field {
+                    let lanes = lane_vars.into_iter().map(jsast::id).collect();
+                    let Some(expr) = value::niche_payload_canonical_value(
+                        self.table,
+                        self.interns,
+                        &vnp.shape.payload,
+                        lanes,
+                        self.opts.is_optimized(),
+                    ) else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "virtual niche product payload reconstruction failed",
+                        ));
+                    };
+                    return Ok(expr);
+                }
+                return Err(decline(
+                    OpClass::Place,
+                    format!("field {field} on variant {vi} of virtual niche product result"),
+                ));
             }
-            return Err(decline(
-                OpClass::Place,
-                format!("field {field} on variant {vi} of virtual niche product result"),
-            ));
+            _ => {}
         }
         let base_ty = self.ty_of(base)?;
         if table.is_zst(result_ty)
@@ -3319,20 +3996,19 @@ impl<'a> JsCx<'a> {
         if self.unboxed_map_key_cell(ptr).is_some() {
             return Ok(None);
         }
-        let (elem_ty, base_sub_path) =
-            if let Some((_, _, et, sp)) = self.state.soa_sub_refs.get(&ptr) {
-                (*et, sp.clone())
-            } else if let Ok(ptr_ty) = self.ty_of(ptr) {
-                let Some(pt) = value::pointee_of(self.table, ptr_ty) else {
-                    return Ok(None);
-                };
-                if self.soa_layout(pt).is_none() {
-                    return Ok(None);
-                }
-                (pt, Vec::new())
-            } else {
+        let (elem_ty, base_sub_path) = if let Some(sub) = self.state.soa_sub_ref(ptr) {
+            (sub.elem_ty, sub.sub_path.clone())
+        } else if let Ok(ptr_ty) = self.ty_of(ptr) {
+            let Some(pt) = value::pointee_of(self.table, ptr_ty) else {
                 return Ok(None);
             };
+            if self.soa_layout(pt).is_none() {
+                return Ok(None);
+            }
+            (pt, Vec::new())
+        } else {
+            return Ok(None);
+        };
         let Some(layout) = self.soa_layout(elem_ty) else {
             return Ok(None);
         };
@@ -3554,67 +4230,80 @@ impl<'a> JsCx<'a> {
         result_ty: TypeId,
     ) -> Res<Expr> {
         let table = self.table;
-        if let Some(vs) = self.virtual_sentinel(base) {
-            let resolved = self.resolve_virtual_sentinel(base);
-            let super::VirtualSentinelRep::Slot { val_var, .. } =
-                self.virtual_sentinel(resolved).expect("checked").rep
-            else {
-                return Err(decline(
-                    OpClass::Rvalue,
-                    "virtual sentinel discriminant read has no backing slot",
+        match self.special_value(base).cloned() {
+            Some(super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                let resolved = self.resolve_virtual_sentinel(base);
+                let super::VirtualSentinelRep::Slot { val_var, .. } =
+                    self.virtual_sentinel(resolved).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual sentinel discriminant read has no backing slot",
+                    ));
+                };
+                if self.plan.tag_values.contains(&result) {
+                    return Ok(jsast::id(val_var));
+                }
+                let Some(se) = self.sentinel_err_expr() else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual sentinel discriminant missing sentinel binding",
+                    ));
+                };
+                let discr_repr = table.int_repr(result_ty);
+                return Ok(jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id(val_var), se),
+                    value::discriminant_literal(
+                        table,
+                        vs.shape.ty,
+                        vs.shape.err_variant,
+                        discr_repr,
+                    ),
+                    value::discriminant_literal(
+                        table,
+                        vs.shape.ty,
+                        vs.shape.ok_variant,
+                        discr_repr,
+                    ),
                 ));
-            };
-            if self.plan.tag_values.contains(&result) {
-                return Ok(jsast::id(val_var));
             }
-            let Some(se) = self.sentinel_err_expr() else {
-                return Err(decline(
-                    OpClass::Rvalue,
-                    "virtual sentinel discriminant missing sentinel binding",
+            Some(super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                let resolved = self.resolve_virtual_niche_product(base);
+                let super::VirtualNicheProductRep::Slot { lane_vars } =
+                    self.virtual_niche_product(resolved).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual niche product discriminant read has no backing slot",
+                    ));
+                };
+                if self.plan.tag_values.contains(&result) {
+                    return Ok(jsast::id(lane_vars[0].clone()));
+                }
+                let Some(se) = self.sentinel_err_expr() else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual niche product discriminant missing sentinel binding",
+                    ));
+                };
+                let discr_repr = table.int_repr(result_ty);
+                return Ok(jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id(lane_vars[0].clone()), se),
+                    value::discriminant_literal(
+                        table,
+                        vnp.shape.ty,
+                        vnp.shape.none_variant,
+                        discr_repr,
+                    ),
+                    value::discriminant_literal(
+                        table,
+                        vnp.shape.ty,
+                        vnp.shape.some_variant,
+                        discr_repr,
+                    ),
                 ));
-            };
-            let discr_repr = table.int_repr(result_ty);
-            return Ok(jsast::cond(
-                jsast::binary(BinOp::StrictEq, jsast::id(val_var), se),
-                value::discriminant_literal(table, vs.shape.ty, vs.shape.err_variant, discr_repr),
-                value::discriminant_literal(table, vs.shape.ty, vs.shape.ok_variant, discr_repr),
-            ));
-        }
-        if let Some(vnp) = self.virtual_niche_product(base) {
-            let resolved = self.resolve_virtual_niche_product(base);
-            let super::VirtualNicheProductRep::Slot { lane_vars } =
-                self.virtual_niche_product(resolved).expect("checked").rep
-            else {
-                return Err(decline(
-                    OpClass::Rvalue,
-                    "virtual niche product discriminant read has no backing slot",
-                ));
-            };
-            if self.plan.tag_values.contains(&result) {
-                return Ok(jsast::id(lane_vars[0].clone()));
             }
-            let Some(se) = self.sentinel_err_expr() else {
-                return Err(decline(
-                    OpClass::Rvalue,
-                    "virtual niche product discriminant missing sentinel binding",
-                ));
-            };
-            let discr_repr = table.int_repr(result_ty);
-            return Ok(jsast::cond(
-                jsast::binary(BinOp::StrictEq, jsast::id(lane_vars[0].clone()), se),
-                value::discriminant_literal(
-                    table,
-                    vnp.shape.ty,
-                    vnp.shape.none_variant,
-                    discr_repr,
-                ),
-                value::discriminant_literal(
-                    table,
-                    vnp.shape.ty,
-                    vnp.shape.some_variant,
-                    discr_repr,
-                ),
-            ));
+            _ => {}
         }
         let base_ty = self.ty_of(base)?;
         let as_tag = self.plan.tag_values.contains(&result);
@@ -3748,6 +4437,56 @@ impl<'a> JsCx<'a> {
             let (lhs, rhs) = (self.expr_of(l)?, self.expr_of(r)?);
             return self.carried_pair_value(pair.carrier, bin, ty, lhs, rhs);
         }
+        if let Some(&info) = self.ptr_to_int().addr_diffs.get(&result) {
+            return self.emit_addr_diff_expr(info);
+        }
+        if let Some(&info) = self.ptr_to_int().addr_zero_eqs.get(&result) {
+            return self.emit_addr_zero_eq_expr(info);
+        }
+        if matches!(bin, BinaryOp::BitAnd | BinaryOp::Rem)
+            && self.table.int_repr(result_ty) == IntRepr::Number
+        {
+            if let Some((res_signed, res_bits)) = self.table.int_info(result_ty) {
+                if res_bits <= 32 {
+                    let const_u32 = |v: ValueId| -> Option<u32> {
+                        let raw = self.const_scalar_i32(v)? as u32;
+                        Some(if res_bits < 32 {
+                            raw & ((1u32 << res_bits) - 1)
+                        } else {
+                            raw
+                        })
+                    };
+                    match bin {
+                        BinaryOp::BitAnd => {
+                            if let (Some(&m_val), Some(m_use)) =
+                                (self.ptr_to_int().align_masked_values.get(&l), const_u32(r))
+                            {
+                                if (m_val & !m_use) == 0 {
+                                    return self.expr_of(l);
+                                }
+                            }
+                            if let (Some(&m_val), Some(m_use)) =
+                                (self.ptr_to_int().align_masked_values.get(&r), const_u32(l))
+                            {
+                                if (m_val & !m_use) == 0 {
+                                    return self.expr_of(r);
+                                }
+                            }
+                        }
+                        BinaryOp::Rem if !res_signed => {
+                            if let (Some(&m_val), Some(c)) =
+                                (self.ptr_to_int().align_masked_values.get(&l), const_u32(r))
+                            {
+                                if matches!(c, 2 | 4 | 8 | 16) && (m_val & !(c - 1)) == 0 {
+                                    return self.expr_of(l);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let rhs_ty = self.ty_of(r)?;
         let (lhs, rhs) = if matches!(bin, BinaryOp::Eq | BinaryOp::Ne)
             && self.table.int_repr(ty) == rcgjs_object::jir::types::IntRepr::Number
@@ -3785,6 +4524,7 @@ impl<'a> JsCx<'a> {
             lhs,
             rhs,
             int32_only: self.is_int32_only(result),
+            smi_i31: self.is_smi_i31_u32(result),
         })
     }
 
@@ -3793,6 +4533,22 @@ impl<'a> JsCx<'a> {
     /// object (v1 `assembly.rs`). Under optimization, plain structs and uniform `IntTag` enums
     /// pre-populate canonical keys with `undefined` for monomorphic V8 Hidden Classes.
     fn fresh_container(&self, cell: CellId) -> Res<Vec<Stmt>> {
+        if let Some(info) = self
+            .pair_arrays()
+            .get(super::i64_pair::PairArrayRoot::Cell(cell))
+        {
+            return Ok(match &info.storage {
+                super::i64_pair::PairArrayStorage::ScalarSlots { .. } => Vec::new(),
+                super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } => {
+                    let alloc =
+                        || jsast::new(jsast::id("Int32Array"), vec![jsast::num(info.len as f64)]);
+                    vec![
+                        jsast::assign_stmt(jsast::id(lo_arr), alloc()),
+                        jsast::assign_stmt(jsast::id(hi_arr), alloc()),
+                    ]
+                }
+            });
+        }
         let Some(container) = value::fresh_container_for(
             self.table,
             self.interns,
@@ -3844,7 +4600,7 @@ impl<'a> JsCx<'a> {
                     return Ok(Vec::new());
                 }
                 if matches!(descriptor.key, FieldKey::Transparent)
-                    && self.is_i64_value(*base)
+                    && self.is_i64_pair_value(*base)
                     && self.is_i64_ty(descriptor.ty)
                 {
                     let Some(name) = self.name_of(*base) else {
@@ -3968,7 +4724,7 @@ impl<'a> JsCx<'a> {
                 Ok(vec![jsast::expr_stmt(self.zombie(message))])
             }
             OpKind::SpillWrite { index, v } => Ok(vec![jsast::assign_stmt(
-                jsast::id(spill_name_of(self.spills, *index)),
+                jsast::id(spill_name_of(self.spills, index.get())),
                 self.expr_of(*v)?,
             )]),
             // A call, an intrinsic, a host operation and a drop never reach here: `op_stmts`
@@ -4005,7 +4761,14 @@ impl<'a> JsCx<'a> {
                     }
                     return Ok(out);
                 };
-                return self.bind_i64_pair_result(result, prelude, pair);
+                if self.is_bigint_native(result) {
+                    let signed = super::i64_pair::i64_signedness(self.table, self.ty_of(result)?)
+                        .unwrap_or(false);
+                    let packed = super::i64_pair::pack_bigint(signed, pair.0, pair.1);
+                    (prelude, packed)
+                } else {
+                    return self.bind_i64_pair_result(result, prelude, pair);
+                }
             }
             Lowered::Virtual(prelude, value) => {
                 let Some(result) = op.result else {
@@ -4019,7 +4782,7 @@ impl<'a> JsCx<'a> {
             }
         };
         if let Some(result) = op.result {
-            if self.is_i64_ty(self.ty_of(result)?) {
+            if self.is_i64_pair_value(result) {
                 let value = super::i64_pair::materialize(self, &mut out, value);
                 let pair = super::i64_pair::unpack_bigint_exprs(value);
                 return self.bind_i64_pair_result(result, out, pair);
@@ -5040,51 +5803,31 @@ impl<'a> JsCx<'a> {
     /// is spelled as v1's read/write of the place, never as a pointer record), and the `Deref`
     /// of the pointer expression otherwise.
     pub(crate) fn pointee_place(&mut self, pointer: ValueId) -> Res<super::place::Walk> {
-        if let Some((buf, col, off)) = self.state.soa_bool_refs.get(&pointer).cloned() {
+        if let Some(binding) = self.state.soa_binding(pointer).cloned() {
             let ty = value::pointee_of(self.table, self.ty_of(pointer)?)
-                .ok_or_else(|| decline(OpClass::Place, "SoA bool view without pointee"))?;
-            return Ok(super::place::Walk {
-                place: super::place::JsPlace::SoaBool { buf, col, off },
-                ty,
-                identity: None,
-                object: false,
-                str_kind: super::place::StrPlaceKind::None,
-                smi_u32: false,
-                field_slot: false,
-                field_parent_slot: None,
-            });
-        }
-        if let Some((buf, off, elem_ty, sub_path)) = self.state.soa_sub_refs.get(&pointer).cloned()
-        {
-            let ty = value::pointee_of(self.table, self.ty_of(pointer)?)
-                .ok_or_else(|| decline(OpClass::Place, "SoA sub-aggregate view without pointee"))?;
-            return Ok(super::place::Walk {
-                place: super::place::JsPlace::SoaElem {
-                    buf,
-                    off,
-                    elem_ty,
-                    sub_path,
+                .ok_or_else(|| decline(OpClass::Place, "SoA view without pointee"))?;
+            let place = match binding {
+                super::SoaBinding::BoolElem(r) => super::place::JsPlace::SoaBool {
+                    buf: r.buf,
+                    col: r.col,
+                    off: r.off,
                 },
-                ty,
-                identity: None,
-                object: false,
-                str_kind: super::place::StrPlaceKind::None,
-                smi_u32: false,
-                field_slot: false,
-                field_parent_slot: None,
-            });
-        }
-        if let Some((buf, off)) = self.state.soa_refs.get(&pointer).cloned() {
-            let elem_ty = value::pointee_of(self.table, self.ty_of(pointer)?)
-                .ok_or_else(|| decline(OpClass::Place, "SoA element view without pointee"))?;
-            return Ok(super::place::Walk {
-                place: super::place::JsPlace::SoaElem {
-                    buf,
-                    off,
-                    elem_ty,
+                super::SoaBinding::SubField(r) => super::place::JsPlace::SoaElem {
+                    buf: r.buf,
+                    off: r.off,
+                    elem_ty: r.elem_ty,
+                    sub_path: r.sub_path,
+                },
+                super::SoaBinding::Elem(r) => super::place::JsPlace::SoaElem {
+                    buf: r.buf,
+                    off: r.off,
+                    elem_ty: ty,
                     sub_path: Vec::new(),
                 },
-                ty: elem_ty,
+            };
+            return Ok(super::place::Walk {
+                place,
+                ty,
                 identity: None,
                 object: false,
                 str_kind: super::place::StrPlaceKind::None,
@@ -5118,10 +5861,7 @@ impl<'a> JsCx<'a> {
                 });
             }
         }
-        self.walk_place(
-            &Root::Value(pointer),
-            &[rcgjs_object::jir::repr::Proj::Deref],
-        )
+        self.walk_place(&Root::Value(pointer), &[mires_jir_ssa::repr::Proj::Deref])
     }
 
     /// An `Assert` (`base.rs:707-723`, `857-901`): `if (!cond) { <panic> }`.
@@ -5364,10 +6104,11 @@ fn _repr(_: EnumRepr) {}
     reason = "unit tests build multi-block sentinel lowering fixtures inline"
 )]
 mod sentinel_tests {
+    use mires_jir_ssa::repr::{Func, FuncBuilder, OpKind, RTerm};
+    use mires_jsast::jsast;
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::OriginId;
-    use rcgjs_object::jir::repr::{Func, FuncBuilder, OpKind, RTerm};
     use rcgjs_object::jir::semantic::{
         AbiSignature, CallSemantic, Callee, ConstTree, DefinitionId, ItemId, Signature, TypeId,
     };
@@ -5377,7 +6118,6 @@ mod sentinel_tests {
         NominalDiscriminant, NominalForm, PinnedBoundary, TypeDescriptor, TypeKind, TypeMeta,
         VariantDescriptor,
     };
-    use rcgjs_object::jsast;
     use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
     use rcgjs_object::opts::{OptimizerMode, Opts, Profile};
 
@@ -6224,7 +6964,7 @@ mod sentinel_tests {
         let expr = cx
             .op_expr(
                 &immut_v2.blocks[FuncBuilder::ENTRY].plain_ops[0],
-                rcgjs_object::jir::repr::ValueId(1),
+                mires_jir_ssa::repr::ValueId(1),
             )
             .expect("lower immut_v2");
         let rendered = jsast::expr_to_string(&expr);

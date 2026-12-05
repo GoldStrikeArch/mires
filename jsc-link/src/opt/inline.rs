@@ -52,7 +52,7 @@ use crate::jir::semantic::{
 use crate::jir::types::{NominalForm, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 
-use super::cfg::Cfg;
+use super::cfg::{collapse_forwarders, Cfg};
 use super::{candidates, observed_carriers};
 
 mod remap;
@@ -333,17 +333,11 @@ fn is_pre_repr_protected_map_callee(
             .get(target)
             .filter(|d| d.meta.boundary_kind == BoundaryKind::HostHashMap)
             .or_else(|| table.get(table.peeled(target)))?;
-        let is_map_or_iter = matches!(
-            desc.meta.candidate,
-            RepresentationCandidate::BTreeMap
-                | RepresentationCandidate::LinkedHashMap
-                | RepresentationCandidate::IndexMap
-                | RepresentationCandidate::IndexSet
-                | RepresentationCandidate::MapIter
-        ) || matches!(
-            desc.meta.boundary_kind,
-            BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
-        );
+        let is_map_or_iter = matches!(desc.meta.candidate, RepresentationCandidate::BTreeMap)
+            || matches!(
+                desc.meta.boundary_kind,
+                BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
+            );
         if !is_map_or_iter {
             return None;
         }
@@ -3656,7 +3650,7 @@ impl SiteCollector<'_> {
                 && callee_func.blocks[RBlockId(0)].plain_ops.is_empty()
                 && matches!(
                     callee_func.blocks[RBlockId(0)].term,
-                    rcgjs_object::jir::repr::RTerm::Return(None)
+                    mires_jir_ssa::repr::RTerm::Return(None)
                 ));
         let is_protected_drop_glue = is_nonempty_drop_glue
             && callee_func
@@ -3971,22 +3965,6 @@ fn callee_retargets_collide(
     })
 }
 
-/// Whether a carrier is a committed representation carrier that can be spliced verbatim when
-/// both caller and callee agree on the carrier at every argument and return edge.
-fn is_spliceable_carrier(carrier: crate::jir::repr::Carrier) -> bool {
-    use crate::jir::repr::Carrier;
-    matches!(
-        carrier,
-        Carrier::Baseline
-            | Carrier::HostString
-            | Carrier::StringBuilder
-            | Carrier::NativeVec
-            | Carrier::SliceView
-            | Carrier::NativeBox
-            | Carrier::NativeMap
-    )
-}
-
 fn has_param_carrier_mismatch(func: &Func, callee_func: &Func, args: &[ValueId]) -> bool {
     use crate::jir::repr::Carrier;
 
@@ -3994,9 +3972,7 @@ fn has_param_carrier_mismatch(func: &Func, callee_func: &Func, args: &[ValueId])
         return true;
     }
     for (&arg, &param) in args.iter().zip(callee_func.params.iter()) {
-        if !is_spliceable_carrier(func.values[arg].carrier)
-            || func.values[arg].carrier != callee_func.values[param].carrier
-        {
+        if func.values[arg].carrier != callee_func.values[param].carrier {
             return true;
         }
     }
@@ -4008,14 +3984,10 @@ fn has_param_carrier_mismatch(func: &Func, callee_func: &Func, args: &[ValueId])
     false
 }
 
-/// Whether the callee body or call-site arguments/result cross an incompatible or unspliceable
-/// carrier boundary.
+/// Whether the callee body or call-site arguments/result cross an incompatible carrier boundary.
 ///
 /// Splicing is allowed across matching committed representation carriers (`Baseline`, `HostString`,
-/// `StringBuilder`, `NativeVec`, `SliceView`, `NativeBox`, `NativeMap`) — unlocking closure and
-/// helper inlining over native `String`/`Vec` values — while strictly refusing mismatched carrier
-/// edges (requiring conversion) and non-committed ABI/virtual carriers (`Virtual`, `Flat`,
-/// `Opaque`).
+/// `NativeBox`, `NativeMap`) while strictly refusing mismatched carrier edges.
 fn has_non_baseline_carrier(
     func: &Func,
     callee_func: &Func,
@@ -4024,21 +3996,6 @@ fn has_non_baseline_carrier(
 ) -> bool {
     use crate::jir::repr::Carrier;
 
-    if callee_func
-        .values
-        .iter()
-        .any(|def| !is_spliceable_carrier(def.carrier))
-    {
-        return true;
-    }
-    if args
-        .iter()
-        .copied()
-        .chain(result)
-        .any(|v| !is_spliceable_carrier(func.values[v].carrier))
-    {
-        return true;
-    }
     if args.len() > callee_func.params.len() {
         return true;
     }
@@ -5109,7 +5066,7 @@ fn independent_host(payload: &HostPayload, interns: &Interns, speed: bool) -> bo
             else {
                 return false;
             };
-            rcgjs_object::host::HostOperation::from_marker(marker).is_some()
+            mires_jsast::host::HostOperation::from_marker(marker).is_some()
                 || matches!(
                     marker,
                     "objlit"
@@ -5118,8 +5075,8 @@ fn independent_host(payload: &HostPayload, interns: &Interns, speed: bool) -> bo
                         | "slotset"
                         | "propget"
                         | "propset"
-                        | "rawpack"
-                        | "ssresc"
+                        | "rawtojs"
+                        | "rawfromjs"
                 )
                 || (speed
                     && matches!(
@@ -5134,7 +5091,6 @@ fn independent_host(payload: &HostPayload, interns: &Interns, speed: bool) -> bo
                             | "base64urlsupported"
                             | "boxval"
                             | "vecarr"
-                            | "ssrjoin"
                     ))
         }
         HostPayload::Block(_) | HostPayload::Map { .. } if speed => true,
@@ -5377,162 +5333,6 @@ fn splice(func: &mut Func, block: usize, at: usize, callee: &Func) {
     }
 }
 
-/// Retargets edges around empty pass-through blocks: a block with no ops whose `Goto` passes
-/// only its own parameters, each used nowhere else, adds nothing but a merge point — and the
-/// merge point is exactly what stops the variant-per-path threading downstream. The callee's
-/// `_0`-return merge takes this shape after a splice: both arms fed the return slot, and the
-/// collapse hands each arm's value straight to the continuation, where the discriminant
-/// threading can see the arm's `Aggregate`. The emptied block goes unreachable and the next dce
-/// deletes it.
-fn collapse_forwarders(func: &mut Func) {
-    let n = func.blocks.len();
-    if n <= 1 {
-        fuse_straight_lines(func);
-        return;
-    }
-
-    // Count value uses across all ops and terminators once in O(Ops + B) so forwarder
-    // `used_elsewhere` checks run in O(arity) instead of scanning the entire function per block.
-    let n_values = func.values.len();
-    let mut op_uses = vec![0u32; n_values];
-    let mut term_uses = vec![0u32; n_values];
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            op.kind.for_each_use(|v| {
-                if let Some(slot) = op_uses.get_mut(v.0 as usize) {
-                    *slot = slot.saturating_add(1);
-                }
-            });
-        }
-        block.term.for_each_use(|v| {
-            if let Some(slot) = term_uses.get_mut(v.0 as usize) {
-                *slot = slot.saturating_add(1);
-            }
-        });
-    }
-
-    // Identify every pass-through forwarder block `index -> (target, positions, arity)` in O(B).
-    let mut forwarders: Vec<Option<(RBlockId, Vec<usize>, usize)>> = vec![None; n];
-    let mut any_forwarder = false;
-    for (index, slot) in forwarders.iter_mut().enumerate().skip(1) {
-        let forwarder = &func.blocks[RBlockId(index as u32)];
-        if !forwarder.plain_ops.is_empty() || forwarder.params.is_empty() {
-            continue;
-        }
-        let RTerm::Goto(target, args) = &forwarder.term else {
-            continue;
-        };
-        if target.0 as usize == index {
-            continue;
-        }
-        let params = &forwarder.params;
-        let positions: Option<Vec<usize>> = args
-            .iter()
-            .map(|arg| params.iter().position(|param| param == arg))
-            .collect();
-        let Some(positions) = positions else {
-            continue;
-        };
-        let used_elsewhere = params.iter().any(|&p| {
-            let idx = p.0 as usize;
-            if op_uses.get(idx).copied().unwrap_or(0) > 0 {
-                return true;
-            }
-            let own_term_uses = args.iter().filter(|&&a| a == p).count() as u32;
-            term_uses.get(idx).copied().unwrap_or(0) > own_term_uses
-        });
-        if used_elsewhere {
-            continue;
-        }
-        *slot = Some((*target, positions, params.len()));
-        any_forwarder = true;
-    }
-
-    if any_forwarder {
-        // Retarget every non-Invoke edge straight to the end of its acyclic forwarder chain.
-        let retarget = |pred: usize, t: &mut RBlockId, edge_args: &mut Vec<ValueId>| {
-            let mut visited: Vec<usize> = Vec::new();
-            for step in 0..n {
-                let cur = t.0 as usize;
-                if cur == pred {
-                    break;
-                }
-                let Some((next_t, positions, arity)) = forwarders.get(cur).and_then(Option::as_ref)
-                else {
-                    break;
-                };
-                if edge_args.len() != *arity {
-                    break;
-                }
-                if step >= 4 {
-                    if visited.contains(&cur) {
-                        break;
-                    }
-                    visited.push(cur);
-                }
-                let new_args: Vec<ValueId> = positions.iter().map(|&at| edge_args[at]).collect();
-                *t = *next_t;
-                *edge_args = new_args;
-            }
-        };
-        for pred in 0..n {
-            match &mut func.blocks[RBlockId(pred as u32)].term {
-                RTerm::Goto(t, a) => retarget(pred, t, a),
-                RTerm::Switch { cases, default, .. } => {
-                    for (_, t, a) in cases.iter_mut() {
-                        retarget(pred, t, a);
-                    }
-                    retarget(pred, &mut default.0, &mut default.1);
-                }
-                // Keep the private normal entry where the call result is defined.
-                RTerm::Invoke { .. } | RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) => {}
-            }
-        }
-    }
-    fuse_straight_lines(func);
-}
-
-/// Fuses a block into its parameterless `Goto` successor when that successor has no other
-/// predecessor: the pair is one straight line the split only exists for. The continuation of a
-/// splice takes this shape when the caller kept its discriminant switch in a successor block —
-/// fusing gives the switch the continuation's parameter as its own, which is the exact shape
-/// the variant-per-path threading recognizes.
-fn fuse_straight_lines(func: &mut Func) {
-    let n = func.blocks.len();
-    if n <= 1 {
-        return;
-    }
-    let mut preds = vec![0u32; n];
-    for block in &func.blocks {
-        for target in block.term.successors() {
-            if let Some(slot) = preds.get_mut(target.0 as usize) {
-                *slot = slot.saturating_add(1);
-            }
-        }
-    }
-    for index in 0..n {
-        let block_id = RBlockId(index as u32);
-        while let RTerm::Goto(target, args) = &func.blocks[block_id].term {
-            let target_id = *target;
-            let target = target_id.0 as usize;
-            if target == index
-                || target == 0
-                || target >= n
-                || !args.is_empty()
-                || !func.blocks[target_id].params.is_empty()
-                || preds[target] != 1
-            {
-                break;
-            }
-            let ops = std::mem::take(&mut func.blocks[target_id].plain_ops);
-            let term = std::mem::replace(&mut func.blocks[target_id].term, RTerm::Unreachable);
-            preds[target] = 0;
-            func.blocks[block_id].plain_ops.extend(ops);
-            func.blocks[block_id].term = term;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -5577,7 +5377,7 @@ mod v6_2d_tests {
         let gp = g_b.param(ty, OriginId(0));
         g_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(gp)));
         let mut g = g_b.finish();
-        g.values[gp].carrier = Carrier::NativeVec;
+        g.values[gp].carrier = Carrier::NativeBox;
 
         let mut f_b = FuncBuilder::new(item_f, make_sig(1, ty));
         let fp = f_b.param(ty, OriginId(0));
@@ -5585,12 +5385,12 @@ mod v6_2d_tests {
         f_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(call_res)));
         let mut f = f_b.finish();
 
-        // 1. Matching NativeVec -> NativeVec boundary is allowed!
-        f.values[fp].carrier = Carrier::NativeVec;
-        f.values[call_res].carrier = Carrier::NativeVec;
+        // 1. Matching NativeBox -> NativeBox boundary is allowed!
+        f.values[fp].carrier = Carrier::NativeBox;
+        f.values[call_res].carrier = Carrier::NativeBox;
         assert!(
             !has_non_baseline_carrier(&f, &g, &[fp], Some(call_res)),
-            "matching committed NativeVec carriers must be spliceable"
+            "matching committed NativeBox carriers must be spliceable"
         );
 
         // 2. Matching HostString -> HostString boundary is allowed!
@@ -5602,21 +5402,12 @@ mod v6_2d_tests {
             "matching committed HostString carriers must be spliceable"
         );
 
-        // 3. Mismatched Baseline -> NativeVec boundary is refused!
+        // 3. Mismatched Baseline -> NativeBox boundary is refused!
         f.values[fp].carrier = Carrier::Baseline;
-        g.values[gp].carrier = Carrier::NativeVec;
+        g.values[gp].carrier = Carrier::NativeBox;
         assert!(
             has_non_baseline_carrier(&f, &g, &[fp], Some(call_res)),
             "mismatched carrier edge must be refused"
-        );
-
-        // 4. Non-committed Virtual carrier is always refused even when matching!
-        f.values[fp].carrier = Carrier::Virtual;
-        f.values[call_res].carrier = Carrier::Virtual;
-        g.values[gp].carrier = Carrier::Virtual;
-        assert!(
-            has_non_baseline_carrier(&f, &g, &[fp], Some(call_res)),
-            "Virtual carrier must remain refused"
         );
     }
 

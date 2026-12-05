@@ -1073,17 +1073,167 @@ fn is_native_map_lookup_key_ty<'tcx>(
     false
 }
 
+/// Canonical nominal ADT identity recognized across MIR inline suppression, representation-
+/// candidate planning, structural-eq/hash analysis, and JS↔Rust boundary classification.
+///
+/// Single source of truth for lang-item, diagnostic-item, and crate/module/item path matching.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KnownType {
+    Box,
+    String,
+    Vec,
+    Option,
+    Result,
+    StdHashMap,
+    StdHashSet,
+    BTreeMap,
+    BTreeSet,
+    MiresJs(BoundaryKind),
+}
+
+/// Pure crate/module/item path classifier for standard hash collection ADTs.
+///
+/// Only queries crate/item/parent metadata (never `lang_items` or `def_path_str`), so it is
+/// safe and cheap inside `codegen_fn_attrs` query providers.
+pub(crate) fn classify_known_path(tcx: TyCtxt<'_>, did: DefId) -> Option<KnownType> {
+    let crate_sym = tcx.crate_name(did.krate);
+    let item_sym = tcx.item_name(did);
+    classify_known_path_parts(tcx, did, crate_sym.as_str(), item_sym.as_str())
+}
+
+fn classify_known_path_parts(
+    tcx: TyCtxt<'_>,
+    did: DefId,
+    crate_name: &str,
+    item_name: &str,
+) -> Option<KnownType> {
+    if !matches!(crate_name, "mires_std" | "std") {
+        return None;
+    }
+    let mod_sym = tcx.opt_parent(did).and_then(|p| tcx.opt_item_name(p));
+    let mod_name = mod_sym.as_ref().map(Symbol::as_str);
+
+    match (crate_name, mod_name, item_name) {
+        ("mires_std" | "std", Some("hash_map" | "map"), "HashMap") => Some(KnownType::StdHashMap),
+        ("mires_std" | "std", Some("hash_set" | "set"), "HashSet") => Some(KnownType::StdHashSet),
+        _ => None,
+    }
+}
+
+fn classify_mires_js_item(item_name: &str) -> Option<BoundaryKind> {
+    Some(match item_name {
+        "JsValue" | "HostHandle" => BoundaryKind::HostAny,
+        "JsUint8Array" => BoundaryKind::JsUint8Array,
+        "JsString" => BoundaryKind::JsString,
+        "JsArray" => BoundaryKind::JsArray,
+        "JsObject" => BoundaryKind::JsObject,
+        "HostBox" => BoundaryKind::HostBox,
+        "DisposableCallback" => BoundaryKind::DisposableCallback,
+        "Promise" => BoundaryKind::Promise,
+        "TypedPromise" => BoundaryKind::TypedPromise,
+        "JsFn" => BoundaryKind::JsFn,
+        "JsMapEntries" => BoundaryKind::JsMapEntries,
+        "JsBTreeMapEntries" => BoundaryKind::JsBTreeMapEntries,
+        "JsSetEntries" => BoundaryKind::JsSetEntries,
+        "JsBTreeSetEntries" => BoundaryKind::JsBTreeSetEntries,
+        "HashMap" => BoundaryKind::HostHashMap,
+        "HashSet" => BoundaryKind::HostHashSet,
+        _ => return None,
+    })
+}
+
+fn classify_std_path_fallback(
+    tcx: TyCtxt<'_>,
+    did: DefId,
+    crate_name: &str,
+    item_name: &str,
+) -> Option<KnownType> {
+    match (crate_name, item_name) {
+        ("std" | "mires_std", "HashMap") => return Some(KnownType::StdHashMap),
+        ("std" | "mires_std", "HashSet") => return Some(KnownType::StdHashSet),
+        ("alloc" | "std" | "mires_std", "BTreeMap") => return Some(KnownType::BTreeMap),
+        ("alloc" | "std" | "mires_std", "BTreeSet") => return Some(KnownType::BTreeSet),
+        (_, "String" | "Vec" | "Option" | "Result" | "Box") => {}
+        _ => return None,
+    }
+    match tcx.def_path_str(did).as_str() {
+        "alloc::string::String" | "std::string::String" => Some(KnownType::String),
+        "alloc::vec::Vec" | "std::vec::Vec" => Some(KnownType::Vec),
+        "core::option::Option" | "std::option::Option" => Some(KnownType::Option),
+        "core::result::Result" | "std::result::Result" => Some(KnownType::Result),
+        "alloc::boxed::Box" | "std::boxed::Box" => Some(KnownType::Box),
+        _ => None,
+    }
+}
+
+/// Classifies nominal ADT definition `did` into its canonical [`KnownType`].
+pub(crate) fn classify_known_type(tcx: TyCtxt<'_>, did: DefId) -> Option<KnownType> {
+    let crate_sym = tcx.crate_name(did.krate);
+    let crate_name = crate_sym.as_str();
+    let item_sym = tcx.item_name(did);
+    let item_name = item_sym.as_str();
+
+    // 1. Canonical `mires_js` host handle and boundary adapter types.
+    if crate_name == "mires_js" {
+        if let Some(kind) = classify_mires_js_item(item_name) {
+            return Some(KnownType::MiresJs(kind));
+        }
+    }
+
+    // 2. Crate/module/item matches for `mires_std`/`std` hash collections.
+    if let Some(known) = classify_known_path_parts(tcx, did, crate_name, item_name) {
+        return Some(known);
+    }
+
+    // 3. Canonical Rust lang items and diagnostic items.
+    let lang = tcx.lang_items();
+    if lang.owned_box() == Some(did) {
+        return Some(KnownType::Box);
+    }
+    if lang.string() == Some(did) {
+        return Some(KnownType::String);
+    }
+    if lang.option_type() == Some(did) {
+        return Some(KnownType::Option);
+    }
+    if let Some(diag) = tcx.get_diagnostic_name(did) {
+        match diag.as_str() {
+            "String" => return Some(KnownType::String),
+            "Vec" => return Some(KnownType::Vec),
+            "Option" => return Some(KnownType::Option),
+            "Result" => return Some(KnownType::Result),
+            "HashMap" => return Some(KnownType::StdHashMap),
+            "BTreeMap" => return Some(KnownType::BTreeMap),
+            "HashSet" => return Some(KnownType::StdHashSet),
+            "BTreeSet" => return Some(KnownType::BTreeSet),
+            _ => {}
+        }
+    }
+
+    // 4. `core`/`alloc`/`std`/`mires_std` path fallbacks when diagnostic items are absent.
+    if matches!(crate_name, "core" | "alloc" | "std" | "mires_std") {
+        return classify_std_path_fallback(tcx, did, crate_name, item_name);
+    }
+
+    // 5. Re-exported `mires_js` path suffix fallback (only invoke `def_path_str` on matching leaf).
+    if classify_mires_js_item(item_name).is_some() {
+        let path = tcx.def_path_str(did);
+        if let Some(kind) = classify_mires_js_path(&path) {
+            return Some(KnownType::MiresJs(kind));
+        }
+    }
+
+    None
+}
+
 fn standard_owner(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<RepresentationCandidate> {
     let ty::Adt(definition, _) = ty.kind() else {
         return None;
     };
-    let did = definition.did();
-    if tcx.lang_items().string() == Some(did) {
-        return Some(RepresentationCandidate::String);
-    }
-    match tcx.get_diagnostic_name(did) {
-        Some(sym::Vec) => Some(RepresentationCandidate::Vec),
-        Some(name) if name.as_str() == "BTreeMap" => Some(RepresentationCandidate::BTreeMap),
+    match classify_known_type(tcx, definition.did()) {
+        Some(KnownType::String) => Some(RepresentationCandidate::String),
+        Some(KnownType::Vec) => Some(RepresentationCandidate::Vec),
+        Some(KnownType::BTreeMap) => Some(RepresentationCandidate::BTreeMap),
         _ => None,
     }
 }
@@ -1094,107 +1244,21 @@ fn standard_owner(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<RepresentationCandidate
 /// (`crate::dts`) so TypeScript declarations and link-time boundary marshaling operate from one
 /// single source of truth.
 pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
-    let crate_name = tcx.crate_name(did.krate);
-    let crate_str = crate_name.as_str();
-    let item_name = tcx.item_name(did);
-    let item_str = item_name.as_str();
-
-    // 1. Canonical `mires_js` host handle and boundary adapter types.
-    if crate_str == "mires_js" {
-        match item_str {
-            "JsValue" | "HostHandle" => return BoundaryKind::HostAny,
-            "JsUint8Array" => return BoundaryKind::JsUint8Array,
-            "JsString" => return BoundaryKind::JsString,
-            "JsArray" => return BoundaryKind::JsArray,
-            "JsObject" => return BoundaryKind::JsObject,
-            "HostBox" => return BoundaryKind::HostBox,
-            "DisposableCallback" => return BoundaryKind::DisposableCallback,
-            "Promise" => return BoundaryKind::Promise,
-            "TypedPromise" => return BoundaryKind::TypedPromise,
-            "JsFn" => return BoundaryKind::JsFn,
-            "JsMapEntries" => return BoundaryKind::JsMapEntries,
-            "JsBTreeMapEntries" => return BoundaryKind::JsBTreeMapEntries,
-            "JsSetEntries" => return BoundaryKind::JsSetEntries,
-            "JsBTreeSetEntries" => return BoundaryKind::JsBTreeSetEntries,
-            "HashMap" => return BoundaryKind::HostHashMap,
-            "HashSet" => return BoundaryKind::HostHashSet,
-            _ => {}
-        }
+    match classify_known_type(tcx, did) {
+        Some(KnownType::MiresJs(kind)) => return kind,
+        Some(KnownType::Box) => return BoundaryKind::Box,
+        Some(KnownType::String) => return BoundaryKind::String,
+        Some(KnownType::Vec) => return BoundaryKind::Vec,
+        Some(KnownType::Option) => return BoundaryKind::Option,
+        Some(KnownType::Result) => return BoundaryKind::Result,
+        Some(KnownType::StdHashMap) => return BoundaryKind::StdHashMap,
+        Some(KnownType::BTreeMap) => return BoundaryKind::BTreeMap,
+        Some(KnownType::StdHashSet) => return BoundaryKind::StdHashSet,
+        Some(KnownType::BTreeSet) => return BoundaryKind::BTreeSet,
+        None => {}
     }
 
-    // 2. Canonical Rust lang items and diagnostic items.
-    let lang = tcx.lang_items();
-    if lang.owned_box() == Some(did) {
-        return BoundaryKind::Box;
-    }
-    if lang.string() == Some(did) {
-        return BoundaryKind::String;
-    }
-    if lang.option_type() == Some(did) {
-        return BoundaryKind::Option;
-    }
-    if let Some(diag) = tcx.get_diagnostic_name(did) {
-        match diag.as_str() {
-            "String" => return BoundaryKind::String,
-            "Vec" => return BoundaryKind::Vec,
-            "Option" => return BoundaryKind::Option,
-            "Result" => return BoundaryKind::Result,
-            "HashMap" => return BoundaryKind::StdHashMap,
-            "BTreeMap" => return BoundaryKind::BTreeMap,
-            "HashSet" => return BoundaryKind::StdHashSet,
-            "BTreeSet" => return BoundaryKind::BTreeSet,
-            _ => {}
-        }
-    }
-
-    // 3. `std`/`mires_std`/`alloc`/`core` fallbacks (including `mires_std`'s HashMap/HashSet,
-    // which do not carry rustc diagnostic attributes).
-    if matches!(crate_str, "core" | "alloc" | "std" | "mires_std") {
-        if matches!(crate_str, "std" | "mires_std") && item_str == "HashMap" {
-            return BoundaryKind::StdHashMap;
-        }
-        if matches!(crate_str, "std" | "mires_std") && item_str == "HashSet" {
-            return BoundaryKind::StdHashSet;
-        }
-        if matches!(crate_str, "alloc" | "std" | "mires_std") && item_str == "BTreeMap" {
-            return BoundaryKind::BTreeMap;
-        }
-        if matches!(crate_str, "alloc" | "std" | "mires_std") && item_str == "BTreeSet" {
-            return BoundaryKind::BTreeSet;
-        }
-        return match tcx.def_path_str(did).as_str() {
-            "alloc::string::String" | "std::string::String" => BoundaryKind::String,
-            "alloc::vec::Vec" | "std::vec::Vec" => BoundaryKind::Vec,
-            "core::option::Option" | "std::option::Option" => BoundaryKind::Option,
-            "core::result::Result" | "std::result::Result" => BoundaryKind::Result,
-            "alloc::boxed::Box" | "std::boxed::Box" => BoundaryKind::Box,
-            "std::collections::HashMap"
-            | "std::collections::hash_map::HashMap"
-            | "std::collections::hash::map::HashMap"
-            | "mires_std::collections::HashMap"
-            | "mires_std::collections::hash_map::HashMap" => BoundaryKind::StdHashMap,
-            "alloc::collections::BTreeMap"
-            | "alloc::collections::btree::map::BTreeMap"
-            | "std::collections::BTreeMap" => BoundaryKind::BTreeMap,
-            "std::collections::HashSet"
-            | "std::collections::hash_set::HashSet"
-            | "std::collections::hash::set::HashSet"
-            | "mires_std::collections::HashSet"
-            | "mires_std::collections::hash_set::HashSet" => BoundaryKind::StdHashSet,
-            "alloc::collections::BTreeSet"
-            | "alloc::collections::btree::set::BTreeSet"
-            | "std::collections::BTreeSet" => BoundaryKind::BTreeSet,
-            _ => BoundaryKind::None,
-        };
-    }
-
-    // 4. Re-exported `mires_js` path suffix fallback.
-    let path = tcx.def_path_str(did);
-    if let Some(kind) = classify_mires_js_path(&path) {
-        return kind;
-    }
-
-    // 5. User/framework `#[js_opaque]` / `#[js_opaque(ts = "...")]` handles: check inherent impls
+    // User/framework `#[js_opaque]` / `#[js_opaque(ts = "...")]` handles: check inherent impls
     // once and only invoke `const_eval_poly` when an associated const named `__MIRES_TS_TYPE`
     // actually exists on `did`.
     if crate::naming::find_inherent_const(tcx, did, mires_marker_abi::export::OPAQUE_TS_CONST_NAME)
@@ -1306,15 +1370,6 @@ pub(crate) fn type_meta<'tcx>(
                     allocator_matches_global(tcx, arguments, 1)
                 }
                 RepresentationCandidate::BTreeMap => allocator_matches_global(tcx, arguments, 2),
-                RepresentationCandidate::LinkedHashMap => {
-                    linked_hash_map_uses_default_hasher(tcx, did, arguments)
-                }
-                RepresentationCandidate::IndexMap => {
-                    index_collection_uses_default_random_state(tcx, arguments, 2)
-                }
-                RepresentationCandidate::IndexSet => {
-                    index_collection_uses_default_random_state(tcx, arguments, 1)
-                }
                 _ => None,
             };
             let allocator = allocator_identity(candidate, matches_default);
@@ -1347,86 +1402,17 @@ fn classify_representation_candidate<'tcx>(
     definition: ty::AdtDef<'tcx>,
     _arguments: ty::GenericArgsRef<'tcx>,
 ) -> RepresentationCandidate {
-    let did = definition.did();
-    if definition.is_box() {
-        return RepresentationCandidate::Box;
-    }
-    if tcx.lang_items().string() == Some(did) {
-        return RepresentationCandidate::String;
-    }
-    match tcx.get_diagnostic_name(did) {
-        Some(sym::Vec) => return RepresentationCandidate::Vec,
-        Some(name) if name.as_str() == "BTreeMap" => return RepresentationCandidate::BTreeMap,
+    match classify_known_type(tcx, definition.did()) {
+        Some(KnownType::Box) => return RepresentationCandidate::Box,
+        Some(KnownType::String) => return RepresentationCandidate::String,
+        Some(KnownType::Vec) => return RepresentationCandidate::Vec,
+        Some(KnownType::BTreeMap) => return RepresentationCandidate::BTreeMap,
         _ => {}
-    }
-    if definition.is_struct() {
-        let crate_sym = tcx.crate_name(did.krate);
-        let crate_name = crate_sym.as_str();
-        let item_sym = tcx.item_name(did);
-        let item_name = item_sym.as_str();
-        let mod_sym = tcx.opt_parent(did).and_then(|p| tcx.opt_item_name(p));
-        let mod_name = mod_sym.as_ref().map(Symbol::as_str);
-        let grand_mod_sym = tcx
-            .opt_parent(did)
-            .and_then(|p| tcx.opt_parent(p))
-            .and_then(|gp| tcx.opt_item_name(gp));
-        let grand_mod_name = grand_mod_sym.as_ref().map(Symbol::as_str);
-        match (crate_name, grand_mod_name, mod_name, item_name) {
-            ("hashlink", _, Some("linked_hash_map"), "LinkedHashMap") => {
-                return RepresentationCandidate::LinkedHashMap;
-            }
-            ("hashlink", _, Some("linked_hash_map"), "Iter" | "Keys" | "Values" | "IntoIter") => {
-                return RepresentationCandidate::MapIter;
-            }
-            ("indexmap", _, Some("map"), "IndexMap") => {
-                return RepresentationCandidate::IndexMap;
-            }
-            ("indexmap", Some("map"), Some("iter"), "Iter" | "Keys" | "Values" | "IntoIter") => {
-                return RepresentationCandidate::MapIter;
-            }
-            ("indexmap", _, Some("set"), "IndexSet") => {
-                return RepresentationCandidate::IndexSet;
-            }
-            ("indexmap", Some("set"), Some("iter"), "Iter" | "IntoIter") => {
-                return RepresentationCandidate::MapIter;
-            }
-            _ => {}
-        }
     }
     if definition.is_enum() && is_structural_eq_enum(tcx, ty, definition) {
         return RepresentationCandidate::StructuralEqEnum;
     }
     RepresentationCandidate::None
-}
-
-fn linked_hash_map_uses_default_hasher<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    map_did: DefId,
-    arguments: ty::GenericArgsRef<'tcx>,
-) -> Option<bool> {
-    let hasher = arguments.types().nth(2)?;
-    Some(matches!(
-        hasher.kind(),
-        ty::Adt(def, args)
-            if def.did().krate == map_did.krate
-                && tcx.item_name(def.did()).as_str() == "DefaultHashBuilder"
-                && args.is_empty()
-    ))
-}
-
-fn index_collection_uses_default_random_state<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    arguments: ty::GenericArgsRef<'tcx>,
-    arg_index: usize,
-) -> Option<bool> {
-    let hasher = arguments.types().nth(arg_index)?;
-    Some(matches!(
-        hasher.kind(),
-        ty::Adt(def, args)
-            if matches!(tcx.crate_name(def.did().krate).as_str(), "std" | "mires_std")
-                && tcx.item_name(def.did()).as_str() == "RandomState"
-                && args.is_empty()
-    ))
 }
 
 fn impl_is_automatically_derived<'tcx>(
@@ -1519,80 +1505,24 @@ fn is_pure_structural_eq_hash_ty<'tcx>(
         ty::Array(elem, _) | ty::Slice(elem) => is_pure_structural_eq_hash_ty(tcx, elem, visited),
         ty::Adt(def, args) => {
             let did = def.did();
-            let lang = tcx.lang_items();
-            if lang.string() == Some(did) {
-                return true;
-            }
-            if def.is_box() {
-                return args
-                    .types()
-                    .next()
-                    .is_some_and(|inner| is_pure_structural_eq_hash_ty(tcx, inner, visited));
-            }
-            if lang.option_type() == Some(did) {
-                return args
-                    .types()
-                    .next()
-                    .is_some_and(|inner| is_pure_structural_eq_hash_ty(tcx, inner, visited));
-            }
-            if let Some(diag) = tcx.get_diagnostic_name(did) {
-                match diag.as_str() {
-                    "Vec" | "BTreeSet" => {
-                        return args.types().next().is_some_and(|inner| {
-                            is_pure_structural_eq_hash_ty(tcx, inner, visited)
-                        });
-                    }
-                    "Result" | "BTreeMap" => {
-                        let mut ts = args.types();
-                        return ts
+            match classify_known_type(tcx, did) {
+                Some(KnownType::String) => return true,
+                Some(KnownType::Box | KnownType::Option | KnownType::Vec | KnownType::BTreeSet) => {
+                    return args
+                        .types()
+                        .next()
+                        .is_some_and(|inner| is_pure_structural_eq_hash_ty(tcx, inner, visited));
+                }
+                Some(KnownType::Result | KnownType::BTreeMap) => {
+                    let mut ts = args.types();
+                    return ts
+                        .next()
+                        .is_some_and(|a| is_pure_structural_eq_hash_ty(tcx, a, visited))
+                        && ts
                             .next()
-                            .is_some_and(|a| is_pure_structural_eq_hash_ty(tcx, a, visited))
-                            && ts
-                                .next()
-                                .is_some_and(|b| is_pure_structural_eq_hash_ty(tcx, b, visited));
-                    }
-                    _ => {}
+                            .is_some_and(|b| is_pure_structural_eq_hash_ty(tcx, b, visited));
                 }
-            }
-            if def.is_struct() {
-                let crate_sym = tcx.crate_name(did.krate);
-                let crate_name = crate_sym.as_str();
-                let item_sym = tcx.item_name(did);
-                let item_name = item_sym.as_str();
-                let mod_sym = tcx.opt_parent(did).and_then(|p| tcx.opt_item_name(p));
-                let mod_name = mod_sym.as_ref().map(Symbol::as_str);
-                match (crate_name, mod_name, item_name) {
-                    ("hashlink", Some("linked_hash_map"), "LinkedHashMap") => {
-                        let mut ts = args.types();
-                        return linked_hash_map_uses_default_hasher(tcx, did, args) == Some(true)
-                            && ts
-                                .next()
-                                .is_some_and(|k| is_pure_structural_eq_hash_ty(tcx, k, visited))
-                            && ts
-                                .next()
-                                .is_some_and(|v| is_pure_structural_eq_hash_ty(tcx, v, visited));
-                    }
-                    ("indexmap", Some("map"), "IndexMap") => {
-                        let mut ts = args.types();
-                        return index_collection_uses_default_random_state(tcx, args, 2)
-                            == Some(true)
-                            && ts
-                                .next()
-                                .is_some_and(|k| is_pure_structural_eq_hash_ty(tcx, k, visited))
-                            && ts
-                                .next()
-                                .is_some_and(|v| is_pure_structural_eq_hash_ty(tcx, v, visited));
-                    }
-                    ("indexmap", Some("set"), "IndexSet") => {
-                        return index_collection_uses_default_random_state(tcx, args, 1)
-                            == Some(true)
-                            && args
-                                .types()
-                                .next()
-                                .is_some_and(|t| is_pure_structural_eq_hash_ty(tcx, t, visited));
-                    }
-                    _ => {}
-                }
+                _ => {}
             }
             if def.is_union() || !has_derived_structural_eq_and_hash(tcx, ty) {
                 return false;
@@ -1667,16 +1597,13 @@ fn allocator_identity(
     matches_global: Option<bool>,
 ) -> AllocatorIdentity {
     match candidate {
-        RepresentationCandidate::None
-        | RepresentationCandidate::MapIter
-        | RepresentationCandidate::StructuralEqEnum => AllocatorIdentity::NotApplicable,
+        RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum => {
+            AllocatorIdentity::NotApplicable
+        }
         RepresentationCandidate::String => AllocatorIdentity::Global,
         RepresentationCandidate::Box
         | RepresentationCandidate::Vec
-        | RepresentationCandidate::BTreeMap
-        | RepresentationCandidate::LinkedHashMap
-        | RepresentationCandidate::IndexMap
-        | RepresentationCandidate::IndexSet => match matches_global {
+        | RepresentationCandidate::BTreeMap => match matches_global {
             Some(true) => AllocatorIdentity::Global,
             Some(false) => AllocatorIdentity::Custom,
             None => AllocatorIdentity::Unknown,

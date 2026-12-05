@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{
+use mires_jir_ssa::repr::{
     CellId, Dominators, Func, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
 };
+use rcgjs_object::index_vec::IndexVec;
+use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, DropGlue, ItemId,
     StandardOperation, UnaryOp,
@@ -2090,7 +2090,7 @@ impl ValueClassifier<'_> {
     ) -> Option<ValueArenaClass> {
         let cv = self.ctx.canon(value);
         let b = &self.func.blocks[block];
-        let has_assert_in = |start_blk: &rcgjs_object::jir::repr::RBlock, start: usize| -> bool {
+        let has_assert_in = |start_blk: &mires_jir_ssa::repr::RBlock, start: usize| -> bool {
             let mut cur_b = start_blk;
             let mut idx0 = start;
             for _ in 0..3 {

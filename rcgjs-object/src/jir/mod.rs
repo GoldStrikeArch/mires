@@ -1,13 +1,11 @@
 //! The JIR-S schema: semantic bodies, type descriptors, origins, interns, declines, verification.
 
 pub mod codec;
-pub mod conflict;
 pub mod decline;
 mod dependencies;
 pub mod hash;
 pub mod interns;
 pub mod origin;
-pub mod repr;
 pub mod semantic;
 pub mod summary;
 pub mod types;
@@ -41,7 +39,8 @@ mod tests;
 /// | 27 | Stage 3 type-level invariants: `InlineHint` enum on `AbiSignature`, `CallerLocation` enum replacing `SourceFactId` magic sentinels, `BodyKind::Function { locals, blocks }` eliminating illegal empty-CFG states on `Static`/`Vtable`, and generic `AssertMessage<V>`. |
 /// | 28 | Wave 2 boundary unifications: `BodySemantic::{JsMarshalToJs, JsMarshalFromJs}` for compiler-driven `MarshalPool` intrinsics (`mires::marshal_to_js` / `marshal_from_js`) and `TypeMeta::tag_key` for custom enum discriminant tag keys (`#[js_export(tag = "...")]`). |
 /// | 29 | Wave 4 boundary & codec convergence: `BoundaryKind::{JsObject, HostBox, DisposableCallback}`, `BodySemantic::{JsCodecToJs, JsCodecFromJs}` for `#[derive(ToJs, FromJs)]` lowering through `MarshalPool`, and `Interns::export_schemas` carrying per-ADT variant renames, field renames, and `skip`/`default`/`skip_if_none` metadata with resolved `Default::default` references. |
-pub const JIR_SCHEMA: u16 = 29;
+/// | 30 | Core IR type-level invariants & dead-schema cleanup: private-backed `InternPool<Id, T>` with automatic index rebuild on deserialization, removal of dead third-party `RepresentationCandidate::{LinkedHashMap, IndexMap, IndexSet, MapIter}` and dead `Decline::Cost` / `OpClass::Template`, `SpillSlot(NonZeroU32)`, and removal of dead JIR-R `Carrier` and `OpKind::{Materialize, Convert}` variants. |
+pub const JIR_SCHEMA: u16 = 30;
 
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +56,7 @@ pub struct JirItem {
 
 pub use decline::Decline;
 pub use hash::Hash128;
-pub use interns::{BytesId, Interns, SigId, StrId};
+pub use interns::{BytesId, InternPool, Interns, InternsCheckpoint, SigId, StrId};
 pub use origin::{
     CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
 };

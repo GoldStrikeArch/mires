@@ -89,9 +89,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::item::{item_map, ItemKind, JsItem, JsName, LinkItem, Linkage};
+use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp};
 use crate::opts::Opts;
+use crate::sourcemap::item_map;
 
 /// The spelling every candidate prefix starts from.
 const BASE: &str = "$BI";
@@ -213,7 +214,7 @@ impl BigIntNames {
 }
 
 /// A link-generated item around `decl`, printed the way the driver prints a lowered item
-/// (`JsItem::to_js_mapped`), so the build's style and target apply.
+/// (`jsast::render_item_mapped`), so the build's style and target apply.
 fn link_item<const N: usize>(
     name: &str,
     kind: ItemKind,
@@ -224,23 +225,8 @@ fn link_item<const N: usize>(
 ) -> LinkItem {
     let name = JsName::new(name.to_owned());
     let refs: BTreeSet<JsName> = refs.into_iter().map(JsName::new).collect();
-    let printed = JsItem {
-        name: name.clone(),
-        kind,
-        decl,
-        refs: refs.clone(),
-        zombies: Vec::new(),
-        linkage: Linkage::internal(),
-        debug_path: debug_path.clone(),
-        order: None,
-        loc: None,
-        names: Vec::new(),
-        dts: None,
-        optimization: Default::default(),
-        allocator_provider: Default::default(),
-        jir: Default::default(),
-    };
-    let (js, mappings) = printed.to_js_mapped(opts.comments, opts);
+    let (js, mappings) =
+        jsast::render_item_mapped(&decl, kind, &debug_path, None, &[], opts.comments, opts);
     LinkItem {
         name,
         kind,

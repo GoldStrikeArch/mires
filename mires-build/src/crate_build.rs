@@ -2,19 +2,21 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::{OsStr, OsString},
-    fmt::{self, Write as _},
+    fmt::Write as _,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use mires_config::check_cfg_expr;
-use serde::Deserialize;
+use mires_config::{
+    check_cfg_expr, BuildJsonOutput, CompileJsonOutput, SafeRelPath, IPC_JSON_SCHEMA,
+};
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    checkout_root, dylib_filename, scrub, BuildError, DiscoverChunks, ModuleFormat, PanicMode,
-    Profile, Result, RuntimeMode, AUTO_INSTALL_ENV, TOOLCHAIN_ROOT_ENV,
+    checkout_root, dylib_filename, scrub, BuildError, DiscoverChunks, ModuleFormat, PanicFmt,
+    PanicMode, Profile, Result, RuntimeMode, AUTO_INSTALL_ENV, TOOLCHAIN_ROOT_ENV,
 };
 
 /// Default nested Cargo target directory name placed at the enclosing Cargo
@@ -33,9 +35,6 @@ const DEFAULT_TARGET_SUBDIR: &str = "mires-target";
 /// Explicit falsy values (`0`, `false`, `no`, `off`) force a full build even
 /// when [`Crate::skip_on_clippy`] or [`Crate::skip_on_rust_analyzer`] is enabled.
 pub const SKIP_BUILD_ENV: &str = "MIRES_SKIP_BUILD";
-
-/// Expected JSON schema version produced by `cargo-mires build --message-format=json`.
-const CARGO_MIRES_JSON_SCHEMA: u32 = 1;
 
 /// Returns `true` when the enclosing Cargo build script is running for a Mires JS target build.
 ///
@@ -78,43 +77,313 @@ fn profile_from_env(profile: Option<&str>) -> Profile {
     }
 }
 
-/// Panic message formatting mode forwarded via `--panic-fmt <minimal|full>`.
-///
-/// Release profiles default to [`PanicFmt::Minimal`] to eliminate `core::fmt::Formatter`
-/// from stdlib panic paths, while `dev` builds default to [`PanicFmt::Full`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PanicFmt {
-    /// Strip `core::fmt::Formatter` from stdlib panic paths for minimal bundle sizes.
-    Minimal,
-    /// Preserve full formatted panic messages (e.g. `panic!("{x}")` and `Result::unwrap` payloads).
-    Full,
+/// Shared configuration embedded by both [`Crate`] and [`SingleFile`].
+#[derive(Debug, Clone)]
+struct CommonBuildSpec {
+    profile: Option<Profile>,
+    debug_names: bool,
+    format: ModuleFormat,
+    runtime: Option<RuntimeMode>,
+    dts: Option<bool>,
+    source_map: bool,
+    panic_mode: Option<PanicMode>,
+    panic_fmt: Option<PanicFmt>,
+    out_dir: Option<PathBuf>,
+    toolchain_root: Option<PathBuf>,
+    auto_install: bool,
+    cfgs: Vec<String>,
+    shim_module: Option<String>,
 }
 
-impl PanicFmt {
-    /// Canonical CLI spelling (`"minimal"` or `"full"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Minimal => "minimal",
-            Self::Full => "full",
+impl Default for CommonBuildSpec {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            debug_names: false,
+            format: ModuleFormat::Esm,
+            runtime: None,
+            dts: None,
+            source_map: true,
+            panic_mode: None,
+            panic_fmt: None,
+            out_dir: None,
+            toolchain_root: None,
+            auto_install: false,
+            cfgs: Vec::new(),
+            shim_module: None,
+        }
+    }
+}
+
+impl CommonBuildSpec {
+    fn resolve_out_dir(&self) -> Result<PathBuf> {
+        self.out_dir
+            .clone()
+            .or_else(|| env::var_os("OUT_DIR").map(PathBuf::from))
+            .ok_or(BuildError::NoOutDir)
+    }
+
+    fn resolve_profile(&self) -> Profile {
+        self.profile.unwrap_or_else(profile_from_cargo)
+    }
+
+    fn resolve_toolchain_root(&self) -> Option<PathBuf> {
+        resolve_toolchain_root(self.toolchain_root.as_deref())
+    }
+
+    fn check_cfg_directives(&self) -> Vec<String> {
+        let mut directives = vec!["cargo::rustc-check-cfg=cfg(mires)".to_owned()];
+        for spec in &self.cfgs {
+            if let Some(expr) = check_cfg_expr(spec) {
+                let directive = format!("cargo::rustc-check-cfg={expr}");
+                if !directives.contains(&directive) {
+                    directives.push(directive);
+                }
+            }
+        }
+        directives
+    }
+
+    fn push_env_rerun_directives(directives: &mut Vec<String>) {
+        directives.push(format!("cargo:rerun-if-env-changed={TOOLCHAIN_ROOT_ENV}"));
+        directives.push("cargo:rerun-if-env-changed=PROFILE".to_owned());
+    }
+
+    fn push_toolchain_binary_rerun_directives(
+        toolchain_root: Option<&Path>,
+        directives: &mut Vec<String>,
+    ) {
+        if let Some(root) = toolchain_root {
+            for bin in watched_toolchain_binaries(root) {
+                if bin.is_file() {
+                    directives.push(format!("cargo:rerun-if-changed={}", bin.display()));
+                }
+            }
         }
     }
 
-    /// Parse a panic formatting mode from its CLI spelling.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "minimal" => Some(Self::Minimal),
-            "full" => Some(Self::Full),
-            _ => None,
+    fn push_core_emit_args(
+        &self,
+        args: &mut Vec<OsString>,
+        profile: Profile,
+        runtime: RuntimeMode,
+        dts: bool,
+    ) {
+        args.push(OsString::from("--profile"));
+        args.push(OsString::from(profile.as_str()));
+
+        if self.debug_names {
+            args.push(OsString::from("--debug-names"));
         }
+
+        args.push(OsString::from("--format"));
+        args.push(OsString::from(self.format.as_str()));
+
+        args.push(OsString::from("--runtime"));
+        args.push(OsString::from(runtime.as_str()));
+
+        if let Some(specifier) = &self.shim_module {
+            args.push(OsString::from("--shim-module"));
+            args.push(OsString::from(specifier));
+        }
+
+        args.push(OsString::from(if dts { "--dts" } else { "--no-dts" }));
+        args.push(OsString::from(if self.source_map {
+            "--source-map"
+        } else {
+            "--no-source-map"
+        }));
+    }
+
+    fn push_panic_args(&self, args: &mut Vec<OsString>) {
+        if let Some(panic) = self.panic_mode {
+            args.push(OsString::from("--panic"));
+            args.push(OsString::from(panic.as_str()));
+        }
+
+        if let Some(panic_fmt) = self.panic_fmt {
+            args.push(OsString::from("--panic-fmt"));
+            args.push(OsString::from(panic_fmt.as_str()));
+        }
+    }
+
+    fn push_cfg_args(&self, args: &mut Vec<OsString>) {
+        for cfg in &self.cfgs {
+            args.push(OsString::from("--cfg"));
+            args.push(OsString::from(cfg));
+        }
+    }
+
+    fn push_mires_root_arg(args: &mut Vec<OsString>, toolchain_root: Option<&Path>) {
+        if let Some(root) = toolchain_root {
+            args.push(OsString::from("--mires-root"));
+            args.push(root.as_os_str().to_os_string());
+        }
+    }
+
+    fn build_command(&self, cargo_mires: &Path, args: &[OsString]) -> Command {
+        let mut command = Command::new(cargo_mires);
+        command
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        scrub(&mut command);
+        if self.auto_install {
+            command.env(AUTO_INSTALL_ENV, "1");
+        }
+        command
+    }
+
+    fn run_cargo_mires(
+        &self,
+        cargo_mires: &Path,
+        args: &[OsString],
+        failure_context: &str,
+    ) -> Result<String> {
+        let mut command = self.build_command(cargo_mires, args);
+        let output = command.output().map_err(|source| BuildError::Io {
+            path: cargo_mires.to_path_buf(),
+            source,
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            eprint!("{stderr}");
+            println!("cargo::error=mires-build: {failure_context}");
+            return Err(BuildError::CargoMires {
+                status: output.status,
+                stderr,
+            });
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 }
 
-impl fmt::Display for PanicFmt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+macro_rules! delegate_common_setters {
+    () => {
+        /// Override the compiler profile (`--profile`). Defaults to [`profile_from_cargo()`].
+        #[must_use]
+        pub fn profile(mut self, profile: Profile) -> Self {
+            self.common.profile = Some(profile);
+            self
+        }
+
+        /// Build with the default release profile ([`Profile::ReleaseSpeed`]).
+        #[must_use]
+        pub fn release(mut self) -> Self {
+            self.common.profile = Some(Profile::ReleaseSpeed);
+            self
+        }
+
+        /// Build with the size-oriented release profile ([`Profile::ReleaseSize`]).
+        #[must_use]
+        pub fn release_size(mut self) -> Self {
+            self.common.profile = Some(Profile::ReleaseSize);
+            self
+        }
+
+        /// Preserve readable top-level item names in release builds (`--debug-names`).
+        #[must_use]
+        pub fn debug_names(mut self, on: bool) -> Self {
+            self.common.debug_names = on;
+            self
+        }
+
+        /// Select the compiler profile automatically from Cargo's `PROFILE` environment variable.
+        #[must_use]
+        pub fn profile_from_cargo(mut self) -> Self {
+            self.common.profile = None;
+            self
+        }
+
+        /// Select the output JavaScript module format (`--format`). Defaults to [`ModuleFormat::Esm`].
+        #[must_use]
+        pub fn format(mut self, format: ModuleFormat) -> Self {
+            self.common.format = format;
+            self
+        }
+
+        /// Control `.map` source map emission (`--source-map` / `--no-source-map`). Defaults to `true`.
+        #[must_use]
+        pub fn source_map(mut self, on: bool) -> Self {
+            self.common.source_map = on;
+            self
+        }
+
+        /// Select the target panic strategy (`--panic abort|unwind`). Defaults to `abort` for
+        /// smaller browser bundles; pass [`PanicMode::Unwind`] (or [`panic_unwind`](Self::panic_unwind))
+        /// when `std::panic::catch_unwind` is required.
+        #[must_use]
+        pub fn panic_mode(mut self, mode: PanicMode) -> Self {
+            self.common.panic_mode = Some(mode);
+            self
+        }
+
+        /// Compile with `--panic abort` (`wasm32-unknown-unknown`, the default), omitting unwind
+        /// cleanup tables for smaller browser bundles.
+        #[must_use]
+        pub fn panic_abort(mut self) -> Self {
+            self.common.panic_mode = Some(PanicMode::Abort);
+            self
+        }
+
+        /// Compile with `--panic unwind` (`mires32-unwind`), enabling `std::panic::catch_unwind` and
+        /// `Drop` unwinding on panics.
+        #[must_use]
+        pub fn panic_unwind(mut self) -> Self {
+            self.common.panic_mode = Some(PanicMode::Unwind);
+            self
+        }
+
+        /// Select the panic message formatting mode (`--panic-fmt minimal|full`).
+        ///
+        /// Release profiles default to [`PanicFmt::Minimal`] so `core::fmt::Formatter` is omitted
+        /// from panic paths; pass [`PanicFmt::Full`] to keep formatted panic messages in release.
+        #[must_use]
+        pub fn panic_fmt(mut self, mode: PanicFmt) -> Self {
+            self.common.panic_fmt = Some(mode);
+            self
+        }
+
+        /// Override the artifact output directory (`--out-dir`). Defaults to `$OUT_DIR`.
+        #[must_use]
+        pub fn out_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+            self.common.out_dir = Some(dir.into());
+            self
+        }
+
+        /// Override the Mires toolchain checkout or unpacked bundle root (`--mires-root`).
+        #[must_use]
+        pub fn toolchain_root(mut self, root: impl Into<PathBuf>) -> Self {
+            self.common.toolchain_root = Some(root.into());
+            self
+        }
+
+        /// Allow `cargo-mires` to automatically download a prebuilt toolchain bundle
+        /// if missing (`MIRES_AUTO_INSTALL=1`). Defaults to `false`.
+        #[must_use]
+        pub fn auto_install(mut self, on: bool) -> Self {
+            self.common.auto_install = on;
+            self
+        }
+
+        /// Pass a target `--cfg <SPEC>` (e.g. `"client_mode"` or `"mode=\"csr\""`) to `cargo-mires`
+        /// and emit the corresponding `cargo::rustc-check-cfg` directive. Calls accumulate in order.
+        #[must_use]
+        pub fn cfg(mut self, cfg: impl Into<String>) -> Self {
+            self.common.cfgs.push(cfg.into());
+            self
+        }
+
+        /// Override the external runtime module specifier (`--shim-module`), such as `"./runtime.mjs"`
+        /// or a bare specifier like `"solid-js/web"` or `"@scope/runtime"`.
+        #[must_use]
+        pub fn shim_module(mut self, specifier: impl Into<String>) -> Self {
+            self.common.shim_module = Some(specifier.into());
+            self
+        }
+    };
 }
 
 /// Metadata and paths for one code-split chunk emitted by [`Crate::build`].
@@ -196,30 +465,18 @@ pub struct Crate {
     manifest_path: PathBuf,
     crate_dir: PathBuf,
     package: Option<String>,
-    profile: Option<Profile>,
-    debug_names: bool,
-    format: ModuleFormat,
-    runtime: Option<RuntimeMode>,
-    dts: bool,
-    source_map: bool,
+    common: CommonBuildSpec,
     npm: Option<bool>,
-    panic_mode: Option<PanicMode>,
-    panic_fmt: Option<PanicFmt>,
-    out_dir: Option<PathBuf>,
     target_dir: Option<PathBuf>,
-    toolchain_root: Option<PathBuf>,
-    auto_install: bool,
     skip_on_clippy: bool,
     skip_on_rust_analyzer: bool,
     features: Vec<String>,
     all_features: bool,
     no_default_features: bool,
-    cfgs: Vec<String>,
     chunks: Vec<(String, String)>,
     islands: Vec<String>,
     shared_chunk: Option<String>,
     discover_chunks: Option<DiscoverChunks>,
-    shim_module: Option<String>,
     rust_module: Option<String>,
 }
 
@@ -236,30 +493,18 @@ impl Crate {
             manifest_path,
             crate_dir,
             package: None,
-            profile: None,
-            debug_names: false,
-            format: ModuleFormat::Esm,
-            runtime: None,
-            dts: true,
-            source_map: true,
+            common: CommonBuildSpec::default(),
             npm: None,
-            panic_mode: None,
-            panic_fmt: None,
-            out_dir: None,
             target_dir: None,
-            toolchain_root: None,
-            auto_install: false,
             skip_on_clippy: false,
             skip_on_rust_analyzer: false,
             features: Vec::new(),
             all_features: false,
             no_default_features: false,
-            cfgs: Vec::new(),
             chunks: Vec::new(),
             islands: Vec::new(),
             shared_chunk: None,
             discover_chunks: None,
-            shim_module: None,
             rust_module: None,
         }
     }
@@ -284,68 +529,21 @@ impl Crate {
         self
     }
 
-    /// Override the compiler profile (`--profile`). Defaults to [`profile_from_cargo()`].
-    #[must_use]
-    pub fn profile(mut self, profile: Profile) -> Self {
-        self.profile = Some(profile);
-        self
-    }
-
-    /// Build with the default release profile ([`Profile::ReleaseSpeed`]).
-    #[must_use]
-    pub fn release(mut self) -> Self {
-        self.profile = Some(Profile::ReleaseSpeed);
-        self
-    }
-
-    /// Build with the size-oriented release profile ([`Profile::ReleaseSize`]).
-    #[must_use]
-    pub fn release_size(mut self) -> Self {
-        self.profile = Some(Profile::ReleaseSize);
-        self
-    }
-
-    /// Preserve readable top-level item names in release builds (`--debug-names`).
-    #[must_use]
-    pub fn debug_names(mut self, on: bool) -> Self {
-        self.debug_names = on;
-        self
-    }
-
-    /// Select the compiler profile automatically from Cargo's `PROFILE` environment variable.
-    #[must_use]
-    pub fn profile_from_cargo(mut self) -> Self {
-        self.profile = None;
-        self
-    }
-
-    /// Select the output JavaScript module format (`--format`). Defaults to [`ModuleFormat::Esm`].
-    #[must_use]
-    pub fn format(mut self, format: ModuleFormat) -> Self {
-        self.format = format;
-        self
-    }
+    delegate_common_setters!();
 
     /// Select how the runtime shim is delivered (`--runtime`). Defaults to [`RuntimeMode::Inline`]
     /// (or [`RuntimeMode::External`] when chunks/islands or [`shim_module`](Self::shim_module) are
     /// configured).
     #[must_use]
     pub fn runtime(mut self, runtime: RuntimeMode) -> Self {
-        self.runtime = Some(runtime);
+        self.common.runtime = Some(runtime);
         self
     }
 
     /// Control TypeScript `.d.ts` declaration emission (`--dts` / `--no-dts`). Defaults to `true`.
     #[must_use]
     pub fn dts(mut self, on: bool) -> Self {
-        self.dts = on;
-        self
-    }
-
-    /// Control `.map` source map emission (`--source-map` / `--no-source-map`). Defaults to `true`.
-    #[must_use]
-    pub fn source_map(mut self, on: bool) -> Self {
-        self.source_map = on;
+        self.common.dts = Some(on);
         self
     }
 
@@ -353,48 +551,6 @@ impl Crate {
     #[must_use]
     pub fn npm(mut self, on: bool) -> Self {
         self.npm = Some(on);
-        self
-    }
-
-    /// Select the target panic strategy (`--panic abort|unwind`). Defaults to `abort` for
-    /// smaller browser bundles; pass [`PanicMode::Unwind`] (or [`panic_unwind`](Self::panic_unwind))
-    /// when `std::panic::catch_unwind` is required.
-    #[must_use]
-    pub fn panic_mode(mut self, mode: PanicMode) -> Self {
-        self.panic_mode = Some(mode);
-        self
-    }
-
-    /// Compile with `--panic abort` (`wasm32-unknown-unknown`, the default), omitting unwind
-    /// cleanup tables for smaller browser bundles.
-    #[must_use]
-    pub fn panic_abort(mut self) -> Self {
-        self.panic_mode = Some(PanicMode::Abort);
-        self
-    }
-
-    /// Compile with `--panic unwind` (`mires32-unwind`), enabling `std::panic::catch_unwind` and
-    /// `Drop` unwinding on panics.
-    #[must_use]
-    pub fn panic_unwind(mut self) -> Self {
-        self.panic_mode = Some(PanicMode::Unwind);
-        self
-    }
-
-    /// Select the panic message formatting mode (`--panic-fmt minimal|full`).
-    ///
-    /// Release profiles default to [`PanicFmt::Minimal`] so `core::fmt::Formatter` is omitted
-    /// from panic paths; pass [`PanicFmt::Full`] to keep formatted panic messages in release.
-    #[must_use]
-    pub fn panic_fmt(mut self, mode: PanicFmt) -> Self {
-        self.panic_fmt = Some(mode);
-        self
-    }
-
-    /// Override the artifact output directory (`--out-dir`). Defaults to `$OUT_DIR`.
-    #[must_use]
-    pub fn out_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.out_dir = Some(dir.into());
         self
     }
 
@@ -407,21 +563,6 @@ impl Crate {
     #[must_use]
     pub fn target_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.target_dir = Some(dir.into());
-        self
-    }
-
-    /// Override the Mires toolchain checkout or unpacked bundle root (`--mires-root`).
-    #[must_use]
-    pub fn toolchain_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.toolchain_root = Some(root.into());
-        self
-    }
-
-    /// Allow `cargo-mires` to automatically download a prebuilt toolchain bundle
-    /// if missing (`MIRES_AUTO_INSTALL=1`). Defaults to `false`.
-    #[must_use]
-    pub fn auto_install(mut self, on: bool) -> Self {
-        self.auto_install = on;
         self
     }
 
@@ -470,14 +611,6 @@ impl Crate {
         self
     }
 
-    /// Pass a target `--cfg <SPEC>` (e.g. `"client_mode"` or `"mode=\"csr\""`) to `cargo-mires`
-    /// and emit the corresponding `cargo::rustc-check-cfg` directive. Calls accumulate in order.
-    #[must_use]
-    pub fn cfg(mut self, cfg: impl Into<String>) -> Self {
-        self.cfgs.push(cfg.into());
-        self
-    }
-
     /// Request a named code-split chunk (`--chunk <name>:<entry>`). Calls accumulate in order.
     #[must_use]
     pub fn chunk(mut self, name: impl Into<String>, entry: impl Into<String>) -> Self {
@@ -504,14 +637,6 @@ impl Crate {
     #[must_use]
     pub fn discover_chunks(mut self, mode: DiscoverChunks) -> Self {
         self.discover_chunks = Some(mode);
-        self
-    }
-
-    /// Override the external runtime module specifier (`--shim-module`), such as `"./runtime.mjs"`
-    /// or a bare specifier like `"solid-js/web"` or `"@scope/runtime"`.
-    #[must_use]
-    pub fn shim_module(mut self, specifier: impl Into<String>) -> Self {
-        self.shim_module = Some(specifier.into());
         self
     }
 
@@ -546,13 +671,9 @@ impl Crate {
     }
 
     fn build_with_env(self, skip_env: &SkipEnv) -> Result<CrateArtifacts> {
-        let out_dir = self
-            .out_dir
-            .clone()
-            .or_else(|| env::var_os("OUT_DIR").map(PathBuf::from))
-            .ok_or(BuildError::NoOutDir)?;
+        let out_dir = self.common.resolve_out_dir()?;
 
-        for directive in self.check_cfg_directives() {
+        for directive in self.common.check_cfg_directives() {
             println!("{directive}");
         }
 
@@ -563,7 +684,7 @@ impl Crate {
             return self.write_stub_artifacts(&out_dir);
         }
 
-        let toolchain_root = resolve_toolchain_root(self.toolchain_root.as_deref());
+        let toolchain_root = self.common.resolve_toolchain_root();
 
         // Emit baseline rerun directives before any fallible check so Cargo knows when to retry.
         let mut emitted_paths = BTreeSet::new();
@@ -582,34 +703,16 @@ impl Crate {
 
         let cargo_mires = locate_cargo_mires(toolchain_root.as_deref())?;
         let target_dir = self.resolved_target_dir(&out_dir);
-        let profile = self.profile.unwrap_or_else(profile_from_cargo);
-        let mut command = self.build_command(
+        let profile = self.common.resolve_profile();
+        let args = self.build_args(&out_dir, &target_dir, profile, toolchain_root.as_deref());
+        let stdout = self.common.run_cargo_mires(
             &cargo_mires,
-            &out_dir,
-            &target_dir,
-            profile,
-            toolchain_root.as_deref(),
-        );
-
-        let output = command.output().map_err(|source| BuildError::Io {
-            path: cargo_mires,
-            source,
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            eprint!("{stderr}");
-            println!(
-                "cargo::error=mires-build: cargo-mires failed building {}",
+            &args,
+            &format!(
+                "cargo-mires failed building {}",
                 self.manifest_path.display()
-            );
-            return Err(BuildError::CargoMires {
-                status: output.status,
-                stderr,
-            });
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
+            ),
+        )?;
         let parsed = parse_cargo_mires_json(&stdout)?;
 
         for dep in &parsed.dep_files {
@@ -694,7 +797,7 @@ impl Crate {
         } else {
             stem.as_str()
         };
-        format!("{stem}.{}", self.format.extension())
+        format!("{stem}.{}", self.common.format.extension())
     }
 
     fn write_stub_artifacts(&self, out_dir: &Path) -> Result<CrateArtifacts> {
@@ -757,8 +860,11 @@ impl Crate {
     }
 
     fn resolved_runtime(&self) -> RuntimeMode {
-        self.runtime.unwrap_or_else(|| {
-            if !self.chunks.is_empty() || !self.islands.is_empty() || self.shim_module.is_some() {
+        self.common.runtime.unwrap_or_else(|| {
+            if !self.chunks.is_empty()
+                || !self.islands.is_empty()
+                || self.common.shim_module.is_some()
+            {
                 RuntimeMode::External
             } else {
                 RuntimeMode::Inline
@@ -766,17 +872,8 @@ impl Crate {
         })
     }
 
-    fn check_cfg_directives(&self) -> Vec<String> {
-        let mut directives = vec!["cargo::rustc-check-cfg=cfg(mires)".to_owned()];
-        for spec in &self.cfgs {
-            if let Some(expr) = check_cfg_expr(spec) {
-                let directive = format!("cargo::rustc-check-cfg={expr}");
-                if !directives.contains(&directive) {
-                    directives.push(directive);
-                }
-            }
-        }
-        directives
+    fn resolved_dts(&self) -> bool {
+        self.common.dts.unwrap_or(true)
     }
 
     /// Resolve the Cargo target directory used by `cargo-mires`.
@@ -803,6 +900,7 @@ impl Crate {
 
     /// Prepare the spawned `cargo-mires` command with scrubbed Cargo env and optional
     /// `MIRES_AUTO_INSTALL=1`.
+    #[cfg(test)]
     fn build_command(
         &self,
         cargo_mires: &Path,
@@ -812,16 +910,7 @@ impl Crate {
         toolchain_root: Option<&Path>,
     ) -> Command {
         let args = self.build_args(out_dir, target_dir, profile, toolchain_root);
-        let mut command = Command::new(cargo_mires);
-        command
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        scrub(&mut command);
-        if self.auto_install {
-            command.env(AUTO_INSTALL_ENV, "1");
-        }
-        command
+        self.common.build_command(cargo_mires, &args)
     }
 
     /// Build the exact CLI arguments passed to `cargo-mires`.
@@ -843,49 +932,19 @@ impl Crate {
             args.push(OsString::from(pkg));
         }
 
-        args.push(OsString::from("--profile"));
-        args.push(OsString::from(profile.as_str()));
-
-        if self.debug_names {
-            args.push(OsString::from("--debug-names"));
-        }
-
-        args.push(OsString::from("--format"));
-        args.push(OsString::from(self.format.as_str()));
-
-        args.push(OsString::from("--runtime"));
-        args.push(OsString::from(self.resolved_runtime().as_str()));
-
-        if let Some(specifier) = &self.shim_module {
-            args.push(OsString::from("--shim-module"));
-            args.push(OsString::from(specifier));
-        }
-
-        args.push(OsString::from(if self.dts { "--dts" } else { "--no-dts" }));
-        args.push(OsString::from(if self.source_map {
-            "--source-map"
-        } else {
-            "--no-source-map"
-        }));
+        self.common.push_core_emit_args(
+            &mut args,
+            profile,
+            self.resolved_runtime(),
+            self.resolved_dts(),
+        );
 
         if let Some(npm) = self.npm {
             args.push(OsString::from(if npm { "--npm" } else { "--no-npm" }));
         }
 
-        if let Some(panic) = self.panic_mode {
-            args.push(OsString::from("--panic"));
-            args.push(OsString::from(panic.as_str()));
-        }
-
-        if let Some(panic_fmt) = self.panic_fmt {
-            args.push(OsString::from("--panic-fmt"));
-            args.push(OsString::from(panic_fmt.as_str()));
-        }
-
-        for cfg in &self.cfgs {
-            args.push(OsString::from("--cfg"));
-            args.push(OsString::from(cfg));
-        }
+        self.common.push_panic_args(&mut args);
+        self.common.push_cfg_args(&mut args);
 
         for (name, entry) in &self.chunks {
             args.push(OsString::from("--chunk"));
@@ -913,10 +972,7 @@ impl Crate {
         args.push(OsString::from("--target-dir"));
         args.push(target_dir.as_os_str().to_os_string());
 
-        if let Some(root) = toolchain_root {
-            args.push(OsString::from("--mires-root"));
-            args.push(root.as_os_str().to_os_string());
-        }
+        CommonBuildSpec::push_mires_root_arg(&mut args, toolchain_root);
 
         if self.no_default_features {
             args.push(OsString::from("--no-default-features"));
@@ -938,8 +994,7 @@ impl Crate {
     /// Collect baseline `cargo:rerun-if-*` directives for this crate build.
     fn rerun_directives(&self, toolchain_root: Option<&Path>) -> Vec<String> {
         let mut directives = self.skip_env_rerun_directives();
-        directives.push(format!("cargo:rerun-if-env-changed={TOOLCHAIN_ROOT_ENV}"));
-        directives.push("cargo:rerun-if-env-changed=PROFILE".to_owned());
+        CommonBuildSpec::push_env_rerun_directives(&mut directives);
         directives.push(format!(
             "cargo:rerun-if-changed={}",
             self.manifest_path.display()
@@ -956,13 +1011,7 @@ impl Crate {
             }
         }
 
-        if let Some(root) = toolchain_root {
-            for bin in watched_toolchain_binaries(root) {
-                if bin.is_file() {
-                    directives.push(format!("cargo:rerun-if-changed={}", bin.display()));
-                }
-            }
-        }
+        CommonBuildSpec::push_toolchain_binary_rerun_directives(toolchain_root, &mut directives);
 
         directives
     }
@@ -1167,47 +1216,9 @@ fn looks_like_target_triple(name: &str) -> bool {
         || matches!(rest, "none" | "unwind" | "emscripten")
 }
 
-#[derive(Debug, Deserialize)]
-struct CargoMiresBuildJson {
-    schema: u32,
-    out_dir: PathBuf,
-    program: PathBuf,
-    #[serde(default)]
-    source_map: Option<PathBuf>,
-    #[serde(default)]
-    dts: Option<PathBuf>,
-    #[serde(default)]
-    runtime_file: Option<PathBuf>,
-    #[serde(default)]
-    package_json: Option<PathBuf>,
-    #[serde(default)]
-    manifest_path: Option<PathBuf>,
-    #[serde(default)]
-    manifest: Option<serde_json::Value>,
-    #[serde(default)]
-    chunks: Vec<CargoMiresChunkJson>,
-    #[serde(default)]
-    external_imports: Vec<String>,
-    #[serde(default)]
-    dep_files: Vec<PathBuf>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CargoMiresChunkJson {
-    name: String,
-    role: String,
-    path: PathBuf,
-    #[serde(default)]
-    source_map: Option<PathBuf>,
-    #[serde(default)]
-    dts: Option<PathBuf>,
-    sha256: String,
-    bytes: u64,
-}
-
-fn parse_cargo_mires_json(stdout: &str) -> Result<CargoMiresBuildJson> {
+fn parse_ipc_json<T: DeserializeOwned>(stdout: &str, schema_of: fn(&T) -> u32) -> Result<T> {
     let trimmed = stdout.trim();
-    let parsed: CargoMiresBuildJson = match serde_json::from_str(trimmed) {
+    let parsed: T = match serde_json::from_str(trimmed) {
         Ok(val) => val,
         Err(primary_err) => {
             // Fall back to scanning from the end for a JSON line in case an upstream tool
@@ -1217,50 +1228,53 @@ fn parse_cargo_mires_json(stdout: &str) -> Result<CargoMiresBuildJson> {
                 .rev()
                 .map(str::trim)
                 .filter(|line| line.starts_with('{'))
-                .find_map(|line| serde_json::from_str::<CargoMiresBuildJson>(line).ok())
+                .find_map(|line| serde_json::from_str::<T>(line).ok())
                 .ok_or_else(|| BuildError::InvalidCargoMiresJson {
                     detail: primary_err.to_string(),
                 })?
         }
     };
 
-    if parsed.schema != CARGO_MIRES_JSON_SCHEMA {
+    let schema = schema_of(&parsed);
+    if schema != IPC_JSON_SCHEMA {
         return Err(BuildError::InvalidCargoMiresJson {
-            detail: format!(
-                "unsupported schema version {} (expected {CARGO_MIRES_JSON_SCHEMA})",
-                parsed.schema
-            ),
+            detail: format!("unsupported schema version {schema} (expected {IPC_JSON_SCHEMA})"),
         });
     }
 
     Ok(parsed)
 }
 
-fn build_artifacts_from_json(parsed: CargoMiresBuildJson) -> Result<CrateArtifacts> {
+fn parse_cargo_mires_json(stdout: &str) -> Result<BuildJsonOutput<serde_json::Value>> {
+    parse_ipc_json(stdout, |parsed| parsed.schema)
+}
+
+fn read_optional_manifest_json(
+    manifest_path: Option<&Path>,
+    fallback_value: Option<&serde_json::Value>,
+) -> Result<Option<String>> {
+    if let Some(path) = manifest_path {
+        if path.is_file() {
+            return Ok(Some(fs::read_to_string(path).map_err(|source| {
+                BuildError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?));
+        }
+    }
+    Ok(fallback_value.and_then(|v| serde_json::to_string_pretty(v).ok()))
+}
+
+fn build_artifacts_from_json(parsed: BuildJsonOutput<serde_json::Value>) -> Result<CrateArtifacts> {
     if !parsed.program.is_file() {
         return Err(BuildError::MissingOutput {
             path: parsed.program,
         });
     }
 
-    let manifest_json = if let Some(path) = &parsed.manifest_path {
-        if path.is_file() {
-            Some(fs::read_to_string(path).map_err(|source| BuildError::Io {
-                path: path.clone(),
-                source,
-            })?)
-        } else {
-            parsed
-                .manifest
-                .as_ref()
-                .and_then(|v| serde_json::to_string_pretty(v).ok())
-        }
-    } else {
-        parsed
-            .manifest
-            .as_ref()
-            .and_then(|v| serde_json::to_string_pretty(v).ok())
-    };
+    let manifest_json =
+        read_optional_manifest_json(parsed.manifest_path.as_deref(), parsed.manifest.as_ref())?;
 
     let chunks = parsed
         .chunks
@@ -1292,8 +1306,8 @@ fn build_artifacts_from_json(parsed: CargoMiresBuildJson) -> Result<CrateArtifac
 }
 
 fn write_rust_module(artifacts: &CrateArtifacts, file_name: &str) -> Result<PathBuf> {
-    validate_relative_module_path(file_name)?;
-    let module_path = artifacts.out_dir.join(file_name);
+    let rel = validate_relative_module_path(file_name)?;
+    let module_path = rel.join_onto(&artifacts.out_dir);
     if let Some(parent) = module_path.parent() {
         fs::create_dir_all(parent).map_err(|source| BuildError::Io {
             path: parent.to_path_buf(),
@@ -1308,32 +1322,10 @@ fn write_rust_module(artifacts: &CrateArtifacts, file_name: &str) -> Result<Path
     Ok(module_path)
 }
 
-fn validate_relative_module_path(file_name: &str) -> Result<()> {
-    let trimmed = file_name.trim();
-    let path = Path::new(trimmed);
-    let valid = !trimmed.is_empty()
-        && path.components().next().is_some()
-        && path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)));
-    if !valid {
-        return Err(BuildError::InvalidRustModulePath {
-            path: file_name.to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn is_safe_relative_path(rel: &str) -> bool {
-    let trimmed = rel.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let path = Path::new(trimmed);
-    path.components().next().is_some()
-        && path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
+fn validate_relative_module_path(file_name: &str) -> Result<SafeRelPath> {
+    SafeRelPath::parse(file_name.trim()).map_err(|_| BuildError::InvalidRustModulePath {
+        path: file_name.to_owned(),
+    })
 }
 
 fn collect_published_relative_paths(
@@ -1344,8 +1336,8 @@ fn collect_published_relative_paths(
     let mut record = |path: &Path| {
         if let Ok(rel) = path.strip_prefix(out_dir) {
             let rel_str = to_forward_slash(rel);
-            if is_safe_relative_path(&rel_str) {
-                published.insert(rel_str);
+            if let Ok(safe) = SafeRelPath::parse(&rel_str) {
+                published.insert(safe.into_string());
             }
         }
     };
@@ -1394,10 +1386,13 @@ fn reconcile_published_outputs(
         })?;
         for line in previous.lines() {
             let rel = line.trim();
-            if rel.is_empty() || current.contains(rel) || !is_safe_relative_path(rel) {
+            if rel.is_empty() || current.contains(rel) {
                 continue;
             }
-            let stale_path = out_dir.join(rel);
+            let Ok(safe_rel) = SafeRelPath::parse(rel) else {
+                continue;
+            };
+            let stale_path = safe_rel.join_onto(out_dir);
             if stale_path.is_file() {
                 if let Err(err) = fs::remove_file(&stale_path) {
                     if err.kind() != std::io::ErrorKind::NotFound {
@@ -1866,9 +1861,9 @@ pub struct SingleFileArtifacts {
 /// Slim, zero-dependency builder for compiling a standalone `.rs` source file to JavaScript
 /// from a host `build.rs` via `cargo-mires compile --message-format=json`.
 ///
-/// Works with default crate features and outside a local Mires repository checkout by
-/// delegating directly to `cargo-mires`. Emits `cargo:rerun-if-changed` for the input
-/// `.rs` file and toolchain inputs automatically.
+/// Works outside a local Mires repository checkout by delegating directly to
+/// `cargo-mires`. Emits `cargo:rerun-if-changed` for the input `.rs` file and
+/// toolchain inputs automatically.
 ///
 /// Defaults:
 /// * `format`: [`ModuleFormat::Esm`]
@@ -1890,23 +1885,11 @@ pub struct SingleFileArtifacts {
 #[derive(Debug, Clone)]
 pub struct SingleFile {
     input: PathBuf,
-    out_dir: Option<PathBuf>,
     output_name: Option<String>,
-    profile: Option<Profile>,
-    format: ModuleFormat,
-    runtime: RuntimeMode,
-    shim_module: Option<String>,
-    dts: Option<bool>,
-    source_map: bool,
-    debug_names: bool,
-    panic_mode: Option<PanicMode>,
-    panic_fmt: Option<PanicFmt>,
+    common: CommonBuildSpec,
     edition: Option<String>,
-    cfgs: Vec<String>,
     externs: Vec<(String, PathBuf)>,
     search_dirs: Vec<PathBuf>,
-    toolchain_root: Option<PathBuf>,
-    auto_install: bool,
 }
 
 impl SingleFile {
@@ -1915,31 +1898,12 @@ impl SingleFile {
     pub fn new(input: impl Into<PathBuf>) -> Self {
         Self {
             input: input.into(),
-            out_dir: None,
             output_name: None,
-            profile: None,
-            format: ModuleFormat::Esm,
-            runtime: RuntimeMode::Inline,
-            shim_module: None,
-            dts: None,
-            source_map: true,
-            debug_names: false,
-            panic_mode: None,
-            panic_fmt: None,
+            common: CommonBuildSpec::default(),
             edition: None,
-            cfgs: Vec::new(),
             externs: Vec::new(),
             search_dirs: Vec::new(),
-            toolchain_root: None,
-            auto_install: false,
         }
-    }
-
-    /// Override the artifact output directory. Defaults to `$OUT_DIR`.
-    #[must_use]
-    pub fn out_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.out_dir = Some(dir.into());
-        self
     }
 
     /// Override the emitted filename inside `out_dir` (e.g. `"app.mjs"` or `"widget.js"`).
@@ -1951,52 +1915,12 @@ impl SingleFile {
         self
     }
 
-    /// Build with the default release profile ([`Profile::ReleaseSpeed`]).
-    #[must_use]
-    pub fn release(mut self) -> Self {
-        self.profile = Some(Profile::ReleaseSpeed);
-        self
-    }
-
-    /// Build with the size-oriented release profile ([`Profile::ReleaseSize`]).
-    #[must_use]
-    pub fn release_size(mut self) -> Self {
-        self.profile = Some(Profile::ReleaseSize);
-        self
-    }
-
-    /// Override the compiler profile (`--profile`). Defaults to [`profile_from_cargo()`].
-    #[must_use]
-    pub fn profile(mut self, profile: Profile) -> Self {
-        self.profile = Some(profile);
-        self
-    }
-
-    /// Select the compiler profile automatically from Cargo's `PROFILE` environment variable.
-    #[must_use]
-    pub fn profile_from_cargo(mut self) -> Self {
-        self.profile = None;
-        self
-    }
-
-    /// Select the output JavaScript module format (`--format`). Defaults to [`ModuleFormat::Esm`].
-    #[must_use]
-    pub fn format(mut self, format: ModuleFormat) -> Self {
-        self.format = format;
-        self
-    }
+    delegate_common_setters!();
 
     /// Select how the runtime shim is delivered (`--runtime`). Defaults to [`RuntimeMode::Inline`].
     #[must_use]
     pub fn runtime(mut self, runtime: RuntimeMode) -> Self {
-        self.runtime = runtime;
-        self
-    }
-
-    /// Override the external runtime module specifier (`--shim-module`), such as `"./runtime.mjs"`.
-    #[must_use]
-    pub fn shim_module(mut self, specifier: impl Into<String>) -> Self {
-        self.shim_module = Some(specifier.into());
+        self.common.runtime = Some(runtime);
         self
     }
 
@@ -2005,56 +1929,7 @@ impl SingleFile {
     /// Defaults to `true` for [`ModuleFormat::Esm`] and `false` for [`ModuleFormat::Script`].
     #[must_use]
     pub fn dts(mut self, on: bool) -> Self {
-        self.dts = Some(on);
-        self
-    }
-
-    /// Control `.map` source map emission (`--source-map` / `--no-source-map`). Defaults to `true`.
-    #[must_use]
-    pub fn source_map(mut self, on: bool) -> Self {
-        self.source_map = on;
-        self
-    }
-
-    /// Preserve readable top-level item names in release builds (`--debug-names`).
-    #[must_use]
-    pub fn debug_names(mut self, on: bool) -> Self {
-        self.debug_names = on;
-        self
-    }
-
-    /// Select the target panic strategy (`--panic abort|unwind`). Defaults to `abort` for
-    /// smaller browser bundles; pass [`PanicMode::Unwind`] (or [`panic_unwind`](Self::panic_unwind))
-    /// when `std::panic::catch_unwind` is required.
-    #[must_use]
-    pub fn panic_mode(mut self, mode: PanicMode) -> Self {
-        self.panic_mode = Some(mode);
-        self
-    }
-
-    /// Compile with `--panic abort` (`wasm32-unknown-unknown`, the default), omitting unwind
-    /// cleanup tables for smaller browser bundles.
-    #[must_use]
-    pub fn panic_abort(mut self) -> Self {
-        self.panic_mode = Some(PanicMode::Abort);
-        self
-    }
-
-    /// Compile with `--panic unwind` (`mires32-unwind`), enabling `std::panic::catch_unwind` and
-    /// `Drop` unwinding on panics.
-    #[must_use]
-    pub fn panic_unwind(mut self) -> Self {
-        self.panic_mode = Some(PanicMode::Unwind);
-        self
-    }
-
-    /// Select the panic message formatting mode (`--panic-fmt minimal|full`).
-    ///
-    /// Release profiles default to [`PanicFmt::Minimal`] so `core::fmt::Formatter` is omitted
-    /// from panic paths; pass [`PanicFmt::Full`] to keep formatted panic messages in release.
-    #[must_use]
-    pub fn panic_fmt(mut self, mode: PanicFmt) -> Self {
-        self.panic_fmt = Some(mode);
+        self.common.dts = Some(on);
         self
     }
 
@@ -2062,13 +1937,6 @@ impl SingleFile {
     #[must_use]
     pub fn edition(mut self, edition: impl Into<String>) -> Self {
         self.edition = Some(edition.into());
-        self
-    }
-
-    /// Pass a target `--cfg <SPEC>` to `cargo-mires compile` and emit `cargo::rustc-check-cfg`.
-    #[must_use]
-    pub fn cfg(mut self, cfg: impl Into<String>) -> Self {
-        self.cfgs.push(cfg.into());
         self
     }
 
@@ -2086,21 +1954,6 @@ impl SingleFile {
         self
     }
 
-    /// Override the Mires toolchain checkout or unpacked bundle root (`--mires-root`).
-    #[must_use]
-    pub fn toolchain_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.toolchain_root = Some(root.into());
-        self
-    }
-
-    /// Allow `cargo-mires` to automatically download a prebuilt toolchain bundle
-    /// if missing (`MIRES_AUTO_INSTALL=1`). Defaults to `false`.
-    #[must_use]
-    pub fn auto_install(mut self, on: bool) -> Self {
-        self.auto_install = on;
-        self
-    }
-
     /// Compile the standalone `.rs` file via `cargo-mires compile --message-format=json`,
     /// emit Cargo rerun/check-cfg directives, and return the emitted artifacts.
     ///
@@ -2110,15 +1963,10 @@ impl SingleFile {
     /// if the input `.rs` file is missing, if `cargo-mires` cannot be located, if
     /// `cargo-mires compile` fails, or if its JSON output cannot be parsed.
     pub fn build(self) -> Result<SingleFileArtifacts> {
-        let out_dir = self
-            .out_dir
-            .clone()
-            .or_else(|| env::var_os("OUT_DIR").map(PathBuf::from))
-            .ok_or(BuildError::NoOutDir)?;
+        let out_dir = self.common.resolve_out_dir()?;
+        let toolchain_root = self.common.resolve_toolchain_root();
 
-        let toolchain_root = resolve_toolchain_root(self.toolchain_root.as_deref());
-
-        for directive in self.check_cfg_directives() {
+        for directive in self.common.check_cfg_directives() {
             println!("{directive}");
         }
         for directive in self.rerun_directives(toolchain_root.as_deref()) {
@@ -2145,36 +1993,26 @@ impl SingleFile {
         }
 
         let cargo_mires = locate_cargo_mires(toolchain_root.as_deref())?;
-        let profile = self.profile.unwrap_or_else(profile_from_cargo);
+        let profile = self.common.resolve_profile();
         let out_path = self.resolved_output_path(&out_dir);
-        let mut command =
-            self.build_command(&cargo_mires, &out_path, profile, toolchain_root.as_deref());
-
-        let output = command.output().map_err(|source| BuildError::Io {
-            path: cargo_mires,
-            source,
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            eprint!("{stderr}");
-            println!(
-                "cargo::error=mires-build: cargo-mires compile failed for {}",
-                self.input.display()
-            );
-            return Err(BuildError::CargoMires {
-                status: output.status,
-                stderr,
-            });
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parsed = parse_cargo_mires_compile_json(&stdout)?;
+        let args = self.build_args(&out_path, profile, toolchain_root.as_deref());
+        let stdout = self.common.run_cargo_mires(
+            &cargo_mires,
+            &args,
+            &format!("cargo-mires compile failed for {}", self.input.display()),
+        )?;
+        let parsed = parse_ipc_json(&stdout, |parsed: &CompileJsonOutput| parsed.schema)?;
         build_single_file_artifacts_from_json(parsed)
     }
 
+    fn resolved_runtime(&self) -> RuntimeMode {
+        self.common.runtime.unwrap_or(RuntimeMode::Inline)
+    }
+
     fn resolved_dts(&self) -> bool {
-        self.dts.unwrap_or(self.format == ModuleFormat::Esm)
+        self.common
+            .dts
+            .unwrap_or(self.common.format == ModuleFormat::Esm)
     }
 
     fn resolved_output_path(&self, out_dir: &Path) -> PathBuf {
@@ -2187,63 +2025,22 @@ impl SingleFile {
             .and_then(OsStr::to_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("app");
-        let ext = self.format.extension();
+        let ext = self.common.format.extension();
         out_dir.join(format!("{stem}.{ext}"))
     }
 
-    fn check_cfg_directives(&self) -> Vec<String> {
-        let mut directives = vec!["cargo::rustc-check-cfg=cfg(mires)".to_owned()];
-        for spec in &self.cfgs {
-            if let Some(expr) = check_cfg_expr(spec) {
-                let directive = format!("cargo::rustc-check-cfg={expr}");
-                if !directives.contains(&directive) {
-                    directives.push(directive);
-                }
-            }
-        }
-        directives
-    }
-
     fn rerun_directives(&self, toolchain_root: Option<&Path>) -> Vec<String> {
-        let mut directives = vec![
-            format!("cargo:rerun-if-env-changed={TOOLCHAIN_ROOT_ENV}"),
-            "cargo:rerun-if-env-changed=PROFILE".to_owned(),
-            format!("cargo:rerun-if-changed={}", self.input.display()),
-        ];
+        let mut directives = Vec::new();
+        CommonBuildSpec::push_env_rerun_directives(&mut directives);
+        directives.push(format!("cargo:rerun-if-changed={}", self.input.display()));
 
         for (_, path) in &self.externs {
             directives.push(format!("cargo:rerun-if-changed={}", path.display()));
         }
 
-        if let Some(root) = toolchain_root {
-            for bin in watched_toolchain_binaries(root) {
-                if bin.is_file() {
-                    directives.push(format!("cargo:rerun-if-changed={}", bin.display()));
-                }
-            }
-        }
+        CommonBuildSpec::push_toolchain_binary_rerun_directives(toolchain_root, &mut directives);
 
         directives
-    }
-
-    fn build_command(
-        &self,
-        cargo_mires: &Path,
-        out_path: &Path,
-        profile: Profile,
-        toolchain_root: Option<&Path>,
-    ) -> Command {
-        let args = self.build_args(out_path, profile, toolchain_root);
-        let mut command = Command::new(cargo_mires);
-        command
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        scrub(&mut command);
-        if self.auto_install {
-            command.env(AUTO_INSTALL_ENV, "1");
-        }
-        command
     }
 
     fn build_args(
@@ -2257,55 +2054,22 @@ impl SingleFile {
             self.input.as_os_str().to_os_string(),
             OsString::from("--out"),
             out_path.as_os_str().to_os_string(),
-            OsString::from("--profile"),
-            OsString::from(profile.as_str()),
         ];
 
-        if self.debug_names {
-            args.push(OsString::from("--debug-names"));
-        }
-
-        args.push(OsString::from("--format"));
-        args.push(OsString::from(self.format.as_str()));
-
-        args.push(OsString::from("--runtime"));
-        args.push(OsString::from(self.runtime.as_str()));
-
-        if let Some(specifier) = &self.shim_module {
-            args.push(OsString::from("--shim-module"));
-            args.push(OsString::from(specifier));
-        }
-
-        args.push(OsString::from(if self.resolved_dts() {
-            "--dts"
-        } else {
-            "--no-dts"
-        }));
-        args.push(OsString::from(if self.source_map {
-            "--source-map"
-        } else {
-            "--no-source-map"
-        }));
-
-        if let Some(panic) = self.panic_mode {
-            args.push(OsString::from("--panic"));
-            args.push(OsString::from(panic.as_str()));
-        }
-
-        if let Some(panic_fmt) = self.panic_fmt {
-            args.push(OsString::from("--panic-fmt"));
-            args.push(OsString::from(panic_fmt.as_str()));
-        }
+        self.common.push_core_emit_args(
+            &mut args,
+            profile,
+            self.resolved_runtime(),
+            self.resolved_dts(),
+        );
+        self.common.push_panic_args(&mut args);
 
         if let Some(edition) = &self.edition {
             args.push(OsString::from("--edition"));
             args.push(OsString::from(edition));
         }
 
-        for cfg in &self.cfgs {
-            args.push(OsString::from("--cfg"));
-            args.push(OsString::from(cfg));
-        }
+        self.common.push_cfg_args(&mut args);
 
         for (name, path) in &self.externs {
             args.push(OsString::from("--extern"));
@@ -2317,10 +2081,7 @@ impl SingleFile {
             args.push(dir.as_os_str().to_os_string());
         }
 
-        if let Some(root) = toolchain_root {
-            args.push(OsString::from("--mires-root"));
-            args.push(root.as_os_str().to_os_string());
-        }
+        CommonBuildSpec::push_mires_root_arg(&mut args, toolchain_root);
 
         args.push(OsString::from("--message-format"));
         args.push(OsString::from("json"));
@@ -2329,69 +2090,14 @@ impl SingleFile {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct CargoMiresCompileJson {
-    schema: u32,
-    out_dir: PathBuf,
-    program: PathBuf,
-    #[serde(default)]
-    source_map: Option<PathBuf>,
-    #[serde(default)]
-    dts: Option<PathBuf>,
-    #[serde(default)]
-    runtime_file: Option<PathBuf>,
-    #[serde(default)]
-    manifest_path: Option<PathBuf>,
-}
-
-fn parse_cargo_mires_compile_json(stdout: &str) -> Result<CargoMiresCompileJson> {
-    let trimmed = stdout.trim();
-    let parsed: CargoMiresCompileJson = match serde_json::from_str(trimmed) {
-        Ok(val) => val,
-        Err(primary_err) => trimmed
-            .lines()
-            .rev()
-            .map(str::trim)
-            .filter(|line| line.starts_with('{'))
-            .find_map(|line| serde_json::from_str::<CargoMiresCompileJson>(line).ok())
-            .ok_or_else(|| BuildError::InvalidCargoMiresJson {
-                detail: primary_err.to_string(),
-            })?,
-    };
-
-    if parsed.schema != CARGO_MIRES_JSON_SCHEMA {
-        return Err(BuildError::InvalidCargoMiresJson {
-            detail: format!(
-                "unsupported schema version {} (expected {CARGO_MIRES_JSON_SCHEMA})",
-                parsed.schema
-            ),
-        });
-    }
-
-    Ok(parsed)
-}
-
-fn build_single_file_artifacts_from_json(
-    parsed: CargoMiresCompileJson,
-) -> Result<SingleFileArtifacts> {
+fn build_single_file_artifacts_from_json(parsed: CompileJsonOutput) -> Result<SingleFileArtifacts> {
     if !parsed.program.is_file() {
         return Err(BuildError::MissingOutput {
             path: parsed.program,
         });
     }
 
-    let manifest_json = if let Some(path) = &parsed.manifest_path {
-        if path.is_file() {
-            Some(fs::read_to_string(path).map_err(|source| BuildError::Io {
-                path: path.clone(),
-                source,
-            })?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let manifest_json = read_optional_manifest_json(parsed.manifest_path.as_deref(), None)?;
 
     Ok(SingleFileArtifacts {
         program: parsed.program,
@@ -2449,18 +2155,21 @@ mod tests {
         );
 
         let released = Crate::new("../client").release();
-        assert_eq!(released.profile, Some(Profile::ReleaseSpeed));
+        assert_eq!(released.common.profile, Some(Profile::ReleaseSpeed));
         let sized = released.release_size().panic_abort();
-        assert_eq!(sized.profile, Some(Profile::ReleaseSize));
-        assert_eq!(sized.panic_mode, Some(PanicMode::Abort));
-        assert_eq!(sized.panic_unwind().panic_mode, Some(PanicMode::Unwind));
+        assert_eq!(sized.common.profile, Some(Profile::ReleaseSize));
+        assert_eq!(sized.common.panic_mode, Some(PanicMode::Abort));
+        assert_eq!(
+            sized.panic_unwind().common.panic_mode,
+            Some(PanicMode::Unwind)
+        );
         let auto_profile = Crate::new("../client").release().profile_from_cargo();
-        assert_eq!(auto_profile.profile, None);
+        assert_eq!(auto_profile.common.profile, None);
 
         let sf = SingleFile::new("hello.rs").release_size().panic_abort();
-        assert_eq!(sf.profile, Some(Profile::ReleaseSize));
-        assert_eq!(sf.panic_mode, Some(PanicMode::Abort));
-        assert_eq!(sf.panic_unwind().panic_mode, Some(PanicMode::Unwind));
+        assert_eq!(sf.common.profile, Some(Profile::ReleaseSize));
+        assert_eq!(sf.common.panic_mode, Some(PanicMode::Abort));
+        assert_eq!(sf.panic_unwind().common.panic_mode, Some(PanicMode::Unwind));
     }
 
     #[test]
@@ -2478,7 +2187,7 @@ mod tests {
             .cfg("mode=\"csr\"")
             .cfg("topcoat_client");
         assert_eq!(
-            builder.check_cfg_directives(),
+            builder.common.check_cfg_directives(),
             vec![
                 "cargo::rustc-check-cfg=cfg(mires)".to_owned(),
                 "cargo::rustc-check-cfg=cfg(topcoat_client)".to_owned(),
@@ -2654,16 +2363,16 @@ mod tests {
             .all_features(true)
             .no_default_features(true);
 
-        let out_dir = builder.out_dir.clone().unwrap();
+        let out_dir = builder.common.out_dir.clone().unwrap();
         let target_dir = builder.resolved_target_dir(&out_dir);
         assert_eq!(target_dir, PathBuf::from("/custom/target"));
-        assert!(builder.auto_install);
+        assert!(builder.common.auto_install);
 
         let args = strings(&builder.build_args(
             &out_dir,
             &target_dir,
-            builder.profile.unwrap(),
-            builder.toolchain_root.as_deref(),
+            builder.common.profile.unwrap(),
+            builder.common.toolchain_root.as_deref(),
         ));
         assert_eq!(
             args,
@@ -3584,8 +3293,8 @@ mod tests {
         assert_eq!(custom_out, Path::new("/custom/out").join("widget.js"));
         let full_args = strings(&full_builder.build_args(
             &custom_out,
-            full_builder.profile.unwrap(),
-            full_builder.toolchain_root.as_deref(),
+            full_builder.common.profile.unwrap(),
+            full_builder.common.toolchain_root.as_deref(),
         ));
         assert_eq!(
             full_args,

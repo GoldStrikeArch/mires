@@ -2,11 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jir_ssa::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{
-    CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
-};
 use rcgjs_object::jir::semantic::{
     BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
 };

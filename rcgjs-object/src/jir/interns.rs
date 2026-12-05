@@ -10,12 +10,18 @@
 //! ids are dense in insertion order. Ids from two different [`Interns`] are unrelated; a consumer
 //! merging objects re-interns.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::ops::{Deref, Index};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::origin::SourceFact;
+use crate::index_vec::Idx;
+
+use super::origin::{SourceFact, SourceFactId};
 use super::types::{
     ExportSchema, SigDescriptor, SigTable, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
@@ -87,15 +93,12 @@ impl Bucket {
 #[derive(Clone, Debug, Default)]
 struct HashIndex {
     buckets: HashMap<u64, Bucket>,
-    /// Number of distinct table entries indexed (unaffected by hash collisions).
-    entries: usize,
 }
 
 impl HashIndex {
     fn reset(&mut self, capacity: usize) {
         self.buckets.clear();
         self.buckets.reserve(capacity);
-        self.entries = 0;
     }
 
     fn find(&self, hash: u64, mut matches: impl FnMut(u32) -> bool) -> Option<u32> {
@@ -108,13 +111,220 @@ impl HashIndex {
             .entry(hash)
             .and_modify(|bucket| bucket.push(index))
             .or_insert(Bucket::One(index));
-        self.entries += 1;
+    }
+}
+
+/// An append-only interning pool indexed by a typed identifier `Id`.
+///
+/// The backing `entries` vector and deduplicating hash index are private and always updated
+/// together: [`Deserialize`] automatically rebuilds the lookup index from the serialized entries,
+/// and [`Self::truncate`] rebuilds it if shortened, making entry/index desync unrepresentable at
+/// compile time.
+pub struct InternPool<Id, T> {
+    entries: Vec<T>,
+    index: HashIndex,
+    _id: PhantomData<fn(&Id)>,
+}
+
+impl<Id: Idx, T> InternPool<Id, T> {
+    /// Creates an empty pool.
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashIndex::default(),
+            _id: PhantomData,
+        }
+    }
+
+    /// Returns the entry at `id`, or `None` if out of bounds.
+    pub fn get_id(&self, id: Id) -> Option<&T> {
+        self.entries.get(id.index())
+    }
+
+    /// The number of interned entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the pool contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Borrows all entries in insertion order.
+    pub fn as_slice(&self) -> &[T] {
+        &self.entries
+    }
+
+    /// Iterates over all entries in insertion order.
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.entries.iter()
+    }
+}
+
+impl<Id: Idx, T: Eq + Hash> InternPool<Id, T> {
+    /// Builds a pool from existing entries, indexing every distinct value (first occurrence wins).
+    pub fn from_entries(entries: Vec<T>) -> Self {
+        let mut pool = Self {
+            entries,
+            index: HashIndex::default(),
+            _id: PhantomData,
+        };
+        pool.rebuild_index();
+        pool
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.reset(self.entries.len());
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let hash = hash_key(entry);
+            if self
+                .index
+                .find(hash, |existing| self.entries[existing as usize] == *entry)
+                .is_none()
+            {
+                self.index
+                    .insert(hash, u32::try_from(idx).expect("InternPool overflows u32"));
+            }
+        }
+    }
+
+    /// Returns the canonical id of `value` if already interned.
+    pub fn find<Q>(&self, value: &Q) -> Option<Id>
+    where
+        T: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let hash = hash_key(value);
+        self.index
+            .find(hash, |idx| {
+                self.entries.get(idx as usize).map(Borrow::borrow) == Some(value)
+            })
+            .map(|idx| Id::new(idx as usize))
+    }
+
+    /// Whether `value` is present in the pool.
+    pub fn contains<Q>(&self, value: &Q) -> bool
+    where
+        T: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.find(value).is_some()
+    }
+
+    /// Interns a borrowed value, allocating an owned copy via [`ToOwned`] only on first sight.
+    pub fn intern_borrowed<Q>(&mut self, value: &Q) -> Id
+    where
+        T: Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = T> + ?Sized,
+    {
+        let hash = hash_key(value);
+        if let Some(idx) = self.index.find(hash, |idx| {
+            self.entries.get(idx as usize).map(Borrow::borrow) == Some(value)
+        }) {
+            return Id::new(idx as usize);
+        }
+        let idx = u32::try_from(self.entries.len()).expect("InternPool overflows u32");
+        self.entries.push(value.to_owned());
+        self.index.insert(hash, idx);
+        Id::new(idx as usize)
+    }
+
+    /// Interns an owned value, returning its existing id if already present.
+    pub fn intern(&mut self, value: T) -> Id {
+        let hash = hash_key(&value);
+        if let Some(idx) = self
+            .index
+            .find(hash, |idx| self.entries.get(idx as usize) == Some(&value))
+        {
+            return Id::new(idx as usize);
+        }
+        let idx = u32::try_from(self.entries.len()).expect("InternPool overflows u32");
+        self.entries.push(value);
+        self.index.insert(hash, idx);
+        Id::new(idx as usize)
+    }
+
+    /// Truncates the pool to `len` entries, rebuilding its lookup index if shortened.
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.entries.len() {
+            self.entries.truncate(len);
+            self.rebuild_index();
+        }
+    }
+}
+
+impl<Id: Idx, T> Default for InternPool<Id, T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Id, T: Clone> Clone for InternPool<Id, T> {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            index: self.index.clone(),
+            _id: PhantomData,
+        }
+    }
+}
+
+impl<Id, T: fmt::Debug> fmt::Debug for InternPool<Id, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.entries.fmt(f)
+    }
+}
+
+impl<Id, T: PartialEq> PartialEq for InternPool<Id, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl<Id, T: Eq> Eq for InternPool<Id, T> {}
+
+impl<Id, T> Deref for InternPool<Id, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl<Id: Idx, T> Index<Id> for InternPool<Id, T> {
+    type Output = T;
+
+    fn index(&self, id: Id) -> &Self::Output {
+        &self.entries[id.index()]
+    }
+}
+
+impl<Id, T: Serialize> Serialize for InternPool<Id, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.entries.serialize(serializer)
+    }
+}
+
+impl<'de, Id: Idx, T: Eq + Hash + Deserialize<'de>> Deserialize<'de> for InternPool<Id, T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<T>::deserialize(deserializer).map(Self::from_entries)
     }
 }
 
 /// An interned string: an index into [`Interns::strings`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct StrId(pub u32);
+
+impl Idx for StrId {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("StrId overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// An interned byte blob: an index into [`Interns::bytes`].
 ///
@@ -123,62 +333,58 @@ pub struct StrId(pub u32);
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct BytesId(pub u32);
 
+impl Idx for BytesId {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("BytesId overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// An interned function signature: an index into [`Interns::sigs`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SigId(pub u32);
+
+impl Idx for SigId {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("SigId overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Snapshot of append-only [`Interns`] pool lengths for transactional rollback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InternsCheckpoint {
+    strings: usize,
+    bytes: usize,
+    sigs: usize,
+    source_facts: usize,
+}
 
 /// The crate-scope tables every body of one object refers into.
 ///
 /// Built once per codegen unit by the encoder and written as object section S1. Read accessors
 /// return `Option` so a stale or foreign id is an error the caller reports rather than a panic.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Interns {
     /// Indexed by [`StrId`].
-    pub strings: Vec<String>,
+    pub strings: InternPool<StrId, String>,
     /// Indexed by [`BytesId`].
-    pub bytes: Vec<Vec<u8>>,
+    pub bytes: InternPool<BytesId, Vec<u8>>,
     /// Indexed by [`SigId`].
     pub sigs: SigTable,
-    /// Indexed by [`super::origin::SourceFactId`].
-    pub source_facts: Vec<SourceFact>,
+    /// Indexed by [`SourceFactId`].
+    pub source_facts: InternPool<SourceFactId, SourceFact>,
     /// Keyed by [`TypeId`], sorted.
     pub types: TypeTable,
     /// Per-ADT export/codec metadata (`#[js(...)]` / `#[js_export(...)]`), keyed by [`TypeId`].
     pub export_schemas: BTreeMap<TypeId, ExportSchema>,
-    #[serde(skip)]
-    string_index: HashIndex,
-    #[serde(skip)]
-    bytes_index: HashIndex,
-    #[serde(skip)]
-    sig_index: HashIndex,
-    #[serde(skip)]
-    source_fact_index: HashIndex,
 }
-
-impl PartialEq for Interns {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            strings,
-            bytes,
-            sigs,
-            source_facts,
-            types,
-            export_schemas,
-            string_index: _,
-            bytes_index: _,
-            sig_index: _,
-            source_fact_index: _,
-        } = self;
-        *strings == other.strings
-            && *bytes == other.bytes
-            && *sigs == other.sigs
-            && *source_facts == other.source_facts
-            && *types == other.types
-            && *export_schemas == other.export_schemas
-    }
-}
-
-impl Eq for Interns {}
 
 impl Interns {
     /// Empty tables.
@@ -186,112 +392,43 @@ impl Interns {
         Self::default()
     }
 
-    /// Rebuilds the dedup indices after deserialization, so interning can continue on a table read
-    /// back from an object.
-    ///
-    /// The tables themselves are authoritative; the indices are a cache. A table with duplicate
-    /// entries (which the writer never produces) keeps the first occurrence as the canonical id.
-    pub fn rebuild_indices(&mut self) {
-        self.string_index.reset(self.strings.len());
-        for (index, string) in self.strings.iter().enumerate() {
-            let hash = hash_key(string.as_str());
-            if self
-                .string_index
-                .find(hash, |idx| self.strings[idx as usize] == *string)
-                .is_none()
-            {
-                self.string_index.insert(hash, index as u32);
-            }
+    /// Captures the current append-only pool lengths so speculative imports can roll back cleanly.
+    pub fn checkpoint(&self) -> InternsCheckpoint {
+        InternsCheckpoint {
+            strings: self.strings.len(),
+            bytes: self.bytes.len(),
+            sigs: self.sigs.len(),
+            source_facts: self.source_facts.len(),
         }
-        self.bytes_index.reset(self.bytes.len());
-        for (index, bytes) in self.bytes.iter().enumerate() {
-            let hash = hash_key(bytes.as_slice());
-            if self
-                .bytes_index
-                .find(hash, |idx| self.bytes[idx as usize] == *bytes)
-                .is_none()
-            {
-                self.bytes_index.insert(hash, index as u32);
-            }
-        }
-        self.sig_index.reset(self.sigs.descriptors.len());
-        for (index, sig) in self.sigs.descriptors.iter().enumerate() {
-            let hash = hash_key(sig);
-            if self
-                .sig_index
-                .find(hash, |idx| self.sigs.descriptors[idx as usize] == *sig)
-                .is_none()
-            {
-                self.sig_index.insert(hash, index as u32);
-            }
-        }
-        self.source_fact_index.reset(self.source_facts.len());
-        for (index, fact) in self.source_facts.iter().enumerate() {
-            let hash = hash_key(fact);
-            if self
-                .source_fact_index
-                .find(hash, |idx| self.source_facts[idx as usize] == *fact)
-                .is_none()
-            {
-                self.source_fact_index.insert(hash, index as u32);
-            }
-        }
+    }
+
+    /// Rolls back all append-only pools to `checkpoint`, rebuilding lookup indices only for pools
+    /// that actually grew.
+    pub fn rollback(&mut self, checkpoint: InternsCheckpoint) {
+        self.strings.truncate(checkpoint.strings);
+        self.bytes.truncate(checkpoint.bytes);
+        self.sigs.truncate(checkpoint.sigs);
+        self.source_facts.truncate(checkpoint.source_facts);
     }
 
     /// The id of `value`, interning it on first use.
     pub fn intern_str(&mut self, value: &str) -> StrId {
-        let hash = hash_key(value);
-        if let Some(idx) = self.string_index.find(hash, |idx| {
-            self.strings.get(idx as usize).map(String::as_str) == Some(value)
-        }) {
-            return StrId(idx);
-        }
-        let idx = self.strings.len() as u32;
-        self.strings.push(value.to_owned());
-        self.string_index.insert(hash, idx);
-        StrId(idx)
+        self.strings.intern_borrowed(value)
     }
 
     /// The id of `value`, interning it on first use.
     pub fn intern_bytes(&mut self, value: &[u8]) -> BytesId {
-        let hash = hash_key(value);
-        if let Some(idx) = self.bytes_index.find(hash, |idx| {
-            self.bytes.get(idx as usize).map(Vec::as_slice) == Some(value)
-        }) {
-            return BytesId(idx);
-        }
-        let idx = self.bytes.len() as u32;
-        self.bytes.push(value.to_vec());
-        self.bytes_index.insert(hash, idx);
-        BytesId(idx)
+        self.bytes.intern_borrowed(value)
     }
 
     /// The id of `sig`, interning it on first use.
     pub fn intern_sig(&mut self, sig: SigDescriptor) -> SigId {
-        let hash = hash_key(&sig);
-        if let Some(idx) = self.sig_index.find(hash, |idx| {
-            self.sigs.descriptors.get(idx as usize) == Some(&sig)
-        }) {
-            return SigId(idx);
-        }
-        let idx = self.sigs.descriptors.len() as u32;
-        self.sigs.descriptors.push(sig);
-        self.sig_index.insert(hash, idx);
-        SigId(idx)
+        self.sigs.intern(sig)
     }
 
     /// The id of `fact`, interning it on first use.
-    pub fn intern_source_fact(&mut self, fact: SourceFact) -> super::origin::SourceFactId {
-        let hash = hash_key(&fact);
-        if let Some(idx) = self.source_fact_index.find(hash, |idx| {
-            self.source_facts.get(idx as usize) == Some(&fact)
-        }) {
-            return super::origin::SourceFactId(idx);
-        }
-        let idx = self.source_facts.len() as u32;
-        self.source_facts.push(fact);
-        self.source_fact_index.insert(hash, idx);
-        super::origin::SourceFactId(idx)
+    pub fn intern_source_fact(&mut self, fact: SourceFact) -> SourceFactId {
+        self.source_facts.intern(fact)
     }
 
     /// Records a type descriptor under its own id.
@@ -311,37 +448,39 @@ impl Interns {
     }
 
     pub fn str(&self, id: StrId) -> Option<&str> {
-        self.strings.get(id.0 as usize).map(String::as_str)
+        self.strings.get_id(id).map(String::as_str)
+    }
+
+    /// Returns the canonical [`StrId`] of `value` if it is already interned.
+    pub fn str_id(&self, value: &str) -> Option<StrId> {
+        self.strings.find(value)
     }
 
     /// Whether `value` is one of [`Self::strings`].
-    ///
-    /// A table built through [`Self::intern_str`] or read back through [`Self::rebuild_indices`]
-    /// indexes every string exactly once, so the index answers. A table whose `strings` were
-    /// filled by hand (tests push to the public field) is not indexed in full, and is searched.
-    /// The length comparison is exact only while `strings` is append-only: editing an entry in
-    /// place or truncating and re-pushing to the same length would leave a stale index.
     pub fn contains_str(&self, value: &str) -> bool {
-        if self.string_index.entries == self.strings.len() {
-            let hash = hash_key(value);
-            self.string_index
-                .find(hash, |idx| self.str(StrId(idx)) == Some(value))
-                .is_some()
-        } else {
-            self.strings.iter().any(|string| string == value)
-        }
+        self.strings.contains(value)
+    }
+
+    /// Number of interned strings.
+    pub fn strings_len(&self) -> usize {
+        self.strings.len()
+    }
+
+    /// Iterates over all interned strings in insertion order.
+    pub fn iter_strings(&self) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
+        self.strings.iter().map(String::as_str)
     }
 
     pub fn bytes(&self, id: BytesId) -> Option<&[u8]> {
-        self.bytes.get(id.0 as usize).map(Vec::as_slice)
+        self.bytes.get_id(id).map(Vec::as_slice)
     }
 
     pub fn sig(&self, id: SigId) -> Option<&SigDescriptor> {
         self.sigs.get(id)
     }
 
-    pub fn source_fact(&self, id: super::origin::SourceFactId) -> Option<&SourceFact> {
-        self.source_facts.get(id.0 as usize)
+    pub fn source_fact(&self, id: SourceFactId) -> Option<&SourceFact> {
+        self.source_facts.get_id(id)
     }
 
     pub fn ty(&self, id: TypeId) -> Option<&TypeDescriptor> {
@@ -461,8 +600,8 @@ impl Interns {
 
 #[cfg(test)]
 mod tests {
-    use super::Interns;
-    use crate::jir::origin::SourceFact;
+    use super::{BytesId, InternPool, Interns, SigId, StrId};
+    use crate::jir::origin::{SourceFact, SourceFactId};
     use crate::jir::types::{
         JsFacts, LayoutFacts, SigAbi, SigDescriptor, TypeDescriptor, TypeId, TypeKind, TypeMeta,
     };
@@ -492,90 +631,101 @@ mod tests {
     }
 
     #[test]
-    fn string_membership_holds_for_indexed_and_hand_filled_tables() {
+    fn string_membership_holds_for_interned_from_entries_and_decoded_pools() {
         let strings = ["$invoke0", "foo", "$caught"];
         let mut interned = Interns::new();
         for string in strings {
             interned.intern_str(string);
         }
-        let hand_filled = Interns {
-            strings: strings.map(str::to_owned).to_vec(),
+        let from_entries = Interns {
+            strings: InternPool::from_entries(strings.map(str::to_owned).to_vec()),
             ..Interns::default()
         };
-        assert_eq!(hand_filled, interned);
-        let mut decoded = hand_filled.clone();
-        decoded.rebuild_indices();
-        let mut duplicated = Interns {
-            strings: ["foo", "foo", "$caught"].map(str::to_owned).to_vec(),
+        assert_eq!(from_entries, interned);
+        let encoded = postcard::to_allocvec(&interned).expect("serialize interns");
+        let decoded: Interns = postcard::from_bytes(&encoded).expect("deserialize interns");
+        let duplicated = Interns {
+            strings: InternPool::from_entries(
+                ["foo", "foo", "$caught"].map(str::to_owned).to_vec(),
+            ),
             ..Interns::default()
         };
-        duplicated.rebuild_indices();
         let mut appended = interned.clone();
-        appended.strings.push("$exception".to_owned());
-        for table in [&interned, &decoded, &hand_filled, &duplicated, &appended] {
+        appended.intern_str("$exception");
+        for table in [&interned, &decoded, &from_entries, &duplicated, &appended] {
             for probe in ["$invoke0", "foo", "$caught", "$exception", "", "$invoke0$1"] {
                 assert_eq!(
                     table.contains_str(probe),
-                    table.strings.iter().any(|string| string == probe),
+                    table.iter_strings().any(|string| string == probe),
                     "{probe:?} in {:?}",
                     table.strings
                 );
+                assert_eq!(table.str_id(probe).is_some(), table.contains_str(probe));
             }
         }
     }
 
     #[test]
-    fn postcard_roundtrip_compares_equal_without_rebuild_indices() {
+    fn postcard_roundtrip_automatically_rebuilds_dedup_indices() {
         let mut interns = Interns::new();
         let file = interns.intern_str("src/lib.rs");
         let _sym = interns.intern_str("main$h1");
-        let _blob = interns.intern_bytes(b"payload");
+        let blob = interns.intern_bytes(b"payload");
         interns.intern_type(scalar_descriptor(1, TypeKind::Bool));
         interns.intern_type(scalar_descriptor(2, TypeKind::Char));
-        let _sig = interns.intern_sig(SigDescriptor {
+        let sig_desc = SigDescriptor {
             inputs: vec![TypeId(1)],
             output: TypeId(2),
             abi: SigAbi::Rust,
             spread_arity: None,
             track_caller: false,
             unwind: true,
-        });
-        let _fact = interns.intern_source_fact(SourceFact {
+        };
+        let sig = interns.intern_sig(sig_desc.clone());
+        let fact_desc = SourceFact {
             file,
             line: 12,
             col: 4,
-        });
+        };
+        let fact = interns.intern_source_fact(fact_desc.clone());
 
         let encoded = postcard::to_allocvec(&interns).expect("serialize interns");
         let mut decoded: Interns = postcard::from_bytes(&encoded).expect("deserialize interns");
-        // Equality compares only the canonical serialized tables, not the skipped lookup caches.
         assert_eq!(decoded, interns);
 
-        // Mutating any canonical field breaks equality.
-        let mut diff_str = decoded.clone();
-        diff_str.strings.push("extra".to_owned());
-        assert_ne!(diff_str, interns);
+        // Deserialization automatically rebuilt every lookup index: re-interning deduplicates
+        // immediately without any manual rebuild step.
+        assert_eq!(decoded.intern_str("src/lib.rs"), file);
+        assert_eq!(decoded.intern_bytes(b"payload"), blob);
+        assert_eq!(decoded.intern_sig(sig_desc), sig);
+        assert_eq!(decoded.intern_source_fact(fact_desc), fact);
+        assert_eq!(decoded, interns);
+
+        // Mutating any canonical pool breaks equality, and checkpoint/rollback restores it.
+        let mark = decoded.checkpoint();
+        let extra = decoded.intern_str("extra");
+        assert_ne!(decoded, interns);
+        assert_eq!(decoded.str_id("extra"), Some(extra));
+        decoded.rollback(mark);
+        assert_eq!(decoded, interns);
+        assert_eq!(decoded.str_id("extra"), None);
+        assert_eq!(decoded.str_id("src/lib.rs"), Some(file));
 
         let mut diff_bytes = decoded.clone();
-        diff_bytes.bytes.push(vec![1, 2, 3]);
+        diff_bytes.intern_bytes(&[1, 2, 3]);
         assert_ne!(diff_bytes, interns);
 
         let mut diff_sigs = decoded.clone();
-        diff_sigs.sigs.descriptors.pop();
+        diff_sigs.sigs.truncate(0);
         assert_ne!(diff_sigs, interns);
 
         let mut diff_facts = decoded.clone();
-        diff_facts.source_facts.pop();
+        diff_facts.source_facts.truncate(0);
         assert_ne!(diff_facts, interns);
 
         let mut diff_types = decoded.clone();
         diff_types.intern_type(scalar_descriptor(3, TypeKind::Never));
         assert_ne!(diff_types, interns);
-
-        // Rebuilding indices preserves equality and restores deduplicating interning.
-        decoded.rebuild_indices();
-        assert_eq!(decoded, interns);
-        assert_eq!(decoded.intern_str("src/lib.rs"), file);
     }
 
     #[test]
@@ -586,7 +736,6 @@ mod tests {
         for (i, _) in values.iter().enumerate() {
             index.insert(42, i as u32);
         }
-        assert_eq!(index.entries, 3);
         for (expected, needle) in values.iter().enumerate() {
             assert_eq!(
                 index.find(42, |idx| values[idx as usize] == *needle),
@@ -598,9 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_indices_dedups_bytes_sigs_and_source_facts_keeping_first() {
-        let mut interns = Interns::new();
-        let f0 = interns.intern_str("a.rs");
+    fn from_entries_dedups_strings_bytes_sigs_and_source_facts_keeping_first() {
         let sig = SigDescriptor {
             inputs: vec![TypeId(1)],
             output: TypeId(2),
@@ -610,23 +757,23 @@ mod tests {
             unwind: true,
         };
         let fact = SourceFact {
-            file: f0,
+            file: StrId(0),
             line: 7,
             col: 1,
         };
-        interns.bytes.push(vec![1, 2]);
-        interns.bytes.push(vec![1, 2]);
-        interns.sigs.descriptors.push(sig.clone());
-        interns.sigs.descriptors.push(sig.clone());
-        interns.source_facts.push(fact.clone());
-        interns.source_facts.push(fact.clone());
+        let mut interns = Interns {
+            strings: InternPool::from_entries(vec!["a.rs".to_owned(), "a.rs".to_owned()]),
+            bytes: InternPool::from_entries(vec![vec![1, 2], vec![1, 2]]),
+            sigs: crate::jir::types::SigTable {
+                descriptors: InternPool::from_entries(vec![sig.clone(), sig.clone()]),
+            },
+            source_facts: InternPool::from_entries(vec![fact.clone(), fact.clone()]),
+            ..Interns::default()
+        };
 
-        interns.rebuild_indices();
-        assert_eq!(interns.intern_bytes(&[1, 2]), super::BytesId(0));
-        assert_eq!(interns.intern_sig(sig), super::SigId(0));
-        assert_eq!(
-            interns.intern_source_fact(fact),
-            crate::jir::origin::SourceFactId(0)
-        );
+        assert_eq!(interns.intern_str("a.rs"), StrId(0));
+        assert_eq!(interns.intern_bytes(&[1, 2]), BytesId(0));
+        assert_eq!(interns.intern_sig(sig), SigId(0));
+        assert_eq!(interns.intern_source_fact(fact), SourceFactId(0));
     }
 }

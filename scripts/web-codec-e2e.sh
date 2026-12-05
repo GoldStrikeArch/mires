@@ -36,7 +36,7 @@ publish = false
 
 [dependencies]
 mires = { path = "$root/mires" }
-mires-web = { path = "$root/mires-web" }
+mires-web = { path = "$root/ecosystem/mires-web" }
 EOF
 
 cat >"$crate_dir/src/lib.rs" <<'EOF'

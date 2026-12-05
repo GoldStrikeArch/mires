@@ -1,8 +1,8 @@
 //! Shared CFG, def-use, and scalar bit-masking helpers for the JIR-R optimizer passes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::jir::repr::{Dominators, Func, Op, OpKind, RBlockId, ValueId};
+use crate::jir::repr::{Dominators, Func, Op, OpKind, RBlockId, RTerm, ValueId};
 
 /// Precomputed control-flow graph structure for a [`Func`]: dominators together with the
 /// deduplicated predecessor and successor adjacency lists already computed by [`Dominators::of`].
@@ -29,7 +29,7 @@ impl Cfg {
 
     /// Reachable predecessors of `block`, in ascending block-id order.
     pub(crate) fn reachable_preds(&self, block: RBlockId) -> impl Iterator<Item = RBlockId> + '_ {
-        self.doms.preds[block.0 as usize]
+        self.doms.preds[block]
             .iter()
             .copied()
             .filter(|&pred| self.doms.is_reachable(pred))
@@ -92,17 +92,156 @@ impl Cfg {
     /// has a self-loop or belongs to an SCC of size >= 2.
     pub(crate) fn looping_blocks(&self) -> Vec<bool> {
         crate::analysis::graph::cyclic_nodes(self.doms.succs.len(), |v| {
-            self.doms.succs[v].iter().map(|s| s.0 as usize)
+            self.doms.succs[RBlockId(v as u32)]
+                .iter()
+                .map(|s| s.0 as usize)
         })
     }
 
     /// Whether the CFG contains any directed cycle.
-    #[allow(
-        dead_code,
-        reason = "shared CFG query API for optimizer passes and tests"
-    )]
     pub(crate) fn has_cycle(&self) -> bool {
         self.looping_blocks().into_iter().any(|in_cycle| in_cycle)
+    }
+
+    /// Lowest common ancestor of reachable blocks `a` and `b` in the dominator tree.
+    pub(crate) fn dom_lca(&self, mut a: RBlockId, mut b: RBlockId) -> Option<RBlockId> {
+        let mut oa = self.doms.order.get(a).copied().flatten()?;
+        let mut ob = self.doms.order.get(b).copied().flatten()?;
+        while a != b {
+            while oa > ob {
+                a = self.doms.idom[a]?;
+                oa = self.doms.order[a]?;
+            }
+            while ob > oa {
+                b = self.doms.idom[b]?;
+                ob = self.doms.order[b]?;
+            }
+        }
+        Some(a)
+    }
+}
+
+/// Upper bound on blocks explored by one reachability query before returning the sound
+/// conservative answer (`true`, meaning "may reach"). Only reachable inside huge cyclic SCCs.
+const MAX_REACH_VISITS: usize = 2_048;
+
+/// Precomputed SCC condensation + reusable stamp-array DFS workspace for allocation-free
+/// [`CfgReach::can_reach_without`] queries across a [`Cfg`].
+pub(crate) struct CfgReach {
+    /// Reverse topological SCC id for each block (`scc_id[u] >= scc_id[v]` for every edge `u -> v`).
+    scc_id: Vec<u32>,
+    /// Whether a block lies on at least one non-empty directed cycle in the CFG.
+    in_cycle: Vec<bool>,
+    /// Reusable visit stamps indexed by `RBlockId`.
+    stamps: Vec<u32>,
+    epoch: u32,
+    /// Reusable DFS work stack.
+    stack: Vec<RBlockId>,
+}
+
+impl CfgReach {
+    /// Builds reverse-topological SCC IDs and cycle membership in O(V + E) via
+    /// [`crate::analysis::graph::tarjan_scc`].
+    pub(crate) fn new(cfg: &Cfg) -> Self {
+        let n = cfg.doms.succs.len();
+        let sccs = crate::analysis::graph::tarjan_scc(n, |v| {
+            cfg.doms.succs[RBlockId(v as u32)]
+                .iter()
+                .map(|s| s.0 as usize)
+        });
+        let mut scc_id = vec![0u32; n];
+        let mut in_cycle = vec![false; n];
+        for (id, scc) in sccs.into_iter().enumerate() {
+            let id = id as u32;
+            let multi = scc.len() > 1;
+            for w in scc {
+                let wb = RBlockId(w as u32);
+                scc_id[w] = id;
+                in_cycle[w] = multi || cfg.doms.succs[wb].contains(&wb);
+            }
+        }
+        Self {
+            scc_id,
+            in_cycle,
+            stamps: vec![0; n],
+            epoch: 0,
+            stack: Vec::with_capacity(n.min(64)),
+        }
+    }
+
+    /// Whether there exists a path starting from a successor of `from_bb` to `target_bb` that
+    /// never enters `stop_bb`. Returns `true` conservatively if a giant cyclic SCC exceeds
+    /// [`MAX_REACH_VISITS`].
+    pub(crate) fn can_reach_without(
+        &mut self,
+        cfg: &Cfg,
+        from_bb: RBlockId,
+        target_bb: RBlockId,
+        stop_bb: RBlockId,
+    ) -> bool {
+        if target_bb == stop_bb {
+            return false;
+        }
+        let from = from_bb.0 as usize;
+        let target = target_bb.0 as usize;
+        if from == target && !self.in_cycle[from] {
+            return false;
+        }
+        let target_scc = self.scc_id[target];
+        if self.scc_id[from] < target_scc {
+            return false;
+        }
+        let from_succs = &cfg.doms.succs[from_bb];
+        if from_succs.is_empty() {
+            return false;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        self.stack.clear();
+        for &succ in from_succs {
+            if succ == stop_bb {
+                continue;
+            }
+            if succ == target_bb {
+                return true;
+            }
+            let si = succ.0 as usize;
+            if self.scc_id[si] < target_scc {
+                continue;
+            }
+            if self.stamps[si] != epoch {
+                self.stamps[si] = epoch;
+                self.stack.push(succ);
+            }
+        }
+        let mut visited = 0usize;
+        while let Some(cur) = self.stack.pop() {
+            visited += 1;
+            if visited > MAX_REACH_VISITS {
+                return true;
+            }
+            for &succ in &cfg.doms.succs[cur] {
+                if succ == stop_bb {
+                    continue;
+                }
+                if succ == target_bb {
+                    return true;
+                }
+                let si = succ.0 as usize;
+                if self.scc_id[si] < target_scc {
+                    continue;
+                }
+                if self.stamps[si] != epoch {
+                    self.stamps[si] = epoch;
+                    self.stack.push(succ);
+                }
+            }
+        }
+        false
     }
 }
 
@@ -176,9 +315,237 @@ impl DefUse {
         self.def_op(func, v).map(|op| &op.kind)
     }
 
+    /// The block defining `v`, whether `v` is defined by an op or a block parameter.
+    pub(crate) fn def_block(&self, v: ValueId) -> Option<RBlockId> {
+        self.def_site(v)
+            .map(|(bb, _)| bb)
+            .or_else(|| self.param_site(v).map(|(bb, _)| bb))
+    }
+
+    /// Follows a chain of `OpKind::Copy` / `OpKind::Move` definitions back to the underlying value
+    /// (bounded to avoid spinning on malformed self-referential IR).
+    pub(crate) fn peel_copy_move(&self, func: &Func, mut v: ValueId) -> ValueId {
+        for _ in 0..16 {
+            match self.def_kind(func, v) {
+                Some(OpKind::Copy(inner) | OpKind::Move(inner)) if *inner != v => v = *inner,
+                _ => break,
+            }
+        }
+        v
+    }
+
     /// Number of operand uses of `v` across ops and terminators.
     pub(crate) fn use_count(&self, v: ValueId) -> u32 {
         self.use_counts.get(v.0 as usize).copied().unwrap_or(0)
+    }
+}
+
+/// Location of a value use in a [`Func`]: either an op (plain or `Invoke::op`) or a terminator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UseLoc {
+    Op(RBlockId, usize),
+    Term(RBlockId),
+}
+
+impl UseLoc {
+    pub(crate) fn block(self) -> RBlockId {
+        match self {
+            UseLoc::Op(bb, _) | UseLoc::Term(bb) => bb,
+        }
+    }
+}
+
+/// Builds a deduplicated use-site index for every value in `func`.
+pub(crate) fn build_use_sites(func: &Func) -> Vec<Vec<UseLoc>> {
+    let mut sites: Vec<Vec<UseLoc>> = vec![Vec::new(); func.values.len()];
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.all_ops().enumerate() {
+            op.kind.for_each_use(|v| {
+                let loc = UseLoc::Op(bb, oi);
+                let list = &mut sites[v.0 as usize];
+                if list.last().copied() != Some(loc) {
+                    list.push(loc);
+                }
+            });
+        }
+        block.term.for_each_use(|v| {
+            let loc = UseLoc::Term(bb);
+            let list = &mut sites[v.0 as usize];
+            if list.last().copied() != Some(loc) {
+                list.push(loc);
+            }
+        });
+    }
+    sites
+}
+
+/// Rewrites every operand use of a value in `map`, transitively chasing chained mappings.
+pub(crate) fn substitute_chained(func: &mut Func, map: &BTreeMap<ValueId, ValueId>) {
+    for block in &mut func.blocks {
+        block.visit_values_mut(|v| {
+            while let Some(&next) = map.get(v) {
+                if next == *v {
+                    break;
+                }
+                *v = next;
+            }
+        });
+    }
+}
+
+/// Retargets edges around empty pass-through blocks: a block with no ops whose `Goto` passes
+/// only its own parameters, each used nowhere else, adds nothing but a merge point — and the
+/// merge point is exactly what stops the variant-per-path threading downstream. The callee's
+/// `_0`-return merge takes this shape after a splice: both arms fed the return slot, and the
+/// collapse hands each arm's value straight to the continuation, where the discriminant
+/// threading can see the arm's `Aggregate`. The emptied block goes unreachable and the next dce
+/// deletes it.
+pub(crate) fn collapse_forwarders(func: &mut Func) {
+    let n = func.blocks.len();
+    if n <= 1 {
+        fuse_straight_lines(func);
+        return;
+    }
+
+    // Count value uses across all ops and terminators once in O(Ops + B) so forwarder
+    // `used_elsewhere` checks run in O(arity) instead of scanning the entire function per block.
+    let n_values = func.values.len();
+    let mut op_uses = vec![0u32; n_values];
+    let mut term_uses = vec![0u32; n_values];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            op.kind.for_each_use(|v| {
+                if let Some(slot) = op_uses.get_mut(v.0 as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+            });
+        }
+        block.term.for_each_use(|v| {
+            if let Some(slot) = term_uses.get_mut(v.0 as usize) {
+                *slot = slot.saturating_add(1);
+            }
+        });
+    }
+
+    // Identify every pass-through forwarder block `index -> (target, positions, arity)` in O(B).
+    let mut forwarders: Vec<Option<(RBlockId, Vec<usize>, usize)>> = vec![None; n];
+    let mut any_forwarder = false;
+    for (index, slot) in forwarders.iter_mut().enumerate().skip(1) {
+        let forwarder = &func.blocks[RBlockId(index as u32)];
+        if !forwarder.plain_ops.is_empty() || forwarder.params.is_empty() {
+            continue;
+        }
+        let RTerm::Goto(target, args) = &forwarder.term else {
+            continue;
+        };
+        if target.0 as usize == index {
+            continue;
+        }
+        let params = &forwarder.params;
+        let positions: Option<Vec<usize>> = args
+            .iter()
+            .map(|arg| params.iter().position(|param| param == arg))
+            .collect();
+        let Some(positions) = positions else {
+            continue;
+        };
+        let used_elsewhere = params.iter().any(|&p| {
+            let idx = p.0 as usize;
+            if op_uses.get(idx).copied().unwrap_or(0) > 0 {
+                return true;
+            }
+            let own_term_uses = args.iter().filter(|&&a| a == p).count() as u32;
+            term_uses.get(idx).copied().unwrap_or(0) > own_term_uses
+        });
+        if used_elsewhere {
+            continue;
+        }
+        *slot = Some((*target, positions, params.len()));
+        any_forwarder = true;
+    }
+
+    if any_forwarder {
+        // Retarget every non-Invoke edge straight to the end of its acyclic forwarder chain.
+        let retarget = |pred: usize, t: &mut RBlockId, edge_args: &mut Vec<ValueId>| {
+            let mut visited: Vec<usize> = Vec::new();
+            for step in 0..n {
+                let cur = t.0 as usize;
+                if cur == pred {
+                    break;
+                }
+                let Some((next_t, positions, arity)) = forwarders.get(cur).and_then(Option::as_ref)
+                else {
+                    break;
+                };
+                if edge_args.len() != *arity {
+                    break;
+                }
+                if step >= 4 {
+                    if visited.contains(&cur) {
+                        break;
+                    }
+                    visited.push(cur);
+                }
+                let new_args: Vec<ValueId> = positions.iter().map(|&at| edge_args[at]).collect();
+                *t = *next_t;
+                *edge_args = new_args;
+            }
+        };
+        for pred in 0..n {
+            match &mut func.blocks[RBlockId(pred as u32)].term {
+                RTerm::Goto(t, a) => retarget(pred, t, a),
+                RTerm::Switch { cases, default, .. } => {
+                    for (_, t, a) in cases.iter_mut() {
+                        retarget(pred, t, a);
+                    }
+                    retarget(pred, &mut default.0, &mut default.1);
+                }
+                // Keep the private normal entry where the call result is defined.
+                RTerm::Invoke { .. } | RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) => {}
+            }
+        }
+    }
+    fuse_straight_lines(func);
+}
+
+/// Fuses a block into its parameterless `Goto` successor when that successor has no other
+/// predecessor: the pair is one straight line the split only exists for. The continuation of a
+/// splice takes this shape when the caller kept its discriminant switch in a successor block —
+/// fusing gives the switch the continuation's parameter as its own, which is the exact shape
+/// the variant-per-path threading recognizes.
+pub(crate) fn fuse_straight_lines(func: &mut Func) {
+    let n = func.blocks.len();
+    if n <= 1 {
+        return;
+    }
+    let mut preds = vec![0u32; n];
+    for block in &func.blocks {
+        for target in block.term.successors() {
+            if let Some(slot) = preds.get_mut(target.0 as usize) {
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+    for index in 0..n {
+        let block_id = RBlockId(index as u32);
+        while let RTerm::Goto(target, args) = &func.blocks[block_id].term {
+            let target_id = *target;
+            let target = target_id.0 as usize;
+            if target == index
+                || target == 0
+                || target >= n
+                || !args.is_empty()
+                || !func.blocks[target_id].params.is_empty()
+                || preds[target] != 1
+            {
+                break;
+            }
+            let ops = std::mem::take(&mut func.blocks[target_id].plain_ops);
+            let term = std::mem::replace(&mut func.blocks[target_id].term, RTerm::Unreachable);
+            preds[target] = 0;
+            func.blocks[block_id].plain_ops.extend(ops);
+            func.blocks[block_id].term = term;
+        }
     }
 }
 
@@ -292,7 +659,7 @@ mod tests {
         assert!(cfg.has_cycle());
         assert_eq!(cfg.looping_blocks(), vec![false, true, true, false, true]);
         assert_eq!(cfg.natural_loop(header), BTreeSet::from([header, body]));
-        assert_eq!(cfg.preds[header.0 as usize], vec![entry, body]);
+        assert_eq!(cfg.preds[header], vec![entry, body]);
         assert_eq!(
             cfg.reachable_preds(header).collect::<Vec<_>>(),
             vec![entry, body]
@@ -302,9 +669,58 @@ mod tests {
         assert_eq!(du.param_site(p0), Some((entry, 0)));
         assert_eq!(du.param_site(h_param), Some((header, 0)));
         assert_eq!(du.def_site(c0), Some((entry, 0)));
+        assert_eq!(du.def_block(p0), Some(entry));
+        assert_eq!(du.def_block(h_param), Some(header));
+        assert_eq!(du.def_block(c0), Some(entry));
         assert_eq!(du.use_count(p0), 1);
         assert_eq!(du.use_count(h_param), 2);
         assert_eq!(du.use_count(c0), 1);
+
+        let mut reach = CfgReach::new(&cfg);
+        assert!(reach.can_reach_without(&cfg, body, body, entry));
+        assert!(!reach.can_reach_without(&cfg, body, body, header));
+        assert!(!reach.can_reach_without(&cfg, exit, header, entry));
+    }
+
+    #[test]
+    fn peel_copy_move_dom_lca_and_collapse_forwarders() {
+        let mut b = builder(1);
+        let entry = FuncBuilder::ENTRY;
+        let left = b.block();
+        let right = b.block();
+        let fwd = b.block();
+        let merge = b.block();
+        let tail = b.block();
+
+        let p0 = b.param(I32, O);
+        let c1 = b.op(entry, OpKind::Copy(p0), I32, O);
+        let c2 = b.op(entry, OpKind::Move(c1), I32, O);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: c2,
+                scrut_ty: I32,
+                cases: vec![(0, left, Vec::new())],
+                default: (right, Vec::new()),
+            },
+        );
+        b.terminate(left, RTerm::Goto(fwd, vec![p0]));
+        b.terminate(right, RTerm::Goto(merge, vec![p0]));
+        let fp = b.block_param(fwd, I32, O);
+        b.terminate(fwd, RTerm::Goto(merge, vec![fp]));
+        let mp = b.block_param(merge, I32, O);
+        b.terminate(merge, RTerm::Goto(tail, Vec::new()));
+        b.terminate(tail, RTerm::Return(Some(mp)));
+
+        let mut func = b.finish();
+        let cfg = Cfg::of(&func);
+        let du = DefUse::of(&func);
+        assert_eq!(du.peel_copy_move(&func, c2), p0);
+        assert_eq!(cfg.dom_lca(left, right), Some(entry));
+
+        collapse_forwarders(&mut func);
+        assert_eq!(func.blocks[left].term, RTerm::Goto(merge, vec![p0]));
+        assert_eq!(func.blocks[merge].term, RTerm::Return(Some(mp)));
     }
 
     #[test]

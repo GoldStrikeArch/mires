@@ -38,8 +38,6 @@ use crate::value::typing_env;
 use self::constant::MAX_CONST_MEMORY_BYTES;
 use self::origins::{local_names, OriginRecorder};
 
-pub(crate) use self::origins::location_of;
-
 /// The encoded JIR item together with any auxiliary link-level item references (vtables,
 /// `#[js_extern]` imports, panic lang items, reified function items, host closure callbacks)
 /// discovered while walking MIR.
@@ -69,7 +67,7 @@ pub(crate) fn function<'tcx>(
         encoder.finish_encoded(body)
     };
     for (ty, principal) in pending_vtables {
-        let _ = crate::vtable::vtable_expr(cgu, ty, principal);
+        crate::vtable::intern_vtable(cgu, ty, principal);
     }
     result
 }
@@ -86,7 +84,7 @@ pub(crate) fn static_item<'tcx>(
         encoder.finish_encoded(body)
     };
     for (ty, principal) in pending_vtables {
-        let _ = crate::vtable::vtable_expr(cgu, ty, principal);
+        crate::vtable::intern_vtable(cgu, ty, principal);
     }
     result
 }

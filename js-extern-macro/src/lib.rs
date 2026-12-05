@@ -42,6 +42,7 @@ use syn::{
     ItemForeignMod, LitStr, PathArguments, ReturnType, Signature, Token, Type, Visibility,
 };
 
+mod attr_common;
 mod codec;
 mod export;
 mod interface;

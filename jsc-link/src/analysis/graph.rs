@@ -145,8 +145,7 @@ pub fn natural_loops(block_count: usize, doms: &Dominators) -> LoopInfo {
     let mut loops_by_header: BTreeMap<RBlockId, BTreeSet<RBlockId>> = BTreeMap::new();
     let mut stack: Vec<RBlockId> = Vec::new();
 
-    for (bi, succs) in doms.succs.iter().enumerate().take(block_count) {
-        let latch = RBlockId(bi as u32);
+    for (latch, succs) in doms.succs.iter_enumerated().take(block_count) {
         if !doms.is_reachable(latch) {
             continue;
         }
@@ -161,7 +160,7 @@ pub fn natural_loops(block_count: usize, doms: &Dominators) -> LoopInfo {
                 stack.push(latch);
             }
             while let Some(node) = stack.pop() {
-                if let Some(preds) = doms.preds.get(node.0 as usize) {
+                if let Some(preds) = doms.preds.get(node) {
                     for &pred in preds {
                         if (pred.0 as usize) < block_count
                             && doms.is_reachable(pred)
@@ -194,7 +193,7 @@ pub fn natural_loop_of(doms: &Dominators, header: RBlockId) -> BTreeSet<RBlockId
     let mut loop_blocks = BTreeSet::new();
     loop_blocks.insert(header);
     let mut worklist = Vec::new();
-    if let Some(preds) = doms.preds.get(header.0 as usize) {
+    if let Some(preds) = doms.preds.get(header) {
         for &pred in preds {
             if doms.dominates(header, pred) && loop_blocks.insert(pred) {
                 worklist.push(pred);
@@ -202,7 +201,7 @@ pub fn natural_loop_of(doms: &Dominators, header: RBlockId) -> BTreeSet<RBlockId
         }
     }
     while let Some(block) = worklist.pop() {
-        if let Some(preds) = doms.preds.get(block.0 as usize) {
+        if let Some(preds) = doms.preds.get(block) {
             for &pred in preds {
                 if doms.is_reachable(pred) && loop_blocks.insert(pred) {
                     worklist.push(pred);

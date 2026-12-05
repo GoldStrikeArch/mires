@@ -1,13 +1,13 @@
-//! Shared AST traversal and loop-analysis helpers used across `loop_opt` submodules.
+//! Shared AST traversal and loop-analysis helpers for `loop_opt`.
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
-use rcgjs_object::jsast::{self, ArrowBody, Expr, Stmt, TryVisit, Visit};
+use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, TryVisit, Visit};
 
 use super::super::ast_util::{
-    any_local_stmt, expr_has_side_effect, is_panic_callee, is_pure_math_callee,
-    stmts_definitely_diverge,
+    any_local_stmt, exact_u32, expr_has_side_effect, expr_mentions_ident, is_panic_callee,
+    is_pure_math_callee,
 };
 
 /// Returns `true` if `stmts` contains any `while` or `for (;;)` loop outside nested functions.
@@ -15,22 +15,6 @@ pub(super) fn stmts_have_loop(stmts: &[Stmt]) -> bool {
     any_local_stmt(stmts, |s| {
         matches!(s, Stmt::LoopForever(..) | Stmt::While(..))
     })
-}
-
-pub(super) fn count_stmts(stmts: &[Stmt]) -> usize {
-    struct Counter(usize);
-    impl Visit for Counter {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            self.0 += 1;
-            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
-                jsast::walk_stmt(self, stmt);
-            }
-        }
-        fn visit_expr(&mut self, _: &Expr) {}
-    }
-    let mut counter = Counter(0);
-    counter.visit_stmts(stmts);
-    counter.0
 }
 
 /// Returns `true` if `expr` is a pure error construction (e.g. `new TypeError("...")` or a
@@ -49,8 +33,8 @@ fn is_pure_throw_arg(expr: &Expr) -> bool {
 
 /// Returns `true` if `stmts` contains a nested arrow/function that may mutate outer state or
 /// execute arbitrary side effects. Pure expression-bodied arrows (like `m => ({ hi: m.hi, lo: m.lo })`
-/// emitted for array clones in `compress512`) and pure throw-only arrows (like `() => { throw new TypeError(...); }`
-/// emitted by `JsValue::read` / `throw_value`) cannot mutate outer state and do not block outer loop passes.
+/// emitted for shallow array clones) and pure throw-only arrows (like `() => { throw new TypeError(...); }`
+/// emitted by `JsValue::read` / `throw_value`) cannot mutate outer state and do not block outer LICM.
 pub(super) fn stmts_have_mutating_nested_fn(stmts: &[Stmt]) -> bool {
     struct Finder;
     impl TryVisit for Finder {
@@ -85,7 +69,7 @@ pub(super) fn stmts_have_mutating_nested_fn(stmts: &[Stmt]) -> bool {
     Finder.visit_stmts(stmts).is_break()
 }
 
-fn is_pure_char_callee(callee: &Expr) -> bool {
+pub(super) fn is_pure_char_callee(callee: &Expr) -> bool {
     match callee {
         Expr::Member(obj, prop) => match obj.as_ref() {
             Expr::Ident(base) if base == "String" && prop == "fromCharCode" => true,
@@ -134,36 +118,6 @@ pub(super) fn stmts_have_non_panic_call(stmts: &[Stmt]) -> bool {
     NonPanicCallFinder.visit_stmts(stmts).is_break()
 }
 
-pub(super) fn stmts_have_control_flow(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| match s {
-        Stmt::Break(_)
-        | Stmt::Continue(_)
-        | Stmt::Return(_)
-        | Stmt::Throw(_)
-        | Stmt::LoopForever(..)
-        | Stmt::While(..)
-        | Stmt::Switch(..)
-        | Stmt::TryCatch { .. } => true,
-        Stmt::If(_, a, b) => {
-            (!stmts_definitely_diverge(a) && stmts_have_control_flow(a))
-                || b.as_ref()
-                    .is_some_and(|b| !stmts_definitely_diverge(b) && stmts_have_control_flow(b))
-        }
-        Stmt::Block(b) => stmts_have_control_flow(b),
-        Stmt::Labeled(_, inner) => stmts_have_control_flow(std::slice::from_ref(inner.as_ref())),
-        _ => false,
-    })
-}
-
-pub(super) fn stmts_have_var_decl(stmts: &[Stmt]) -> bool {
-    any_local_stmt(stmts, |s| {
-        matches!(
-            s,
-            Stmt::Let(..) | Stmt::Const(..) | Stmt::Lets(..) | Stmt::FunctionDecl { .. }
-        )
-    })
-}
-
 struct AnyPropNameWriteCollector<'a>(&'a mut HashSet<String>);
 impl Visit for AnyPropNameWriteCollector<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
@@ -198,32 +152,6 @@ pub(super) fn collect_any_prop_name_writes_expr(expr: &Expr, out: &mut HashSet<S
 
 pub(super) fn collect_any_prop_name_writes_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
     AnyPropNameWriteCollector(out).visit_stmts(stmts);
-}
-
-pub(super) fn stmts_have_index_write(stmts: &[Stmt]) -> bool {
-    struct Finder;
-    impl TryVisit for Finder {
-        type Break = ();
-        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
-            if matches!(stmt, Stmt::FunctionDecl { .. }) {
-                ControlFlow::Continue(())
-            } else {
-                jsast::try_walk_stmt(self, stmt)
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            if matches!(expr, Expr::Arrow(..)) {
-                return ControlFlow::Continue(());
-            }
-            if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
-                if matches!(lhs.as_ref(), Expr::Index(..)) {
-                    return ControlFlow::Break(());
-                }
-            }
-            jsast::try_walk_expr(self, expr)
-        }
-    }
-    Finder.visit_stmts(stmts).is_break()
 }
 
 fn stmts_continue_current_loop(stmts: &[Stmt], loop_label: Option<&str>) -> bool {
@@ -314,4 +242,133 @@ pub(super) fn extract_iter0_then_body_mut(stmt: &mut Stmt) -> Option<&mut [Stmt]
         };
     }
     None
+}
+
+fn find_const_init_in_expr(expr: &Expr, iv: &str) -> Result<Option<u32>, ()> {
+    match expr {
+        Expr::Assign(lhs, rhs) => {
+            if matches!(lhs.as_ref(), Expr::Ident(id) if id == iv) {
+                return exact_u32(rhs).map(Some).ok_or(());
+            }
+            if expr_has_non_panic_call(rhs) || expr_mentions_ident(rhs, iv) {
+                return Err(());
+            }
+            if !matches!(lhs.as_ref(), Expr::Ident(_)) {
+                return Err(());
+            }
+            Ok(None)
+        }
+        Expr::Seq(items) => {
+            for item in items.iter().rev() {
+                if let Some(c) = find_const_init_in_expr(item, iv)? {
+                    return Ok(Some(c));
+                }
+            }
+            Ok(None)
+        }
+        _ => Err(()),
+    }
+}
+
+fn find_prior_const_init(stmts: &[Stmt], loop_idx: usize, iv: &str) -> Option<u32> {
+    let mut k = loop_idx;
+    let mut steps = 0;
+    while k > 0 && steps < 8 {
+        k -= 1;
+        steps += 1;
+        match &stmts[k] {
+            Stmt::ExprStmt(expr) => match find_const_init_in_expr(expr, iv) {
+                Ok(Some(c)) => return Some(c),
+                Ok(None) => {}
+                Err(()) => return None,
+            },
+            Stmt::Let(id, Some(rhs)) | Stmt::Const(id, rhs) => {
+                if id == iv {
+                    return exact_u32(rhs);
+                }
+                if expr_has_non_panic_call(rhs) || expr_mentions_ident(rhs, iv) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn match_iv_plus_opt_offset(expr: &Expr) -> Option<(String, u32)> {
+    let inner = match expr {
+        Expr::Binary(BinOp::UShr | BinOp::BitOr, l, r) if exact_u32(r) == Some(0) => l.as_ref(),
+        other => other,
+    };
+    match inner {
+        Expr::Ident(iv) => Some((iv.clone(), 0)),
+        Expr::Binary(BinOp::Add, al, ar) => {
+            if let (Expr::Ident(iv), Some(c)) = (al.as_ref(), exact_u32(ar)) {
+                if (1..=8).contains(&c) {
+                    return Some((iv.clone(), c));
+                }
+            }
+            if let (Some(c), Expr::Ident(iv)) = (exact_u32(al), ar.as_ref()) {
+                if (1..=8).contains(&c) {
+                    return Some((iv.clone(), c));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// If the loop at `stmts[loop_idx]` is statically guaranteed to enter iteration 0 (its entry
+/// condition checks `(iv [+ off]) < c_end` or `<= c_end` where `iv` was initialized to a constant
+/// `c_start` satisfying the check), returns the body slice that executes unconditionally on entry.
+pub(super) fn loop_guaranteed_iter0_body(stmts: &[Stmt], loop_idx: usize) -> Option<&[Stmt]> {
+    let lp = stmts[loop_idx].as_loop()?;
+    let (cond_expr, negated, body0): (&Expr, bool, &[Stmt]) = if let Some(cond) = lp.cond {
+        (cond, false, lp.body)
+    } else {
+        match lp.body {
+            [Stmt::If(cond, then_b, Some(else_b))]
+                if stmts_definitely_exit_loop(else_b, lp.label) =>
+            {
+                (cond, false, then_b.as_slice())
+            }
+            [Stmt::If(cond, exit_b, Some(else_b))]
+                if stmts_definitely_exit_loop(exit_b, lp.label) =>
+            {
+                (cond, true, else_b.as_slice())
+            }
+            [Stmt::If(cond, exit_b, None), rest @ ..]
+                if !rest.is_empty() && stmts_definitely_exit_loop(exit_b, lp.label) =>
+            {
+                (cond, true, rest)
+            }
+            [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), then_b, Some(else_b))]
+                if matches!(fl.as_ref(), Expr::Ident(fn_) if fn_ == fu)
+                    && stmts_definitely_exit_loop(else_b, lp.label) =>
+            {
+                (fr.as_ref(), false, then_b.as_slice())
+            }
+            _ => return None,
+        }
+    };
+    let (cond_expr, negated) = match cond_expr {
+        Expr::Unary(mires_jsast::jsast::UnOp::Not, inner) if negated => (inner.as_ref(), false),
+        other => (other, negated),
+    };
+    let (l, r, strict_lt) = match cond_expr {
+        Expr::Binary(BinOp::Lt, l, r) if !negated => (l, r, true),
+        Expr::Binary(BinOp::Le, l, r) if !negated => (l, r, false),
+        Expr::Binary(BinOp::Ge, l, r) if negated => (l, r, true),
+        Expr::Binary(BinOp::Gt, l, r) if negated => (l, r, false),
+        _ => return None,
+    };
+    let c_end = exact_u32(r)?;
+    let (iv, off) = match_iv_plus_opt_offset(l)?;
+    let c_start = find_prior_const_init(stmts, loop_idx, &iv)?;
+    c_start
+        .checked_add(off)
+        .is_some_and(|v| if strict_lt { v < c_end } else { v <= c_end })
+        .then_some(body0)
 }

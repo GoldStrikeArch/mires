@@ -1,6 +1,7 @@
 //! `.d.ts` synthesis, `TyCtxt` side: maps Rust function signatures to [`Dts`] records.
 //!
-//! The [`Dts`] wire types and the link-time writer live in [`rcgjs_object::dts`]; the link step
+//! The [`Dts`] wire types live in [`rcgjs_object::dts`] and the link-time `.d.ts` writer lives
+//! in `mires_jsast::dts`; the link step
 //! has no `TyCtxt` to walk Rust types with, and this half writes nothing to disk.
 //!
 //! # Why the representation makes this worth having
@@ -31,10 +32,10 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 
 use rcgjs_object::dts::{DtsParam, DtsTypeDecl};
-use rcgjs_object::jir::types::BoundaryKind;
+use rcgjs_object::jir::types::{BoundaryKind, EnumRepr};
 
 use crate::jir::classify::classify_boundary;
-use crate::value::{enum_repr, EnumRepr, TAG};
+use crate::value::{jir_enum_repr, TAG};
 
 pub(crate) use rcgjs_object::dts::Dts;
 
@@ -168,7 +169,7 @@ pub(crate) fn signature<'tcx>(
         .map(|(idx, (name, ty))| {
             if idx == 0 && skip_self_ptr_param {
                 // Instance class helpers receive `__mires_ptr: HostBox<Self>` as param 0, which
-                // `rcgjs_object::dts::module_dts` strips when synthesizing `declare class`. Avoid
+                // `mires_jsast::dts::module_dts` strips when synthesizing `declare class`. Avoid
                 // walking `HostBox<Self>` here so internal `Self` / `HostBox<T>` type aliases do
                 // not collide with `export declare class Self`.
                 return DtsParam {
@@ -1242,17 +1243,21 @@ fn ts_enum<'tcx>(
     is_js_export: bool,
 ) -> String {
     let tcx = state.tcx;
-    let Some(repr) = enum_repr(tcx, ty) else {
+    let Some(repr) = jir_enum_repr(tcx, ty) else {
         return "unknown".to_owned();
     };
-    match repr {
+    let fieldless = match repr {
         // A `repr(int)` fieldless enum IS its discriminant, which is what makes a transmute to
         // that integer a move with no shape change. There is no narrower type for it.
-        EnumRepr::Number => return "number".to_owned(),
+        EnumRepr::Number { .. } => return "number".to_owned(),
         // A coroutine's states have no names to spell, so its tag is an index.
         EnumRepr::State => return format!("{{ {TAG}: number }}"),
-        EnumRepr::Tag { .. } => {}
-    }
+        EnumRepr::Tag { fieldless } => fieldless,
+        // Link-time-only specialized representations are never returned by `jir_enum_repr`.
+        EnumRepr::NullNiche { .. } | EnumRepr::IntTag { .. } | EnumRepr::SentinelNiche { .. } => {
+            return "unknown".to_owned();
+        }
+    };
     if def.variants().is_empty() {
         return "never".to_owned();
     }
@@ -1269,7 +1274,6 @@ fn ts_enum<'tcx>(
         },
     );
 
-    let fieldless = matches!(repr, EnumRepr::Tag { fieldless: true });
     let schema = is_js_export
         .then(|| crate::naming::export_schema(tcx, def.did()))
         .flatten();
@@ -1734,106 +1738,15 @@ mod tests {
         assert_eq!(body, "BaseProps & { items: T[]; key: K }");
         assert_eq!(call_ref, "ChildProps<number, string>");
 
-        // Verify `rcgjs_object::dts::module_dts` emits and deduplicates generic `HostBox<T>` and
-        // `ListProps<T>` aliases cleanly across multiple exported functions.
-        let mut types_a = BTreeMap::new();
-        register_host_box_type(&mut types_a);
-        types_a.insert(
-            "ListProps<T>".to_owned(),
-            DtsTypeDecl {
-                exported: true,
-                body: "{ items: T[] }".to_owned(),
-            },
-        );
-        types_a.insert(
-            "Item".to_owned(),
-            DtsTypeDecl {
-                exported: true,
-                body: "{ id: number }".to_owned(),
-            },
-        );
-        let mut types_b = BTreeMap::new();
-        register_host_box_type(&mut types_b);
-        types_b.insert(
-            "ListProps<T>".to_owned(),
-            DtsTypeDecl {
-                exported: true,
-                body: "{ items: T[] }".to_owned(),
-            },
-        );
-
-        let make_link_item = |name: &str, dts: Dts| rcgjs_object::item::LinkItem {
-            name: rcgjs_object::item::JsName::new(name.to_owned()),
-            kind: rcgjs_object::item::ItemKind::Fn,
-            js: String::new(),
-            refs: Default::default(),
-            zombies: Vec::new(),
-            linkage: rcgjs_object::item::Linkage::exported(name.to_owned()),
-            debug_path: name.to_owned(),
-            crate_name: "demo".to_owned(),
-            order: None,
-            map: Default::default(),
-            dts: Some(dts),
-            optimization: Default::default(),
-            allocator_provider: Default::default(),
-            jir: Default::default(),
-        };
-        let fn_a = make_link_item(
-            "make_list",
-            Dts {
-                params: vec![DtsParam {
-                    name: "props".to_owned(),
-                    ty: "ListProps<Item>".to_owned(),
-                    optional: false,
-                }],
-                ret: "HostBox<Item>".to_owned(),
-                types: types_a,
-                rust: "fn(ListProps<Item>) -> HostBox<Item>".to_owned(),
-                throws: None,
-                docs: Vec::new(),
-            },
-        );
-        let fn_b = make_link_item(
-            "make_num_list",
-            Dts {
-                params: vec![DtsParam {
-                    name: "props".to_owned(),
-                    ty: "ListProps<number>".to_owned(),
-                    optional: false,
-                }],
-                ret: "HostBox<number>".to_owned(),
-                types: types_b,
-                rust: "fn(ListProps<i32>) -> HostBox<i32>".to_owned(),
-                throws: None,
-                docs: Vec::new(),
-            },
-        );
-        let rendered = rcgjs_object::dts::module_dts("demo", &[&fn_a, &fn_b]);
+        // Verify `register_host_box_type` registers the generic `HostBox<T>` alias identically.
+        let mut types = BTreeMap::new();
+        register_host_box_type(&mut types);
         assert_eq!(
-            rendered
-                .matches("export type HostBox<T> = { readonly __miresHostBox: T };\n")
-                .count(),
-            1,
-            "{rendered}"
-        );
-        assert_eq!(
-            rendered
-                .matches("export type ListProps<T> = { items: T[] };\n")
-                .count(),
-            1,
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(
-                "export declare function make_list(props: ListProps<Item>): HostBox<Item>;\n"
-            ),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(
-                "export declare function make_num_list(props: ListProps<number>): HostBox<number>;\n"
-            ),
-            "{rendered}"
+            types.get("HostBox<T>"),
+            Some(&DtsTypeDecl {
+                exported: true,
+                body: "{ readonly __miresHostBox: T }".to_owned(),
+            })
         );
     }
 }

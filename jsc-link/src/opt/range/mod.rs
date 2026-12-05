@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::arena::{ArenaHandle, ProgramBoundsFacts};
 use crate::analysis::effects::Summaries as EffectsSummaries;
+use crate::analysis::heap::{global_vec_elem_ty, is_vec_len_field};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
     CellId, Dominators, Func, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
@@ -41,7 +42,7 @@ use crate::jir::semantic::{
     BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, GlobalReference, ItemId,
     StandardOperation, TypeId, UnaryOp,
 };
-use crate::jir::types::TypeKind;
+use crate::jir::types::{IntRepr, TypeKind};
 use crate::jir::TypeTable;
 
 use super::cfg::{mask, Cfg};
@@ -109,6 +110,96 @@ pub fn run_with_interns_facts_and_effects(
     witnesses: &mut Vec<Witness>,
 ) -> RangeStats {
     run_impl(func, table, Some(interns), arena_facts, effects, witnesses)
+}
+
+/// Computes the set of unsigned 32-bit (`u32`/`usize`) SSA values in `func` whose mathematical
+/// value is statically proven to lie in `[0, i32::MAX]` (`0..=0x7fff_ffff`).
+///
+/// Because every value in `[0, 2^31 - 1]` has an identical JavaScript `Number` under signed `| 0`
+/// and unsigned `>>> 0`, JS lowering can demote unsigned 32-bit wrappers on these values from
+/// `>>> 0` to `| 0` (keeping counted loop indices and bounded arithmetic in V8/JSC Smi registers).
+pub fn nonneg_i31_u32_values(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> BTreeSet<ValueId> {
+    let is_u32_num = |ty: TypeId| {
+        table.int_repr(ty) == IntRepr::Number && table.int_info(ty) == Some((false, 32))
+    };
+    let has_candidate = func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            let Some(res) = op.result else {
+                return false;
+            };
+            if !is_u32_num(func.values[res].ty) {
+                return false;
+            }
+            match &op.kind {
+                OpKind::Binary { op: bin, .. } => matches!(
+                    bin,
+                    BinaryOp::Add
+                        | BinaryOp::AddUnchecked
+                        | BinaryOp::Sub
+                        | BinaryOp::SubUnchecked
+                        | BinaryOp::Mul
+                        | BinaryOp::MulUnchecked
+                        | BinaryOp::Div
+                        | BinaryOp::Rem
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::Shl
+                        | BinaryOp::ShlUnchecked
+                        | BinaryOp::Shr
+                        | BinaryOp::ShrUnchecked
+                ),
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    ..
+                } => true,
+                OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(|n| {
+                    matches!(
+                        n,
+                        "wrapping_add"
+                            | "unchecked_add"
+                            | "wrapping_sub"
+                            | "unchecked_sub"
+                            | "wrapping_mul"
+                            | "unchecked_mul"
+                            | "unchecked_div"
+                            | "exact_div"
+                            | "unchecked_rem"
+                            | "disjoint_bitor"
+                            | "unchecked_shl"
+                            | "unchecked_shr"
+                    )
+                }),
+                _ => false,
+            }
+        })
+    });
+    if !has_candidate {
+        return BTreeSet::new();
+    }
+    let analysis = Analysis::intervals_for_smi(func, table, interns);
+    let i31_max = u128::from(i32::MAX as u32);
+    let mut out = BTreeSet::new();
+    for (idx, def) in func.values.iter().enumerate() {
+        if !is_u32_num(def.ty) {
+            continue;
+        }
+        let v = ValueId(idx as u32);
+        let Some(local_iv) = analysis.intervals[idx] else {
+            continue;
+        };
+        let hi = analysis
+            .interval(v)
+            .map_or(local_iv.hi, |canon_iv| local_iv.hi.min(canon_iv.hi));
+        if hi <= i31_max {
+            out.insert(v);
+        }
+    }
+    out
 }
 
 /// Immutable inputs shared across range analysis and proof passes.
@@ -464,15 +555,20 @@ struct Analysis {
     arena_val_origin: BTreeMap<ValueId, ArenaValOrigin>,
     /// Elements loaded from a `ReturnVecElemBound`-certified `Vec`: `load_canon -> (len_canon, callee)`.
     ret_vec_elem_len: BTreeMap<ValueId, (ValueId, ItemId)>,
+    /// Enables read-only Smi interval transfer extensions (bool casts, `Vec`/`str` lengths,
+    /// wrapping/unchecked intrinsics, relational non-underflowing `Sub`) without altering
+    /// `opt::range::run` bounds-check proofs or witnesses.
+    smi_mode: bool,
 }
 
 impl Analysis {
-    fn of(
+    fn init(
         func: &Func,
         table: &TypeTable,
         interns: Option<&Interns>,
         arena_facts: Option<&ProgramBoundsFacts>,
         effects: Option<&EffectsSummaries>,
+        smi_mode: bool,
     ) -> Self {
         let n = func.values.len();
         let doms = Dominators::of(func);
@@ -531,12 +627,28 @@ impl Analysis {
             arena_len_handle: BTreeMap::new(),
             arena_val_origin: BTreeMap::new(),
             ret_vec_elem_len: BTreeMap::new(),
+            smi_mode,
         };
         let no_excluded = BTreeSet::new();
         analysis.number_values(ctx);
         analysis.collect_facts(func, table, interns, &no_excluded);
         analysis.scope_facts(func);
         analysis.compute_intervals(ctx);
+        analysis
+    }
+
+    fn intervals_for_smi(func: &Func, table: &TypeTable, interns: &Interns) -> Self {
+        Self::init(func, table, Some(interns), None, None, true)
+    }
+
+    fn of(
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        arena_facts: Option<&ProgramBoundsFacts>,
+        effects: Option<&EffectsSummaries>,
+    ) -> Self {
+        let mut analysis = Self::init(func, table, interns, arena_facts, effects, false);
         analysis.compute_downward_bounds(func, table);
         analysis.compute_local_bounded_vecs(func, table);
         if let Some(af) = arena_facts {
@@ -886,7 +998,7 @@ impl Analysis {
         };
         for &block in &self.doms.rpo.clone() {
             let b = block.0 as usize;
-            let mut list = match self.doms.idom[b] {
+            let mut list = match self.doms.idom[block] {
                 Some(idom) if idom != block => {
                     let mut inherited = self.entry_facts[idom.0 as usize].clone();
                     if let Some(asserts) = by_assert_block.get(&idom.0) {
@@ -901,7 +1013,7 @@ impl Analysis {
             }
             self.entry_facts[b] = list;
 
-            let mut ne_list = match self.doms.idom[b] {
+            let mut ne_list = match self.doms.idom[block] {
                 Some(idom) if idom != block => {
                     let mut inherited = self.entry_ne_facts[idom.0 as usize].clone();
                     if let Some(asserts) = ne_by_assert_block.get(&idom.0) {
@@ -948,7 +1060,6 @@ impl Analysis {
         const WIDEN: usize = 3;
         const CAP: usize = 24;
         let func = ctx.func;
-        let table = ctx.table;
 
         for &param in &func.blocks[RBlockId(0)].params {
             if let Some(bits) = self.widths[param.0 as usize] {
@@ -982,8 +1093,7 @@ impl Analysis {
                             continue;
                         };
                         let Some((contribution, cap)) = self.refine(
-                            func,
-                            table,
+                            ctx,
                             *arg,
                             &term_facts[block.0 as usize],
                             &term_ne_facts[block.0 as usize],
@@ -1158,12 +1268,13 @@ impl Analysis {
     /// `base`). The clamp is also returned as the widening bound for the parameter it feeds.
     fn refine(
         &self,
-        func: &Func,
-        table: &TypeTable,
+        ctx: RangeInputs<'_>,
         arg: ValueId,
         facts: &[usize],
         ne_facts: &[usize],
     ) -> Option<(Iv, Option<u128>)> {
+        let func = ctx.func;
+        let table = ctx.table;
         let mut iv = self.interval_under(arg, facts, ne_facts)?;
         let mut cap: Option<u128> = None;
         for &index in facts {
@@ -1193,14 +1304,27 @@ impl Analysis {
             cap = Some(cap.map_or(bound, |current| current.min(bound)));
         }
         // Stepped loop back-edge: `arg = base + k` where `facts` caps `base <= B`, so `arg <= B + k`.
-        if let Some(OpKind::Binary {
-            op: BinaryOp::Add | BinaryOp::AddUnchecked,
-            l,
-            r,
-            ty,
-        }) = self.def_kind(func, self.canon(arg))
-        {
-            if let Some((false, bits)) = table.int_info(*ty) {
+        let stepped_add = match self.def_kind(func, self.canon(arg)) {
+            Some(OpKind::Binary {
+                op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                l,
+                r,
+                ty,
+            }) => Some((*l, *r, *ty)),
+            Some(OpKind::Intrinsic { name, args, .. })
+                if self.smi_mode
+                    && args.len() == 2
+                    && ctx
+                        .interns
+                        .and_then(|i| i.str(*name))
+                        .is_some_and(|n| matches!(n, "wrapping_add" | "unchecked_add")) =>
+            {
+                Some((args[0], args[1], func.values[arg].ty))
+            }
+            _ => None,
+        };
+        if let Some((l, r, ty)) = stepped_add {
+            if let Some((false, bits)) = table.int_info(ty) {
                 let max = width_max(bits);
                 let const_of = |side: ValueId| match self.def_kind(func, self.canon(side)) {
                     Some(OpKind::Const(ConstTree::Scalar { bits: v, bytes })) => {
@@ -1208,9 +1332,9 @@ impl Analysis {
                     }
                     _ => None,
                 };
-                if let Some((base, k)) = match (const_of(*l), const_of(*r)) {
-                    (None, Some(k)) => Some((*l, k)),
-                    (Some(k), None) => Some((*r, k)),
+                if let Some((base, k)) = match (const_of(l), const_of(r)) {
+                    (None, Some(k)) => Some((l, k)),
+                    (Some(k), None) => Some((r, k)),
                     _ => None,
                 } {
                     let base_canon = self.canon(base);
@@ -1335,76 +1459,91 @@ impl Analysis {
                 if !matches!(table.int_info(*ty), Some((false, w)) if w == bits) {
                     return top;
                 }
-                // A mask bounds the result even while the other operand is still bottom: for
-                // unsigned integers `x & m <= m`. This matters for shifts whose dynamic amount
-                // the interval domain cannot model, followed by a constant array-index mask.
-                if *op == BinaryOp::BitAnd {
-                    return Some(bitand_transfer(
-                        self.interval_in(*l, block),
-                        self.interval_in(*r, block),
-                        max,
-                    ));
-                }
-                // Unsigned left shift:
-                // - `1 << k` in Rust masks `k` modulo `bits`, so it is ALWAYS in `[1, 1 << (bits - 1)]`!
-                // - `x << const_s` with `x.hi <= max >> s` is `[x.lo << s, x.hi << s]`.
-                if matches!(op, BinaryOp::Shl | BinaryOp::ShlUnchecked) {
-                    let l_is_one = matches!(
-                        self.def_kind(func, self.canon(*l)),
-                        Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
-                    );
-                    if let Some(OpKind::Const(ConstTree::Scalar {
-                        bits: shift_raw,
-                        bytes,
-                    })) = self.def_kind(func, self.canon(*r))
-                    {
-                        let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
-                        let l_iv = self.interval_in(*l, block)?;
-                        if l_iv.hi <= (max >> shift) {
-                            return Some(Iv {
-                                lo: l_iv.lo << shift,
-                                hi: l_iv.hi << shift,
-                            });
+                self.transfer_unsigned_binary(func, table, block, *op, *l, *r, bits, max)
+            }
+            OpKind::Intrinsic { name, args, .. } if self.smi_mode => {
+                let Some(iname) = ctx.interns.and_then(|i| i.str(*name)) else {
+                    return top;
+                };
+                match iname {
+                    "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" => Some(Iv {
+                        lo: 0,
+                        hi: 128u128.min(max),
+                    }),
+                    "saturating_add" if args.len() == 2 => {
+                        let (l_iv, r_iv) = (
+                            self.interval_in(args[0], block)?,
+                            self.interval_in(args[1], block)?,
+                        );
+                        Some(Iv {
+                            lo: l_iv.lo.saturating_add(r_iv.lo).min(max),
+                            hi: l_iv.hi.saturating_add(r_iv.hi).min(max),
+                        })
+                    }
+                    "saturating_sub" if args.len() == 2 => {
+                        let (l_iv, r_iv) = (
+                            self.interval_in(args[0], block)?,
+                            self.interval_in(args[1], block)?,
+                        );
+                        Some(Iv {
+                            lo: l_iv.lo.saturating_sub(r_iv.hi),
+                            hi: l_iv.hi.saturating_sub(r_iv.lo),
+                        })
+                    }
+                    _ if args.len() == 2 => {
+                        let mapped = match iname {
+                            "wrapping_add" | "unchecked_add" => Some(BinaryOp::Add),
+                            "wrapping_sub" | "unchecked_sub" => Some(BinaryOp::Sub),
+                            "wrapping_mul" | "unchecked_mul" => Some(BinaryOp::Mul),
+                            "unchecked_div" | "exact_div" => Some(BinaryOp::Div),
+                            "unchecked_rem" => Some(BinaryOp::Rem),
+                            "disjoint_bitor" => Some(BinaryOp::BitOr),
+                            "unchecked_shl" => Some(BinaryOp::Shl),
+                            "unchecked_shr" => Some(BinaryOp::Shr),
+                            _ => None,
+                        };
+                        match mapped {
+                            Some(bin) if self.widths[args[0].0 as usize] == Some(bits) => self
+                                .transfer_unsigned_binary(
+                                    func, table, block, bin, args[0], args[1], bits, max,
+                                ),
+                            _ => top,
                         }
                     }
-                    if l_is_one && bits >= 2 {
-                        return Some(Iv {
-                            lo: 1,
-                            hi: 1u128 << (bits - 1),
-                        });
-                    }
-                    return top;
+                    _ => top,
                 }
-                // Unsigned right shift by a constant (even when the shift-amount operand is a
-                // signed `i32` or narrower integer type that `widths` does not track).
-                if matches!(op, BinaryOp::Shr | BinaryOp::ShrUnchecked) {
-                    if let Some(OpKind::Const(ConstTree::Scalar {
-                        bits: shift_raw,
-                        bytes,
-                    })) = self.def_kind(func, self.canon(*r))
-                    {
-                        let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
-                        let l_iv = self.interval_in(*l, block).unwrap_or_else(|| Iv::full(max));
-                        return Some(Iv {
-                            lo: l_iv.lo >> shift,
-                            hi: l_iv.hi >> shift,
-                        });
-                    }
+            }
+            OpKind::Call { semantic, args, .. } if self.smi_mode && bits >= 2 => match semantic {
+                CallSemantic::Standard(
+                    StandardOperation::StrLen
+                    | StandardOperation::StringLen
+                    | StandardOperation::NativeStrLen,
+                ) => Some(Iv {
+                    lo: 0,
+                    hi: width_max(bits - 1),
+                }),
+                CallSemantic::Standard(StandardOperation::VecLen) if !args.is_empty() => {
+                    let vec_ty = table
+                        .pointee(func.values[args[0]].ty)
+                        .unwrap_or(func.values[args[0]].ty);
+                    self.vec_len_bound(table, vec_ty, bits).or(top)
                 }
-                let (l_iv, r_iv) = (self.interval_in(*l, block)?, self.interval_in(*r, block)?);
-                let mut out = binary_transfer(*op, l_iv, r_iv, max);
-                // Even dividend modulo even constant `m >= 2` is always even, so `<= m - 2`.
-                // Wrapping arithmetic modulo `2^bits` preserves parity (since `2^bits` is even).
-                if *op == BinaryOp::Rem
-                    && r_iv.lo == r_iv.hi
-                    && r_iv.lo >= 2
-                    && (r_iv.lo & 1) == 0
-                    && self.is_even_unsigned(func, table, *l, 0)
+                _ => top,
+            },
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } if self.smi_mode && bits >= 2 => {
+                let base_ty = func.values[*base].ty;
+                if ctx
+                    .interns
+                    .is_some_and(|i| is_vec_len_field(table, i, base_ty, *field))
                 {
-                    out.hi = out.hi.min(r_iv.lo - 2);
-                    out.lo = out.lo.min(out.hi);
+                    self.vec_len_bound(table, base_ty, bits).or(top)
+                } else {
+                    top
                 }
-                Some(out)
             }
             OpKind::Deref(ptr) => self
                 .const_array_element_interval(func, ctx.arena_facts, *ptr, max)
@@ -1414,19 +1553,163 @@ impl Analysis {
                 v,
                 from,
                 ..
-            } => match table.int_info(*from) {
-                Some((false, _)) => {
-                    let iv = self.interval_in(*v, block)?;
-                    if iv.hi <= max {
-                        Some(iv)
-                    } else {
-                        top
-                    }
+            } => {
+                if self.smi_mode
+                    && matches!(
+                        table.get(table.peeled(*from)).map(|d| &d.kind),
+                        Some(TypeKind::Bool)
+                    )
+                {
+                    return Some(Iv {
+                        lo: 0,
+                        hi: 1u128.min(max),
+                    });
                 }
-                _ => top,
-            },
+                match table.int_info(*from) {
+                    Some((false, _)) => {
+                        let iv = self.interval_in(*v, block)?;
+                        if iv.hi <= max {
+                            Some(iv)
+                        } else {
+                            top
+                        }
+                    }
+                    _ => top,
+                }
+            }
             _ => top,
         }
+    }
+
+    fn vec_len_bound(&self, table: &TypeTable, vec_ty: TypeId, bits: u32) -> Option<Iv> {
+        let elem = global_vec_elem_ty(table, vec_ty)?;
+        let desc = table.get(table.peeled(elem))?;
+        if desc.layout.zst {
+            return None;
+        }
+        let es = desc.layout.size.unwrap_or(1).max(1);
+        Some(Iv {
+            lo: 0,
+            hi: width_max(bits - 1) / u128::from(es),
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared unsigned binary interval transfer for Binary ops and wrapping/unchecked intrinsics"
+    )]
+    fn transfer_unsigned_binary(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        block: RBlockId,
+        op: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        bits: u32,
+        max: u128,
+    ) -> Option<Iv> {
+        let top = Some(Iv::full(max));
+        // A mask bounds the result even while the other operand is still bottom: for
+        // unsigned integers `x & m <= m`. This matters for shifts whose dynamic amount
+        // the interval domain cannot model, followed by a constant array-index mask.
+        if op == BinaryOp::BitAnd {
+            return Some(bitand_transfer(
+                self.interval_in(l, block),
+                self.interval_in(r, block),
+                max,
+            ));
+        }
+        // Unsigned left shift:
+        // - `1 << k` in Rust masks `k` modulo `bits`, so it is ALWAYS in `[1, 1 << (bits - 1)]`!
+        // - `x << const_s` with `x.hi <= max >> s` is `[x.lo << s, x.hi << s]`.
+        if matches!(op, BinaryOp::Shl | BinaryOp::ShlUnchecked) {
+            let l_is_one = matches!(
+                self.def_kind(func, self.canon(l)),
+                Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
+            );
+            if let Some(OpKind::Const(ConstTree::Scalar {
+                bits: shift_raw,
+                bytes,
+            })) = self.def_kind(func, self.canon(r))
+            {
+                let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
+                let l_iv = self.interval_in(l, block)?;
+                if l_iv.hi <= (max >> shift) {
+                    return Some(Iv {
+                        lo: l_iv.lo << shift,
+                        hi: l_iv.hi << shift,
+                    });
+                }
+            }
+            if l_is_one && bits >= 2 {
+                return Some(Iv {
+                    lo: 1,
+                    hi: 1u128 << (bits - 1),
+                });
+            }
+            return top;
+        }
+        // Unsigned right shift by a constant (even when the shift-amount operand is a
+        // signed `i32` or narrower integer type that `widths` does not track).
+        if matches!(op, BinaryOp::Shr | BinaryOp::ShrUnchecked) {
+            if let Some(OpKind::Const(ConstTree::Scalar {
+                bits: shift_raw,
+                bytes,
+            })) = self.def_kind(func, self.canon(r))
+            {
+                let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
+                let l_iv = self.interval_in(l, block).unwrap_or_else(|| Iv::full(max));
+                return Some(Iv {
+                    lo: l_iv.lo >> shift,
+                    hi: l_iv.hi >> shift,
+                });
+            }
+            if self.smi_mode && self.widths[r.0 as usize].is_none() {
+                let l_iv = self.interval_in(l, block)?;
+                return Some(Iv { lo: 0, hi: l_iv.hi });
+            }
+        }
+        let (l_iv, r_iv) = (self.interval_in(l, block)?, self.interval_in(r, block)?);
+        let mut out = binary_transfer(op, l_iv, r_iv, max);
+        // Relational non-underflowing subtraction under a dominating `r <= l` / `r < l` guard.
+        if self.smi_mode
+            && matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked)
+            && l_iv.lo < r_iv.hi
+            && l_iv.hi >= r_iv.lo
+        {
+            let lc = self.canon(l);
+            let rc = self.canon(r);
+            for &fi in &self.entry_facts[block.0 as usize] {
+                let fact = &self.facts[fi];
+                if matches!(
+                    (fact.x, fact.y),
+                    (Bound::Value(vx), Bound::Value(vy))
+                        if self.canon(vx) == rc && self.canon(vy) == lc
+                ) {
+                    let lo = if fact.rel == Rel::Lt && l_iv.hi > r_iv.lo {
+                        1
+                    } else {
+                        0
+                    };
+                    let hi = l_iv.hi - r_iv.lo;
+                    out = Iv { lo, hi };
+                    break;
+                }
+            }
+        }
+        // Even dividend modulo even constant `m >= 2` is always even, so `<= m - 2`.
+        // Wrapping arithmetic modulo `2^bits` preserves parity (since `2^bits` is even).
+        if op == BinaryOp::Rem
+            && r_iv.lo == r_iv.hi
+            && r_iv.lo >= 2
+            && (r_iv.lo & 1) == 0
+            && self.is_even_unsigned(func, table, l, 0)
+        {
+            out.hi = out.hi.min(r_iv.lo - 2);
+            out.lo = out.lo.min(out.hi);
+        }
+        Some(out)
     }
 
     /// Whether an unsigned integer value is provably even (low bit 0). Wrapping arithmetic modulo
@@ -1716,11 +1999,6 @@ impl Analysis {
                 }) if same_slice_or_str_pointer(table, *to, *from) => {
                     pointer = self.canon(*source);
                 }
-                Some(OpKind::Convert { v: source, .. })
-                    if same_slice_or_str_pointer(table, ptr_ty, func.values[*source].ty) =>
-                {
-                    pointer = self.canon(*source);
-                }
                 Some(OpKind::Field {
                     base,
                     variant,
@@ -2001,11 +2279,6 @@ impl Analysis {
                     from,
                     to,
                 }) if same_slice_or_str_pointer(table, *to, *from) => {
-                    pointer = self.canon(*source);
-                }
-                Some(OpKind::Convert { v: source, .. })
-                    if same_slice_or_str_pointer(table, ptr_ty, func.values[*source].ty) =>
-                {
                     pointer = self.canon(*source);
                 }
                 Some(OpKind::Field {

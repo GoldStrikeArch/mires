@@ -61,7 +61,6 @@ mod dts;
 mod identity;
 mod item;
 mod jir;
-pub(crate) use rcgjs_object::jsast;
 mod link;
 mod naming;
 mod opts;
@@ -76,13 +75,13 @@ static DEFAULT_EXTERN_CODEGEN_FN_ATTRS: OnceLock<
     for<'tcx> fn(TyCtxt<'tcx>, DefId) -> CodegenFnAttrs,
 > = OnceLock::new();
 
-/// Whether `def_id` is a targeted candidate map/iterator method whose rustc MIR inlining is
+/// Whether `def_id` is a standard library `HashMap` / `HashSet` method whose rustc MIR inlining is
 /// suppressed via `codegen_fn_attrs` (`InlineAttr::Never`) so `jsc-link`'s native collection
-/// planner sees intact method call boundaries without patching external crates.
+/// planner sees intact method call boundaries.
 pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let crate_sym = tcx.crate_name(def_id.krate);
     let crate_name = crate_sym.as_str();
-    if !matches!(crate_name, "hashlink" | "indexmap" | "mires_std" | "std") {
+    if !matches!(crate_name, "mires_std" | "std") {
         return false;
     }
     if tcx.def_kind(def_id) != DefKind::AssocFn {
@@ -110,163 +109,12 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
     if adt_did.krate != def_id.krate {
         return false;
     }
-    let type_sym = tcx.item_name(adt_did);
-    let type_name = type_sym.as_str();
-    let mod_sym = tcx.opt_parent(adt_did).and_then(|p| tcx.opt_item_name(p));
-    let mod_name = mod_sym.as_ref().map(Symbol::as_str);
-    let grand_mod_sym = tcx
-        .opt_parent(adt_did)
-        .and_then(|p| tcx.opt_parent(p))
-        .and_then(|gp| tcx.opt_item_name(gp));
-    let grand_mod_name = grand_mod_sym.as_ref().map(Symbol::as_str);
+    let Some(known) = jir::classify::classify_known_path(tcx, adt_did) else {
+        return false;
+    };
 
-    match (crate_name, grand_mod_name, mod_name, type_name) {
-        ("hashlink", _, Some("linked_hash_map"), "LinkedHashMap") => matches!(
-            method,
-            "new"
-                | "with_capacity"
-                | "default"
-                | "len"
-                | "is_empty"
-                | "clear"
-                | "insert"
-                | "replace"
-                | "get"
-                | "get_mut"
-                | "get_key_value"
-                | "contains_key"
-                | "remove"
-                | "remove_entry"
-                | "front"
-                | "back"
-                | "pop_front"
-                | "pop_back"
-                | "to_back"
-                | "iter"
-                | "keys"
-                | "values"
-                | "into_iter"
-                | "clone"
-                | "drop"
-                | "reserve"
-                | "shrink_to_fit"
-        ),
-        ("hashlink", _, Some("linked_hash_map"), "Iter" | "Keys" | "Values" | "IntoIter") => {
-            matches!(
-                method,
-                "next" | "next_back" | "size_hint" | "len" | "clone" | "default" | "drop"
-            )
-        }
-        ("indexmap", _, Some("map"), "IndexMap") => matches!(
-            method,
-            "new"
-                | "with_capacity"
-                | "default"
-                | "len"
-                | "is_empty"
-                | "clear"
-                | "insert"
-                | "insert_full"
-                | "get"
-                | "get_mut"
-                | "get_key_value"
-                | "get_key_value_mut"
-                | "get_full"
-                | "get_full_mut"
-                | "get_index"
-                | "get_index_mut"
-                | "get_index_of"
-                | "contains_key"
-                | "remove"
-                | "remove_entry"
-                | "swap_remove"
-                | "swap_remove_entry"
-                | "swap_remove_full"
-                | "swap_remove_index"
-                | "shift_remove"
-                | "shift_remove_entry"
-                | "shift_remove_full"
-                | "shift_remove_index"
-                | "pop"
-                | "first"
-                | "first_mut"
-                | "last"
-                | "last_mut"
-                | "iter"
-                | "keys"
-                | "values"
-                | "into_iter"
-                | "clone"
-                | "reserve"
-                | "reserve_exact"
-                | "shrink_to_fit"
-                | "shrink_to"
-        ),
-        ("indexmap", Some("map"), Some("iter"), "Iter" | "Keys" | "Values" | "IntoIter") => {
-            matches!(
-                method,
-                "next"
-                    | "next_back"
-                    | "size_hint"
-                    | "len"
-                    | "count"
-                    | "nth"
-                    | "nth_back"
-                    | "clone"
-                    | "default"
-                    | "drop"
-            )
-        }
-        ("indexmap", _, Some("set"), "IndexSet") => matches!(
-            method,
-            "new"
-                | "with_capacity"
-                | "default"
-                | "len"
-                | "is_empty"
-                | "clear"
-                | "insert"
-                | "insert_full"
-                | "contains"
-                | "get"
-                | "get_full"
-                | "get_index"
-                | "get_index_of"
-                | "remove"
-                | "swap_remove"
-                | "swap_remove_full"
-                | "swap_remove_index"
-                | "shift_remove"
-                | "shift_remove_full"
-                | "shift_remove_index"
-                | "take"
-                | "swap_take"
-                | "shift_take"
-                | "pop"
-                | "first"
-                | "last"
-                | "iter"
-                | "into_iter"
-                | "clone"
-                | "reserve"
-                | "reserve_exact"
-                | "shrink_to_fit"
-                | "shrink_to"
-        ),
-        ("indexmap", Some("set"), Some("iter"), "Iter" | "IntoIter") => matches!(
-            method,
-            "next"
-                | "next_back"
-                | "size_hint"
-                | "len"
-                | "count"
-                | "nth"
-                | "nth_back"
-                | "clone"
-                | "default"
-                | "drop"
-        ),
-        ("mires_std" | "std", _, Some("hash_map" | "map"), "HashMap") => matches!(
+    match known {
+        jir::classify::KnownType::StdHashMap => matches!(
             method,
             "new"
                 | "with_capacity"
@@ -284,7 +132,7 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
                 | "shrink_to"
                 | "drop"
         ),
-        ("mires_std" | "std", _, Some("hash_set" | "set"), "HashSet") => matches!(
+        jir::classify::KnownType::StdHashSet => matches!(
             method,
             "new"
                 | "with_capacity"

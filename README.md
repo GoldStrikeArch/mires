@@ -33,7 +33,7 @@ cargo mires toolchain list     # inspect installed toolchains and active locatio
 cargo mires toolchain clean    # remove unused cached toolchains
 ```
 
-For `build.rs` integration, `mires-build` stays slim by default and delegates to `cargo-mires` via `mires_build::Crate::new("../client")`. If you need direct single-file `.rs` compilation via `mires_build::BuildConfig`, opt into the `single-file` feature (`mires-build = { ..., features = ["single-file"] }`).
+For `build.rs` integration, `mires-build` stays slim and delegates directly to `cargo-mires` via `mires_build::Crate::new("../client")` (full Cargo packages) or `mires_build::SingleFile::new("client/app.rs")` (standalone `.rs` files).
 
 ## Ergonomic Workflow (`cargo mires`, `mires-std`, Zero-Macro `#[js_export]`)
 
@@ -280,13 +280,13 @@ Run `node scripts/mires.mjs --help` for profile and dependency flags (`--profile
 
 ### Using `mires-build` from a stable Cargo crate
 
-For Cargo packages with their own `Cargo.toml`, use the default zero-heavy-dependency `mires_build::Crate` builder (shown above). For standalone single-file `.rs` compilation (optional `features = ["single-file"]`), run:
+For Cargo packages with their own `Cargo.toml`, use `mires_build::Crate` (shown above). For standalone single-file `.rs` compilation via `mires_build::SingleFile`, run:
 
 ```sh
 cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml
 ```
 
-That example's `build.rs` calls `mires_build::BuildConfig` to drive the pinned backend from a normal stable Cargo build and emits Cargo rerun directives for both compiler binaries. Set `MIRES_ROOT` to point at another checkout (`JSC_SPIKE_ROOT` is still accepted by older experiment scripts).
+That example's `build.rs` calls `mires_build::SingleFile` to drive `cargo-mires compile` from a normal stable Cargo build and emits Cargo rerun directives automatically. Set `MIRES_ROOT` to point at another checkout.
 
 ### Driving `build_sysroot.sh` and `compile_core.sh` directly
 
@@ -333,14 +333,16 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mj
 | --- | --- |
 | [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`cargo mires build/check/test/watch/setup/toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
 | [`backend/`](backend/) | `rustc_codegen_mires`: `rustc` codegen backend that encodes MIR into JIR object files and synthesizes `.d.mts` declarations |
-| [`rcgjs-object/`](rcgjs-object/README.md) | `rustc`-independent object format, JIR schemas (`JIR_SCHEMA = 26`), JS AST, printer, minifier, source maps, and options |
+| [`rcgjs-object/`](rcgjs-object/README.md) | Slim `rustc`-independent wire object format, JIR-S schemas (`JIR_SCHEMA = 30`), and shared options |
+| `mires-jir-ssa/`, `mires-jsast/`, `jsc-runtime/` | Link-time JIR-R SSA & conflict autopsy (`--example jir-conflicts`), JS AST/printer/minifier/source maps/`.d.ts`, and bundled `runtime/shim.js` emitter |
 | [`jsc-link/`](jsc-link/README.md) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, boundary marshaling, and JS emission |
 | [`structurizer/`](structurizer/) | Converts control-flow graphs into structured JavaScript control flow |
 | [`mires/`](mires/) | Ergonomic facade crate (`#[js_export]`, `#[js_opaque]`, `JsFn`, `Promise`, `prelude`) |
 | [`mires-std/`](mires-std/) | Pure-Rust `std` sysroot crate (`HashMap`/`HashSet`, `io`, `path`, `fmt`, IEEE-754 float math, `panic::catch_unwind`) |
-| [`mires-build/`](mires-build/) | Stable Rust `build.rs` wrapper around `cargo-mires` (and optional `single-file` driver) |
+| [`mires-build/`](mires-build/) | Stable Rust `build.rs` wrapper around `cargo-mires` (`Crate` and `SingleFile` builders) |
 | [`mires-js/`](mires-js/) | Host value wrappers (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), bindings, collections, and Promise interop |
 | `js-extern-macro/`, `js-macro/` | Proc macros for `#[js_export]`, `#[js_opaque]`, `#[js_extern]` bindings, and inline `js!{}` blocks |
+| [`ecosystem/`](ecosystem/Cargo.toml) | Dedicated sub-workspace decoupled from the core compiler workspace (`mires-web`, `mires-bindgen`, `mires-react`, `mires-react-macro`) |
 | `runtime/` | Canonical runtime shim (`runtime/shim.js`), trimmed per build |
 | `patches/` | Small `core`/`alloc` patches (scalar `memchr`/`memrchr`, non-formatting panic stubs, native string/vec/rc markers, unwind personality) |
 | [`oracle/`](oracle/README.md) | Continuous differential oracle (`coretests`, `alloctests`, `alloc-internal`, `std-tests`, `rustc-ui`, 1,069 pinned upstream `rustc-ui`/`miri-pass` tests, 95 `crates.io` suites, 101 unmodified upstream crate suites, 58 multi-engine adversarial safe-Rust stress tests, and multi-engine JS↔Rust FFI) |
@@ -370,7 +372,7 @@ bash scripts/apps-e2e.sh
 ## Documentation
 
 - [`CONTRACT.md`](CONTRACT.md) — JavaScript value representation, pointers, allocation, modules, chunks, coroutines, callbacks, and FFI contracts
-- [`JIR.md`](JIR.md) — JIR schema (`JIR_SCHEMA = 26`), body normalization, and duplicate/alias merging
+- [`JIR.md`](JIR.md) — JIR schema (`JIR_SCHEMA = 30`), body normalization, and duplicate/alias merging
 - [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, analyses, profiles, and sidecar reports
 - [`oracle/README.md`](oracle/README.md) & [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) — Differential oracle suites, coverage ledger, and documented boundaries
 - [`jsc-link/README.md`](jsc-link/README.md) — Linker phases, manifest format, and crate structure

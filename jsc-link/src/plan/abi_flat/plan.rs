@@ -5,13 +5,13 @@ use std::fmt::Write as _;
 
 use crate::analysis::effects::{Purity, Summaries};
 use crate::analysis::param_use::{self, ParamKind, ParamUse};
+use crate::analysis::reach::InterceptedOpPolicy;
 use crate::analysis::refs::{self, RefScan};
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::{BoundaryDecline, Decline, LowerDecline, OpClass};
 use crate::jir::repr::{Carrier, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, CastKind, DropGlue, ItemId, StandardOperation, TypeId,
-    UnaryOp,
+    BodySemantic, CallSemantic, Callee, CastKind, DropGlue, ItemId, TypeId, UnaryOp,
 };
 use crate::jir::summary::{self, ItemClass};
 use crate::jir::types::TypeTable;
@@ -1071,6 +1071,7 @@ pub fn plan_excluding(
 /// Plans the flat ABI while retaining the baseline signature of `excluded` items and respecting
 /// selective fat-slice `&str` promotion (`fat_str`), active native heap lowering (`heap`), and
 /// committed opaque native types (`opaque_types`, e.g. native maps and their iterators).
+#[cfg(test)]
 pub fn plan_excluding_with_fat_str(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
@@ -1080,138 +1081,134 @@ pub fn plan_excluding_with_fat_str(
     heap: Option<&crate::analysis::heap::HeapPlan>,
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> AbiPlan {
-    let mut plan = AbiPlan::default();
-    if !opts.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
-        return plan;
-    }
-    let optimized = opts.is_optimized();
-    let chunked = crate::link::is_chunked(opts, table);
-    let allow_sentinel = optimized && !chunked;
+    let op_policy = match heap {
+        Some(heap) => InterceptedOpPolicy::from_heap(heap, fat_str),
+        None => InterceptedOpPolicy {
+            fat_str,
+            ..InterceptedOpPolicy::baseline()
+        },
+    };
+    AbiPlan::plan_with_effects(table, funcs, opts, excluded, op_policy, opaque_types, None)
+}
 
-    record_physical_summaries(
-        table,
-        funcs,
-        allow_sentinel,
-        heap,
-        fat_str,
-        opaque_types,
-        &mut plan,
-    );
-    let mut effective_excluded = excluded.clone();
-    let call_scan = scan_program_refs_and_callers(table, funcs, &mut effective_excluded, &mut plan);
-    let potential_params = build_potential_params(table, funcs, opaque_types);
-    let effects = compute_program_effects(table, funcs);
+impl AbiPlan {
+    /// Plans the flat ABI, reusing precomputed whole-program `effects` summaries from Phase O when
+    /// available instead of recomputing callgraph + effects from scratch.
+    pub(crate) fn plan_with_effects(
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        opts: &Opts,
+        excluded: &BTreeSet<ItemId>,
+        op_policy: InterceptedOpPolicy,
+        opaque_types: Option<&BTreeSet<TypeId>>,
+        precomputed_effects: Option<&Summaries>,
+    ) -> AbiPlan {
+        let mut plan = AbiPlan::default();
+        if !opts.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
+            return plan;
+        }
+        let optimized = opts.is_optimized();
+        let chunked = crate::link::is_chunked(opts, table);
+        let allow_sentinel = optimized && !chunked;
 
-    let mut candidates = build_candidates(
-        &CandidateBuildCx {
+        record_physical_summaries(
             table,
             funcs,
-            opts,
-            excluded: &effective_excluded,
             allow_sentinel,
-            fat_str,
-            heap,
+            op_policy,
             opaque_types,
-            call_scan: &call_scan,
-            potential_params: &potential_params,
-            effects: &effects,
-        },
-        &mut plan,
-    );
-    prune_isolated_tagged(&mut candidates, optimized);
+            &mut plan,
+        );
+        let mut effective_excluded = excluded.clone();
+        let call_scan =
+            scan_program_refs_and_callers(table, funcs, &mut effective_excluded, &mut plan);
+        let potential_params = build_potential_params(table, funcs, opaque_types);
+        let owned_effects;
+        let effects = match precomputed_effects {
+            Some(summaries) => summaries,
+            None => {
+                owned_effects = compute_program_effects(table, funcs);
+                &owned_effects
+            }
+        };
 
-    let flat =
-        solve_params_and_written_masks(table, &call_scan.callers, opaque_types, &mut candidates);
-    let mut pool = NamePool::from_table(table);
-    materialize_flat_candidates(
-        candidates,
-        &flat,
-        &call_scan.callers,
-        &call_scan.result_used,
-        &mut pool,
-        &mut plan,
-    );
-
-    // Phase 5A: Interprocedural read-only ByteStr `&[u8]` physical specialization under
-    // `OptimizerMode::On` + `js-str=bytes`. Runs before `inherit_clone_retargets` so ByteStr clones
-    // inherit any regular `abi_flat` direct-call retargets automatically.
-    bstr_abi::augment_plan(
-        BstrAugmentCx {
-            table,
-            funcs,
-            opts,
-            excluded: &effective_excluded,
-            ineligible: &call_scan.ineligible,
-            pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
-            fat_str,
-        },
-        &mut pool,
-        &mut plan,
-    );
-
-    // Phase 3C: Whole-program zero-offset slice specialization (`off === 0`) when optimized.
-    if optimized {
-        specialize_zero_offset_slices(
-            ZeroOffsetContext {
+        let mut candidates = build_candidates(
+            &CandidateBuildCx {
                 table,
                 funcs,
+                opts,
                 excluded: &effective_excluded,
-                non_call_named: &call_scan.scan.named,
-                ineligible: &call_scan.ineligible,
-                pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
-                chunked,
-                native_vec_enabled: heap.is_some_and(|h| h.native_vec_enabled),
+                allow_sentinel,
+                op_policy,
+                opaque_types,
+                call_scan: &call_scan,
+                potential_params: &potential_params,
+                effects,
             },
             &mut plan,
         );
+        prune_isolated_tagged(&mut candidates, optimized);
+
+        let flat = solve_params_and_written_masks(
+            table,
+            &call_scan.callers,
+            opaque_types,
+            &mut candidates,
+        );
+        let mut pool = NamePool::from_table(table);
+        materialize_flat_candidates(
+            candidates,
+            &flat,
+            &call_scan.callers,
+            &call_scan.result_used,
+            &mut pool,
+            &mut plan,
+        );
+
+        // Phase 5A: Interprocedural read-only ByteStr `&[u8]` physical specialization under
+        // `OptimizerMode::On` + `js-str=bytes`. Runs before `inherit_clone_retargets` so ByteStr
+        // clones inherit any regular `abi_flat` direct-call retargets automatically.
+        bstr_abi::augment_plan(
+            BstrAugmentCx {
+                table,
+                funcs,
+                opts,
+                excluded: &effective_excluded,
+                ineligible: &call_scan.ineligible,
+                pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
+                fat_str: op_policy.fat_str,
+            },
+            &mut pool,
+            &mut plan,
+        );
+
+        // Phase 3C: Whole-program zero-offset slice specialization (`off === 0`) when optimized.
+        if optimized {
+            specialize_zero_offset_slices(
+                ZeroOffsetContext {
+                    table,
+                    funcs,
+                    excluded: &effective_excluded,
+                    non_call_named: &call_scan.scan.named,
+                    ineligible: &call_scan.ineligible,
+                    pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
+                    chunked,
+                    native_vec_enabled: op_policy.native_vec,
+                },
+                &mut plan,
+            );
+        }
+
+        inherit_clone_retargets(&mut plan);
+        finalize_generated_names(&mut pool, plan)
     }
-
-    inherit_clone_retargets(&mut plan);
-    finalize_generated_names(&mut pool, plan)
-}
-
-fn is_call_site_intercepted_standard(
-    op: StandardOperation,
-    heap: Option<&crate::analysis::heap::HeapPlan>,
-    fat_str: bool,
-) -> bool {
-    let native_vec = heap.is_some_and(|h| h.native_vec_enabled);
-    let native_string = heap.is_some_and(|h| h.native_string_enabled);
-    let typed_heap = heap.is_some_and(|h| h.typed_heap_enabled);
-    op.is_str()
-        || (!fat_str && op.is_fast_str_op())
-        || (native_string
-            && (op.is_native_string()
-                || matches!(
-                    op,
-                    StandardOperation::StringAsStr
-                        | StandardOperation::StrToLowercase
-                        | StandardOperation::StrToUppercase
-                )))
-        || (native_vec
-            && (op.is_native_vec()
-                || matches!(
-                    op,
-                    StandardOperation::VecAsSlice | StandardOperation::VecResize
-                )))
-        || (typed_heap && op.is_typed_heap())
-        || op.is_btree_map_op()
-        || matches!(
-            op,
-            StandardOperation::BoxDrop
-                | StandardOperation::SliceSort
-                | StandardOperation::SliceSortCmp
-        )
-        || crate::lower::semantic_ops::fmt_kernel::is_format_machinery(op)
-        || crate::lower::semantic_ops::num::is_float_from_str(op)
 }
 
 fn record_physical_summaries(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     allow_sentinel: bool,
-    heap: Option<&crate::analysis::heap::HeapPlan>,
-    fat_str: bool,
+    op_policy: InterceptedOpPolicy,
     opaque_types: Option<&BTreeSet<TypeId>>,
     plan: &mut AbiPlan,
 ) {
@@ -1225,7 +1222,7 @@ fn record_physical_summaries(
                 .get(name)
                 .and_then(|item| item.jir.body.as_ref())
                 .map(|body| body.semantic),
-            Some(BodySemantic::Standard(op)) if is_call_site_intercepted_standard(op, heap, fat_str)
+            Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
         );
         let aggregate_signature = func.as_ref().ok().is_some_and(|func| {
             type_table(table, name).is_some_and(|types| {
@@ -1415,8 +1412,7 @@ struct CandidateBuildCx<'a> {
     opts: &'a Opts,
     excluded: &'a BTreeSet<ItemId>,
     allow_sentinel: bool,
-    fat_str: bool,
-    heap: Option<&'a crate::analysis::heap::HeapPlan>,
+    op_policy: InterceptedOpPolicy,
     opaque_types: Option<&'a BTreeSet<TypeId>>,
     call_scan: &'a ProgramCallScan,
     potential_params: &'a BTreeMap<ItemId, Vec<Option<FlatParam>>>,
@@ -1513,8 +1509,7 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
         opts,
         excluded,
         allow_sentinel,
-        fat_str,
-        heap,
+        op_policy,
         opaque_types,
         call_scan,
         potential_params,
@@ -1540,7 +1535,7 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
             .map(|body| body.semantic);
         let item_intercepted_standard = matches!(
             semantic,
-            Some(BodySemantic::Standard(op)) if is_call_site_intercepted_standard(op, heap, fat_str)
+            Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
         );
 
         let mut eval_res = evaluate_result_candidate(
@@ -2076,14 +2071,7 @@ fn canonical_clone_allowed(
         && !matches!(
             semantic,
             Some(BodySemantic::Standard(operation))
-                if crate::lower::semantic_ops::fmt_kernel::is_format_machinery(operation)
-                    || crate::lower::semantic_ops::num::is_float_from_str(operation)
-                    || matches!(
-                        operation,
-                        crate::jir::semantic::StandardOperation::SliceSort
-                            | crate::jir::semantic::StandardOperation::SliceSortCmp
-                    )
-                    || operation.is_typed_heap()
+                if InterceptedOpPolicy::is_abi_flat_pinned(operation)
         )
 }
 
@@ -2121,14 +2109,7 @@ pub(super) fn refuses(
     if matches!(
         semantic,
         Some(BodySemantic::Standard(operation))
-            if crate::lower::semantic_ops::fmt_kernel::is_format_machinery(operation)
-                || crate::lower::semantic_ops::num::is_float_from_str(operation)
-                || matches!(
-                    operation,
-                    crate::jir::semantic::StandardOperation::SliceSort
-                        | crate::jir::semantic::StandardOperation::SliceSortCmp
-                )
-                || operation.is_typed_heap()
+            if InterceptedOpPolicy::is_abi_flat_pinned(operation)
     ) {
         return Some(BoundaryDecline::NonCallReference);
     }

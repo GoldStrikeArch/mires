@@ -1,6 +1,6 @@
 # rcgjs-object
 
-`rcgjs-object` is the `rustc`-free core crate shared by the `rustc_codegen_mires` backend dylib and the `jsc-link` linker. It depends only on ordinary crates (`serde`, `postcard`, `miniz_oxide`, `base64`, `structurizer`), so the linker, unit tests, and inspection tools can read and write objects, manipulate JIR, print JavaScript, and parse options without a nightly `rustc_private` toolchain.
+`rcgjs-object` is the `rustc`-free core crate shared by the `rustc_codegen_mires` backend dylib and the `jsc-link` linker. It depends only on ordinary crates (`serde`, `postcard`, `miniz_oxide`), so the linker, unit tests, and inspection tools can read and write objects, manipulate JIR, print JavaScript, and parse options without a nightly `rustc_private` toolchain.
 
 Code that queries `TyCtxt` stays in `backend/`; code that links or optimizes whole programs lives in `jsc-link/`.
 
@@ -26,7 +26,7 @@ Code that queries `TyCtxt` stays in `backend/`; code that links or optimizes who
 
 | Module | Contents |
 | --- | --- |
-| `jsast.rs` | JavaScript AST, builders, `Visit`/`VisitMut` traits, printer, source-map emission, and `structurizer::Payload` cost impl. |
+| `jsast.rs` | JavaScript AST, builders, `Visit`/`VisitMut` traits, printer, and source-map emission. |
 | `minify.rs` | Local and internal-item renaming plus compact printing (`shorten_locals` and measurement helpers). |
 | `optimizer.rs`, `sroa.rs` | Item-local JS AST simplification and scalar replacement helpers. |
 | `item.rs` | `JsName`, `ItemKind`, `Linkage`, `Zombie`, `OptimizationInfo`, `JsItem`, `LinkItem`/`LinkJir`, `ObjectIdentity`, and `normalized_emit_args`. |

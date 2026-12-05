@@ -27,10 +27,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlockId, ValueId};
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::OriginId;
-use rcgjs_object::jir::repr::{Carrier, Func, Op, OpKind, RBlockId, ValueId};
 use rcgjs_object::jir::semantic::{BodySemantic, Callee, DefinitionId, ItemId, TypeId};
 use rcgjs_object::jir::types::{TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;

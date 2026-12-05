@@ -186,7 +186,7 @@ publish = false
 
 [dependencies]
 mires = { path = "$root/mires" }
-mires-web = { path = "$root/mires-web" }
+mires-web = { path = "$root/ecosystem/mires-web" }
 EOF
 
 cat >"$app/src/lib.rs" <<'EOF'

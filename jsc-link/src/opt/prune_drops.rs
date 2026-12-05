@@ -9,8 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use mires_jir_ssa::repr::{OpKind, RBlock, RBlockId, RTerm, ValueId};
 use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::jir::repr::{OpKind, RBlock, RBlockId, RTerm, ValueId};
 use rcgjs_object::jir::semantic::{
     BinaryOp, BodySemantic, CallSemantic, Callee, ConstTree, DropGlue, StandardOperation, UnaryOp,
 };
@@ -21,7 +21,7 @@ use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::repr::Func;
 use crate::jir::Interns;
-use crate::opt::cfg::{Cfg, DefUse};
+use crate::opt::cfg::{mask_bits, Cfg, DefUse};
 
 /// Runs no-op heap drop-glue pruning and dead pure drop-loop pruning over `funcs` in place,
 /// returning the names of modified items.
@@ -315,7 +315,7 @@ impl<'a> DropPruner<'a> {
         // Only allow CFG loops inside DropGlues / Drop::drop impls of known bounded standard
         // containers (`Vec<T, Global>`, `[T]`, `[T; N]`, `vec::into_iter::{IntoIter, DropGuard}`,
         // `RawVec`).
-        if has_cfg_cycle(func) {
+        if Cfg::of(func).has_cycle() {
             let known_bounded = match drop_ty_opt {
                 Some(drop_ty) => {
                     let peeled = interns.types.peeled(drop_ty);
@@ -407,7 +407,7 @@ impl<'a> DropPruner<'a> {
             let Some(interns) = item.jir.interns() else {
                 return false;
             };
-            if func.blocks.len() > 12 || has_cfg_cycle(func) {
+            if func.blocks.len() > 12 || Cfg::of(func).has_cycle() {
                 return false;
             }
             for block in &func.blocks {
@@ -464,7 +464,6 @@ impl<'a> DropPruner<'a> {
             | OpKind::Aggregate { .. }
             | OpKind::Repeat { .. }
             | OpKind::Cast { .. }
-            | OpKind::Convert { .. }
             | OpKind::Unary { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
             OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(is_pure_intrinsic),
@@ -565,7 +564,7 @@ impl<'a> DropPruner<'a> {
     ) {
         for (name, res) in funcs.iter_mut() {
             let Ok(func) = res else { continue };
-            if !has_cfg_cycle(func) {
+            if !Cfg::of(func).has_cycle() {
                 continue;
             }
             let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
@@ -616,7 +615,11 @@ impl<'a> DropPruner<'a> {
                 func.blocks[header].params.clear();
                 clear_incoming_args_to(func, header);
             }
-            compact_dead_blocks_and_values(func);
+            crate::opt::dce::jump_thread::remove_unreachable_blocks(
+                func,
+                &crate::opt::dce::CfgCache::new(),
+            );
+            crate::opt::dce::cleanup::compact_values(func);
             any_changed = true;
         }
         any_changed
@@ -785,7 +788,6 @@ impl<'a> DropPruner<'a> {
             | OpKind::Aggregate { .. }
             | OpKind::Repeat { .. }
             | OpKind::Cast { .. }
-            | OpKind::Convert { .. }
             | OpKind::Unary { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
             OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(is_pure_intrinsic),
@@ -872,7 +874,7 @@ fn prove_unit_step_termination(
             } else {
                 common_step = Some(step);
             }
-            step_values.insert(peel_copy_move(func, def_use, next_val));
+            step_values.insert(def_use.peel_copy_move(func, next_val));
         }
         let Some(step) = common_step.filter(|_| all_unit) else {
             continue;
@@ -900,7 +902,7 @@ fn prove_unit_step_termination(
             }
             // Shape A: Switch directly on `iv` (or `iv_next`) with a representable constant case
             // exiting to `exit_target` (or `default` exiting with fewer than 2^bits loop cases).
-            let peeled_scrut = peel_copy_move(func, def_use, *scrut);
+            let peeled_scrut = def_use.peel_copy_move(func, *scrut);
             if *scrut_ty == iv_ty && (peeled_scrut == iv || single_step_val == Some(peeled_scrut)) {
                 let max_val: u128 = if bits == 64 {
                     u128::from(u64::MAX)
@@ -968,8 +970,8 @@ fn prove_unit_step_termination(
             if *ty != iv_ty {
                 continue;
             }
-            let pl = peel_copy_move(func, def_use, *l);
-            let pr = peel_copy_move(func, def_use, *r);
+            let pl = def_use.peel_copy_move(func, *l);
+            let pr = def_use.peel_copy_move(func, *r);
             let is_iv = |v: ValueId| v == iv || single_step_val == Some(v);
             let is_invariant = |v: ValueId| {
                 !defs_in_loop.contains(&v)
@@ -1026,30 +1028,16 @@ fn negate_cmp(op: BinaryOp) -> BinaryOp {
     }
 }
 
-fn peel_copy_move(func: &Func, def_use: &DefUse, mut v: ValueId) -> ValueId {
-    for _ in 0..16 {
-        match def_use.def_kind(func, v) {
-            Some(OpKind::Copy(inner) | OpKind::Move(inner)) => v = *inner,
-            _ => break,
-        }
-    }
-    v
-}
-
 fn const_unit_step(func: &Func, def_use: &DefUse, v: ValueId, bits: u32) -> Option<i8> {
-    let v = peel_copy_move(func, def_use, v);
+    let v = def_use.peel_copy_move(func, v);
     let Some(OpKind::Const(ConstTree::Scalar { bits: raw, .. })) = def_use.def_kind(func, v) else {
         return None;
     };
-    let mask = if bits >= 128 {
-        u128::MAX
-    } else {
-        (1u128 << bits) - 1
-    };
-    let masked = *raw & mask;
+    let all_ones = mask_bits(u128::MAX, bits);
+    let masked = mask_bits(*raw, bits);
     if masked == 1 {
         Some(1)
-    } else if bits >= 2 && masked == mask {
+    } else if bits >= 2 && masked == all_ones {
         Some(-1)
     } else {
         None
@@ -1066,7 +1054,7 @@ fn extract_unit_step(
     iv: ValueId,
     bits: u32,
 ) -> Option<i8> {
-    let val = peel_copy_move(func, def_use, val);
+    let val = def_use.peel_copy_move(func, val);
     let kind = def_use.def_kind(func, val)?;
     match kind {
         OpKind::Binary {
@@ -1075,9 +1063,9 @@ fn extract_unit_step(
             r,
             ..
         } => {
-            if peel_copy_move(func, def_use, *l) == iv {
+            if def_use.peel_copy_move(func, *l) == iv {
                 const_unit_step(func, def_use, *r, bits)
-            } else if peel_copy_move(func, def_use, *r) == iv {
+            } else if def_use.peel_copy_move(func, *r) == iv {
                 const_unit_step(func, def_use, *l, bits)
             } else {
                 None
@@ -1089,7 +1077,7 @@ fn extract_unit_step(
             r,
             ..
         } => {
-            if peel_copy_move(func, def_use, *l) == iv {
+            if def_use.peel_copy_move(func, *l) == iv {
                 const_unit_step(func, def_use, *r, bits).map(|s| -s)
             } else {
                 None
@@ -1099,16 +1087,16 @@ fn extract_unit_step(
             base,
             variant: None,
             field: 0,
-        } => match def_use.def_kind(func, peel_copy_move(func, def_use, *base))? {
+        } => match def_use.def_kind(func, def_use.peel_copy_move(func, *base))? {
             OpKind::Binary {
                 op: BinaryOp::AddWithOverflow,
                 l,
                 r,
                 ..
             } => {
-                if peel_copy_move(func, def_use, *l) == iv {
+                if def_use.peel_copy_move(func, *l) == iv {
                     const_unit_step(func, def_use, *r, bits)
-                } else if peel_copy_move(func, def_use, *r) == iv {
+                } else if def_use.peel_copy_move(func, *r) == iv {
                     const_unit_step(func, def_use, *l, bits)
                 } else {
                     None
@@ -1120,7 +1108,7 @@ fn extract_unit_step(
                 r,
                 ..
             } => {
-                if peel_copy_move(func, def_use, *l) == iv {
+                if def_use.peel_copy_move(func, *l) == iv {
                     const_unit_step(func, def_use, *r, bits).map(|s| -s)
                 } else {
                     None
@@ -1130,16 +1118,16 @@ fn extract_unit_step(
         },
         OpKind::Intrinsic { name, args, .. } if args.len() == 2 => match interns.str(*name)? {
             "wrapping_add" | "unchecked_add" => {
-                if peel_copy_move(func, def_use, args[0]) == iv {
+                if def_use.peel_copy_move(func, args[0]) == iv {
                     const_unit_step(func, def_use, args[1], bits)
-                } else if peel_copy_move(func, def_use, args[1]) == iv {
+                } else if def_use.peel_copy_move(func, args[1]) == iv {
                     const_unit_step(func, def_use, args[0], bits)
                 } else {
                     None
                 }
             }
             "wrapping_sub" | "unchecked_sub" => {
-                if peel_copy_move(func, def_use, args[0]) == iv {
+                if def_use.peel_copy_move(func, args[0]) == iv {
                     const_unit_step(func, def_use, args[1], bits).map(|s| -s)
                 } else {
                     None
@@ -1162,7 +1150,7 @@ fn has_cycle_in_subset(cfg: &Cfg, loop_blocks: &BTreeSet<RBlockId>, header: RBlo
         color.insert(start, 1);
         while let Some((node, edge_idx)) = stack.last_mut() {
             let n = *node;
-            let succs = &cfg.doms.succs[n.0 as usize];
+            let succs = &cfg.doms.succs[n];
             if *edge_idx < succs.len() {
                 let next = succs[*edge_idx];
                 *edge_idx += 1;
@@ -1199,7 +1187,7 @@ fn can_loop_bypass(
     }
     let mut seen: BTreeSet<RBlockId> = BTreeSet::new();
     let mut stack: Vec<RBlockId> = Vec::new();
-    for &succ in &cfg.doms.succs[header.0 as usize] {
+    for &succ in &cfg.doms.succs[header] {
         if succ == header {
             return true;
         }
@@ -1208,7 +1196,7 @@ fn can_loop_bypass(
         }
     }
     while let Some(cur) = stack.pop() {
-        for &succ in &cfg.doms.succs[cur.0 as usize] {
+        for &succ in &cfg.doms.succs[cur] {
             if succ == header {
                 return true;
             }
@@ -1247,64 +1235,10 @@ fn clear_incoming_args_to(func: &mut Func, target: RBlockId) {
     }
 }
 
-fn compact_dead_blocks_and_values(func: &mut Func) {
-    let n_blocks = func.blocks.len();
-    if n_blocks == 0 {
-        return;
-    }
-    let mut seen = vec![false; n_blocks];
-    seen[0] = true;
-    let mut stack = vec![RBlockId(0)];
-    while let Some(b) = stack.pop() {
-        func.blocks[b].term.for_each_succ(|succ| {
-            let idx = succ.0 as usize;
-            if idx < n_blocks && !seen[idx] {
-                seen[idx] = true;
-                stack.push(succ);
-            }
-        });
-    }
-    if seen.iter().any(|&r| !r) {
-        let mut remap: Vec<Option<RBlockId>> = vec![None; n_blocks];
-        let mut next = 0u32;
-        for (idx, &reached) in seen.iter().enumerate() {
-            if reached {
-                remap[idx] = Some(RBlockId(next));
-                next += 1;
-            }
-        }
-        let mut kept = Vec::with_capacity(next as usize);
-        for (idx, mut block) in std::mem::take(&mut func.blocks).into_iter().enumerate() {
-            if !seen[idx] {
-                continue;
-            }
-            block.id = remap[idx].expect("kept block has new id");
-            block.term.targets_mut(|target| {
-                *target = remap[target.0 as usize].expect("reachable successor is kept");
-            });
-            kept.push(block);
-        }
-        func.blocks = kept.into();
-    }
-
-    let mut dead: BTreeSet<ValueId> = (0..func.values.len() as u32).map(ValueId).collect();
-    for block in &func.blocks {
-        for param in &block.params {
-            dead.remove(param);
-        }
-        for op in block.all_ops() {
-            if let Some(res) = op.result {
-                dead.remove(&res);
-            }
-        }
-    }
-    crate::lower::ssa::compact_values(func, &dead);
-}
-
 fn clear_to_empty_return(func: &mut Func) {
     func.blocks = empty_blocks(func);
     func.cells.clear();
-    compact_dead_blocks_and_values(func);
+    crate::opt::dce::cleanup::compact_values(func);
 }
 
 fn verify_mutated_func(func: &Func, interns: Option<&Interns>) -> bool {
@@ -1326,41 +1260,6 @@ fn empty_blocks(func: &Func) -> IndexVec<RBlockId, RBlock> {
         plain_ops: Vec::new(),
         term: RTerm::Return(None),
     }])
-}
-
-fn has_cfg_cycle(func: &Func) -> bool {
-    let n = func.blocks.len();
-    if n == 0 {
-        return false;
-    }
-    let mut color = vec![0u8; n];
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    color[0] = 1;
-    while let Some((b, edge_idx)) = stack.last_mut() {
-        let bi = *b;
-        let succs: Vec<usize> = func.blocks[RBlockId(bi as u32)]
-            .term
-            .successors()
-            .into_iter()
-            .map(|id| id.0 as usize)
-            .filter(|&s| s < n)
-            .collect();
-        if *edge_idx < succs.len() {
-            let next = succs[*edge_idx];
-            *edge_idx += 1;
-            if color[next] == 1 {
-                return true;
-            }
-            if color[next] == 0 {
-                color[next] = 1;
-                stack.push((next, 0));
-            }
-        } else {
-            color[bi] = 2;
-            stack.pop();
-        }
-    }
-    false
 }
 
 fn is_pure_runtime_member(m: &str) -> bool {
@@ -1604,7 +1503,10 @@ mod tests {
             func.verify(&interns.types).expect("pre verify");
             assert!(pruner.prune_dead_drop_loops_in_func(&mut func, &interns, &noops));
             func.verify(&interns.types).expect("post verify");
-            assert!(!has_cfg_cycle(&func), "dead eq/add loop must be pruned");
+            assert!(
+                !Cfg::of(&func).has_cycle(),
+                "dead eq/add loop must be pruned"
+            );
         }
 
         // 2. Countdown loop using direct Switch on `n` (case 0 => exit) + `wrapping_sub(n, 1)`.
@@ -1647,7 +1549,10 @@ mod tests {
             func.verify(&interns.types).expect("pre verify");
             assert!(pruner.prune_dead_drop_loops_in_func(&mut func, &interns, &noops));
             func.verify(&interns.types).expect("post verify");
-            assert!(!has_cfg_cycle(&func), "dead countdown loop must be pruned");
+            assert!(
+                !Cfg::of(&func).has_cycle(),
+                "dead countdown loop must be pruned"
+            );
         }
 
         // 3. Nested dead drop loops (`outer` containing `inner` with `AddWithOverflow` + `<`) peel
@@ -1752,7 +1657,7 @@ mod tests {
             assert!(pruner.prune_dead_drop_loops_in_func(&mut func, &interns, &noops));
             func.verify(&interns.types).expect("post verify");
             assert!(
-                !has_cfg_cycle(&func),
+                !Cfg::of(&func).has_cycle(),
                 "nested dead drop loops must peel completely"
             );
         }

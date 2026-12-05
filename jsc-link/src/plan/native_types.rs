@@ -25,10 +25,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jsast::jsast;
 use rcgjs_object::item::AllocatorProvider;
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{
     BodyKind, BodySemantic, CallSemantic, Callee, ConstTree, DefinitionId, DropGlue,
     GlobalReference, HostPayload, StandardOperation, VtableEntry,
@@ -37,14 +38,10 @@ use rcgjs_object::jir::types::{
     AllocatorIdentity, FieldKey, NominalAbi, NominalForm, PinnedBoundary, RepresentationCandidate,
     TypeId, TypeKind, TypeTable, TypeWalk,
 };
-use rcgjs_object::jsast;
 
 use crate::item::{JsName, LinkItem};
 use crate::link::lane::{ReprBlock, ReprDecision};
 use crate::lower::semantic_ops::map::{self, MapOp, MapRewriteOpts, NativeCollectionKind};
-use crate::lower::semantic_ops::ordered_hash_map::{
-    self, IndexMapOp, IndexSetOp, LinkedMapOp, OrderedIterKind, OrderedIterOp, OrderedMapHelpers,
-};
 use crate::lower::semantic_ops::{self, LowerCx, MapLowerConfig, SemanticDecline};
 
 /// What one lane pass hands the whole-type native-container planner.
@@ -69,16 +66,13 @@ pub(crate) struct ReprOutcome {
     pub touched: BTreeSet<JsName>,
     /// The standard-operation / drop-glue items phase C prints instead of their `Func`.
     pub bodies: BTreeMap<JsName, NativeBody>,
-    /// Synthesized module-level `const` bindings (e.g. `const $ym0 = Symbol();` for
-    /// `StructuralEqEnum` fieldless key variants) referenced by committed `NativeBody`s.
-    pub synth_consts: BTreeMap<JsName, jsast::Expr>,
-    /// True when at least one `BTreeMap`, `LinkedHashMap`, `IndexMap`, or `IndexSet` type
-    /// committed to native JS lowering, so nested struct copies in `value::clone_expr_with` and
+    /// True when at least one `BTreeMap`, `StdHashMap`, or `StdHashSet` type committed to native
+    /// JS lowering, so nested struct copies in `value::clone_expr_with` and
     /// `ptr::try_inline_overwrite` guard against native map carriers.
     pub has_native_map: bool,
     /// Every collection and iterator `TypeId` whose runtime representation was committed to a
-    /// native JS carrier (e.g. `Map`, `Set`, `{ m, a }`, `{ a, i, e }`), so Phase B2 `abi_flat`
-    /// never expands their baseline Rust struct fields.
+    /// native JS carrier (e.g. `Map`, `Set`, `{ a, i, e }`), so Phase B2 `abi_flat` never expands
+    /// their baseline Rust struct fields.
     pub committed_native_types: BTreeSet<TypeId>,
 }
 
@@ -109,7 +103,6 @@ impl ReprOutcome {
             block,
             touched: BTreeSet::new(),
             bodies: BTreeMap::new(),
-            synth_consts: BTreeMap::new(),
             has_native_map: false,
             committed_native_types: BTreeSet::new(),
         }
@@ -133,124 +126,6 @@ enum CollectionItemOp {
     Basic(MapOp),
     /// Ordered `BTreeMap` method, `BTreeMapClone`, iterator method, or `DropGlue(IntoIter)`.
     BTreeOrdered(StandardOperation),
-    /// Method or `DropGlue` on `hashlink::linked_hash_map::LinkedHashMap`.
-    LinkedMap(LinkedMapOp),
-    /// Method or `DropGlue` on `indexmap::map::IndexMap`.
-    IndexMap(IndexMapOp),
-    /// Method or `DropGlue` on `indexmap::set::IndexSet`.
-    IndexSet(IndexSetOp),
-    /// Method or `DropGlue(IntoIter)` on an iterator owned by `LinkedHashMap`, `IndexMap`, or
-    /// `IndexSet`.
-    OrderedIter(OrderedIterKind, OrderedIterOp),
-}
-
-impl CollectionItemOp {
-    fn is_ordered_clone(self) -> bool {
-        matches!(
-            self,
-            Self::LinkedMap(LinkedMapOp::Clone)
-                | Self::IndexMap(IndexMapOp::Clone)
-                | Self::IndexSet(IndexSetOp::Clone)
-        )
-    }
-
-    fn may_call_ordered_key_eq(self) -> bool {
-        matches!(
-            self,
-            Self::LinkedMap(
-                LinkedMapOp::Insert
-                    | LinkedMapOp::Replace
-                    | LinkedMapOp::Get
-                    | LinkedMapOp::GetMut
-                    | LinkedMapOp::GetKeyValue
-                    | LinkedMapOp::ContainsKey
-                    | LinkedMapOp::Remove
-                    | LinkedMapOp::RemoveEntry
-                    | LinkedMapOp::PopFront
-                    | LinkedMapOp::PopBack
-                    | LinkedMapOp::ToBack
-                    | LinkedMapOp::Clone
-            ) | Self::IndexMap(
-                IndexMapOp::Insert
-                    | IndexMapOp::InsertFull
-                    | IndexMapOp::Get
-                    | IndexMapOp::GetMut
-                    | IndexMapOp::GetKeyValue
-                    | IndexMapOp::GetKeyValueMut
-                    | IndexMapOp::GetFull
-                    | IndexMapOp::GetFullMut
-                    | IndexMapOp::GetIndexOf
-                    | IndexMapOp::ContainsKey
-                    | IndexMapOp::SwapRemove
-                    | IndexMapOp::SwapRemoveEntry
-                    | IndexMapOp::SwapRemoveFull
-                    | IndexMapOp::SwapRemoveIndex
-                    | IndexMapOp::ShiftRemove
-                    | IndexMapOp::ShiftRemoveEntry
-                    | IndexMapOp::ShiftRemoveFull
-                    | IndexMapOp::ShiftRemoveIndex
-                    | IndexMapOp::Pop
-                    | IndexMapOp::Clone
-            ) | Self::IndexSet(
-                IndexSetOp::Insert
-                    | IndexSetOp::InsertFull
-                    | IndexSetOp::Contains
-                    | IndexSetOp::Get
-                    | IndexSetOp::GetFull
-                    | IndexSetOp::GetIndexOf
-                    | IndexSetOp::SwapRemove
-                    | IndexSetOp::SwapRemoveFull
-                    | IndexSetOp::SwapRemoveIndex
-                    | IndexSetOp::ShiftRemove
-                    | IndexSetOp::ShiftRemoveFull
-                    | IndexSetOp::ShiftRemoveIndex
-                    | IndexSetOp::SwapTake
-                    | IndexSetOp::ShiftTake
-                    | IndexSetOp::Pop
-                    | IndexSetOp::Clone
-            )
-        )
-    }
-
-    fn is_ordered_drop_or_overwrite(self) -> bool {
-        matches!(
-            self,
-            Self::LinkedMap(
-                LinkedMapOp::Clear
-                    | LinkedMapOp::Insert
-                    | LinkedMapOp::Replace
-                    | LinkedMapOp::Remove
-                    | LinkedMapOp::Clone
-                    | LinkedMapOp::Drop
-            ) | Self::IndexMap(
-                IndexMapOp::Clear
-                    | IndexMapOp::Insert
-                    | IndexMapOp::InsertFull
-                    | IndexMapOp::SwapRemove
-                    | IndexMapOp::ShiftRemove
-                    | IndexMapOp::Clone
-                    | IndexMapOp::Drop
-            ) | Self::IndexSet(
-                IndexSetOp::Clear
-                    | IndexSetOp::Insert
-                    | IndexSetOp::InsertFull
-                    | IndexSetOp::SwapRemove
-                    | IndexSetOp::SwapRemoveFull
-                    | IndexSetOp::SwapRemoveIndex
-                    | IndexSetOp::ShiftRemove
-                    | IndexSetOp::ShiftRemoveFull
-                    | IndexSetOp::ShiftRemoveIndex
-                    | IndexSetOp::Clone
-                    | IndexSetOp::Drop
-            ) | Self::OrderedIter(
-                OrderedIterKind::MapIntoIter | OrderedIterKind::SetIntoIter,
-                OrderedIterOp::Drop
-                    | OrderedIterOp::Count
-                    | OrderedIterOp::Nth
-                    | OrderedIterOp::NthBack
-            )
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -276,28 +151,6 @@ struct CollectionIndex {
     conflicting_maps: BTreeSet<TypeId>,
 }
 
-fn ordered_iter_producer_kind(op: CollectionItemOp) -> Option<(OrderedIterKind, bool)> {
-    match op {
-        CollectionItemOp::LinkedMap(LinkedMapOp::Iter)
-        | CollectionItemOp::IndexMap(IndexMapOp::Iter) => Some((OrderedIterKind::MapIter, false)),
-        CollectionItemOp::LinkedMap(LinkedMapOp::Keys)
-        | CollectionItemOp::IndexMap(IndexMapOp::Keys) => Some((OrderedIterKind::MapKeys, false)),
-        CollectionItemOp::LinkedMap(LinkedMapOp::Values)
-        | CollectionItemOp::IndexMap(IndexMapOp::Values) => {
-            Some((OrderedIterKind::MapValues, false))
-        }
-        CollectionItemOp::LinkedMap(LinkedMapOp::IntoIter)
-        | CollectionItemOp::IndexMap(IndexMapOp::IntoIter) => {
-            Some((OrderedIterKind::MapIntoIter, true))
-        }
-        CollectionItemOp::IndexSet(IndexSetOp::Iter) => Some((OrderedIterKind::SetIter, false)),
-        CollectionItemOp::IndexSet(IndexSetOp::IntoIter) => {
-            Some((OrderedIterKind::SetIntoIter, true))
-        }
-        _ => None,
-    }
-}
-
 fn index_collection_items(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
@@ -306,14 +159,10 @@ fn index_collection_items(
     let mut all_seen_maps: BTreeMap<TypeId, NativeCollectionKind> = BTreeMap::new();
     let mut iter_owners: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
     let mut btree_into_iter_tys: BTreeSet<TypeId> = BTreeSet::new();
-    let mut ordered_iter_kinds: BTreeMap<TypeId, (NativeCollectionKind, OrderedIterKind)> =
-        BTreeMap::new();
-    let mut ordered_into_iter_tys: BTreeSet<TypeId> = BTreeSet::new();
     let mut conflicting_maps: BTreeSet<TypeId> = BTreeSet::new();
 
     // Pass 1: index direct collection methods and `DropGlue(collection)` items, and record
-    // iterator types produced by `BTreeMap`, `LinkedHashMap`, `IndexMap`, and `IndexSet` on
-    // `Global` / default-hasher maps.
+    // iterator types produced by `BTreeMap` on `Global` maps.
     for name in live {
         let Some(item) = table.get(name) else {
             continue;
@@ -339,29 +188,6 @@ fn index_collection_items(
                         }
                     }
                 }
-            } else if let Some((iter_kind, is_into)) = ordered_iter_producer_kind(info.op) {
-                let iter_ty = interns.types.peeled(body.signature.result);
-                let valid_owner = interns
-                    .types
-                    .get(info.map_ty)
-                    .is_some_and(|d| d.meta.allocator == AllocatorIdentity::Global);
-                let valid_iter = interns
-                    .types
-                    .get(iter_ty)
-                    .is_some_and(|d| d.meta.candidate == RepresentationCandidate::MapIter);
-                if valid_owner && valid_iter {
-                    iter_owners.entry(iter_ty).or_default().insert(info.map_ty);
-                    if let Some(&prev) = ordered_iter_kinds.get(&iter_ty) {
-                        if prev != (info.kind, iter_kind) {
-                            conflicting_maps.insert(info.map_ty);
-                        }
-                    } else {
-                        ordered_iter_kinds.insert(iter_ty, (info.kind, iter_kind));
-                    }
-                    if is_into {
-                        ordered_into_iter_tys.insert(iter_ty);
-                    }
-                }
             }
         }
     }
@@ -375,9 +201,8 @@ fn index_collection_items(
         }
     }
 
-    // Pass 2: attach `btree_map::{Iter, Keys, Values, IntoIter}` and
-    // `hashlink`/`indexmap` `{Iter, Keys, Values, IntoIter}` method items and `DropGlue(IntoIter)`
-    // items to their unique owning collection.
+    // Pass 2: attach `btree_map::{Iter, Keys, Values, IntoIter}` method items and
+    // `DropGlue(IntoIter)` items to their unique owning `BTreeMap`.
     let mut into_iter_drop_glues: BTreeSet<JsName> = BTreeSet::new();
     for name in live {
         if supported_map_items.contains_key(name) {
@@ -395,16 +220,14 @@ fn index_collection_items(
                     btree_map_iter_ty_of_semantic(&interns.types, op, &body.signature)
                 {
                     if let Some(&map_ty) = iter_to_map.get(&iter_ty) {
-                        if !ordered_iter_kinds.contains_key(&iter_ty) {
-                            supported_map_items.insert(
-                                name.clone(),
-                                SupportedMapItem {
-                                    kind: NativeCollectionKind::BTreeMap,
-                                    map_ty,
-                                    op: CollectionItemOp::BTreeOrdered(op),
-                                },
-                            );
-                        }
+                        supported_map_items.insert(
+                            name.clone(),
+                            SupportedMapItem {
+                                kind: NativeCollectionKind::BTreeMap,
+                                map_ty,
+                                op: CollectionItemOp::BTreeOrdered(op),
+                            },
+                        );
                     }
                 }
             }
@@ -424,37 +247,6 @@ fn index_collection_items(
                         );
                         into_iter_drop_glues.insert(name.clone());
                     }
-                } else if ordered_into_iter_tys.contains(&iter_ty) {
-                    if let (Some(&map_ty), Some(&(owner_kind, iter_kind))) =
-                        (iter_to_map.get(&iter_ty), ordered_iter_kinds.get(&iter_ty))
-                    {
-                        supported_map_items.insert(
-                            name.clone(),
-                            SupportedMapItem {
-                                kind: owner_kind,
-                                map_ty,
-                                op: CollectionItemOp::OrderedIter(iter_kind, OrderedIterOp::Drop),
-                            },
-                        );
-                    }
-                }
-            }
-            BodySemantic::Ordinary => {
-                if let Some((iter_ty, iter_op)) =
-                    classify_ordered_iter_item(item, interns, body, &ordered_iter_kinds)
-                {
-                    if let (Some(&map_ty), Some(&(owner_kind, iter_kind))) =
-                        (iter_to_map.get(&iter_ty), ordered_iter_kinds.get(&iter_ty))
-                    {
-                        supported_map_items.insert(
-                            name.clone(),
-                            SupportedMapItem {
-                                kind: owner_kind,
-                                map_ty,
-                                op: CollectionItemOp::OrderedIter(iter_kind, iter_op),
-                            },
-                        );
-                    }
                 }
             }
             _ => {}
@@ -468,139 +260,6 @@ fn index_collection_items(
         into_iter_drop_glues,
         conflicting_maps,
     }
-}
-
-/// Single-pass `O(|live|)` index of monomorphic `<T as PartialEq>::eq` and `<T as Clone>::clone`
-/// items across `live`, built only when at least one `LinkedHashMap` / `IndexMap` / `IndexSet`
-/// candidate is present.
-fn index_eq_and_clone_fns(
-    table: &BTreeMap<JsName, LinkItem>,
-    live: &BTreeSet<JsName>,
-) -> (BTreeMap<TypeId, JsName>, BTreeMap<TypeId, JsName>) {
-    let mut eq_fns: BTreeMap<TypeId, Option<JsName>> = BTreeMap::new();
-    let mut clone_fns: BTreeMap<TypeId, Option<JsName>> = BTreeMap::new();
-
-    for name in live {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
-            continue;
-        };
-        if body.semantic != BodySemantic::Ordinary
-            || !matches!(body.kind, BodyKind::Function { .. })
-        {
-            continue;
-        }
-        let sig = &body.signature;
-        if sig.abi.spread.is_some() || sig.abi.caller_location {
-            continue;
-        }
-        let (_, path) = semantic_ops::item_origin_info(item, interns);
-        let types = &interns.types;
-
-        if sig.arguments.len() == 2
-            && sig.abi.parameters == 2
-            && (path.ends_with(" as core::cmp::PartialEq>::eq")
-                || path.ends_with(" as std::cmp::PartialEq>::eq"))
-            && types
-                .get(types.peeled(sig.result))
-                .is_some_and(|d| d.kind == TypeKind::Bool)
-        {
-            let p0 = match types.get(types.peeled(sig.arguments[0])).map(|d| &d.kind) {
-                Some(TypeKind::Reference {
-                    pointee,
-                    mutable: false,
-                }) => Some(types.peeled(*pointee)),
-                _ => None,
-            };
-            let p1 = match types.get(types.peeled(sig.arguments[1])).map(|d| &d.kind) {
-                Some(TypeKind::Reference {
-                    pointee,
-                    mutable: false,
-                }) => Some(types.peeled(*pointee)),
-                _ => None,
-            };
-            if let (Some(t0), Some(t1)) = (p0, p1) {
-                if t0 == t1 {
-                    let crate_matches = match types.get(t0).map(|d| &d.kind) {
-                        Some(TypeKind::Adt { def, .. }) => {
-                            def.crate_id == body.item.definition.crate_id
-                        }
-                        _ => true,
-                    };
-                    if crate_matches {
-                        eq_fns
-                            .entry(t0)
-                            .and_modify(|slot| {
-                                if slot.as_ref() != Some(name) {
-                                    *slot = None;
-                                }
-                            })
-                            .or_insert_with(|| Some(name.clone()));
-                    }
-                }
-            }
-        } else if sig.arguments.len() == 1
-            && sig.abi.parameters == 1
-            && (path.ends_with(" as core::clone::Clone>::clone")
-                || path.ends_with(" as std::clone::Clone>::clone"))
-        {
-            let p0 = match types.get(types.peeled(sig.arguments[0])).map(|d| &d.kind) {
-                Some(TypeKind::Reference {
-                    pointee,
-                    mutable: false,
-                }) => Some(types.peeled(*pointee)),
-                _ => None,
-            };
-            let res_ty = types.peeled(sig.result);
-            if p0 == Some(res_ty) {
-                let crate_matches = match types.get(res_ty).map(|d| &d.kind) {
-                    Some(TypeKind::Adt { def, .. }) => {
-                        def.crate_id == body.item.definition.crate_id
-                    }
-                    _ => true,
-                };
-                if crate_matches {
-                    clone_fns
-                        .entry(res_ty)
-                        .and_modify(|slot| {
-                            if slot.as_ref() != Some(name) {
-                                *slot = None;
-                            }
-                        })
-                        .or_insert_with(|| Some(name.clone()));
-                }
-            }
-        }
-    }
-
-    (
-        eq_fns
-            .into_iter()
-            .filter_map(|(k, v)| v.map(|name| (k, name)))
-            .collect(),
-        clone_fns
-            .into_iter()
-            .filter_map(|(k, v)| v.map(|name| (k, name)))
-            .collect(),
-    )
-}
-
-fn allocate_symbol_const_names(
-    table: &BTreeMap<JsName, LinkItem>,
-    next_id: &mut usize,
-    count: usize,
-) -> Vec<JsName> {
-    let mut out = Vec::with_capacity(count);
-    while out.len() < count {
-        let candidate = JsName::new(format!("$ym{}", *next_id));
-        *next_id += 1;
-        if !table.contains_key(&candidate) {
-            out.push(candidate);
-        }
-    }
-    out
 }
 
 fn repr_debug() -> bool {
@@ -653,27 +312,11 @@ pub(crate) fn plan_and_commit(
     // 1. Index every reachable supported collection method, `BTreeMap` iterator, and `DropGlue`.
     let index = index_collection_items(table, live);
 
-    // 1b. Resolve required element drop glues (for `StdHashMap`, `HostHashMap`, `LinkedHashMap`,
-    //     `IndexMap`, `IndexSet`), ordered key/clone/eq helpers, and default-allocator /
-    //     iterator-conflict constraints before the fixpoint.
+    // 1b. Resolve required element drop glues (for `StdHashMap` and `HostHashMap`) and
+    //     default-allocator / iterator-conflict constraints before the fixpoint.
     let mut active_maps: BTreeSet<TypeId> = BTreeSet::new();
     let mut decline_reasons: BTreeMap<TypeId, String> = BTreeMap::new();
     let mut collection_drop_glues: BTreeMap<TypeId, JsName> = BTreeMap::new();
-    let mut ordered_helpers: BTreeMap<TypeId, OrderedMapHelpers> = BTreeMap::new();
-    let has_ordered_hash_candidates = index.all_seen_maps.values().any(|&k| {
-        matches!(
-            k,
-            NativeCollectionKind::LinkedHashMap
-                | NativeCollectionKind::IndexMap
-                | NativeCollectionKind::IndexSet
-        )
-    });
-    let (eq_fns, clone_fns) = if has_ordered_hash_candidates {
-        index_eq_and_clone_fns(table, live)
-    } else {
-        (BTreeMap::new(), BTreeMap::new())
-    };
-    let mut next_symbol_id = 0usize;
 
     for (&map_ty, &kind) in &index.all_seen_maps {
         if !default_allocator && kind != NativeCollectionKind::HostHashMap {
@@ -705,143 +348,6 @@ pub(crate) fn plan_and_commit(
             continue;
         };
 
-        if matches!(
-            kind,
-            NativeCollectionKind::LinkedHashMap
-                | NativeCollectionKind::IndexMap
-                | NativeCollectionKind::IndexSet
-        ) {
-            let Some(map_desc) = interns.types.get(map_ty) else {
-                decline_reasons.insert(
-                    map_ty,
-                    "legality.missing-jir missing collection descriptor".to_owned(),
-                );
-                continue;
-            };
-            if map_desc.meta.allocator != AllocatorIdentity::Global {
-                decline_reasons.insert(
-                    map_ty,
-                    "legality.custom-hasher non-default collection hasher".to_owned(),
-                );
-                continue;
-            }
-            let Some(raw_k_ty) = map::collection_key_ty(&interns.types, map_ty) else {
-                decline_reasons
-                    .insert(map_ty, decline_label(SemanticDecline::WrongArgumentType(1)));
-                continue;
-            };
-            let key_req = match ordered_hash_map::analyze_ordered_key(
-                &interns.types,
-                interns,
-                raw_k_ty,
-                cx.heap.native_string_enabled,
-                cx.heap.native_vec_enabled,
-                cx.heap.fat_str,
-            ) {
-                Ok(req) => req,
-                Err(decline) => {
-                    decline_reasons.insert(map_ty, decline_label(decline));
-                    continue;
-                }
-            };
-            let key_drop = match map::required_key_drop_ty(&interns.types, interns, map_ty) {
-                None => None,
-                Some(drop_k_ty) => {
-                    let peeled_k = interns.types.peeled(drop_k_ty);
-                    let glue = cx
-                        .drop_glue
-                        .get(&drop_k_ty)
-                        .or_else(|| cx.drop_glue.get(&peeled_k))
-                        .and_then(|g| live.get(g.as_str()).cloned());
-                    let Some(glue_name) = glue else {
-                        decline_reasons
-                            .insert(map_ty, decline_label(SemanticDecline::ElementDropRequired));
-                        continue;
-                    };
-                    Some(glue_name)
-                }
-            };
-            let val_drop = match map::required_value_drop_ty(&interns.types, interns, kind, map_ty)
-            {
-                Ok(None) => None,
-                Ok(Some(drop_v_ty)) => {
-                    let peeled_v = interns.types.peeled(drop_v_ty);
-                    let glue = cx
-                        .drop_glue
-                        .get(&drop_v_ty)
-                        .or_else(|| cx.drop_glue.get(&peeled_v))
-                        .and_then(|g| live.get(g.as_str()).cloned());
-                    let Some(glue_name) = glue else {
-                        decline_reasons
-                            .insert(map_ty, decline_label(SemanticDecline::ElementDropRequired));
-                        continue;
-                    };
-                    Some(glue_name)
-                }
-                Err(decline) => {
-                    decline_reasons.insert(map_ty, decline_label(decline));
-                    continue;
-                }
-            };
-            let peeled_k_ty = interns.types.peeled(raw_k_ty);
-            let key_eq = if key_req.needs_key_eq {
-                eq_fns.get(&peeled_k_ty).cloned()
-            } else {
-                None
-            };
-            let key_clone = if ordered_hash_map::needs_monomorphic_clone_fn(
-                &interns.types,
-                raw_k_ty,
-                cx.heap.native_string_enabled,
-                cx.heap.fat_str,
-            ) {
-                clone_fns.get(&peeled_k_ty).cloned()
-            } else {
-                None
-            };
-            let val_clone =
-                map::collection_value_ty(&interns.types, kind, map_ty).and_then(|raw_v_ty| {
-                    if interns.types.is_zst(raw_v_ty)
-                        || !ordered_hash_map::needs_monomorphic_clone_fn(
-                            &interns.types,
-                            raw_v_ty,
-                            cx.heap.native_string_enabled,
-                            cx.heap.fat_str,
-                        )
-                    {
-                        None
-                    } else {
-                        clone_fns.get(&interns.types.peeled(raw_v_ty)).cloned()
-                    }
-                });
-            let symbol_names =
-                allocate_symbol_const_names(table, &mut next_symbol_id, key_req.symbol_count);
-            let side_symbols =
-                allocate_symbol_const_names(table, &mut next_symbol_id, key_req.side_symbol_count);
-            let complex_symbol = if key_req.needs_complex_symbol {
-                allocate_symbol_const_names(table, &mut next_symbol_id, 1)
-                    .into_iter()
-                    .next()
-            } else {
-                None
-            };
-            ordered_helpers.insert(
-                map_ty,
-                OrderedMapHelpers {
-                    key_eq,
-                    key_clone,
-                    val_clone,
-                    key_drop,
-                    val_drop,
-                    symbol_names,
-                    side_symbols,
-                    complex_symbol,
-                },
-            );
-            active_maps.insert(map_ty);
-            continue;
-        }
-
         match map::required_value_drop_ty(&interns.types, interns, kind, map_ty) {
             Ok(None) => {
                 active_maps.insert(map_ty);
@@ -871,9 +377,9 @@ pub(crate) fn plan_and_commit(
     //    bodies of still-candidate collection / iterator items (whose internal `btree::*`,
     //    `hash_map::*`, `hashbrown::*`, `LazyLeafRange`, or `MapEntry` helpers become dead once
     //    replaced with JS `Map`/`Set` bodies), while still enqueuing any resolved element
-    //    `DropGlue`, `K::eq`, or `Clone` helpers that replaced bodies call. If any candidate
-    //    collection `TypeId` is disqualified by user code or fails legality, demote it and re-run
-    //    so its unreplaced bodies' callees are also audited.
+    //    `DropGlue` helpers that replaced bodies call. If any candidate collection `TypeId` is
+    //    disqualified by user code or fails legality, demote it and re-run so its unreplaced
+    //    bodies' callees are also audited.
     let (final_audit, final_map_items, validated_rewrites) = loop {
         let active_iter_types: BTreeMap<TypeId, TypeId> = index
             .iter_to_map
@@ -889,7 +395,6 @@ pub(crate) fn plan_and_commit(
             &index.supported_map_items,
             &active_maps,
             &collection_drop_glues,
-            &ordered_helpers,
         );
         let audit = audit_reachable_items(
             table,
@@ -937,7 +442,6 @@ pub(crate) fn plan_and_commit(
                 &index.into_iter_drop_glues,
                 &audit,
                 collection_drop_glues.get(&map_ty),
-                ordered_helpers.get(&map_ty),
                 cx,
             ) {
                 Ok(rewrites) => {
@@ -974,7 +478,6 @@ pub(crate) fn plan_and_commit(
         &index.supported_map_items,
         &active_maps,
         &decline_reasons,
-        &ordered_helpers,
         validated_rewrites,
         &mut outcome,
     );
@@ -1194,7 +697,7 @@ fn is_box_constructor_or_drop(item: &LinkItem, interns: &Interns) -> bool {
 
 #[allow(
     clippy::too_many_lines,
-    reason = "single dispatch table classifying methods across BTreeMap, LinkedHashMap, IndexMap, IndexSet, and HashMap/HashSet"
+    reason = "single dispatch table classifying methods across BTreeMap, StdHashMap, StdHashSet, and HostHashMap"
 )]
 fn classify_collection_item(
     item: &LinkItem,
@@ -1206,15 +709,11 @@ fn classify_collection_item(
     match body.semantic {
         BodySemantic::DropGlue(dropped) => {
             let (kind, map_ty) = map::collection_kind_of(table, dropped)?;
-            let op = match kind {
-                NativeCollectionKind::LinkedHashMap => {
-                    CollectionItemOp::LinkedMap(LinkedMapOp::Drop)
-                }
-                NativeCollectionKind::IndexMap => CollectionItemOp::IndexMap(IndexMapOp::Drop),
-                NativeCollectionKind::IndexSet => CollectionItemOp::IndexSet(IndexSetOp::Drop),
-                _ => CollectionItemOp::Basic(MapOp::Drop),
-            };
-            return Some(SupportedMapItem { kind, map_ty, op });
+            return Some(SupportedMapItem {
+                kind,
+                map_ty,
+                op: CollectionItemOp::Basic(MapOp::Drop),
+            });
         }
         BodySemantic::Standard(std_op) => {
             let op = if let Some(basic) = btree_map_op_of(std_op) {
@@ -1246,7 +745,6 @@ fn classify_collection_item(
         || owner_path.contains("::Entry")
         || owner_path.contains("::OccupiedEntry")
         || owner_path.contains("::VacantEntry")
-        || owner_path.contains("::IndexedEntry")
         || owner_path.contains("::Iter")
         || owner_path.contains("::IntoIter")
         || owner_path.contains("::IntoKeys")
@@ -1254,10 +752,7 @@ fn classify_collection_item(
         || owner_path.contains("::Keys")
         || owner_path.contains("::Values")
         || owner_path.contains("::Drain")
-        || owner_path.contains("::Splice")
         || owner_path.contains("::ExtractIf")
-        || owner_path.contains("::Slice")
-        || owner_path.contains("::Cursor")
         || owner_path.contains("::RawEntry")
         || owner_path.contains("::RawOccupiedEntry")
         || owner_path.contains("::RawVacantEntry")
@@ -1286,179 +781,7 @@ fn classify_collection_item(
         return None;
     }
 
-    let into_iter_is_shared_ref = || -> Option<bool> {
-        let arg0 = table.get(table.peeled(*args.first()?))?;
-        match arg0.kind {
-            TypeKind::Reference { mutable: false, .. } => Some(true),
-            TypeKind::Reference { mutable: true, .. } | TypeKind::RawPointer { .. } => None,
-            _ => Some(false),
-        }
-    };
-
     match kind {
-        NativeCollectionKind::LinkedHashMap => {
-            if !owner_path.contains("LinkedHashMap") {
-                return None;
-            }
-            let op = match method {
-                "new" if args.is_empty() => LinkedMapOp::New,
-                "default" if args.is_empty() && path.contains("Default>::default") => {
-                    LinkedMapOp::New
-                }
-                "with_capacity" if args.len() == 1 => LinkedMapOp::WithCapacity,
-                "len" if args.len() == 1 => LinkedMapOp::Len,
-                "is_empty" if args.len() == 1 => LinkedMapOp::IsEmpty,
-                "clear" if args.len() == 1 => LinkedMapOp::Clear,
-                "insert" if args.len() == 3 => LinkedMapOp::Insert,
-                "replace" if args.len() == 3 => LinkedMapOp::Replace,
-                "get" if args.len() == 2 => LinkedMapOp::Get,
-                "get_mut" if args.len() == 2 => LinkedMapOp::GetMut,
-                "get_key_value" if args.len() == 2 => LinkedMapOp::GetKeyValue,
-                "contains_key" if args.len() == 2 => LinkedMapOp::ContainsKey,
-                "remove" if args.len() == 2 => LinkedMapOp::Remove,
-                "remove_entry" if args.len() == 2 => LinkedMapOp::RemoveEntry,
-                "front" if args.len() == 1 => LinkedMapOp::Front,
-                "back" if args.len() == 1 => LinkedMapOp::Back,
-                "pop_front" if args.len() == 1 => LinkedMapOp::PopFront,
-                "pop_back" if args.len() == 1 => LinkedMapOp::PopBack,
-                "to_back" if args.len() == 2 => LinkedMapOp::ToBack,
-                "reserve" if args.len() == 2 => LinkedMapOp::Reserve,
-                "shrink_to_fit" if args.len() == 1 => LinkedMapOp::ShrinkToFit,
-                "iter" if args.len() == 1 => LinkedMapOp::Iter,
-                "keys" if args.len() == 1 => LinkedMapOp::Keys,
-                "values" if args.len() == 1 => LinkedMapOp::Values,
-                "into_iter" if args.len() == 1 && path.contains("IntoIterator>::into_iter") => {
-                    if into_iter_is_shared_ref()? {
-                        LinkedMapOp::Iter
-                    } else {
-                        LinkedMapOp::IntoIter
-                    }
-                }
-                "clone" if args.len() == 1 && path.contains("Clone>::clone") => LinkedMapOp::Clone,
-                "drop" if args.len() == 1 && path.contains("Drop>::drop") => LinkedMapOp::Drop,
-                _ => return None,
-            };
-            Some(SupportedMapItem {
-                kind,
-                map_ty,
-                op: CollectionItemOp::LinkedMap(op),
-            })
-        }
-        NativeCollectionKind::IndexMap => {
-            if !owner_path.contains("IndexMap") {
-                return None;
-            }
-            let op = match method {
-                "new" if args.is_empty() => IndexMapOp::New,
-                "default" if args.is_empty() && path.contains("Default>::default") => {
-                    IndexMapOp::New
-                }
-                "with_capacity" if args.len() == 1 => IndexMapOp::WithCapacity,
-                "len" if args.len() == 1 => IndexMapOp::Len,
-                "is_empty" if args.len() == 1 => IndexMapOp::IsEmpty,
-                "clear" if args.len() == 1 => IndexMapOp::Clear,
-                "insert" if args.len() == 3 => IndexMapOp::Insert,
-                "insert_full" if args.len() == 3 => IndexMapOp::InsertFull,
-                "get" if args.len() == 2 => IndexMapOp::Get,
-                "get_mut" if args.len() == 2 => IndexMapOp::GetMut,
-                "get_key_value" if args.len() == 2 => IndexMapOp::GetKeyValue,
-                "get_key_value_mut" if args.len() == 2 => IndexMapOp::GetKeyValueMut,
-                "get_full" if args.len() == 2 => IndexMapOp::GetFull,
-                "get_full_mut" if args.len() == 2 => IndexMapOp::GetFullMut,
-                "get_index" if args.len() == 2 => IndexMapOp::GetIndex,
-                "get_index_mut" if args.len() == 2 => IndexMapOp::GetIndexMut,
-                "get_index_of" if args.len() == 2 => IndexMapOp::GetIndexOf,
-                "contains_key" if args.len() == 2 => IndexMapOp::ContainsKey,
-                "remove" | "swap_remove" if args.len() == 2 => IndexMapOp::SwapRemove,
-                "remove_entry" | "swap_remove_entry" if args.len() == 2 => {
-                    IndexMapOp::SwapRemoveEntry
-                }
-                "swap_remove_full" if args.len() == 2 => IndexMapOp::SwapRemoveFull,
-                "swap_remove_index" if args.len() == 2 => IndexMapOp::SwapRemoveIndex,
-                "shift_remove" if args.len() == 2 => IndexMapOp::ShiftRemove,
-                "shift_remove_entry" if args.len() == 2 => IndexMapOp::ShiftRemoveEntry,
-                "shift_remove_full" if args.len() == 2 => IndexMapOp::ShiftRemoveFull,
-                "shift_remove_index" if args.len() == 2 => IndexMapOp::ShiftRemoveIndex,
-                "pop" if args.len() == 1 => IndexMapOp::Pop,
-                "first" if args.len() == 1 => IndexMapOp::First,
-                "first_mut" if args.len() == 1 => IndexMapOp::FirstMut,
-                "last" if args.len() == 1 => IndexMapOp::Last,
-                "last_mut" if args.len() == 1 => IndexMapOp::LastMut,
-                "reserve" | "reserve_exact" if args.len() == 2 => IndexMapOp::Reserve,
-                "shrink_to_fit" if args.len() == 1 => IndexMapOp::ShrinkToFit,
-                "shrink_to" if args.len() == 2 => IndexMapOp::ShrinkTo,
-                "iter" if args.len() == 1 => IndexMapOp::Iter,
-                "keys" if args.len() == 1 => IndexMapOp::Keys,
-                "values" if args.len() == 1 => IndexMapOp::Values,
-                "into_iter" if args.len() == 1 && path.contains("IntoIterator>::into_iter") => {
-                    if into_iter_is_shared_ref()? {
-                        IndexMapOp::Iter
-                    } else {
-                        IndexMapOp::IntoIter
-                    }
-                }
-                "clone" if args.len() == 1 && path.contains("Clone>::clone") => IndexMapOp::Clone,
-                "drop" if args.len() == 1 && path.contains("Drop>::drop") => IndexMapOp::Drop,
-                _ => return None,
-            };
-            Some(SupportedMapItem {
-                kind,
-                map_ty,
-                op: CollectionItemOp::IndexMap(op),
-            })
-        }
-        NativeCollectionKind::IndexSet => {
-            if !owner_path.contains("IndexSet") {
-                return None;
-            }
-            let op = match method {
-                "new" if args.is_empty() => IndexSetOp::New,
-                "default" if args.is_empty() && path.contains("Default>::default") => {
-                    IndexSetOp::New
-                }
-                "with_capacity" if args.len() == 1 => IndexSetOp::WithCapacity,
-                "len" if args.len() == 1 => IndexSetOp::Len,
-                "is_empty" if args.len() == 1 => IndexSetOp::IsEmpty,
-                "clear" if args.len() == 1 => IndexSetOp::Clear,
-                "insert" if args.len() == 2 => IndexSetOp::Insert,
-                "insert_full" if args.len() == 2 => IndexSetOp::InsertFull,
-                "contains" if args.len() == 2 => IndexSetOp::Contains,
-                "get" if args.len() == 2 => IndexSetOp::Get,
-                "get_full" if args.len() == 2 => IndexSetOp::GetFull,
-                "get_index" if args.len() == 2 => IndexSetOp::GetIndex,
-                "get_index_of" if args.len() == 2 => IndexSetOp::GetIndexOf,
-                "remove" | "swap_remove" if args.len() == 2 => IndexSetOp::SwapRemove,
-                "swap_remove_full" if args.len() == 2 => IndexSetOp::SwapRemoveFull,
-                "swap_remove_index" if args.len() == 2 => IndexSetOp::SwapRemoveIndex,
-                "shift_remove" if args.len() == 2 => IndexSetOp::ShiftRemove,
-                "shift_remove_full" if args.len() == 2 => IndexSetOp::ShiftRemoveFull,
-                "shift_remove_index" if args.len() == 2 => IndexSetOp::ShiftRemoveIndex,
-                "take" | "swap_take" if args.len() == 2 => IndexSetOp::SwapTake,
-                "shift_take" if args.len() == 2 => IndexSetOp::ShiftTake,
-                "pop" if args.len() == 1 => IndexSetOp::Pop,
-                "first" if args.len() == 1 => IndexSetOp::First,
-                "last" if args.len() == 1 => IndexSetOp::Last,
-                "reserve" | "reserve_exact" if args.len() == 2 => IndexSetOp::Reserve,
-                "shrink_to_fit" if args.len() == 1 => IndexSetOp::ShrinkToFit,
-                "shrink_to" if args.len() == 2 => IndexSetOp::ShrinkTo,
-                "iter" if args.len() == 1 => IndexSetOp::Iter,
-                "into_iter" if args.len() == 1 && path.contains("IntoIterator>::into_iter") => {
-                    if into_iter_is_shared_ref()? {
-                        IndexSetOp::Iter
-                    } else {
-                        IndexSetOp::IntoIter
-                    }
-                }
-                "clone" if args.len() == 1 && path.contains("Clone>::clone") => IndexSetOp::Clone,
-                "drop" if args.len() == 1 && path.contains("Drop>::drop") => IndexSetOp::Drop,
-                _ => return None,
-            };
-            Some(SupportedMapItem {
-                kind,
-                map_ty,
-                op: CollectionItemOp::IndexSet(op),
-            })
-        }
         NativeCollectionKind::StdHashMap
         | NativeCollectionKind::StdHashSet
         | NativeCollectionKind::HostHashMap => {
@@ -1514,7 +837,7 @@ fn classify_collection_item(
                             _ => true,
                         }
                 }
-                _ => false,
+                NativeCollectionKind::BTreeMap => false,
             };
             valid_for_kind.then_some(SupportedMapItem {
                 kind,
@@ -1524,71 +847,6 @@ fn classify_collection_item(
         }
         NativeCollectionKind::BTreeMap => None,
     }
-}
-
-fn classify_ordered_iter_item(
-    item: &LinkItem,
-    interns: &Interns,
-    body: &rcgjs_object::jir::semantic::Body,
-    ordered_iter_kinds: &BTreeMap<TypeId, (NativeCollectionKind, OrderedIterKind)>,
-) -> Option<(TypeId, OrderedIterOp)> {
-    let table = &interns.types;
-    let sig = &body.signature;
-    let (_, path) = semantic_ops::item_origin_info(item, interns);
-    if path.is_empty() {
-        return None;
-    }
-    let method = path.rsplit("::").next()?;
-    let args = &sig.arguments;
-    let (op, raw_ty) = match method {
-        "next" if args.len() == 1 && path.contains("Iterator>::next") => {
-            (OrderedIterOp::Next, args[0])
-        }
-        "next_back" if args.len() == 1 && path.contains("DoubleEndedIterator>::next_back") => {
-            (OrderedIterOp::NextBack, args[0])
-        }
-        "size_hint" if args.len() == 1 && path.contains("Iterator>::size_hint") => {
-            (OrderedIterOp::SizeHint, args[0])
-        }
-        "len"
-            if args.len() == 1
-                && (path.contains("ExactSizeIterator>::len") || !path.contains(" as ")) =>
-        {
-            (OrderedIterOp::Len, args[0])
-        }
-        "count" if args.len() == 1 && path.contains("Iterator>::count") => {
-            (OrderedIterOp::Count, args[0])
-        }
-        "nth" if args.len() == 2 && path.contains("Iterator>::nth") => {
-            (OrderedIterOp::Nth, args[0])
-        }
-        "nth_back" if args.len() == 2 && path.contains("DoubleEndedIterator>::nth_back") => {
-            (OrderedIterOp::NthBack, args[0])
-        }
-        "clone" if args.len() == 1 && path.contains("Clone>::clone") => {
-            (OrderedIterOp::Clone, args[0])
-        }
-        "default" if args.is_empty() && path.contains("Default>::default") => {
-            (OrderedIterOp::Default, sig.result)
-        }
-        "drop" if args.len() == 1 && path.contains("Drop>::drop") => (OrderedIterOp::Drop, args[0]),
-        _ => return None,
-    };
-    let peeled = table.peeled(raw_ty);
-    let iter_ty = match table.get(peeled)?.kind {
-        TypeKind::Reference { pointee, .. } => table.peeled(pointee),
-        _ => peeled,
-    };
-    if !ordered_iter_kinds.contains_key(&iter_ty) {
-        return None;
-    }
-    let TypeKind::Adt { def, .. } = &table.get(iter_ty)?.kind else {
-        return None;
-    };
-    if def.crate_id != body.item.definition.crate_id {
-        return None;
-    }
-    Some((iter_ty, op))
 }
 
 fn btree_map_iter_ty_of_semantic(
@@ -1615,34 +873,9 @@ fn btree_map_iter_ty_of_semantic(
     Some(target)
 }
 
-fn collect_uncloned_iter_maps(
-    table: &TypeTable,
-    ty: TypeId,
-    walk: TypeWalk,
-    active_iter_types: &BTreeMap<TypeId, TypeId>,
-    out: &mut BTreeSet<TypeId>,
-) {
-    if active_iter_types.is_empty() {
-        return;
-    }
-    table.visit_types(ty, walk, &mut |current| {
-        let peeled = table.peeled(current);
-        if let Some(&map_ty) = active_iter_types.get(&peeled) {
-            // `RepresentationCandidate::MapIter` iterators (`hashlink`/`indexmap`) are guarded in
-            // `value::clone_expr_with` under `nested_clone.map` (`v.a !== undefined ? {a,i,e} : ...`).
-            let guarded = table
-                .get(peeled)
-                .is_some_and(|d| d.meta.candidate == RepresentationCandidate::MapIter);
-            if !guarded {
-                out.insert(map_ty);
-            }
-        }
-    });
-}
-
 /// Proves that `tree` (evaluated at `ty`) carries zero runtime values of any native collection or
-/// active iterator (e.g. `static BAD_VALUE: Yaml = Yaml::BadValue;`, `&BAD_VALUE`,
-/// `Option::<LinkedHashMap>::None`, empty `&[Yaml]`). Fails closed (`false`) on anything else.
+/// active iterator (e.g. a fieldless enum variant, `Option::<BTreeMap<K, V>>::None`, or an empty
+/// slice). Fails closed (`false`) on anything else.
 fn const_tree_is_map_free(
     tree: &ConstTree,
     types: &TypeTable,
@@ -1911,10 +1144,6 @@ fn deref_iter_map(
 /// collection `TypeId` is still in `active_maps` as an opaque terminal (since replacing its body
 /// with a JS `Map` / `Set` operation drops its internal Rust implementation callees), while still
 /// traversing any resolved element `DropGlue(V)` that replaced `clear`/`drop` bodies call.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "BFS reachability checks candidate map items, drop glues, and ordered helper links"
-)]
 fn user_reachable_excluding_maps(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
@@ -1923,7 +1152,6 @@ fn user_reachable_excluding_maps(
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
     collection_drop_glues: &BTreeMap<TypeId, JsName>,
-    ordered_helpers: &BTreeMap<TypeId, OrderedMapHelpers>,
 ) -> BTreeSet<JsName> {
     let extra_roots = &cx.opts.roots;
     let heap = cx.heap;
@@ -1954,41 +1182,14 @@ fn user_reachable_excluding_maps(
     }
 
     let mut seen: BTreeSet<JsName> = queue.iter().cloned().collect();
-    let enqueue_if_live =
-        |target: &JsName, queue: &mut VecDeque<JsName>, seen: &mut BTreeSet<JsName>| {
-            if live.contains(target) && seen.insert(target.clone()) {
-                queue.push_back(target.clone());
-            }
-        };
     while let Some(name) = queue.pop_front() {
         // Replaced collection bodies do not execute their Rust internals, but still invoke any
-        // resolved custom element `DropGlue`, `<K as PartialEq>::eq`, or `Clone::clone` helpers.
+        // resolved custom element `DropGlue`.
         if let Some(info) = supported_map_items.get(&name) {
             if active_maps.contains(&info.map_ty) {
                 if let Some(glue) = collection_drop_glues.get(&info.map_ty) {
-                    enqueue_if_live(glue, &mut queue, &mut seen);
-                }
-                if let Some(helpers) = ordered_helpers.get(&info.map_ty) {
-                    if info.op.may_call_ordered_key_eq() {
-                        if let Some(eq) = &helpers.key_eq {
-                            enqueue_if_live(eq, &mut queue, &mut seen);
-                        }
-                    }
-                    if info.op.is_ordered_clone() {
-                        if let Some(kc) = &helpers.key_clone {
-                            enqueue_if_live(kc, &mut queue, &mut seen);
-                        }
-                        if let Some(vc) = &helpers.val_clone {
-                            enqueue_if_live(vc, &mut queue, &mut seen);
-                        }
-                    }
-                    if info.op.is_ordered_drop_or_overwrite() {
-                        if let Some(kd) = &helpers.key_drop {
-                            enqueue_if_live(kd, &mut queue, &mut seen);
-                        }
-                        if let Some(vd) = &helpers.val_drop {
-                            enqueue_if_live(vd, &mut queue, &mut seen);
-                        }
+                    if live.contains(glue) && seen.insert(glue.clone()) {
+                        queue.push_back(glue.clone());
                     }
                 }
                 continue;
@@ -2385,7 +1586,7 @@ fn audit_reachable_items(
 
         // Unlowered/declined functions, statics, and unaudited vtables disqualify any collection /
         // iterator they touch — EXCEPT immutable statics whose `ConstTree` initializer carries no
-        // runtime map/iter values (e.g. `static BAD_VALUE: Yaml = Yaml::BadValue`).
+        // runtime map/iter values (e.g. a fieldless enum variant or `Option::<BTreeMap>::None`).
         let func = match funcs.get(name) {
             Some(Ok(func)) => func,
             _ => {
@@ -2504,6 +1705,18 @@ struct FuncUses<'a> {
     term_uses: Vec<Vec<RBlockId>>,
 }
 
+/// Outcome of classifying one op use during [`FuncUses::walk_value_uses`].
+enum UseStep {
+    /// Value is consumed harmlessly (continue checking remaining uses).
+    Ignore,
+    /// Value flows into `op.result` (push result onto the worklist).
+    FollowResult,
+    /// Value reached the audited target sink (record hit and continue).
+    Matched,
+    /// Value escapes in an unsupported way (abort walk with `false`).
+    Escape,
+}
+
 impl<'a> FuncUses<'a> {
     fn build(func: &'a Func) -> Self {
         let n = func.values.len();
@@ -2526,6 +1739,76 @@ impl<'a> FuncUses<'a> {
         }
         Self { op_uses, term_uses }
     }
+
+    /// Walks all transitive SSA uses of `root_val`, forwarding through block edge arguments,
+    /// `Copy`/`Move`, and no-op `Drop`, and delegating every other op use to `classify_op`.
+    /// Returns `true` iff no use escapes (and, when `require_match` is set, at least one use
+    /// returned [`UseStep::Matched`]).
+    fn walk_value_uses(
+        &self,
+        func: &Func,
+        root_val: ValueId,
+        require_match: bool,
+        mut classify_op: impl FnMut(ValueId, &Op) -> UseStep,
+    ) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![root_val];
+        let mut matched = false;
+        visited.insert(root_val);
+
+        while let Some(v) = stack.pop() {
+            for &b_id in self.term_uses.get(v.0 as usize).into_iter().flatten() {
+                let term = &func.blocks[b_id].term;
+                match term {
+                    RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                        if let RTerm::Switch { scrut, .. } = *term {
+                            if scrut == v {
+                                return false;
+                            }
+                        }
+                        for (target, args) in term.edges() {
+                            for (idx, &arg) in args.iter().enumerate() {
+                                if arg == v {
+                                    let Some(&param) = func.blocks[target].params.get(idx) else {
+                                        return false;
+                                    };
+                                    if visited.insert(param) {
+                                        stack.push(param);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            for &op in self.op_uses.get(v.0 as usize).into_iter().flatten() {
+                let step = match &op.kind {
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        glue: DropGlue::None,
+                        ..
+                    } if *r == v => UseStep::Ignore,
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == v => UseStep::FollowResult,
+                    _ => classify_op(v, op),
+                };
+                match step {
+                    UseStep::Ignore => {}
+                    UseStep::Matched => matched = true,
+                    UseStep::FollowResult => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if visited.insert(res) {
+                            stack.push(res);
+                        }
+                    }
+                    UseStep::Escape => return false,
+                }
+            }
+        }
+        !require_match || matched
+    }
 }
 
 /// True when `raw_val` (the `RawMap` extracted from a `HostHashMap`) ONLY flows into
@@ -2536,63 +1819,16 @@ fn raw_map_field_only_feeds_len_or_has(
     uses: &FuncUses<'_>,
     root_val: ValueId,
 ) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![root_val];
-    visited.insert(root_val);
-    while let Some(v) = stack.pop() {
-        for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
-            let term = &func.blocks[b_id].term;
-            match term {
-                RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
-                    if let RTerm::Switch { scrut, .. } = *term {
-                        if scrut == v {
-                            return false;
-                        }
-                    }
-                    for (target, args) in term.edges() {
-                        for (idx, &arg) in args.iter().enumerate() {
-                            if arg == v {
-                                let Some(&param) = func.blocks[target].params.get(idx) else {
-                                    return false;
-                                };
-                                if visited.insert(param) {
-                                    stack.push(param);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => return false,
-            }
+    uses.walk_value_uses(func, root_val, false, |v, op| match &op.kind {
+        OpKind::Call { args, .. }
+            if matches!(rcgjs_map_marker(op, interns), Some("len" | "has"))
+                && args.first() == Some(&v)
+                && !args.iter().skip(1).any(|&a| a == v) =>
+        {
+            UseStep::Ignore
         }
-        for &op in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
-            match &op.kind {
-                OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
-                    let Some(res) = op.result else {
-                        return false;
-                    };
-                    if visited.insert(res) {
-                        stack.push(res);
-                    }
-                }
-                OpKind::Drop {
-                    root: Root::Value(r),
-                    glue: DropGlue::None,
-                    ..
-                } if *r == v => {}
-                OpKind::Call { args, .. } => {
-                    if !matches!(rcgjs_map_marker(op, interns), Some("len" | "has"))
-                        || args.first() != Some(&v)
-                        || args.iter().skip(1).any(|&a| a == v)
-                    {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-    }
-    true
+        _ => UseStep::Escape,
+    })
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
@@ -2915,7 +2151,7 @@ fn formatter_is_audited_fn(
 
 /// True when `root_val` (a raw pointer derived from `&T` for indirect `T`) ONLY flows into
 /// `core::fmt::rt::ArgumentType::Placeholder { value, formatter }` paired with an audited
-/// concrete formatter `FnDef` (e.g. `format!("{yaml:?}")`), never escaping or being dereferenced.
+/// concrete formatter `FnDef` (e.g. `format!("{val:?}")`), never escaping or being dereferenced.
 #[allow(
     clippy::too_many_arguments,
     reason = "escape analysis needs link table, func, type table, interns, uses, defs, and callable audit"
@@ -2933,126 +2169,60 @@ fn raw_ptr_only_feeds_fmt_placeholder(
     is_audited_fn: &dyn Fn(&str) -> bool,
 ) -> bool {
     let val_ty = |v: ValueId| func.values.get(v).map(|d| d.ty);
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![root_val];
-    let mut saw_placeholder = false;
-    visited.insert(root_val);
-
-    while let Some(v) = stack.pop() {
-        for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
-            let term = &func.blocks[b_id].term;
-            match term {
-                RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
-                    if let RTerm::Switch { scrut, .. } = *term {
-                        if scrut == v {
-                            return false;
-                        }
-                    }
-                    for (target, args) in term.edges() {
-                        for (idx, &arg) in args.iter().enumerate() {
-                            if arg == v {
-                                let Some(&param) = func.blocks[target].params.get(idx) else {
-                                    return false;
-                                };
-                                if visited.insert(param) {
-                                    stack.push(param);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => return false,
-            }
+    uses.walk_value_uses(func, root_val, true, |v, op| match &op.kind {
+        OpKind::Cast {
+            kind:
+                rcgjs_object::jir::semantic::CastKind::PtrToPtr
+                | rcgjs_object::jir::semantic::CastKind::PointerCoercion
+                | rcgjs_object::jir::semantic::CastKind::Subtype
+                | rcgjs_object::jir::semantic::CastKind::Transmute,
+            v: src,
+            ..
+        } if *src == v
+            && op
+                .result
+                .and_then(val_ty)
+                .is_some_and(|t| is_raw_ptr_or_non_null(types, t)) =>
+        {
+            UseStep::FollowResult
         }
-        for &op in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
-            match &op.kind {
-                OpKind::Drop {
-                    root: Root::Value(r),
-                    glue: DropGlue::None,
-                    ..
-                } if *r == v => {}
-                OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
-                    let Some(res) = op.result else {
-                        return false;
-                    };
-                    if visited.insert(res) {
-                        stack.push(res);
-                    }
-                }
-                OpKind::Cast {
-                    kind:
-                        rcgjs_object::jir::semantic::CastKind::PtrToPtr
-                        | rcgjs_object::jir::semantic::CastKind::PointerCoercion
-                        | rcgjs_object::jir::semantic::CastKind::Subtype
-                        | rcgjs_object::jir::semantic::CastKind::Transmute,
-                    v: src,
-                    ..
-                } if *src == v => {
-                    let Some(res) = op.result else {
-                        return false;
-                    };
-                    if !val_ty(res).is_some_and(|t| is_raw_ptr_or_non_null(types, t)) {
-                        return false;
-                    }
-                    if visited.insert(res) {
-                        stack.push(res);
-                    }
-                }
-                OpKind::Field { base, .. }
-                    if *base == v
-                        && val_ty(*base).is_some_and(|t| is_raw_ptr_or_non_null(types, t)) =>
-                {
-                    let Some(res) = op.result else {
-                        return false;
-                    };
-                    if visited.insert(res) {
-                        stack.push(res);
-                    }
-                }
-                OpKind::Aggregate { ty, .. } if is_raw_ptr_or_non_null(types, *ty) => {
-                    let Some(res) = op.result else {
-                        return false;
-                    };
-                    if visited.insert(res) {
-                        stack.push(res);
-                    }
-                }
-                OpKind::Aggregate {
-                    ty,
-                    variant: 0,
-                    fields,
-                    ..
-                } if is_fmt_argument_type(types, interns, *ty, core_crate_id)
-                    && fields.len() == 3
-                    && fields[0] == v
-                    && fields[1] != v
-                    && fields[2] != v =>
-                {
-                    if !formatter_is_audited_fn(
-                        table,
-                        func,
-                        types,
-                        interns,
-                        core_crate_id,
-                        expected_pointee,
-                        def_map,
-                        fields[1],
-                        is_audited_fn,
-                    ) {
-                        return false;
-                    }
-                    saw_placeholder = true;
-                }
-                _ => return false,
-            }
+        OpKind::Field { base, .. }
+            if *base == v && val_ty(*base).is_some_and(|t| is_raw_ptr_or_non_null(types, t)) =>
+        {
+            UseStep::FollowResult
         }
-    }
-    saw_placeholder
+        OpKind::Aggregate { ty, .. } if is_raw_ptr_or_non_null(types, *ty) => UseStep::FollowResult,
+        OpKind::Aggregate {
+            ty,
+            variant: 0,
+            fields,
+            ..
+        } if is_fmt_argument_type(types, interns, *ty, core_crate_id)
+            && fields.len() == 3
+            && fields[0] == v
+            && fields[1] != v
+            && fields[2] != v
+            && formatter_is_audited_fn(
+                table,
+                func,
+                types,
+                interns,
+                core_crate_id,
+                expected_pointee,
+                def_map,
+                fields[1],
+                is_audited_fn,
+            ) =>
+        {
+            UseStep::Matched
+        }
+        _ => UseStep::Escape,
+    })
 }
 
-/// True when `root_val` (a raw pointer to a non-map/non-iter container `T`, e.g. `*mut Yaml`)
-/// ONLY flows into `typed_swap_nonoverlapping::<T>` (from `core::mem::swap` / `core::mem::replace`),
-/// where `nested_clone.map` preserves any nested native collections safely.
+/// True when `root_val` (a raw pointer to a non-map/non-iter container `T`) ONLY flows into
+/// `typed_swap_nonoverlapping::<T>` (from `core::mem::swap` / `core::mem::replace`), where
+/// `nested_clone.map` preserves any nested native collections safely.
 fn raw_ptr_only_feeds_safe_typed_swap(
     func: &Func,
     types: &TypeTable,
@@ -3062,86 +2232,34 @@ fn raw_ptr_only_feeds_safe_typed_swap(
     active_iter_types: &BTreeMap<TypeId, TypeId>,
 ) -> bool {
     let val_ty = |v: ValueId| func.values.get(v).map(|d| d.ty);
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![root_val];
-    let mut saw_swap = false;
-    visited.insert(root_val);
-
-    while let Some(v) = stack.pop() {
-        for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
-            let term = &func.blocks[b_id].term;
-            match term {
-                RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
-                    if let RTerm::Switch { scrut, .. } = *term {
-                        if scrut == v {
-                            return false;
-                        }
-                    }
-                    for (target, args) in term.edges() {
-                        for (idx, &arg) in args.iter().enumerate() {
-                            if arg == v {
-                                let Some(&param) = func.blocks[target].params.get(idx) else {
-                                    return false;
-                                };
-                                if visited.insert(param) {
-                                    stack.push(param);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => return false,
-            }
+    uses.walk_value_uses(func, root_val, true, |v, op| match &op.kind {
+        OpKind::Cast {
+            kind:
+                rcgjs_object::jir::semantic::CastKind::PtrToPtr
+                | rcgjs_object::jir::semantic::CastKind::PointerCoercion
+                | rcgjs_object::jir::semantic::CastKind::Subtype,
+            v: src,
+            ..
+        } if *src == v
+            && val_ty(*src)
+                .zip(op.result.and_then(val_ty))
+                .is_some_and(|(s, d)| {
+                    is_harmless_container_ptr_cast(types, s, d, active_iter_types)
+                }) =>
+        {
+            UseStep::FollowResult
         }
-        for &op in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
-            match &op.kind {
-                OpKind::Drop {
-                    root: Root::Value(r),
-                    glue: DropGlue::None,
-                    ..
-                } if *r == v => {}
-                OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
-                    let Some(res) = op.result else {
-                        return false;
-                    };
-                    if visited.insert(res) {
-                        stack.push(res);
-                    }
-                }
-                OpKind::Cast {
-                    kind:
-                        rcgjs_object::jir::semantic::CastKind::PtrToPtr
-                        | rcgjs_object::jir::semantic::CastKind::PointerCoercion
-                        | rcgjs_object::jir::semantic::CastKind::Subtype,
-                    v: src,
-                    ..
-                } if *src == v => {
-                    let Some(res) = op.result else {
-                        return false;
-                    };
-                    if !val_ty(*src).zip(val_ty(res)).is_some_and(|(s, d)| {
-                        is_harmless_container_ptr_cast(types, s, d, active_iter_types)
-                    }) {
-                        return false;
-                    }
-                    if visited.insert(res) {
-                        stack.push(res);
-                    }
-                }
-                OpKind::Intrinsic {
-                    name, types: targs, ..
-                } if interns.str(*name) == Some("typed_swap_nonoverlapping")
-                    && targs
-                        .first()
-                        .is_some_and(|&t| !is_direct_map_or_iter(types, t, active_iter_types)) =>
-                {
-                    saw_swap = true;
-                }
-                _ => return false,
-            }
+        OpKind::Intrinsic {
+            name, types: targs, ..
+        } if interns.str(*name) == Some("typed_swap_nonoverlapping")
+            && targs
+                .first()
+                .is_some_and(|&t| !is_direct_map_or_iter(types, t, active_iter_types)) =>
+        {
+            UseStep::Matched
         }
-    }
-    saw_swap
+        _ => UseStep::Escape,
+    })
 }
 
 #[allow(
@@ -3238,9 +2356,9 @@ fn audit_func(
             let res_ty = op.result.and_then(val_ty);
             match &op.kind {
                 OpKind::Const(tree) => {
-                    // A fieldless enum variant (e.g. `Option::<BTreeMap<K, V>>::None`,
-                    // `Yaml::BadValue`), zero-field aggregate, or immutable static carrying no
-                    // runtime collection or iterator values (`&BAD_VALUE`) is map-free.
+                    // A fieldless enum variant (e.g. `Option::<BTreeMap<K, V>>::None`),
+                    // zero-field aggregate, or immutable static carrying no runtime collection or
+                    // iterator values is map-free.
                     if let Some(ty) = res_ty {
                         if !const_tree_is_map_free(
                             tree,
@@ -3256,13 +2374,12 @@ fn audit_func(
                     }
                 }
                 OpKind::Copy(src) | OpKind::Deref(src) => {
-                    // `value::clone_expr_with` guards all native collection carriers and
-                    // `RepresentationCandidate::MapIter` via `nested_clone.map`, but NOT unguarded
-                    // `BTreeMap` iterator structs (`{ a, i, e }`): cloning one by baseline fields
-                    // would read `.range` / `.length`.
+                    // `value::clone_expr_with` guards native collection carriers via
+                    // `nested_clone.map`, but NOT `BTreeMap` iterator structs (`{ a, i, e }`):
+                    // cloning one by baseline fields would read `.range` / `.length`.
                     if let Some(ty) = val_ty(*src) {
                         if matches!(op.kind, OpKind::Copy(_)) {
-                            collect_uncloned_iter_maps(
+                            collect_contained_iter_maps(
                                 types,
                                 ty,
                                 TypeWalk::ByValue,
@@ -3272,7 +2389,7 @@ fn audit_func(
                         }
                     }
                     if let Some(ty) = res_ty {
-                        collect_uncloned_iter_maps(
+                        collect_contained_iter_maps(
                             types,
                             ty,
                             TypeWalk::ByValue,
@@ -3283,7 +2400,7 @@ fn audit_func(
                 }
                 OpKind::Repeat { v, .. } => {
                     if let Some(ty) = val_ty(*v) {
-                        collect_uncloned_iter_maps(
+                        collect_contained_iter_maps(
                             types,
                             ty,
                             TypeWalk::ByValue,
@@ -3292,7 +2409,7 @@ fn audit_func(
                         );
                     }
                     if let Some(ty) = res_ty {
-                        collect_uncloned_iter_maps(
+                        collect_contained_iter_maps(
                             types,
                             ty,
                             TypeWalk::ByValue,
@@ -3844,7 +2961,7 @@ fn unpeeled_pointee_or_self(types: &TypeTable, ty: TypeId) -> TypeId {
 fn is_inlined_non_transparent_member_store(
     func: &Func,
     types: &TypeTable,
-    block: &rcgjs_object::jir::repr::RBlock,
+    block: &mires_jir_ssa::repr::RBlock,
     op_idx: usize,
     ptr: ValueId,
     uses: &FuncUses<'_>,
@@ -4243,7 +3360,7 @@ fn map_has_owned_string_key(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "collection validation reads linker tables, iterator drop glues, audit flags, helpers, and repr context"
+    reason = "collection validation reads linker tables, iterator drop glues, audit flags, and repr context"
 )]
 fn validate_collection_items(
     table: &BTreeMap<JsName, LinkItem>,
@@ -4254,7 +3371,6 @@ fn validate_collection_items(
     into_iter_drop_glues: &BTreeSet<JsName>,
     audit: &TypeAudit,
     element_glue: Option<&JsName>,
-    ord_helpers: Option<&OrderedMapHelpers>,
     cx: &ReprCx<'_>,
 ) -> Result<Vec<(JsName, NativeBody)>, String> {
     let bstr = crate::lower::bstr::enabled_for(cx.opts);
@@ -4315,13 +3431,8 @@ fn validate_collection_items(
         };
         if let Some(desc) = interns.types.get(map_ty) {
             if desc.meta.abi != NominalAbi::Rust
-                || (matches!(
-                    kind,
-                    NativeCollectionKind::BTreeMap
-                        | NativeCollectionKind::LinkedHashMap
-                        | NativeCollectionKind::IndexMap
-                        | NativeCollectionKind::IndexSet
-                ) && desc.meta.allocator != AllocatorIdentity::Global)
+                || (kind == NativeCollectionKind::BTreeMap
+                    && desc.meta.allocator != AllocatorIdentity::Global)
                 || desc.meta.boundary != PinnedBoundary::None
                 || !desc.layout.sized
                 || desc.layout.zst
@@ -4367,56 +3478,6 @@ fn validate_collection_items(
                     Err(decline) => return Err(decline_label(decline)),
                 }
             }
-            CollectionItemOp::LinkedMap(op) => {
-                let helpers = ord_helpers.ok_or_else(|| {
-                    "legality.missing-helpers missing LinkedHashMap helpers".to_owned()
-                })?;
-                match ordered_hash_map::rewrite_linked_map(&lcx, op, helpers) {
-                    Ok(rewrite) => NativeBody {
-                        parameters: rewrite.parameters,
-                        statements: rewrite.statements,
-                    },
-                    Err(decline) => return Err(decline_label(decline)),
-                }
-            }
-            CollectionItemOp::IndexMap(op) => {
-                let helpers = ord_helpers.ok_or_else(|| {
-                    "legality.missing-helpers missing IndexMap helpers".to_owned()
-                })?;
-                match ordered_hash_map::rewrite_index_map(&lcx, op, helpers) {
-                    Ok(rewrite) => NativeBody {
-                        parameters: rewrite.parameters,
-                        statements: rewrite.statements,
-                    },
-                    Err(decline) => return Err(decline_label(decline)),
-                }
-            }
-            CollectionItemOp::IndexSet(op) => {
-                let helpers = ord_helpers.ok_or_else(|| {
-                    "legality.missing-helpers missing IndexSet helpers".to_owned()
-                })?;
-                match ordered_hash_map::rewrite_index_set(&lcx, op, helpers) {
-                    Ok(rewrite) => NativeBody {
-                        parameters: rewrite.parameters,
-                        statements: rewrite.statements,
-                    },
-                    Err(decline) => return Err(decline_label(decline)),
-                }
-            }
-            CollectionItemOp::OrderedIter(iter_kind, iter_op) => {
-                let helpers = ord_helpers.ok_or_else(|| {
-                    "legality.missing-helpers missing ordered iterator helpers".to_owned()
-                })?;
-                match ordered_hash_map::rewrite_ordered_iter(
-                    &lcx, iter_kind, iter_op, map_ty, helpers,
-                ) {
-                    Ok(rewrite) => NativeBody {
-                        parameters: rewrite.parameters,
-                        statements: rewrite.statements,
-                    },
-                    Err(decline) => return Err(decline_label(decline)),
-                }
-            }
             CollectionItemOp::BTreeOrdered(_) => {
                 return Err(decline_label(SemanticDecline::WrongNativeType(
                     semantic_ops::SignatureSlot::Argument(0),
@@ -4430,7 +3491,7 @@ fn validate_collection_items(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "commits validated native bodies, symbol consts, and decision accounting"
+    reason = "commits validated native bodies and decision accounting"
 )]
 fn commit_collections(
     all_seen_maps: &BTreeMap<TypeId, NativeCollectionKind>,
@@ -4439,7 +3500,6 @@ fn commit_collections(
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
     decline_reasons: &BTreeMap<TypeId, String>,
-    ordered_helpers: &BTreeMap<TypeId, OrderedMapHelpers>,
     mut validated_rewrites: BTreeMap<TypeId, Vec<(JsName, NativeBody)>>,
     outcome: &mut ReprOutcome,
 ) {
@@ -4450,9 +3510,6 @@ fn commit_collections(
             NativeCollectionKind::StdHashMap => ("hashmap", "native-map"),
             NativeCollectionKind::StdHashSet => ("hashset", "native-set"),
             NativeCollectionKind::HostHashMap => ("hostmap", "native-map"),
-            NativeCollectionKind::LinkedHashMap => ("linkedhashmap", "native-map"),
-            NativeCollectionKind::IndexMap => ("indexmap", "native-map"),
-            NativeCollectionKind::IndexSet => ("indexset", "native-set"),
         };
         let subject = format!("{prefix}:{:032x}", map_ty.0);
         let alternatives = vec!["baseline".to_owned(), native_label.to_owned()];
@@ -4478,9 +3535,6 @@ fn commit_collections(
                     NativeCollectionKind::BTreeMap
                         | NativeCollectionKind::StdHashMap
                         | NativeCollectionKind::StdHashSet
-                        | NativeCollectionKind::LinkedHashMap
-                        | NativeCollectionKind::IndexMap
-                        | NativeCollectionKind::IndexSet
                 ) {
                     outcome.has_native_map = true;
                 }
@@ -4488,19 +3542,6 @@ fn commit_collections(
                 for (&iter_ty, &owner) in iter_to_map {
                     if owner == map_ty {
                         outcome.committed_native_types.insert(iter_ty);
-                    }
-                }
-                if let Some(helpers) = ordered_helpers.get(&map_ty) {
-                    for sym_name in helpers
-                        .symbol_names
-                        .iter()
-                        .chain(helpers.side_symbols.iter())
-                        .chain(helpers.complex_symbol.iter())
-                    {
-                        outcome.synth_consts.insert(
-                            sym_name.clone(),
-                            jsast::call(jsast::id("Symbol"), Vec::new()),
-                        );
                     }
                 }
                 outcome.block.decisions.push(ReprDecision {
@@ -4541,9 +3582,9 @@ mod tests {
     use crate::item::Linkage as ItemLinkage;
     use crate::lower::js::host::DropGlueIndex;
     use crate::opts::{Opts, StrRepr};
+    use mires_jir_ssa::repr::{FuncBuilder, RTerm, Root};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-    use rcgjs_object::jir::repr::{FuncBuilder, RTerm, Root};
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, DefinitionId, InlineHint, ItemId, Signature,
     };
@@ -5203,686 +4244,34 @@ mod tests {
             );
             b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         });
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "test fixture helper setting link item origin path and crate id"
-    )]
-    fn mk_item_with_path(
-        name: &str,
-        id_hash: u64,
-        crate_id: u64,
-        item_path: &str,
-        interns: &Interns,
-        semantic: BodySemantic,
-        sig: Signature,
-        refs: Vec<&str>,
-        root: bool,
-    ) -> LinkItem {
-        let mut item_interns = interns.clone();
-        let path_id = item_interns.intern_str(item_path);
-        let mut item = mk_item(name, id_hash, &item_interns, semantic, sig, refs, root);
-        if let Some(body) = item.jir.body.as_mut() {
-            body.item.definition.crate_id = crate_id;
-        }
-        item.jir.origins = Some(rcgjs_object::jir::origin::OriginTable {
-            item_path: path_id,
-            root: None,
-            origins: Vec::new(),
-            statements: Vec::new(),
-            terminators: Vec::new(),
-            locals: Vec::new(),
-        });
-        item
-    }
-
-    struct OrderedMapPlanFixture {
-        interns: Interns,
-        unit: TypeId,
-        bool_ty: TypeId,
-        u32_ty: TypeId,
-        key_ty: TypeId,
-        key_ref: TypeId,
-        map_ty: TypeId,
-        map_ref: TypeId,
-        map_mut_ref: TypeId,
-        iter_ty: TypeId,
-        iter_mut_ref: TypeId,
-        opt_u32: TypeId,
-        opt_kv_ref: TypeId,
-        dyn_debug_ref: TypeId,
-        debug_trait_def: DefinitionId,
-    }
-
-    fn build_ordered_map_plan_fixture(allocator: AllocatorIdentity) -> OrderedMapPlanFixture {
-        let mut interns = Interns::new();
-        let unit = TypeId(1);
-        let bool_ty = TypeId(2);
-        let u32_ty = TypeId(3);
-        interns
-            .types
-            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
-        interns.types.insert(mk_desc(2, TypeKind::Bool, 1, false));
-        interns.types.insert(mk_desc(
-            3,
-            TypeKind::Integer {
-                signed: false,
-                bits: 32,
+        // 7. Direct non-member StoreThrough on &mut BTreeMap
+        run_case(
+            "store_through_map",
+            mk_sig(vec![f.map_mut_ref, f.map_ty], f.unit),
+            &|b| {
+                let ptr = b.param(f.map_mut_ref, O);
+                let v = b.param(f.map_ty, O);
+                b.effect(FuncBuilder::ENTRY, OpKind::StoreThrough { ptr, v }, O);
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
             },
-            4,
-            false,
-        ));
-        let mut vec_desc = mk_desc(
-            4,
-            TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 1,
-                    local_hash: 4,
-                },
-                form: NominalForm::Struct,
-                args: vec![u32_ty],
-                variants: Vec::new(),
-                niche: None,
+        );
+
+        // 8. Multi-store Cell<BTreeMap> (count > 1)
+        run_case(
+            "multistore_cell_map",
+            mk_sig(vec![f.map_ty, f.map_ty], f.unit),
+            &|b| {
+                let m0 = b.param(f.map_ty, O);
+                let m1 = b.param(f.map_ty, O);
+                let cell = b.cell(f.map_ty, false, O);
+                b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: m0 }, O);
+                b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: m1 }, O);
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
             },
-            12,
-            true,
-        );
-        vec_desc.meta.candidate = RepresentationCandidate::Vec;
-        vec_desc.meta.allocator = AllocatorIdentity::Global;
-        interns.types.insert(vec_desc);
-        let vec_ty = TypeId(4);
-
-        let f0 = interns.intern_str("_0");
-        let v_int = interns.intern_str("Int");
-        let v_arr = interns.intern_str("Arr");
-        let v_null = interns.intern_str("Null");
-        let v_bad = interns.intern_str("Bad");
-        let key_ty = TypeId(10);
-        let mut key_desc = mk_desc(
-            10,
-            TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 2,
-                    local_hash: 10,
-                },
-                form: NominalForm::Enum,
-                args: Vec::new(),
-                variants: vec![
-                    VariantDescriptor {
-                        name: v_int,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(f0),
-                            ty: u32_ty,
-                            offset: 0,
-                        }],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: v_arr,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(f0),
-                            ty: vec_ty,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: v_null,
-                        fields: Vec::new(),
-                        logical_discr: 2,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: v_bad,
-                        fields: Vec::new(),
-                        logical_discr: 3,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
-            },
-            16,
-            true,
-        );
-        key_desc.meta.candidate = RepresentationCandidate::StructuralEqEnum;
-        key_desc.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
-        interns.types.insert(key_desc);
-        let key_ref = mk_ref(&mut interns, 11, key_ty, false);
-        let u32_ref = mk_ref(&mut interns, 12, u32_ty, false);
-
-        let map_ty = TypeId(15);
-        let mut map_desc = mk_desc(
-            15,
-            TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 3,
-                    local_hash: 15,
-                },
-                form: NominalForm::Struct,
-                args: vec![key_ty, u32_ty, unit],
-                variants: Vec::new(),
-                niche: None,
-            },
-            24,
-            true,
-        );
-        map_desc.meta.candidate = RepresentationCandidate::LinkedHashMap;
-        map_desc.meta.allocator = allocator;
-        interns.types.insert(map_desc);
-        let map_ref = mk_ref(&mut interns, 16, map_ty, false);
-        let map_mut_ref = mk_ref(&mut interns, 17, map_ty, true);
-
-        let iter_ty = TypeId(20);
-        let mut iter_desc = mk_desc(
-            20,
-            TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 3,
-                    local_hash: 20,
-                },
-                form: NominalForm::Struct,
-                args: vec![key_ty, u32_ty],
-                variants: Vec::new(),
-                niche: None,
-            },
-            16,
-            true,
-        );
-        iter_desc.meta.candidate = RepresentationCandidate::MapIter;
-        interns.types.insert(iter_desc);
-        let iter_mut_ref = mk_ref(&mut interns, 21, iter_ty, true);
-
-        let kv_ref = TypeId(25);
-        interns.types.insert(mk_desc(
-            25,
-            TypeKind::Tuple(vec![key_ref, u32_ref]),
-            8,
-            true,
-        ));
-        let opt_u32 = mk_option(&mut interns, 30, u32_ty);
-        let opt_kv_ref = mk_option(&mut interns, 31, kv_ref);
-
-        let debug_trait_def = DefinitionId {
-            crate_id: 1,
-            local_hash: 900,
-        };
-        let dyn_debug = TypeId(40);
-        let mut dyn_desc = mk_desc(
-            40,
-            TypeKind::Dynamic {
-                principal: Some(debug_trait_def),
-                auto: Vec::new(),
-            },
-            0,
-            false,
-        );
-        dyn_desc.layout.sized = false;
-        interns.types.insert(dyn_desc);
-        let dyn_debug_ref = mk_ref(&mut interns, 41, dyn_debug, false);
-
-        OrderedMapPlanFixture {
-            interns,
-            unit,
-            bool_ty,
-            u32_ty,
-            key_ty,
-            key_ref,
-            map_ty,
-            map_ref,
-            map_mut_ref,
-            iter_ty,
-            iter_mut_ref,
-            opt_u32,
-            opt_kv_ref,
-            dyn_debug_ref,
-            debug_trait_def,
-        }
-    }
-
-    fn build_ordered_map_program(
-        f: &OrderedMapPlanFixture,
-        extra_root_ref: Option<&str>,
-    ) -> TestProgram {
-        let mut root_refs = vec![
-            "lm_new",
-            "lm_insert",
-            "lm_iter",
-            "lm_it_next",
-            "lm_drop",
-            "key_eq",
-        ];
-        if let Some(extra) = extra_root_ref {
-            root_refs.push(extra);
-        }
-        let root_sig = mk_sig(vec![], f.unit);
-        let mut root_b = FuncBuilder::new(
-            ItemId {
-                definition: DefinitionId {
-                    crate_id: 1,
-                    local_hash: 1,
-                },
-                instantiation: 1,
-            },
-            root_sig.clone(),
-        );
-        root_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-
-        let eq_sig = mk_sig(vec![f.key_ref, f.key_ref], f.bool_ty);
-        let mut eq_b = FuncBuilder::new(
-            ItemId {
-                definition: DefinitionId {
-                    crate_id: 2,
-                    local_hash: 50,
-                },
-                instantiation: 50,
-            },
-            eq_sig.clone(),
-        );
-        let _ = eq_b.param(f.key_ref, O);
-        let _ = eq_b.param(f.key_ref, O);
-        let eq_res = eq_b.op(
-            FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
-            f.bool_ty,
-            O,
-        );
-        eq_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(eq_res)));
-
-        let items = vec![
-            mk_item(
-                "entry",
-                1,
-                &f.interns,
-                BodySemantic::Ordinary,
-                root_sig,
-                root_refs,
-                true,
-            ),
-            mk_item_with_path(
-                "lm_new",
-                2,
-                3,
-                "hashlink::linked_hash_map::LinkedHashMap::<K, V>::new",
-                &f.interns,
-                BodySemantic::Ordinary,
-                mk_sig(vec![], f.map_ty),
-                vec![],
-                false,
-            ),
-            mk_item_with_path(
-                "lm_insert",
-                3,
-                3,
-                "hashlink::linked_hash_map::LinkedHashMap::<K, V, S>::insert",
-                &f.interns,
-                BodySemantic::Ordinary,
-                mk_sig(vec![f.map_mut_ref, f.key_ty, f.u32_ty], f.opt_u32),
-                vec!["key_eq"],
-                false,
-            ),
-            mk_item_with_path(
-                "lm_iter",
-                4,
-                3,
-                "hashlink::linked_hash_map::LinkedHashMap::<K, V, S>::iter",
-                &f.interns,
-                BodySemantic::Ordinary,
-                mk_sig(vec![f.map_ref], f.iter_ty),
-                vec![],
-                false,
-            ),
-            mk_item_with_path(
-                "lm_it_next",
-                5,
-                3,
-                "<hashlink::linked_hash_map::Iter<'_, K, V> as core::iter::traits::iterator::Iterator>::next",
-                &f.interns,
-                BodySemantic::Ordinary,
-                mk_sig(vec![f.iter_mut_ref], f.opt_kv_ref),
-                vec![],
-                false,
-            ),
-            mk_item(
-                "lm_drop",
-                6,
-                &f.interns,
-                BodySemantic::DropGlue(f.map_ty),
-                mk_sig(vec![f.map_mut_ref], f.unit),
-                vec![],
-                false,
-            ),
-            mk_item_with_path(
-                "key_eq",
-                50,
-                2,
-                "<test::Key as core::cmp::PartialEq>::eq",
-                &f.interns,
-                BodySemantic::Ordinary,
-                eq_sig,
-                vec![],
-                false,
-            ),
-        ];
-
-        let mut table = BTreeMap::new();
-        let mut live = BTreeSet::new();
-        for item in items {
-            live.insert(item.name.clone());
-            table.insert(item.name.clone(), item);
-        }
-        let mut funcs = BTreeMap::new();
-        funcs.insert(JsName::new("entry".to_owned()), Ok(root_b.finish()));
-        funcs.insert(JsName::new("key_eq".to_owned()), Ok(eq_b.finish()));
-        TestProgram { table, funcs, live }
-    }
-
-    #[test]
-    fn linked_hash_map_with_structural_enum_commits_with_symbols_and_audited_vtable() {
-        let f = build_ordered_map_plan_fixture(AllocatorIdentity::Global);
-        let mut prog = build_ordered_map_program(&f, Some("coerce_user"));
-
-        // Add an audited Debug::fmt method, a vtable referencing lm_drop + debug_fmt, and a user
-        // function coercing `&LinkedHashMap -> &dyn Debug`.
-        let fmt_sig = mk_sig(vec![f.map_ref], f.unit);
-        let mut fmt_b = FuncBuilder::new(
-            ItemId {
-                definition: DefinitionId {
-                    crate_id: 3,
-                    local_hash: 60,
-                },
-                instantiation: 60,
-            },
-            fmt_sig.clone(),
-        );
-        let _ = fmt_b.param(f.map_ref, O);
-        fmt_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-        let fmt_item = mk_item(
-            "lm_debug_fmt",
-            60,
-            &f.interns,
-            BodySemantic::Ordinary,
-            fmt_sig,
-            vec![],
-            false,
         );
 
-        let mut vt_interns = f.interns.clone();
-        let drop_s = vt_interns.intern_str("lm_drop");
-        let fmt_s = vt_interns.intern_str("lm_debug_fmt");
-        let mut vt_item = mk_item(
-            "vtable_lm_debug",
-            61,
-            &vt_interns,
-            BodySemantic::Ordinary,
-            mk_sig(vec![], f.unit),
-            vec!["lm_drop", "lm_debug_fmt"],
-            false,
-        );
-        vt_item.jir.body.as_mut().unwrap().kind = BodyKind::Vtable {
-            concrete: f.map_ty,
-            trait_ref: Some(f.debug_trait_def),
-            entries: vec![
-                VtableEntry::Drop(Some(rcgjs_object::jir::semantic::DirectItemRef {
-                    item: ItemId {
-                        definition: DefinitionId {
-                            crate_id: 1,
-                            local_hash: 6,
-                        },
-                        instantiation: 6,
-                    },
-                    link_name: drop_s,
-                })),
-                VtableEntry::Size(24),
-                VtableEntry::Align(4),
-                VtableEntry::Method(rcgjs_object::jir::semantic::DirectItemRef {
-                    item: ItemId {
-                        definition: DefinitionId {
-                            crate_id: 3,
-                            local_hash: 60,
-                        },
-                        instantiation: 60,
-                    },
-                    link_name: fmt_s,
-                }),
-            ],
-        };
-
-        let coerce_sig = mk_sig(vec![f.map_ref], f.unit);
-        let mut coerce_b = FuncBuilder::new(
-            ItemId {
-                definition: DefinitionId {
-                    crate_id: 1,
-                    local_hash: 62,
-                },
-                instantiation: 62,
-            },
-            coerce_sig.clone(),
-        );
-        let mp = coerce_b.param(f.map_ref, O);
-        let _ = coerce_b.op(
-            FuncBuilder::ENTRY,
-            OpKind::Cast {
-                kind: rcgjs_object::jir::semantic::CastKind::PointerCoercion,
-                v: mp,
-                from: f.map_ref,
-                to: f.dyn_debug_ref,
-            },
-            f.dyn_debug_ref,
-            O,
-        );
-        coerce_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-        let coerce_item = mk_item(
-            "coerce_user",
-            62,
-            &f.interns,
-            BodySemantic::Ordinary,
-            coerce_sig,
-            vec!["vtable_lm_debug"],
-            false,
-        );
-
-        for item in [fmt_item, vt_item, coerce_item] {
-            prog.live.insert(item.name.clone());
-            prog.table.insert(item.name.clone(), item);
-        }
-        prog.funcs
-            .insert(JsName::new("lm_debug_fmt".to_owned()), Ok(fmt_b.finish()));
-        prog.funcs
-            .insert(JsName::new("coerce_user".to_owned()), Ok(coerce_b.finish()));
-
-        let drop_glue = DropGlueIndex::default();
-        let heap = HeapPlan {
-            native_string_enabled: true,
-            native_vec_enabled: true,
-            fat_str: false,
-            ..HeapPlan::default()
-        };
-        let opts = Opts {
-            str_repr: StrRepr::Bytes,
-            ..Opts::default()
-        };
-        let cx = ReprCx {
-            opts: &opts,
-            drop_glue: &drop_glue,
-            heap: &heap,
-        };
-        let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
-        assert!(out.has_native_map, "LinkedHashMap<Key, u32> must commit");
-        assert_eq!(
-            out.synth_consts.len(),
-            2,
-            "second fieldless variant `Bad` and complex-key bucket must synthesize two Symbol() consts"
-        );
-        assert!(
-            out.committed_native_types.contains(&f.map_ty)
-                && out.committed_native_types.contains(&f.iter_ty),
-            "committed_native_types must record both the native map and its iterator"
-        );
-        for name in ["lm_new", "lm_insert", "lm_iter", "lm_it_next", "lm_drop"] {
-            assert!(
-                out.bodies.contains_key(&JsName::new(name.to_owned())),
-                "expected native body for {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn ordered_maps_fail_closed_on_custom_hasher_unaudited_vtable_store_through_and_multistore_cell(
-    ) {
-        let drop_glue = DropGlueIndex::default();
-        let heap = HeapPlan {
-            native_string_enabled: true,
-            native_vec_enabled: true,
-            fat_str: false,
-            ..HeapPlan::default()
-        };
-        let opts = Opts {
-            str_repr: StrRepr::Bytes,
-            ..Opts::default()
-        };
-        let cx = ReprCx {
-            opts: &opts,
-            drop_glue: &drop_glue,
-            heap: &heap,
-        };
-
-        // 1. Custom hasher (`AllocatorIdentity::Custom`) must decline cleanly with 0 synth_consts!
-        {
-            let f_custom = build_ordered_map_plan_fixture(AllocatorIdentity::Custom);
-            let prog = build_ordered_map_program(&f_custom, None);
-            let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
-            assert!(
-                !out.has_native_map && out.bodies.is_empty() && out.synth_consts.is_empty(),
-                "custom hasher LinkedHashMap must fail closed"
-            );
-        }
-
-        let f = build_ordered_map_plan_fixture(AllocatorIdentity::Global);
-
-        // 2. Unaudited/opaque vtable (method missing from funcs) must disqualify map!
-        {
-            let mut prog = build_ordered_map_program(&f, Some("bad_vtable"));
-            let mut vt_interns = f.interns.clone();
-            let missing_s = vt_interns.intern_str("declined_method");
-            let mut vt_item = mk_item(
-                "bad_vtable",
-                70,
-                &vt_interns,
-                BodySemantic::Ordinary,
-                mk_sig(vec![], f.unit),
-                vec!["declined_method"],
-                false,
-            );
-            vt_item.jir.body.as_mut().unwrap().kind = BodyKind::Vtable {
-                concrete: f.map_ty,
-                trait_ref: Some(f.debug_trait_def),
-                entries: vec![VtableEntry::Method(
-                    rcgjs_object::jir::semantic::DirectItemRef {
-                        item: ItemId {
-                            definition: DefinitionId {
-                                crate_id: 3,
-                                local_hash: 71,
-                            },
-                            instantiation: 71,
-                        },
-                        link_name: missing_s,
-                    },
-                )],
-            };
-            prog.live.insert(vt_item.name.clone());
-            prog.table.insert(vt_item.name.clone(), vt_item);
-            let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
-            assert!(
-                !out.has_native_map && out.bodies.is_empty() && out.synth_consts.is_empty(),
-                "unaudited vtable must fail closed"
-            );
-        }
-
-        // 3. Direct non-member StoreThrough on &mut LinkedHashMap must disqualify!
-        {
-            let mut prog = build_ordered_map_program(&f, Some("bad_store"));
-            let sig = mk_sig(vec![f.map_mut_ref, f.map_ty], f.unit);
-            let bad = mk_item(
-                "bad_store",
-                72,
-                &f.interns,
-                BodySemantic::Ordinary,
-                sig.clone(),
-                vec![],
-                false,
-            );
-            let mut b = FuncBuilder::new(bad.jir.body.as_ref().unwrap().item, sig);
-            let ptr = b.param(f.map_mut_ref, O);
-            let v = b.param(f.map_ty, O);
-            b.effect(FuncBuilder::ENTRY, OpKind::StoreThrough { ptr, v }, O);
-            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-            prog.live.insert(bad.name.clone());
-            prog.table.insert(bad.name.clone(), bad);
-            prog.funcs
-                .insert(JsName::new("bad_store".to_owned()), Ok(b.finish()));
-            let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
-            assert!(
-                !out.has_native_map && out.bodies.is_empty() && out.synth_consts.is_empty(),
-                "direct non-member StoreThrough on LinkedHashMap must fail closed"
-            );
-        }
-
-        // 4. Multi-store Cell<LinkedHashMap> (count > 1) must disqualify!
-        {
-            let mut prog = build_ordered_map_program(&f, Some("bad_cell"));
-            let sig = mk_sig(vec![f.map_ty, f.map_ty], f.unit);
-            let bad = mk_item(
-                "bad_cell",
-                73,
-                &f.interns,
-                BodySemantic::Ordinary,
-                sig.clone(),
-                vec![],
-                false,
-            );
-            let mut b = FuncBuilder::new(bad.jir.body.as_ref().unwrap().item, sig);
-            let m0 = b.param(f.map_ty, O);
-            let m1 = b.param(f.map_ty, O);
-            let cell = b.cell(f.map_ty, false, O);
-            b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: m0 }, O);
-            b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: m1 }, O);
-            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-            prog.live.insert(bad.name.clone());
-            prog.table.insert(bad.name.clone(), bad);
-            prog.funcs
-                .insert(JsName::new("bad_cell".to_owned()), Ok(b.finish()));
-            let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
-            assert!(
-                !out.has_native_map && out.bodies.is_empty() && out.synth_consts.is_empty(),
-                "multi-store Cell<LinkedHashMap> must fail closed"
-            );
-        }
-
-        // 5. Direct field read into LinkedHashMap (e.g. raw_entry_mut / table) must disqualify!
-        {
-            let mut prog = build_ordered_map_program(&f, Some("bad_field"));
-            let sig = mk_sig(vec![f.map_ref], f.unit);
-            let bad = mk_item(
-                "bad_field",
-                74,
-                &f.interns,
-                BodySemantic::Ordinary,
-                sig.clone(),
-                vec![],
-                false,
-            );
-            let mut b = FuncBuilder::new(bad.jir.body.as_ref().unwrap().item, sig);
+        // 9. Direct field read on &BTreeMap
+        run_case("field_on_map", mk_sig(vec![f.map_ref], f.unit), &|b| {
             let mp = b.param(f.map_ref, O);
             let _ = b.op(
                 FuncBuilder::ENTRY,
@@ -5891,19 +4280,10 @@ mod tests {
                     variant: None,
                     field: 0,
                 },
-                f.u32_ty,
+                f.usize_ty,
                 O,
             );
             b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-            prog.live.insert(bad.name.clone());
-            prog.table.insert(bad.name.clone(), bad);
-            prog.funcs
-                .insert(JsName::new("bad_field".to_owned()), Ok(b.finish()));
-            let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
-            assert!(
-                !out.has_native_map && out.bodies.is_empty() && out.synth_consts.is_empty(),
-                "direct field read on LinkedHashMap must fail closed"
-            );
-        }
+        });
     }
 }

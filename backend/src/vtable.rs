@@ -18,8 +18,7 @@
 //! same type to the same trait share one item. Link-level outgoing `refs` (drop glue, methods, and
 //! supertrait vtables) are populated directly from the encoded JIR vtable's
 //! [`Body::link_dependencies`](rcgjs_object::jir::semantic::Body::link_dependencies), matching
-//! `driver.rs::codegen_jir_fn`, while the JS AST carries only a minimal placeholder until Stage 3
-//! removes placeholder stubs from `.o` files.
+//! `driver.rs::codegen_jir_fn`, with empty baseline JS (`JsItem::new_jir`).
 
 use std::collections::BTreeSet;
 
@@ -30,19 +29,15 @@ use rustc_span::DUMMY_SP;
 
 use crate::cgu::CguCx;
 use crate::item::{Decline, ItemKind, JsItem, JsItemJir, JsName, Linkage, Zombie, ZombieKind};
-use crate::jsast::{self, Expr};
 
-/// The vtable for `ty as dyn Trait`, as the expression that names it.
-///
-/// Interns the item on first use; later calls only produce the identifier.
-pub(crate) fn vtable_expr<'tcx>(
+/// Interns the JIR vtable item for `ty as dyn Trait` into `cgu` on first use.
+pub(crate) fn intern_vtable<'tcx>(
     cgu: &CguCx<'tcx>,
     ty: Ty<'tcx>,
     trait_ref: Option<ExistentialTraitRef<'tcx>>,
-) -> Expr {
+) {
     let name = cgu.namer.vtable_name(ty, trait_ref);
-    cgu.intern(name.clone(), || build(cgu, ty, trait_ref, name.clone()));
-    jsast::id(name.into_string())
+    cgu.intern(name.clone(), || build(cgu, ty, trait_ref, name));
 }
 
 /// Builds the JIR-only vtable item and populates its link-level `refs` from the JIR body.
@@ -85,7 +80,7 @@ fn build<'tcx>(
                         if let VtblEntry::TraitVPtr(super_trait_ref) = *entry {
                             let principal =
                                 ty::ExistentialTraitRef::erase_self_ty(tcx, super_trait_ref);
-                            let _ = vtable_expr(cgu, ty, Some(principal));
+                            intern_vtable(cgu, ty, Some(principal));
                         }
                     }
                 }
@@ -113,15 +108,13 @@ fn build<'tcx>(
         }
     };
 
-    let decl = jsast::const_(name.as_str(), jsast::array(Vec::new()));
-    JsItem::new(
+    JsItem::new_jir(
         name,
         ItemKind::Vtable,
-        decl,
+        refs,
         zombies,
         Linkage::internal(),
         debug_path,
+        jir,
     )
-    .with_extra_refs(refs)
-    .with_jir(jir)
 }

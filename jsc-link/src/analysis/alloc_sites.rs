@@ -263,7 +263,7 @@ pub(crate) fn type_name(interns: &Interns, ty: TypeId) -> String {
         .types
         .get(ty)
         .and_then(|descriptor| descriptor.name)
-        .and_then(|name| interns.strings.get(name.0 as usize).cloned())
+        .and_then(|name| interns.str(name).map(str::to_owned))
     {
         return name;
     }
@@ -318,8 +318,9 @@ pub(crate) fn loop_depths(func: &Func) -> Vec<u32> {
     let mut depths = graph::natural_loops(count, &doms).depths;
     let doms_ref = &doms;
     let cyclic = graph::cyclic_nodes(count, |v| {
-        let succs = if doms_ref.is_reachable(RBlockId(v as u32)) {
-            doms_ref.succs.get(v).map_or(&[][..], Vec::as_slice)
+        let block = RBlockId(v as u32);
+        let succs = if doms_ref.is_reachable(block) {
+            doms_ref.succs.get(block).map_or(&[][..], Vec::as_slice)
         } else {
             &[]
         };
@@ -398,7 +399,7 @@ mod tests {
 
     fn interns() -> Interns {
         let mut interns = Interns::new();
-        interns.strings.push("Pair".to_owned());
+        interns.intern_str("Pair");
         for descriptor in [
             descriptor(
                 U32,

@@ -3,30 +3,38 @@
 use std::collections::BTreeSet;
 
 use crate::item::JsName;
+use crate::jir::interns::Interns;
 use crate::jir::repr::Carrier;
 use crate::jir::semantic::BodySemantic;
 use crate::jir::types::{
-    AllocatorIdentity, NominalAbi, NominalForm, PinnedBoundary, RepresentationCandidate,
-    TypeDescriptor, TypeId, TypeKind, TypeTable,
+    AllocatorIdentity, BoundaryKind, NominalAbi, NominalForm, PinnedBoundary,
+    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
 use crate::jsast::{self, Stmt};
 
 use super::{slot_type, type_get, LowerCx, SemanticDecline, SignatureSlot};
 
-/// True when `ty` transitively contains no user-defined `Drop` implementation under the global
-/// allocator: only drop-free scalars/aggregates and canonical global `Vec`/`String`/`Box`/`BTreeMap`
-/// containers over recursively trivially-nonthrowing elements.
-pub fn element_drop_is_trivially_nonthrowing(table: &TypeTable, ty: TypeId) -> bool {
+/// True when dropping `raw_ty` has no user-defined `Drop` side effects under the global
+/// allocator: only drop-free scalars/aggregates, canonical global
+/// `Vec`/`String`/`Box`/`BTreeMap` containers, standard `HashMap`/`HashSet` (with default
+/// `RandomState`), and `mires_js::HashMap`/`HashSet` over recursively trivially-nonthrowing
+/// elements. Checks unpeeled transparent wrappers so a `#[repr(transparent)]` newtype with
+/// `impl Drop` is never misclassified.
+pub(super) fn element_drop_is_trivially_nonthrowing(
+    table: &TypeTable,
+    interns: &Interns,
+    raw_ty: TypeId,
+) -> bool {
     let mut visited = BTreeSet::new();
-    element_drop_is_trivially_nonthrowing_inner(table, ty, &mut visited)
+    element_drop_is_trivially_nonthrowing_inner(table, interns, raw_ty, &mut visited)
 }
 
 fn element_drop_is_trivially_nonthrowing_inner(
     table: &TypeTable,
+    interns: &Interns,
     ty: TypeId,
     visited: &mut BTreeSet<TypeId>,
 ) -> bool {
-    let ty = table.peeled(ty);
     if !visited.insert(ty) {
         return true;
     }
@@ -36,73 +44,93 @@ fn element_drop_is_trivially_nonthrowing_inner(
     if !desc.layout.needs_drop {
         return true;
     }
-    if desc.meta.allocator == AllocatorIdentity::Global {
-        match (&desc.kind, desc.meta.candidate) {
-            (
-                TypeKind::Adt { args, .. },
-                RepresentationCandidate::LinkedHashMap | RepresentationCandidate::IndexMap,
-            ) => {
-                return args.first().is_some_and(|k| {
-                    element_drop_is_trivially_nonthrowing_inner(table, *k, visited)
-                }) && args.get(1).is_some_and(|v| {
-                    element_drop_is_trivially_nonthrowing_inner(table, *v, visited)
-                });
+    if desc.layout.has_own_drop {
+        match &desc.kind {
+            TypeKind::Adt { def, args, .. } => {
+                if desc.meta.allocator == AllocatorIdentity::Global {
+                    match desc.meta.candidate {
+                        RepresentationCandidate::String => return true,
+                        RepresentationCandidate::Vec | RepresentationCandidate::Box => {
+                            return args.first().is_some_and(|inner| {
+                                element_drop_is_trivially_nonthrowing_inner(
+                                    table, interns, *inner, visited,
+                                )
+                            });
+                        }
+                        RepresentationCandidate::BTreeMap => {
+                            return args.first().is_some_and(|k| {
+                                element_drop_is_trivially_nonthrowing_inner(
+                                    table, interns, *k, visited,
+                                )
+                            }) && args.get(1).is_some_and(|v| {
+                                element_drop_is_trivially_nonthrowing_inner(
+                                    table, interns, *v, visited,
+                                )
+                            });
+                        }
+                        RepresentationCandidate::None
+                        | RepresentationCandidate::StructuralEqEnum => {}
+                    }
+                }
+                match desc.meta.boundary_kind {
+                    BoundaryKind::StdHashMap if args.len() == 3 => {
+                        return super::map::is_default_random_state(
+                            table,
+                            interns,
+                            def.crate_id,
+                            args[2],
+                        ) && element_drop_is_trivially_nonthrowing_inner(
+                            table, interns, args[0], visited,
+                        ) && element_drop_is_trivially_nonthrowing_inner(
+                            table, interns, args[1], visited,
+                        );
+                    }
+                    BoundaryKind::StdHashSet if args.len() == 2 => {
+                        return super::map::is_default_random_state(
+                            table,
+                            interns,
+                            def.crate_id,
+                            args[1],
+                        ) && element_drop_is_trivially_nonthrowing_inner(
+                            table, interns, args[0], visited,
+                        );
+                    }
+                    BoundaryKind::HostHashMap if args.len() == 2 => {
+                        return element_drop_is_trivially_nonthrowing_inner(
+                            table, interns, args[0], visited,
+                        ) && element_drop_is_trivially_nonthrowing_inner(
+                            table, interns, args[1], visited,
+                        );
+                    }
+                    BoundaryKind::HostHashSet if args.len() == 1 => {
+                        return element_drop_is_trivially_nonthrowing_inner(
+                            table, interns, args[0], visited,
+                        );
+                    }
+                    _ => return false,
+                }
             }
-            (TypeKind::Adt { args, .. }, RepresentationCandidate::IndexSet) => {
-                return args.first().is_some_and(|t| {
-                    element_drop_is_trivially_nonthrowing_inner(table, *t, visited)
-                });
-            }
-            _ => {}
+            _ => return false,
         }
     }
-    if desc.layout.has_own_drop {
-        let std_container = matches!(
-            desc.meta.candidate,
-            RepresentationCandidate::Vec
-                | RepresentationCandidate::String
-                | RepresentationCandidate::Box
-                | RepresentationCandidate::BTreeMap
-        ) && desc.meta.allocator == AllocatorIdentity::Global;
-        if !std_container {
-            return false;
-        }
-        return match &desc.kind {
-            TypeKind::Adt { args, .. } => match desc.meta.candidate {
-                RepresentationCandidate::String => true,
-                RepresentationCandidate::Vec | RepresentationCandidate::Box => {
-                    args.first().is_some_and(|inner| {
-                        element_drop_is_trivially_nonthrowing_inner(table, *inner, visited)
-                    })
-                }
-                RepresentationCandidate::BTreeMap => {
-                    args.first().is_some_and(|k| {
-                        element_drop_is_trivially_nonthrowing_inner(table, *k, visited)
-                    }) && args.get(1).is_some_and(|v| {
-                        element_drop_is_trivially_nonthrowing_inner(table, *v, visited)
-                    })
-                }
-                _ => false,
-            },
-            _ => false,
-        };
+    if let Some(inner) = desc.js.transparent {
+        return element_drop_is_trivially_nonthrowing_inner(table, interns, inner.ty, visited);
     }
     match &desc.kind {
-        TypeKind::Tuple(fields) => fields
-            .iter()
-            .all(|field| element_drop_is_trivially_nonthrowing_inner(table, *field, visited)),
+        TypeKind::Tuple(fields) => fields.iter().all(|field| {
+            element_drop_is_trivially_nonthrowing_inner(table, interns, *field, visited)
+        }),
         TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
-            element_drop_is_trivially_nonthrowing_inner(table, *element, visited)
+            element_drop_is_trivially_nonthrowing_inner(table, interns, *element, visited)
         }
         TypeKind::Adt {
             form: NominalForm::Struct | NominalForm::Enum,
             variants,
             ..
         } => variants.iter().all(|variant| {
-            variant
-                .fields
-                .iter()
-                .all(|field| element_drop_is_trivially_nonthrowing_inner(table, field.ty, visited))
+            variant.fields.iter().all(|field| {
+                element_drop_is_trivially_nonthrowing_inner(table, interns, field.ty, visited)
+            })
         }),
         _ => false,
     }
@@ -159,8 +187,8 @@ pub(super) fn box_drop(
     let argument = slot_type(cx.sig, SignatureSlot::Argument(0))?;
     let boxed = match type_get(cx.table, argument)?.kind {
         TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => jsast::index(
-            jsast::member(jsast::id("$native0"), rcgjs_object::ptr::BUF),
-            jsast::member(jsast::id("$native0"), rcgjs_object::ptr::OFF),
+            jsast::member(jsast::id("$native0"), mires_jsast::ptr::BUF),
+            jsast::member(jsast::id("$native0"), mires_jsast::ptr::OFF),
         ),
         _ => jsast::id("$native0"),
     };
@@ -169,8 +197,8 @@ pub(super) fn box_drop(
     // `Option<T>`) receive the slot pointer `$nativeBox` itself as `&mut T`.
     let pointee_arg = if cx.table.is_indirect(pointee_ty) {
         jsast::index(
-            jsast::member(jsast::id("$nativeBox"), rcgjs_object::ptr::BUF),
-            jsast::member(jsast::id("$nativeBox"), rcgjs_object::ptr::OFF),
+            jsast::member(jsast::id("$nativeBox"), mires_jsast::ptr::BUF),
+            jsast::member(jsast::id("$nativeBox"), mires_jsast::ptr::OFF),
         )
     } else {
         jsast::id("$nativeBox")

@@ -3,12 +3,342 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp, VisitMut};
+use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, VisitMut};
 
 use super::super::ast_util::{
-    exact_i32, exact_u32, exact_u8, has_unlabeled_switch_break, num_expr_i32, stmts_definitely_exit,
+    collect_written_idents_expr, collect_written_idents_stmt, collect_written_idents_stmts,
+    exact_f64_lit, exact_i32, exact_u32, exact_u8, has_unlabeled_switch_break, math_member,
+    num_expr_i32, stmts_definitely_exit,
 };
-use super::guards::{is_pure_range_operand, walk_num_env_stmts, NumEnv, NumEnvVisitor, NumKind};
+use super::fold::is_pure_index_expr;
+
+// =============================================================================================
+// Lightweight flow-sensitive numeric domain tracking for sound LUT lowering
+// =============================================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumKind {
+    NonNegI31,
+    U32,
+    I32,
+    NonNegI31OrNan,
+    Numeric,
+}
+
+impl NumKind {
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (Self::NonNegI31, Self::U32) | (Self::U32, Self::NonNegI31) => Self::U32,
+            (Self::NonNegI31, Self::I32) | (Self::I32, Self::NonNegI31) => Self::I32,
+            (Self::NonNegI31, Self::NonNegI31OrNan) | (Self::NonNegI31OrNan, Self::NonNegI31) => {
+                Self::NonNegI31OrNan
+            }
+            _ => Self::Numeric,
+        }
+    }
+
+    fn is_exact_int32_or_u32(self) -> bool {
+        matches!(self, Self::NonNegI31 | Self::U32 | Self::I32)
+    }
+}
+
+#[derive(Clone, Default)]
+struct NumEnv {
+    vars: HashMap<String, NumKind>,
+    known_null: HashSet<String>,
+    nullable_vars: HashMap<String, NumKind>,
+}
+
+impl NumEnv {
+    fn invalidate(&mut self, var: &str) {
+        self.vars.remove(var);
+        self.known_null.remove(var);
+        self.nullable_vars.remove(var);
+    }
+
+    fn invalidate_written_expr(&mut self, expr: &Expr) {
+        let mut written = HashSet::new();
+        collect_written_idents_expr(expr, &mut written);
+        for w in written {
+            self.invalidate(&w);
+        }
+    }
+
+    fn invalidate_written_stmts(&mut self, stmts: &[Stmt]) {
+        let mut written = HashSet::new();
+        collect_written_idents_stmts(stmts, &mut written);
+        for w in written {
+            self.invalidate(&w);
+        }
+    }
+
+    fn is_nonneg_i31_expr(&self, expr: &Expr) -> bool {
+        self.classify_expr(expr) == Some(NumKind::NonNegI31)
+    }
+
+    fn classify_expr(&self, expr: &Expr) -> Option<NumKind> {
+        match expr {
+            Expr::Ident(id) => self.vars.get(id).copied(),
+            Expr::Num(_) | Expr::RawNum(_) | Expr::Unary(UnOp::Neg, _) => {
+                Some(if let Some(v) = exact_i32(expr) {
+                    if v >= 0 {
+                        NumKind::NonNegI31
+                    } else {
+                        NumKind::I32
+                    }
+                } else if exact_u32(expr).is_some() {
+                    NumKind::U32
+                } else {
+                    NumKind::Numeric
+                })
+            }
+            Expr::Unary(UnOp::BitNot, _) => Some(NumKind::I32),
+            Expr::Unary(UnOp::Pos, _) => Some(NumKind::Numeric),
+            Expr::Binary(BinOp::UShr, _, r) => {
+                Some(if exact_u32(r).is_some_and(|k| (k & 31) >= 1) {
+                    NumKind::NonNegI31
+                } else {
+                    NumKind::U32
+                })
+            }
+            Expr::Binary(BinOp::BitAnd, l, r) => Some(
+                if self.is_nonneg_i31_expr(l) || self.is_nonneg_i31_expr(r) {
+                    NumKind::NonNegI31
+                } else {
+                    NumKind::I32
+                },
+            ),
+            Expr::Binary(BinOp::BitOr | BinOp::BitXor, l, r) => Some(
+                if self.is_nonneg_i31_expr(l) && self.is_nonneg_i31_expr(r) {
+                    NumKind::NonNegI31
+                } else {
+                    NumKind::I32
+                },
+            ),
+            Expr::Binary(BinOp::Shl | BinOp::Shr, _, _) => Some(NumKind::I32),
+            Expr::Binary(BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, _, _) => {
+                Some(NumKind::Numeric)
+            }
+            Expr::Binary(BinOp::Add, l, r)
+                if self.classify_expr(l).is_some() && self.classify_expr(r).is_some() =>
+            {
+                Some(NumKind::Numeric)
+            }
+            Expr::Call(callee, args) => match (math_member(callee), args.len()) {
+                (Some("clz32"), 1) => Some(NumKind::NonNegI31),
+                (Some("imul"), 2) => Some(NumKind::I32),
+                _ => matches!(
+                    callee.as_ref(),
+                    Expr::Member(obj, prop)
+                        if prop == "charCodeAt"
+                            && args.len() == 1
+                            && matches!(obj.as_ref(), Expr::Ident(_) | Expr::Str(_))
+                )
+                .then_some(NumKind::NonNegI31OrNan),
+            },
+            Expr::Cond(_, t, e) => self
+                .classify_expr(t)
+                .zip(self.classify_expr(e))
+                .map(|(a, b)| a.join(b)),
+            _ => None,
+        }
+    }
+
+    fn update_assign(&mut self, dst: &str, rhs: &Expr) {
+        let kind = self.classify_expr(rhs);
+        let is_null = matches!(rhs, Expr::Null)
+            || matches!(rhs, Expr::Ident(src) if self.known_null.contains(src));
+        let nullable_kind = match rhs {
+            Expr::Ident(src) => self.nullable_vars.get(src).copied(),
+            Expr::Cond(_, t, e) => match (self.classify_expr(t), self.classify_expr(e)) {
+                (Some(k), None) if matches!(e.as_ref(), Expr::Null) => Some(k),
+                (None, Some(k)) if matches!(t.as_ref(), Expr::Null) => Some(k),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.invalidate(dst);
+        if let Some(k) = kind {
+            self.vars.insert(dst.to_owned(), k);
+        } else if is_null {
+            self.known_null.insert(dst.to_owned());
+        } else if let Some(nk) = nullable_kind {
+            self.nullable_vars.insert(dst.to_owned(), nk);
+        }
+    }
+
+    fn refine_null_check(&mut self, l: &Expr, r: &Expr, is_null_branch: bool) {
+        let ident = match (l, r) {
+            (Expr::Ident(v), Expr::Null) | (Expr::Null, Expr::Ident(v)) => v,
+            _ => return,
+        };
+        if is_null_branch {
+            self.vars.remove(ident);
+            self.nullable_vars.remove(ident);
+            self.known_null.insert(ident.clone());
+        } else {
+            self.known_null.remove(ident);
+            if let Some(nk) = self.nullable_vars.remove(ident) {
+                self.vars.insert(ident.clone(), nk);
+            }
+        }
+    }
+
+    fn apply_cond_facts(&mut self, cond: &Expr, truth: bool) {
+        match (cond, truth) {
+            (Expr::Unary(UnOp::Not, inner), t) => self.apply_cond_facts(inner, !t),
+            (Expr::Binary(BinOp::And, l, r), true) => {
+                self.apply_cond_facts(l, true);
+                self.apply_cond_facts(r, true);
+            }
+            (Expr::Binary(BinOp::Or, l, r), false) => {
+                self.apply_cond_facts(l, false);
+                self.apply_cond_facts(r, false);
+            }
+            (Expr::Binary(op, l, r), true) => {
+                if matches!(
+                    op,
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::StrictEq
+                ) {
+                    if let Expr::Ident(v) = l.as_ref() {
+                        if self.vars.get(v) == Some(&NumKind::NonNegI31OrNan)
+                            && (exact_f64_lit(r).is_some_and(|n| !n.is_nan())
+                                || matches!(r.as_ref(), Expr::Ident(v2) if v2 == v))
+                        {
+                            self.vars.insert(v.clone(), NumKind::NonNegI31);
+                        }
+                    }
+                    if let Expr::Ident(v) = r.as_ref() {
+                        if self.vars.get(v) == Some(&NumKind::NonNegI31OrNan)
+                            && exact_f64_lit(l).is_some_and(|n| !n.is_nan())
+                        {
+                            self.vars.insert(v.clone(), NumKind::NonNegI31);
+                        }
+                    }
+                }
+                match op {
+                    BinOp::StrictNe => self.refine_null_check(l, r, false),
+                    BinOp::StrictEq => self.refine_null_check(l, r, true),
+                    _ => {}
+                }
+            }
+            (Expr::Binary(op, l, r), false) => match op {
+                BinOp::StrictEq => self.refine_null_check(l, r, false),
+                BinOp::StrictNe => self.refine_null_check(l, r, true),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn join_with(&mut self, other: &Self) {
+        let next_vars: HashMap<String, NumKind> = self
+            .vars
+            .iter()
+            .filter_map(|(k, &v1)| other.vars.get(k).map(|&v2| (k.clone(), v1.join(v2))))
+            .collect();
+        let next_null: HashSet<String> = self
+            .known_null
+            .intersection(&other.known_null)
+            .cloned()
+            .collect();
+        let mut next_nullable = HashMap::new();
+        let cand_keys: HashSet<&String> = self
+            .vars
+            .keys()
+            .chain(self.nullable_vars.keys())
+            .chain(other.vars.keys())
+            .chain(other.nullable_vars.keys())
+            .collect();
+        for k in cand_keys {
+            if next_vars.contains_key(k) {
+                continue;
+            }
+            let a_num = self
+                .vars
+                .get(k)
+                .or_else(|| self.nullable_vars.get(k))
+                .copied();
+            let b_num = other
+                .vars
+                .get(k)
+                .or_else(|| other.nullable_vars.get(k))
+                .copied();
+            let merged = match (
+                a_num,
+                self.known_null.contains(k),
+                b_num,
+                other.known_null.contains(k),
+            ) {
+                (Some(ka), false, None, true) => Some(ka),
+                (None, true, Some(kb), false) => Some(kb),
+                (Some(ka), _, Some(kb), _) => Some(ka.join(kb)),
+                _ => None,
+            };
+            if let Some(mk) = merged {
+                next_nullable.insert(k.clone(), mk);
+            }
+        }
+        self.vars = next_vars;
+        self.known_null = next_null;
+        self.nullable_vars = next_nullable;
+    }
+
+    fn merge_if_branches(
+        &mut self,
+        cond: &Expr,
+        mut then_env: Self,
+        then_exits: bool,
+        else_result: Option<(Self, bool)>,
+    ) {
+        if let Some((else_env, else_exits)) = else_result {
+            match (then_exits, else_exits) {
+                (true, false) => *self = else_env,
+                (false, true) => *self = then_env,
+                (false, false) => {
+                    then_env.join_with(&else_env);
+                    *self = then_env;
+                }
+                (true, true) => {}
+            }
+        } else if then_exits {
+            self.apply_cond_facts(cond, false);
+        } else {
+            let mut fallthrough_env = self.clone();
+            fallthrough_env.apply_cond_facts(cond, false);
+            then_env.join_with(&fallthrough_env);
+            *self = then_env;
+        }
+    }
+}
+
+fn is_pure_range_operand(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Unary(UnOp::BitNot, inner) => is_pure_index_expr(inner),
+        Expr::Binary(
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr,
+            l,
+            r,
+        ) => is_pure_index_expr(l) && is_pure_index_expr(r),
+        Expr::Call(callee, args) => match (math_member(callee), args.len()) {
+            (Some("clz32"), 1) => is_pure_index_expr(&args[0]),
+            (Some("imul"), 2) => is_pure_index_expr(&args[0]) && is_pure_index_expr(&args[1]),
+            _ => matches!(
+                callee.as_ref(),
+                Expr::Member(obj, prop)
+                    if prop == "charCodeAt"
+                        && args.len() == 1
+                        && matches!(obj.as_ref(), Expr::Ident(_) | Expr::Str(_))
+                        && is_pure_index_expr(&args[0])
+            ),
+        },
+        _ => false,
+    }
+}
 
 // =============================================================================================
 // Dense ASCII Delimiter Membership -> 128/256-Byte `Uint8Array` LUT
@@ -633,7 +963,7 @@ impl AsciiLutLowerer {
             .map_or(label, String::as_str)
     }
 
-    /// Lowers a pure labeled-block ASCII byte-membership ladder (e.g. `regex` `$66` `is_word_char`:
+    /// Lowers a pure labeled-block ASCII byte-membership ladder (e.g. ASCII word-character checks:
     /// `g: { b: { if (b !== 95) { if (48 <= b) { if (b <= 57) break b } ... } } }`) into a single
     /// 128/256-byte `Uint8Array` LUT check when `b` is a proven exact 32-bit integer and the hit
     /// set has `>= 3` disjoint byte intervals and `>= 6` distinct bytes.
@@ -730,37 +1060,6 @@ impl AsciiLutLowerer {
             None,
         ))
     }
-}
-
-impl NumEnvVisitor for AsciiLutLowerer {
-    fn pre_logical(&mut self, expr: &mut Expr, op: BinOp, env: &mut NumEnv) -> bool {
-        if let Some(folded) = try_fold_byte_lut_chain(expr, op, env) {
-            *expr = folded;
-            return true;
-        }
-        false
-    }
-
-    fn rewrite_stmt_at(
-        &mut self,
-        stmts: &[Stmt],
-        i: usize,
-        env: &NumEnv,
-        _in_nested_fn: bool,
-    ) -> Option<(usize, Vec<Stmt>)> {
-        let rewritten = self.try_lower_labeled_ascii_ladder(&stmts[i], env)?;
-        Some((1, vec![rewritten]))
-    }
-
-    fn rewrite_switch(
-        &mut self,
-        disc: &Expr,
-        cases: &[jsast::SwitchCase],
-        env: &NumEnv,
-    ) -> Option<Stmt> {
-        try_lower_ascii_switch_to_lut(disc, cases, env)
-    }
-
     fn enter_labeled(&mut self, label: &str, tail_alias: Option<&str>) {
         let prev = self.tail_label_alias.remove(label);
         self.label_stack.push((label.to_owned(), prev));
@@ -770,7 +1069,7 @@ impl NumEnvVisitor for AsciiLutLowerer {
         }
     }
 
-    fn leave_labeled(&mut self, _label: &str) {
+    fn leave_labeled(&mut self) {
         if let Some((lbl, prev)) = self.label_stack.pop() {
             if let Some(old) = prev {
                 self.tail_label_alias.insert(lbl, old);
@@ -779,12 +1078,224 @@ impl NumEnvVisitor for AsciiLutLowerer {
             }
         }
     }
+
+    fn walk_expr(&mut self, expr: &mut Expr, env: &mut NumEnv) {
+        match expr {
+            Expr::Assign(lhs, rhs) => {
+                self.walk_expr(rhs, env);
+                if let Expr::Ident(id) = lhs.as_ref() {
+                    env.update_assign(id, rhs);
+                } else {
+                    self.walk_expr(lhs, env);
+                }
+            }
+            Expr::CompoundAssign(_, lhs, rhs) => {
+                self.walk_expr(lhs, env);
+                self.walk_expr(rhs, env);
+                if let Expr::Ident(id) = lhs.as_ref() {
+                    env.invalidate(id);
+                }
+            }
+            Expr::Binary(op @ (BinOp::And | BinOp::Or), _, _) => {
+                let op = *op;
+                if let Some(folded) = try_fold_byte_lut_chain(expr, op, env) {
+                    *expr = folded;
+                    return;
+                }
+                if let Expr::Binary(_, l, r) = expr {
+                    self.walk_expr(l, env);
+                    let mut r_env = env.clone();
+                    r_env.apply_cond_facts(l, op == BinOp::And);
+                    self.walk_expr(r, &mut r_env);
+                    env.invalidate_written_expr(r);
+                }
+            }
+            Expr::Cond(c, t, e) => {
+                self.walk_expr(c, env);
+                let mut t_env = env.clone();
+                t_env.apply_cond_facts(c, true);
+                self.walk_expr(t, &mut t_env);
+                let mut e_env = env.clone();
+                e_env.apply_cond_facts(c, false);
+                self.walk_expr(e, &mut e_env);
+                env.invalidate_written_expr(t);
+                env.invalidate_written_expr(e);
+            }
+            Expr::Member(o, _) | Expr::Unary(_, o) => self.walk_expr(o, env),
+            Expr::Index(o, i) | Expr::Binary(_, o, i) => {
+                self.walk_expr(o, env);
+                self.walk_expr(i, env);
+            }
+            Expr::Call(c, args) | Expr::New(c, args) => {
+                self.walk_expr(c, env);
+                for a in args {
+                    self.walk_expr(a, env);
+                }
+            }
+            Expr::Array(items) | Expr::Seq(items) => {
+                for x in items {
+                    self.walk_expr(x, env);
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, v) in entries {
+                    self.walk_expr(v, env);
+                }
+            }
+            Expr::Arrow(_, ArrowBody::Expr(b)) => {
+                let mut inner = NumEnv::default();
+                self.walk_expr(b, &mut inner);
+            }
+            Expr::Arrow(_, ArrowBody::Block(s)) => {
+                let mut inner = NumEnv::default();
+                self.walk_stmts(s, &mut inner, None);
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_stmts(
+        &mut self,
+        stmts: &mut [Stmt],
+        env: &mut NumEnv,
+        enclosing_tail_label: Option<&str>,
+    ) {
+        let mut i = 0usize;
+        while i < stmts.len() {
+            if let Some(rewritten) = self.try_lower_labeled_ascii_ladder(&stmts[i], env) {
+                stmts[i] = rewritten;
+                i += 1;
+                continue;
+            }
+            let stmt_tail_lbl = (i + 1 == stmts.len())
+                .then_some(enclosing_tail_label)
+                .flatten();
+            match &mut stmts[i] {
+                Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
+                    self.walk_expr(e, env);
+                }
+                Stmt::Let(n, init) => {
+                    if let Some(e) = init {
+                        self.walk_expr(e, env);
+                        env.update_assign(n, e);
+                    } else {
+                        env.invalidate(n);
+                    }
+                }
+                Stmt::Const(n, e) => {
+                    self.walk_expr(e, env);
+                    env.update_assign(n, e);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(e) = init {
+                            self.walk_expr(e, env);
+                            env.update_assign(n, e);
+                        } else {
+                            env.invalidate(n);
+                        }
+                    }
+                }
+                Stmt::If(cond, then_b, else_b) => {
+                    self.walk_expr(cond, env);
+                    let mut then_env = env.clone();
+                    then_env.apply_cond_facts(cond, true);
+                    self.walk_stmts(then_b, &mut then_env, stmt_tail_lbl);
+                    let then_exits = stmts_definitely_exit(then_b);
+                    let else_result = else_b.as_mut().map(|eb| {
+                        let mut else_env = env.clone();
+                        else_env.apply_cond_facts(cond, false);
+                        self.walk_stmts(eb, &mut else_env, stmt_tail_lbl);
+                        let else_exits = stmts_definitely_exit(eb);
+                        (else_env, else_exits)
+                    });
+                    env.merge_if_branches(cond, then_env, then_exits, else_result);
+                }
+                Stmt::Switch(disc, cases) => {
+                    self.walk_expr(disc, env);
+                    let mut written = HashSet::new();
+                    for c in cases.iter_mut() {
+                        for t in &mut c.tests {
+                            let mut te = env.clone();
+                            self.walk_expr(t, &mut te);
+                        }
+                        let mut ce = env.clone();
+                        self.walk_stmts(&mut c.body, &mut ce, None);
+                        collect_written_idents_stmts(&c.body, &mut written);
+                    }
+                    if let Some(rewritten) = try_lower_ascii_switch_to_lut(disc, cases, env) {
+                        stmts[i] = rewritten;
+                    }
+                    for w in written {
+                        env.invalidate(&w);
+                    }
+                }
+                Stmt::Block(b) => self.walk_stmts(b, env, stmt_tail_lbl),
+                Stmt::Labeled(lbl, inner) => {
+                    let lbl_name = lbl.clone();
+                    let mut written = HashSet::new();
+                    collect_written_idents_stmt(inner, &mut written);
+                    let mut ie = env.clone();
+                    let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
+                    let inner_tail = (!matches!(tmp[0], Stmt::LoopForever(..) | Stmt::While(..)))
+                        .then_some(lbl_name.as_str());
+                    self.enter_labeled(&lbl_name, stmt_tail_lbl);
+                    self.walk_stmts(&mut tmp, &mut ie, inner_tail);
+                    self.leave_labeled();
+                    *inner.as_mut() = match <[Stmt; 1]>::try_from(tmp) {
+                        Ok([single]) => single,
+                        Err(stmts) => Stmt::Block(stmts),
+                    };
+                    for w in written {
+                        env.invalidate(&w);
+                    }
+                }
+                Stmt::LoopForever(_, b) => {
+                    env.invalidate_written_stmts(b);
+                    let mut le = env.clone();
+                    self.walk_stmts(b, &mut le, None);
+                }
+                Stmt::While(cond, b) => {
+                    env.invalidate_written_expr(cond);
+                    env.invalidate_written_stmts(b);
+                    let mut le = env.clone();
+                    self.walk_expr(cond, &mut le);
+                    let mut body_env = le.clone();
+                    body_env.apply_cond_facts(cond, true);
+                    self.walk_stmts(b, &mut body_env, None);
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    let mut written = HashSet::new();
+                    collect_written_idents_stmts(body, &mut written);
+                    collect_written_idents_stmts(handler, &mut written);
+                    written.insert(binding.clone());
+                    let mut be = env.clone();
+                    self.walk_stmts(body, &mut be, None);
+                    for w in &written {
+                        env.invalidate(w);
+                    }
+                    let mut he = env.clone();
+                    self.walk_stmts(handler, &mut he, None);
+                }
+                Stmt::FunctionDecl { body, .. } => {
+                    let mut inner = NumEnv::default();
+                    self.walk_stmts(body, &mut inner, None);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
 }
 
-pub(super) fn lower_dense_ascii_luts(body: &mut Vec<Stmt>) {
+pub(super) fn lower_dense_ascii_luts(body: &mut [Stmt]) {
     let mut env = NumEnv::default();
     let mut lowerer = AsciiLutLowerer::new();
-    walk_num_env_stmts(&mut lowerer, body, &mut env, false);
+    lowerer.walk_stmts(body, &mut env, None);
 }
 
 // =============================================================================================
@@ -930,7 +1441,7 @@ fn collect_switch_arms(
                         return Some((1, default));
                     }
                     // Subcase D: `if (!(x === "A") && ...) { then_b } tail...` where `then_b`
-                    // definitely exits (`jmespath$eval`, `jmespath$functions::call`, `projection`).
+                    // definitely exits (negated guard chain).
                     (false, None) if slice.len() > 1 && stmts_definitely_exit(then_b) => {
                         arms.push((dedup_keys, slice[1..].to_vec()));
                         let (_, default) =
@@ -1051,8 +1562,8 @@ mod tests {
     use super::*;
     use crate::lower::js::post_opt::run_speed_post_opts;
 
-    fn make_regex_word_char_ladder() -> Stmt {
-        // Exact `regex` `$66` inner word-char ladder:
+    fn make_ascii_word_char_ladder() -> Stmt {
+        // Nested labeled-block ASCII word-char membership ladder:
         // `g: { b: { if (b !== 95) { if (48 <= b) { if (b <= 57) break b }
         //   if (97 <= b) { if (b <= 122) break b }
         //   if (65 <= b) { if (b <= 90) break g; else break f } else break a } } }`
@@ -1098,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn regex_word_char_ladder_lowers_to_128_byte_lut() {
+    fn ascii_word_char_ladder_lowers_to_128_byte_lut() {
         // Case 1: `f:` is in tail position of `a:` -> single `if (new Uint8Array(...)[b] !== 1) break a;`.
         let mut tail_fn = Stmt::FunctionDecl {
             name: "is_word_tail".to_owned(),
@@ -1131,7 +1642,7 @@ mod tests {
                                 jsast::binary(BinOp::StrictNe, jsast::id("e"), Expr::Null),
                                 vec![
                                     jsast::assign_stmt(jsast::id("b"), jsast::id("e")),
-                                    make_regex_word_char_ladder(),
+                                    make_ascii_word_char_ladder(),
                                     jsast::assign_stmt(jsast::id("n"), Expr::Bool(true)),
                                     Stmt::Return(Some(jsast::id("n"))),
                                 ],
@@ -1150,7 +1661,7 @@ mod tests {
                 && tail_js.contains(" !== 1)")
                 && tail_js.contains("break a;")
                 && !tail_js.contains("!== 95"),
-            "expected regex word-char ladder to lower into 128-byte Uint8Array LUT:\n{tail_js}"
+            "expected ASCII word-char ladder to lower into 128-byte Uint8Array LUT:\n{tail_js}"
         );
         assert!(
             !tail_js.contains("break f"),
@@ -1193,7 +1704,7 @@ mod tests {
                                     jsast::binary(BinOp::StrictNe, jsast::id("e"), Expr::Null),
                                     vec![
                                         jsast::assign_stmt(jsast::id("b"), jsast::id("e")),
-                                        make_regex_word_char_ladder(),
+                                        make_ascii_word_char_ladder(),
                                         Stmt::Return(Some(Expr::Num(1.0))),
                                     ],
                                     None,
@@ -1218,7 +1729,7 @@ mod tests {
         );
 
         // Negative soundness: unconstrained parameter `b` (could be float/string/NaN) must NOT lower.
-        let mut neg_body = vec![make_regex_word_char_ladder()];
+        let mut neg_body = vec![make_ascii_word_char_ladder()];
         lower_dense_ascii_luts(&mut neg_body);
         let neg_js = jsast::stmt_to_string(&jsast::function("neg", vec!["b".into()], neg_body));
         assert!(

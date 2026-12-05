@@ -1,14 +1,14 @@
 //! Phase 3 Tier A typed-heap `Global` allocation/deallocation hooks
 //! (`StandardOperation::is_typed_heap`).
 
+use mires_jir_ssa::repr::{Op, OpKind, ValueId};
+use mires_jsast::jsast::{self, Expr};
+use mires_jsast::ptr;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{Op, OpKind, ValueId};
 use rcgjs_object::jir::semantic::{CastKind, StandardOperation};
 use rcgjs_object::jir::types::{
     NominalForm, PointerForm, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
-use rcgjs_object::jsast::{self, Expr};
-use rcgjs_object::ptr;
 
 use crate::analysis::heap::HeapPlan;
 
@@ -493,8 +493,8 @@ impl JsCx<'_> {
             ptr::slot(jsast::array(vec![record]), jsast::num(0))
         };
         let fat = jsast::object_of(vec![
-            (rcgjs_object::ptr::PTR, slot),
-            (rcgjs_object::ptr::META, len_ref),
+            (mires_jsast::ptr::PTR, slot),
+            (mires_jsast::ptr::META, len_ref),
         ]);
         Ok(Some(Lowered::value(sequenced(setup, fat))))
     }
@@ -702,13 +702,14 @@ fn uninit_field_shell(
 mod tests {
     use std::collections::BTreeSet;
 
+    use mires_jir_ssa::repr::{
+        Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId,
+    };
+    use mires_jsast::jsast;
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-    use rcgjs_object::jir::repr::{
-        Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId,
-    };
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, ConstTree,
         DefinitionId, ItemId, Signature, StandardOperation,
@@ -718,7 +719,6 @@ mod tests {
         PointerForm, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
     };
     use rcgjs_object::jir::ItemClass;
-    use rcgjs_object::jsast;
     use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
 
     use crate::analysis::byte_views::ByteViewPlan;

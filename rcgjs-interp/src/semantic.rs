@@ -3,8 +3,8 @@
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    AggregateKind, AssertMessage, BlockId, BlockTable, Body, Call, Callee, Constant, DirectItemRef,
-    LocalId, LocalRole, LocalTable, Operand, OperandKind, Place, Projection, Rvalue, StatementKind,
+    AggregateKind, BlockId, BlockTable, Body, Call, Callee, Constant, DirectItemRef, LocalId,
+    LocalRole, LocalTable, Operand, OperandKind, Place, Projection, Rvalue, StatementKind,
     Terminator, TypeId,
 };
 use rcgjs_object::jir::types::TypeTable;
@@ -181,7 +181,7 @@ impl<'a> SemanticInterpreter<'a> {
             return Err(Trap::Ub("write to an unsized place"));
         };
         let created = navigated.created;
-        *self.heap.slot(&location, Some(&created), self.table)? = value;
+        *self.heap.slot(&location, Some((&created, self.table)))? = value;
         Ok(())
     }
 
@@ -236,7 +236,7 @@ impl<'a> SemanticInterpreter<'a> {
                     }
                     let created = navigated.created.clone();
                     if !created.is_empty() {
-                        self.heap.slot(location, Some(&created), self.table)?;
+                        self.heap.slot(location, Some((&created, self.table)))?;
                     }
                 }
                 Ok(Heap::address_of(&navigated.place))
@@ -315,7 +315,7 @@ impl<'a> SemanticInterpreter<'a> {
                 };
                 let created = navigated.created;
                 let ty = navigated.ty;
-                let mut slot = self.heap.slot(&location, Some(&created), self.table)?;
+                let mut slot = self.heap.slot(&location, Some((&created, self.table)))?;
                 eval::set_discriminant(&mut slot, *variant, ty, self.table)
             }
             StatementKind::StorageLive(local) => {
@@ -381,23 +381,6 @@ impl<'a> SemanticInterpreter<'a> {
             self.write_place(&call.destination, result)?;
         }
         Ok(call.target)
-    }
-
-    fn assert_kind(message: &AssertMessage) -> &'static str {
-        match message {
-            AssertMessage::BoundsCheck { .. } => "bounds check",
-            AssertMessage::Overflow { .. } => "arithmetic overflow",
-            AssertMessage::OverflowNeg(_) => "negation overflow",
-            AssertMessage::DivisionByZero(_) => "division by zero",
-            AssertMessage::RemainderByZero(_) => "remainder by zero",
-            AssertMessage::ResumedAfterReturn(_) => "resumed after return",
-            AssertMessage::ResumedAfterPanic(_) => "resumed after panic",
-            AssertMessage::ResumedAfterDrop(_) => "resumed after drop",
-            AssertMessage::MisalignedPointer { .. } => "misaligned pointer",
-            AssertMessage::NullPointer => "null pointer",
-            AssertMessage::NullReference => "null reference",
-            AssertMessage::InvalidEnum(_) => "invalid enum",
-        }
     }
 
     /// Runs the body to its return, executing cleanup blocks on unwind.
@@ -505,7 +488,7 @@ impl<'a> SemanticInterpreter<'a> {
                         .as_bool()
                         .ok_or(Trap::Ub("assert on a non-bool"))?;
                     if condition != *expected {
-                        let trap = Trap::Assert(Self::assert_kind(message));
+                        let trap = Trap::Assert(eval::assert_kind(message));
                         if let rcgjs_object::jir::semantic::Unwind::Cleanup(cleanup) = *unwind {
                             pending_unwind = Some(trap);
                             cleanup

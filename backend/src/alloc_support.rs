@@ -7,6 +7,8 @@
 //! methods that still need one — [`rustc_ast::expand::allocator::ALLOCATOR_METHODS`] when the
 //! program has no `#[global_allocator]`, and only the allocation error handler when it has.
 
+use std::collections::BTreeSet;
+
 use rustc_ast::expand::allocator::{
     default_fn_name, global_fn_name, AllocatorKind, AllocatorMethod, AllocatorMethodInput,
     AllocatorTy, SpecialAllocatorMethod, ALLOC_ERROR_HANDLER, NO_ALLOC_SHIM_IS_UNSTABLE,
@@ -15,7 +17,6 @@ use rustc_middle::ty::TyCtxt;
 use rustc_symbol_mangling::mangle_internal_symbol;
 
 use crate::item::{AllocatorProvider, ItemKind, JsItem, JsName, Linkage};
-use crate::jsast::{self, Expr, Stmt};
 
 /// The `__rt` member each of the four known methods is answered with.
 fn rt_member(special: SpecialAllocatorMethod) -> &'static str {
@@ -46,69 +47,56 @@ fn input_params(input: &AllocatorMethodInput) -> Vec<String> {
     }
 }
 
-/// The alignment a `Layout` parameter carries, as a plain number.
+/// Formats one allocator shim function statement and collects its explicit outgoing refs.
 ///
-/// `Layout::align` is a `core::mem::Alignment`, which is a `repr(transparent)` struct over a
-/// fieldless `repr(usize)` enum, and such an enum *is* its discriminant in this model
-/// (`value::EnumRepr`). So the parameter already holds the number the shim wants, and there is
-/// nothing to read out of it.
-fn alignment(param: &str) -> Expr {
-    jsast::id(param)
+/// `Layout::align` is a `core::mem::Alignment` (`repr(transparent)` over a fieldless `repr(usize)`
+/// enum), which already holds the numeric alignment in this model, so each input forwards straight
+/// through in declared order.
+fn special_body(
+    method: &AllocatorMethod,
+    special: SpecialAllocatorMethod,
+    params: &[String],
+) -> (String, BTreeSet<JsName>) {
+    let call = format!("__rt.{}({})", rt_member(special), params.join(", "));
+    let stmt = match method.output {
+        AllocatorTy::ResultPtr => format!("return {call};"),
+        _ => format!("{call};"),
+    };
+    (stmt, BTreeSet::from([JsName::new("__rt".to_owned())]))
 }
 
-/// The body of one shim method: the arguments it forwards, in the order `__rt` takes them.
-///
-/// Every `__rt` allocation member takes `(size, align)` where the Rust method takes a `Layout`, and
-/// the remaining inputs ride along in their declared positions. `dealloc` returns nothing; the rest
-/// return what they are handed.
-fn special_body(method: &AllocatorMethod, special: SpecialAllocatorMethod) -> Vec<Stmt> {
-    let mut args = Vec::new();
-    for input in method.inputs {
-        match input.ty {
-            AllocatorTy::Layout => {
-                args.push(jsast::id(format!("{}$size", input.name)));
-                args.push(alignment(&format!("{}$align", input.name)));
-            }
-            _ => args.push(jsast::id(input.name)),
-        }
-    }
-    let call = jsast::rt_call(rt_member(special), args);
-    match method.output {
-        AllocatorTy::ResultPtr => vec![jsast::ret(call)],
-        _ => vec![jsast::expr_stmt(call)],
-    }
+/// The body of the allocation error handler: a diverging call into `__rt.alloc_error`.
+fn alloc_error_body(params: &[String]) -> (String, BTreeSet<JsName>) {
+    (
+        format!("__rt.alloc_error({});", params.join(", ")),
+        BTreeSet::from([JsName::new("__rt".to_owned())]),
+    )
 }
 
-/// The body of the allocation error handler: a diverging call into the shim.
+/// The body cg_clif gives every unknown method: forward to the `default_fn_name` wrapper.
 ///
-/// `handle_alloc_error` is `-> !`, so there is nothing to return and nothing after the call;
-/// `__rt.alloc_error` throws.
-fn alloc_error_body(method: &AllocatorMethod) -> Vec<Stmt> {
-    let mut args = Vec::new();
-    for input in method.inputs {
-        match input.ty {
-            AllocatorTy::Layout => {
-                args.push(jsast::id(format!("{}$size", input.name)));
-                args.push(alignment(&format!("{}$align", input.name)));
-            }
-            _ => args.push(jsast::id(input.name)),
-        }
-    }
-    vec![jsast::expr_stmt(jsast::rt_call("alloc_error", args))]
-}
-
-/// The body cg_clif gives every method: forward to the `default_fn_name` wrapper.
-///
-/// Nothing in a `core` + `alloc` sysroot defines one, so this is reached only if a future method
-/// list grows an entry this module has not been taught about. Forwarding keeps that case a missing
-/// item at link time, which names the symbol, rather than a silently wrong answer.
-fn forwarding_body(tcx: TyCtxt<'_>, method: &AllocatorMethod, params: &[String]) -> Vec<Stmt> {
+/// Forwarding keeps an unknown allocator method a missing-item link error naming the symbol rather
+/// than a silently wrong answer.
+fn forwarding_body(
+    tcx: TyCtxt<'_>,
+    method: &AllocatorMethod,
+    params: &[String],
+) -> (String, BTreeSet<JsName>) {
     let callee = mangle_internal_symbol(tcx, &default_fn_name(method.name));
-    let args = params.iter().map(jsast::id).collect();
-    let call = jsast::call(jsast::id(callee), args);
-    match method.output {
-        AllocatorTy::ResultPtr => vec![jsast::ret(call)],
-        _ => vec![jsast::expr_stmt(call)],
+    let call = format!("{callee}({})", params.join(", "));
+    let stmt = match method.output {
+        AllocatorTy::ResultPtr => format!("return {call};"),
+        _ => format!("{call};"),
+    };
+    (stmt, BTreeSet::from([JsName::new(callee)]))
+}
+
+/// Formats one allocator shim function verbatim to readable JS syntax.
+fn format_shim_fn(name: &str, params: &[String], body_stmt: Option<&str>) -> String {
+    let params = params.join(", ");
+    match body_stmt {
+        Some(stmt) => format!("function {name}({params}) {{\n  {stmt}\n}}\n"),
+        None => format!("function {name}({params}) {{}}\n"),
     }
 }
 
@@ -118,11 +106,19 @@ fn forwarding_body(tcx: TyCtxt<'_>, method: &AllocatorMethod, params: &[String])
 /// The linkage keeps that name through minification and stops there: an allocator shim is not a
 /// dead code elimination root, so a program that never allocates does not carry one, and it is no
 /// part of the program's interface either.
-fn shim_item(name: String, params: Vec<String>, body: Vec<Stmt>, debug_path: String) -> JsItem {
-    JsItem::new(
+fn shim_item(
+    name: String,
+    params: &[String],
+    body_stmt: Option<&str>,
+    refs: BTreeSet<JsName>,
+    debug_path: String,
+) -> JsItem {
+    let js = format_shim_fn(&name, params, body_stmt);
+    JsItem::new_raw(
         JsName::new(name.clone()),
         ItemKind::Alloc,
-        jsast::function(name.as_str(), params, body),
+        js,
+        refs,
         Vec::new(),
         Linkage::fixed(name),
         debug_path,
@@ -136,15 +132,16 @@ pub(crate) fn shim_items(tcx: TyCtxt<'_>, methods: &[AllocatorMethod]) -> Vec<Js
     for method in methods {
         let name = mangle_internal_symbol(tcx, &global_fn_name(method.name));
         let params: Vec<String> = method.inputs.iter().flat_map(input_params).collect();
-        let body = match method.special {
-            Some(special) => special_body(method, special),
-            None if method.name == ALLOC_ERROR_HANDLER => alloc_error_body(method),
+        let (stmt, refs) = match method.special {
+            Some(special) => special_body(method, special, &params),
+            None if method.name == ALLOC_ERROR_HANDLER => alloc_error_body(&params),
             None => forwarding_body(tcx, method, &params),
         };
         items.push(shim_item(
             name,
-            params,
-            body,
+            &params,
+            Some(&stmt),
+            refs,
             format!("`{}` allocator shim", method.name),
         ));
     }
@@ -156,8 +153,9 @@ pub(crate) fn shim_items(tcx: TyCtxt<'_>, methods: &[AllocatorMethod]) -> Vec<Js
     items.push(
         shim_item(
             mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE),
-            Vec::new(),
-            Vec::new(),
+            &[],
+            None,
+            BTreeSet::new(),
             format!("`{NO_ALLOC_SHIM_IS_UNSTABLE}` allocator shim"),
         )
         .with_allocator_provider(provider),
@@ -189,5 +187,21 @@ mod tests {
             AllocatorProvider::Custom
         );
         assert_eq!(allocator_provider(None), AllocatorProvider::Unknown);
+    }
+
+    #[test]
+    fn allocator_shim_formatting_matches_readable_js() {
+        assert_eq!(
+            format_shim_fn("__rust_no_alloc_shim_is_unstable", &[], None),
+            "function __rust_no_alloc_shim_is_unstable() {}\n"
+        );
+        assert_eq!(
+            format_shim_fn(
+                "__rust_alloc",
+                &["size".to_owned(), "align".to_owned()],
+                Some("return __rt.alloc(size, align);")
+            ),
+            "function __rust_alloc(size, align) {\n  return __rt.alloc(size, align);\n}\n"
+        );
     }
 }

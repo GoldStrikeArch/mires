@@ -8,14 +8,13 @@ use crate::analysis::arena::ProgramBoundsFacts;
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::analysis::heap::HeapPlan;
+use crate::analysis::reach::InterceptedOpPolicy;
+use crate::analysis::str_provenance::StrProvenancePlan;
 use crate::diag::Sink;
-use crate::item::{item_map, ItemKind, ItemMap, JsItem, JsName, LinkItem, LinkJir, Linkage};
+use crate::item::{ItemKind, ItemMap, JsName, LinkItem, LinkJir, Linkage};
 use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
-use crate::jir::repr::{Func, OpKind};
-use crate::jir::semantic::{
-    BodyKind, BodySemantic, CallSemantic, Callee, DefinitionId, DropGlue, ItemId,
-    StandardOperation, VtableEntry,
-};
+use crate::jir::repr::Func;
+use crate::jir::semantic::{BodySemantic, Callee};
 use crate::jsast;
 use crate::lower::bstr::FatStrOptCtx;
 use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
@@ -27,7 +26,9 @@ use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
 use crate::plan::native_types::{NativeBody, ReprOutcome};
 use crate::plan::soa_vec::SoaPlan;
+use crate::sourcemap::item_map;
 
+use super::fat_region::{install_fat_region_and_bodies, FatRegionEnv, InstalledFatRegion};
 use super::o_group::{merge_o_stats, o_group, o_group_with_cache, OGroupCache};
 use super::report::{LaneDisposition, LaneOutcome, LaneRun, OGroup, Passes};
 
@@ -73,6 +74,91 @@ pub(super) fn run_with_opts(
     LaneDriver::new(dcx, table, reachable, opts, fault).execute()
 }
 
+/// Whole-program `&str` representation and owned-`String` provenance state.
+///
+/// Encoding this as a 3-state enum eliminates the impossible `(fat_str = false,
+/// string_provenance_observed = true)` combination.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum StrProvState {
+    /// Default primitive JS string representation for `&str`.
+    #[default]
+    Primitive,
+    /// Fat-slice `&str` (`{ $b, $o, $l }`) with owned-`String` provenance still unobserved, so
+    /// universal `{ s, cap }` `String` and fast fat-slice `str` hooks stay decoupled.
+    FatDecoupled,
+    /// Fat-slice `&str` with observed owned-`String` provenance.
+    FatObserved,
+}
+
+impl StrProvState {
+    fn from_plan(plan: &StrProvenancePlan) -> Self {
+        if !plan.fat_str {
+            Self::Primitive
+        } else if plan.string_provenance_observed {
+            Self::FatObserved
+        } else {
+            Self::FatDecoupled
+        }
+    }
+
+    const fn is_fat(self) -> bool {
+        !matches!(self, Self::Primitive)
+    }
+
+    const fn string_observed(self) -> bool {
+        matches!(self, Self::FatObserved)
+    }
+
+    const fn is_fat_decoupled(self) -> bool {
+        matches!(self, Self::FatDecoupled)
+    }
+
+    fn observe_string_provenance(&mut self, observed: bool) {
+        if observed && matches!(self, Self::FatDecoupled) {
+            *self = Self::FatObserved;
+        }
+    }
+}
+
+/// Atomically refreshed whole-program byte-view and heap analysis snapshot.
+#[derive(Default)]
+struct HeapSnapshot {
+    byte_views: ByteViewPlan,
+    heap: HeapPlan,
+    plain_box_only: bool,
+}
+
+/// Pre-repr native container mode snapshot kept in lockstep between `repr.bodies` and post-repr
+/// heap refreshes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NativeContainerModes {
+    native_string: bool,
+    native_vec: bool,
+}
+
+impl NativeContainerModes {
+    const fn from_heap(heap: &HeapPlan) -> Self {
+        Self {
+            native_string: heap.native_string_enabled,
+            native_vec: heap.native_vec_enabled,
+        }
+    }
+
+    const fn can_upgrade(self) -> bool {
+        !self.native_string || !self.native_vec
+    }
+
+    const fn is_upgraded_by(self, heap: &HeapPlan) -> bool {
+        (heap.native_string_enabled && !self.native_string)
+            || (heap.native_vec_enabled && !self.native_vec)
+    }
+
+    fn clamp_heap(self, heap: &mut HeapPlan) {
+        heap.native_string_enabled &= self.native_string;
+        heap.native_vec_enabled &= self.native_vec;
+    }
+}
+
 /// Owned program-wide indexes and analyses held alongside [`LaneDriver`], borrowable as a [`Ctx`]
 /// independently of `table`, `defined`, and `live`.
 struct LaneIndexes<'a> {
@@ -80,24 +166,43 @@ struct LaneIndexes<'a> {
     items: ItemIndex,
     drop_glue: DropGlueIndex,
     vtables: VtableIndex,
-    byte_views: ByteViewPlan,
-    heap: HeapPlan,
-    plain_box_only: bool,
-    fat_str: bool,
-    str_prov_string_obs: bool,
+    heap_state: HeapSnapshot,
+    str_prov: StrProvState,
     track_panic_unwind: bool,
 }
 
 impl<'a> LaneIndexes<'a> {
+    fn heap(&self) -> &HeapPlan {
+        &self.heap_state.heap
+    }
+
+    fn byte_views(&self) -> ByteViewPlan {
+        self.heap_state.byte_views
+    }
+
+    fn fat_str(&self) -> bool {
+        self.str_prov.is_fat()
+    }
+
+    fn op_policy(&self) -> InterceptedOpPolicy {
+        InterceptedOpPolicy::from_heap(&self.heap_state.heap, self.str_prov.is_fat())
+    }
+
+    fn fast_direct_bytes(&self) -> bool {
+        self.heap_state.heap.typed_heap_enabled
+            && !self.heap_state.heap.non_rc_raw_alloc_reachable
+            && !self.heap_state.byte_views.raw_byte_derefs
+    }
+
     fn ctx(&self) -> Ctx<'_> {
         Ctx {
             opts: self.opts,
             items: &self.items,
             drop_glue: &self.drop_glue,
             vtables: &self.vtables,
-            byte_views: self.byte_views,
-            heap: &self.heap,
-            fat_str: self.fat_str,
+            byte_views: self.heap_state.byte_views,
+            heap: &self.heap_state.heap,
+            fat_str: self.str_prov.is_fat(),
             track_panic_unwind: self.track_panic_unwind,
         }
     }
@@ -108,10 +213,9 @@ impl<'a> LaneIndexes<'a> {
     /// for decoupled native-`String` lowering and fast fat-slice `NativeBody` substitution.
     fn o_group_ctx(&self) -> Ctx<'_> {
         let mut ctx = self.ctx();
-        if self.fat_str
+        if self.str_prov.is_fat_decoupled()
             && self.opts.is_optimized()
             && crate::lower::bstr::enabled_for(self.opts)
-            && !self.str_prov_string_obs
         {
             ctx.fat_str = false;
         }
@@ -208,7 +312,7 @@ impl TableUndoLog {
         self.summaries.entry(name.clone()).or_insert(prev);
     }
 
-    fn record_body(&mut self, name: &JsName, prev: Option<crate::jir::semantic::Body>) {
+    pub(super) fn record_body(&mut self, name: &JsName, prev: Option<crate::jir::semantic::Body>) {
         self.bodies.entry(name.clone()).or_insert(prev);
     }
 
@@ -249,80 +353,20 @@ struct StageA {
     pristine_shells: Option<JirShellSnapshot>,
 }
 
-/// Installed region-scoped `fat_str` partition (`fat_items` lowered with `fat_str = true`,
-/// remaining items lowered with `fat_str = false`).
-#[derive(Default)]
-struct InstalledFatRegion {
-    enabled: bool,
-    fat_items: BTreeSet<JsName>,
-    added_items: BTreeSet<JsName>,
-    added_item_ids: Vec<ItemId>,
-    fat_call_retargets: crate::lower::CallRetargets,
-    bstr_call_retargets: crate::lower::CallRetargets,
-    fat_vtables: Option<VtableIndex>,
-    abi_excluded_ids: BTreeSet<ItemId>,
-}
-
-impl InstalledFatRegion {
-    fn is_fat(&self, name: &JsName, default_fat_str: bool, plan: Option<&AbiPlan>) -> bool {
-        if !self.enabled {
-            return default_fat_str;
-        }
-        if self.fat_items.contains(name) {
-            return true;
-        }
-        plan.and_then(|p| p.clones().get(name))
-            .is_some_and(|src| self.fat_items.contains(src))
-    }
-
-    fn vtables_for<'a>(
-        &'a self,
-        is_fat: bool,
-        default_vtables: &'a VtableIndex,
-    ) -> &'a VtableIndex {
-        if self.enabled && is_fat {
-            self.fat_vtables.as_ref().unwrap_or(default_vtables)
-        } else {
-            default_vtables
-        }
-    }
-
-    fn merged_retargets(
-        &self,
-        is_fat: bool,
-        plan_retargets: &crate::lower::CallRetargets,
-    ) -> Option<crate::lower::CallRetargets> {
-        if !self.enabled {
-            return None;
-        }
-        let base = if is_fat {
-            &self.fat_call_retargets
-        } else {
-            &self.bstr_call_retargets
-        };
-        if base.is_empty() {
-            return None;
-        }
-        let mut merged = base.clone();
-        for (&id, target) in plan_retargets {
-            merged.insert(id, target.clone());
-        }
-        Some(merged)
-    }
-}
-
 /// Outputs of pre-representation Phase O, Phase B1 native types, and post-representation Phase O.
 struct StageB1 {
     funcs: BTreeMap<JsName, Result<Func, Decline>>,
     table_undo: TableUndoLog,
     o_stats: OGroup,
     effects: Option<EffectsSummaries>,
+    /// Whether post-O rewrites (`prune_drops`, `fmt_kernel`, or fat-region cloning) modified
+    /// `funcs` after Phase O computed `effects`.
+    effects_stale: bool,
     o_range_asserts: u64,
     o_range_comparisons: u64,
     repr_ran: bool,
     repr: ReprOutcome,
-    pre_repr_native_string: bool,
-    pre_repr_native_vec: bool,
+    pre_repr_native_modes: NativeContainerModes,
     fat_str_opt: FatStrOptCtx,
     fat_region: InstalledFatRegion,
 }
@@ -393,11 +437,8 @@ impl<'a> LaneDriver<'a> {
                 items,
                 drop_glue,
                 vtables,
-                byte_views: ByteViewPlan::default(),
-                heap: HeapPlan::default(),
-                plain_box_only: false,
-                fat_str: false,
-                str_prov_string_obs: false,
+                heap_state: HeapSnapshot::default(),
+                str_prov: StrProvState::default(),
                 track_panic_unwind: false,
             },
             original_names,
@@ -413,7 +454,6 @@ impl<'a> LaneDriver<'a> {
         let mut stage_b2 = self.plan_and_price_abi(&mut stage_b1);
         let synth = self.prepare_synthetic_names(
             &stage_b2.plan,
-            &stage_b1.repr,
             stage_b1.fat_region.enabled,
             &mut stage_b1.table_undo,
         );
@@ -443,7 +483,6 @@ impl<'a> LaneDriver<'a> {
             &stage_a.enum_plan,
             &stage_b2.abi_clone_names,
             &stage_b1.fat_region,
-            &stage_b1.repr.synth_consts,
             synth,
         );
         self.commit_outcomes(result, &stage_b1, &stage_b2, added_items)
@@ -462,7 +501,7 @@ impl<'a> LaneDriver<'a> {
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         undo: Option<&mut TableUndoLog>,
     ) -> (OGroup, Option<OGroupCache>) {
-        if self.opts.analyzes(OptimizerPass::AstDce) {
+        if self.opts.applies(OptimizerPass::AstDce) {
             let ctx = self.indexes.o_group_ctx();
             o_group(self.table, funcs, &ctx, &self.live, undo)
         } else {
@@ -576,22 +615,17 @@ impl<'a> LaneDriver<'a> {
                 &self.opts.roots,
             )
         });
-        self.indexes.fat_str = str_prov.fat_str;
-        self.indexes.str_prov_string_obs = str_prov.string_provenance_observed;
-        let (byte_views, heap, plain_box_only) = crate::profile::time("lane.A.heap", || {
+        self.indexes.str_prov = StrProvState::from_plan(&str_prov);
+        self.indexes.heap_state = crate::profile::time("lane.A.heap", || {
             refresh_heap_analyses(
                 self.table,
                 &pristine_funcs,
                 &empty_native_bodies,
                 self.opts,
                 &enum_plan,
-                self.indexes.fat_str,
-                self.indexes.str_prov_string_obs,
+                self.indexes.str_prov,
             )
         });
-        self.indexes.byte_views = byte_views;
-        self.indexes.heap = heap;
-        self.indexes.plain_box_only = plain_box_only;
         // Effects-summary coverage (phase 5, W5b): analysis only, stderr only, computed on demand.
         if std::env::var("RCGJS_SUMMARY_REPORT").is_ok_and(|value| value == "1") {
             crate::analysis::effects::print_report(self.table, &pristine_funcs);
@@ -632,48 +666,34 @@ impl<'a> LaneDriver<'a> {
                 self.opts.is_optimized().then_some(&mut table_undo),
             )
         });
-        if self.indexes.fat_str && !self.indexes.str_prov_string_obs {
-            let post_prov = crate::analysis::str_provenance::analyze_plan(
+        self.refresh_str_prov_string_obs(&funcs, &empty_native_bodies);
+        self.indexes.heap_state = crate::profile::time("lane.B1.heap_pre_repr", || {
+            refresh_heap_analyses(
                 self.table,
                 &funcs,
                 &empty_native_bodies,
-                &self.opts.roots,
-            );
-            self.indexes.str_prov_string_obs |= post_prov.string_provenance_observed;
-        }
-        let (byte_views, heap, plain_box_only) =
-            crate::profile::time("lane.B1.heap_pre_repr", || {
-                refresh_heap_analyses(
-                    self.table,
-                    &funcs,
-                    &empty_native_bodies,
-                    self.opts,
-                    &stage_a.enum_plan,
-                    self.indexes.fat_str,
-                    self.indexes.str_prov_string_obs,
-                )
-            });
-        self.indexes.byte_views = byte_views;
-        self.indexes.heap = heap;
-        self.indexes.plain_box_only = plain_box_only;
-        let mut pre_repr_native_string = self.indexes.heap.native_string_enabled;
-        let mut pre_repr_native_vec = self.indexes.heap.native_vec_enabled;
+                self.opts,
+                &stage_a.enum_plan,
+                self.indexes.str_prov,
+            )
+        });
+        let mut pre_repr_native_modes = NativeContainerModes::from_heap(self.indexes.heap());
 
         // Phase B1: whole-type native container lowering (`Box<T, Global>` drop-glue elision and
         // order-unobserved `BTreeMap<K, V, Global>` -> JS `Map`).
-        let repr_ran = self.opts.analyzes(OptimizerPass::NativeRepresentations);
+        let repr_ran = self.opts.applies(OptimizerPass::NativeRepresentations);
         let mut repr = if repr_ran {
             let repr_live = crate::analysis::heap::filter_live_for_repr(
                 self.table,
                 &funcs,
                 &self.live,
                 self.opts,
-                &self.indexes.heap,
+                self.indexes.heap(),
             );
             let repr_cx = crate::plan::native_types::ReprCx {
                 opts: self.opts,
                 drop_glue: &self.indexes.drop_glue,
-                heap: &self.indexes.heap,
+                heap: self.indexes.heap(),
             };
             crate::profile::time("lane.B1.native_types", || {
                 crate::plan::native_types::plan_and_commit(self.table, &funcs, &repr_live, &repr_cx)
@@ -681,19 +701,15 @@ impl<'a> LaneDriver<'a> {
         } else {
             ReprOutcome::default()
         };
-        if self.opts.analyzes(OptimizerPass::AstDce) {
+        let mut effects_stale = false;
+        if self.opts.applies(OptimizerPass::AstDce) {
             let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
-                crate::opt::prune_drops::run(self.table, &mut funcs, &self.indexes.heap)
+                crate::opt::prune_drops::run(self.table, &mut funcs, self.indexes.heap())
             });
             if let Some(cache) = o_cache.as_mut() {
                 cache.mark_dirty(pruned_drops);
             }
-            let mut excluded: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
-            for name in repr.bodies.keys() {
-                if let Some(entry) = funcs.remove(name) {
-                    excluded.insert(name.clone(), entry);
-                }
-            }
+            let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
             let ctx = self.indexes.o_group_ctx();
             let post_o = crate::profile::time("lane.O.post_repr", || {
                 o_group_with_cache(
@@ -708,52 +724,45 @@ impl<'a> LaneDriver<'a> {
             });
             merge_o_stats(&mut o_stats, post_o);
             let post_pruned_drops =
-                crate::opt::prune_drops::run(self.table, &mut funcs, &self.indexes.heap);
-            if !post_pruned_drops.is_empty() && crate::opt::pipeline::OPass::Dce.enabled() {
-                let pruned = crate::profile::time("lane.B1.post_prune_invoke", || {
-                    crate::opt::prune_invoke::run_checked(
-                        self.table,
-                        &mut funcs,
-                        &self.live,
-                        &self.opts.roots,
-                    )
-                });
-                o_stats.witnesses_recorded += pruned.witnesses_recorded;
-                o_stats.witnesses_failed += pruned.witnesses_failed;
+                crate::opt::prune_drops::run(self.table, &mut funcs, self.indexes.heap());
+            if !post_pruned_drops.is_empty() {
+                effects_stale = true;
+                if crate::opt::pipeline::OPass::Dce.enabled() {
+                    let pruned = crate::profile::time("lane.B1.post_prune_invoke", || {
+                        crate::opt::prune_invoke::run_checked(
+                            self.table,
+                            &mut funcs,
+                            &self.live,
+                            &self.opts.roots,
+                        )
+                    });
+                    o_stats.witnesses_recorded += pruned.witnesses_recorded;
+                    o_stats.witnesses_failed += pruned.witnesses_failed;
+                }
             }
             funcs.extend(excluded);
         }
-        if self.indexes.fat_str && !self.indexes.str_prov_string_obs {
-            let post_prov = crate::analysis::str_provenance::analyze_plan(
-                self.table,
-                &funcs,
-                &repr.bodies,
-                &self.opts.roots,
-            );
-            self.indexes.str_prov_string_obs |= post_prov.string_provenance_observed;
-        }
-        let pre_refresh_heap = self.indexes.heap.clone();
-        if repr_ran && (!pre_repr_native_string || !pre_repr_native_vec) {
+        self.refresh_str_prov_string_obs(&funcs, &repr.bodies);
+        let pre_refresh_heap = self.indexes.heap().clone();
+        if repr_ran && pre_repr_native_modes.can_upgrade() {
             // Post-repr Phase O (`allow_std_post_repr = true`) can inline and prune cold stdlib
             // fallback paths (e.g. `from_iter_in_place` -> `needs_realloc() == false` ->
             // `Global::shrink_impl_runtime`), unlocking `native_string_enabled` /
             // `native_vec_enabled`. Re-emit `repr.bodies` against the upgraded `HeapPlan` when
             // that happens so native bodies and lowered items stay in lockstep instead of clamping
             // the post-O upgrade back down to the stale pre-repr flags.
-            let (_, post_o_heap, _) = crate::profile::time("lane.B1.heap_post_o_check", || {
+            let post_o_heap = crate::profile::time("lane.B1.heap_post_o_check", || {
                 refresh_heap_analyses(
                     self.table,
                     &funcs,
                     &repr.bodies,
                     self.opts,
                     &stage_a.enum_plan,
-                    self.indexes.fat_str,
-                    self.indexes.str_prov_string_obs,
+                    self.indexes.str_prov,
                 )
-            });
-            let upgraded = (post_o_heap.native_string_enabled && !pre_repr_native_string)
-                || (post_o_heap.native_vec_enabled && !pre_repr_native_vec);
-            if upgraded {
+            })
+            .heap;
+            if pre_repr_native_modes.is_upgraded_by(&post_o_heap) {
                 let repr_live = crate::analysis::heap::filter_live_for_repr(
                     self.table,
                     &funcs,
@@ -771,21 +780,19 @@ impl<'a> LaneDriver<'a> {
                         self.table, &funcs, &repr_live, &repr_cx,
                     )
                 });
-                let (_, verify_heap, _) = refresh_heap_analyses(
+                let verify_heap = refresh_heap_analyses(
                     self.table,
                     &funcs,
                     &new_repr.bodies,
                     self.opts,
                     &stage_a.enum_plan,
-                    self.indexes.fat_str,
-                    self.indexes.str_prov_string_obs,
-                );
-                if verify_heap.native_string_enabled == post_o_heap.native_string_enabled
-                    && verify_heap.native_vec_enabled == post_o_heap.native_vec_enabled
-                {
+                    self.indexes.str_prov,
+                )
+                .heap;
+                let upgraded_modes = NativeContainerModes::from_heap(&post_o_heap);
+                if NativeContainerModes::from_heap(&verify_heap) == upgraded_modes {
                     repr = new_repr;
-                    pre_repr_native_string = post_o_heap.native_string_enabled;
-                    pre_repr_native_vec = post_o_heap.native_vec_enabled;
+                    pre_repr_native_modes = upgraded_modes;
                 }
             }
         }
@@ -794,51 +801,34 @@ impl<'a> LaneDriver<'a> {
                 &funcs,
                 &repr.bodies,
                 &stage_a.enum_plan,
-                pre_repr_native_string,
-                pre_repr_native_vec,
+                pre_repr_native_modes,
             );
         });
-        if self.opts.analyzes(OptimizerPass::AstDce) && self.indexes.heap != pre_refresh_heap {
+        if self.opts.applies(OptimizerPass::AstDce) && self.indexes.heap() != &pre_refresh_heap {
             let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
             let refreshed_drops =
-                crate::opt::prune_drops::run(self.table, &mut funcs, &self.indexes.heap);
-            if !refreshed_drops.is_empty() && crate::opt::pipeline::OPass::Dce.enabled() {
-                let pruned = crate::profile::time("lane.B1.refreshed_prune_invoke", || {
-                    crate::opt::prune_invoke::run_checked(
-                        self.table,
-                        &mut funcs,
-                        &self.live,
-                        &self.opts.roots,
-                    )
-                });
-                o_stats.witnesses_recorded += pruned.witnesses_recorded;
-                o_stats.witnesses_failed += pruned.witnesses_failed;
+                crate::opt::prune_drops::run(self.table, &mut funcs, self.indexes.heap());
+            if !refreshed_drops.is_empty() {
+                effects_stale = true;
+                if crate::opt::pipeline::OPass::Dce.enabled() {
+                    let pruned = crate::profile::time("lane.B1.refreshed_prune_invoke", || {
+                        crate::opt::prune_invoke::run_checked(
+                            self.table,
+                            &mut funcs,
+                            &self.live,
+                            &self.opts.roots,
+                        )
+                    });
+                    o_stats.witnesses_recorded += pruned.witnesses_recorded;
+                    o_stats.witnesses_failed += pruned.witnesses_failed;
+                }
             }
             funcs.extend(excluded);
         }
 
-        let fast_direct_bytes = self.indexes.heap.typed_heap_enabled
-            && !self.indexes.heap.non_rc_raw_alloc_reachable
-            && !self.indexes.byte_views.raw_byte_derefs;
-        let region_plan = if self.indexes.fat_str
-            && self.opts.is_optimized()
-            && crate::lower::bstr::enabled_for(self.opts)
-            && !crate::lower::js::pass_disabled("bstr_opt")
-        {
-            crate::profile::time("lane.B1.fat_region_plan", || {
-                crate::analysis::str_provenance::compute_fat_region(
-                    self.table,
-                    &funcs,
-                    &repr.bodies,
-                    &self.indexes.vtables,
-                    &self.opts.roots,
-                    self.indexes.heap.native_string_enabled,
-                    fast_direct_bytes,
-                )
-            })
-        } else {
-            crate::analysis::str_provenance::FatStrRegion::default()
-        };
+        let region_plan = crate::profile::time("lane.B1.fat_region_plan", || {
+            self.compute_fat_region_plan(&funcs, &repr.bodies)
+        });
 
         // Universal `NativeString` call-site format kernel (`format!`/`write!`/`writeln!`): runs
         // once `heap.native_string_enabled` is finalized after post-repr inlining and before
@@ -847,8 +837,8 @@ impl<'a> LaneDriver<'a> {
         // Under whole-program `fat_str = true`, skipped; under region-scoped `fat_str`, runs on
         // all non-fat (`!R`) functions while skipping `R` functions.
         if self.opts.is_optimized()
-            && self.indexes.heap.native_string_enabled
-            && (!self.indexes.fat_str || region_plan.enabled)
+            && self.indexes.heap().native_string_enabled
+            && (!self.indexes.fat_str() || region_plan.enabled)
         {
             let mut skip_bodies: BTreeSet<JsName> = repr.bodies.keys().cloned().collect();
             if region_plan.enabled {
@@ -865,7 +855,8 @@ impl<'a> LaneDriver<'a> {
                 )
             });
             if !fmt_touched.is_empty() {
-                if self.opts.analyzes(OptimizerPass::AstDce)
+                effects_stale = true;
+                if self.opts.applies(OptimizerPass::AstDce)
                     && crate::opt::pipeline::OPass::Dce.enabled()
                 {
                     let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
@@ -888,8 +879,7 @@ impl<'a> LaneDriver<'a> {
                     &funcs,
                     &repr.bodies,
                     &stage_a.enum_plan,
-                    pre_repr_native_string,
-                    pre_repr_native_vec,
+                    pre_repr_native_modes,
                 );
                 repr.touched.extend(fmt_touched);
             }
@@ -903,6 +893,9 @@ impl<'a> LaneDriver<'a> {
                 self.opts.is_optimized().then_some(&mut table_undo),
             )
         });
+        if !fat_region.added_items.is_empty() {
+            effects_stale = true;
+        }
         let (effects, o_range_asserts, o_range_comparisons) =
             o_cache.map_or((None, 0, 0), |cache| {
                 let (summaries, asserts, comps) = cache.into_effects_and_range();
@@ -914,754 +907,81 @@ impl<'a> LaneDriver<'a> {
             table_undo,
             o_stats,
             effects,
+            effects_stale,
             o_range_asserts,
             o_range_comparisons,
             repr_ran,
             repr,
-            pre_repr_native_string,
-            pre_repr_native_vec,
+            pre_repr_native_modes,
             fat_str_opt,
             fat_region,
         }
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "region cloning, vtable remapping, entry adapters, and fast fat-slice bridges"
-    )]
+    fn refresh_str_prov_string_obs(
+        &mut self,
+        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        native_bodies: &BTreeMap<JsName, NativeBody>,
+    ) {
+        if self.indexes.str_prov.is_fat_decoupled() {
+            let post_prov = crate::analysis::str_provenance::analyze_plan(
+                self.table,
+                funcs,
+                native_bodies,
+                &self.opts.roots,
+            );
+            self.indexes
+                .str_prov
+                .observe_string_provenance(post_prov.string_provenance_observed);
+        }
+    }
+
+    fn compute_fat_region_plan(
+        &self,
+        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        repr_bodies: &BTreeMap<JsName, NativeBody>,
+    ) -> crate::analysis::str_provenance::FatStrRegion {
+        if self.indexes.fat_str()
+            && self.opts.is_optimized()
+            && crate::lower::bstr::enabled_for(self.opts)
+            && !crate::lower::js::pass_disabled("bstr_opt")
+        {
+            crate::analysis::str_provenance::compute_fat_region(
+                self.table,
+                funcs,
+                repr_bodies,
+                &self.indexes.vtables,
+                &self.opts.roots,
+                self.indexes.heap().native_string_enabled,
+                self.indexes.fast_direct_bytes(),
+            )
+        } else {
+            crate::analysis::str_provenance::FatStrRegion::default()
+        }
+    }
+
     fn install_fat_region_and_bodies(
         &mut self,
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         repr_bodies: &mut BTreeMap<JsName, NativeBody>,
         region_plan: &crate::analysis::str_provenance::FatStrRegion,
-        mut table_undo: Option<&mut TableUndoLog>,
+        table_undo: Option<&mut TableUndoLog>,
     ) -> (InstalledFatRegion, FatStrOptCtx) {
-        if !self.indexes.fat_str
-            || !self.opts.is_optimized()
-            || !crate::lower::bstr::enabled_for(self.opts)
-            || crate::lower::js::pass_disabled("bstr_opt")
-        {
-            return (InstalledFatRegion::default(), FatStrOptCtx::default());
-        }
-        let mut installed = InstalledFatRegion::default();
-        let mut opt_ctx = FatStrOptCtx::default();
-        let mut next_hash: u64 = 1;
-
-        // 0. If region-scoped `fat_str` is enabled, install `$fstr` clones for shared downward
-        //    callees, clone shared `&str`-carrying vtables, install `$b2f` entry adapters, and
-        //    retarget `R` calls/drops to the `$fstr` clones.
-        if region_plan.enabled {
-            installed.enabled = true;
-            installed
-                .fat_items
-                .extend(region_plan.fat_only.iter().cloned());
-            installed
-                .fat_items
-                .extend(region_plan.fat_statics.iter().cloned());
-            installed
-                .fat_items
-                .extend(region_plan.fat_only_vtables.iter().cloned());
-
-            // Allocate unique `$fstr` clone names and synthetic `ItemId`s (`crate_id = u64::MAX - 2`).
-            let mut clone_name_map: BTreeMap<JsName, (JsName, ItemId)> = BTreeMap::new();
-            let mut orig_id_to_clone: BTreeMap<ItemId, (JsName, ItemId)> = BTreeMap::new();
-            for orig_name in &region_plan.shared_clones {
-                let Some(orig_item) = self.table.get(orig_name).cloned() else {
-                    continue;
-                };
-                let Some(Ok(orig_func)) = funcs.get(orig_name).cloned() else {
-                    continue;
-                };
-                let mut clone_name = JsName::new(format!("{}$fstr", orig_name.as_str()));
-                while self.table.contains_key(&clone_name) || self.defined.contains(&clone_name) {
-                    next_hash += 1;
-                    clone_name = JsName::new(format!("{}$fstr{next_hash}", orig_name.as_str()));
-                }
-                let synth_id = loop {
-                    let id = ItemId {
-                        definition: DefinitionId {
-                            crate_id: u64::MAX - 2,
-                            local_hash: next_hash,
-                        },
-                        instantiation: 0,
-                    };
-                    next_hash += 1;
-                    if !self.indexes.items.contains_key(&id) {
-                        break id;
-                    }
-                };
-                let orig_id = orig_func.item;
-                let mut cloned_item =
-                    crate::plan::native_types::clone_link_item(orig_item, &clone_name);
-                if let Some(body) = cloned_item.jir.body.as_mut() {
-                    body.item = synth_id;
-                }
-                if let Some(summary) = cloned_item.jir.summary.as_mut() {
-                    summary.key.item = Some(synth_id);
-                }
-                let mut cloned_func = orig_func;
-                cloned_func.item = synth_id;
-                if let Some(orig_entry) = self.indexes.items.get(&orig_id).cloned() {
-                    let mut entry = orig_entry;
-                    entry.name = clone_name.as_str().to_owned();
-                    self.indexes.items.insert(synth_id, entry);
-                    installed.added_item_ids.push(synth_id);
-                }
-                self.table.insert(clone_name.clone(), cloned_item);
-                funcs.insert(clone_name.clone(), Ok(cloned_func));
-                installed.fat_items.insert(clone_name.clone());
-                installed.added_items.insert(clone_name.clone());
-                installed
-                    .fat_call_retargets
-                    .insert(synth_id, clone_name.clone());
-                opt_ctx.vtable_remaps.insert(
-                    orig_name.as_str().to_owned(),
-                    clone_name.as_str().to_owned(),
-                );
-                clone_name_map.insert(orig_name.clone(), (clone_name.clone(), synth_id));
-                orig_id_to_clone.insert(orig_id, (clone_name, synth_id));
-            }
-
-            // Allocate `$fstr` clones for shared `&str`-carrying vtables.
-            let mut vtable_clone_names: BTreeMap<JsName, JsName> = BTreeMap::new();
-            for vt_name in &region_plan.shared_vtables {
-                let mut clone_vt = JsName::new(format!("{}$fstr", vt_name.as_str()));
-                while self.table.contains_key(&clone_vt) || self.defined.contains(&clone_vt) {
-                    next_hash += 1;
-                    clone_vt = JsName::new(format!("{}$fstr{next_hash}", vt_name.as_str()));
-                }
-                vtable_clone_names.insert(vt_name.clone(), clone_vt.clone());
-                opt_ctx
-                    .vtable_remaps
-                    .insert(vt_name.as_str().to_owned(), clone_vt.as_str().to_owned());
-            }
-
-            let remap_vtable_item = |vt_item: &mut LinkItem| {
-                let Some(orig_interns) = vt_item.jir.interns().cloned() else {
-                    return;
-                };
-                let mut new_interns = orig_interns;
-                let mut changed = false;
-                if let Some(body) = vt_item.jir.body.as_mut() {
-                    if let BodyKind::Vtable { entries, .. } = &mut body.kind {
-                        for entry in entries {
-                            match entry {
-                                VtableEntry::Method(d) | VtableEntry::Drop(Some(d)) => {
-                                    if let Some(mname) =
-                                        new_interns.str(d.link_name).map(str::to_owned)
-                                    {
-                                        let key = JsName::new(mname);
-                                        if let Some((clone_n, clone_id)) = clone_name_map.get(&key)
-                                        {
-                                            d.item = *clone_id;
-                                            d.link_name = new_interns.intern_str(clone_n.as_str());
-                                            changed = true;
-                                        }
-                                    }
-                                }
-                                VtableEntry::TraitVPtr(sv) => {
-                                    if let Some(sname) = new_interns.str(*sv).map(str::to_owned) {
-                                        let key = JsName::new(sname);
-                                        if let Some(clone_sv) = vtable_clone_names.get(&key) {
-                                            *sv = new_interns.intern_str(clone_sv.as_str());
-                                            changed = true;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                if changed {
-                    vt_item.jir.use_shared_interns(Arc::new(new_interns));
-                }
-            };
-
-            // Remap `fat_only_vtables` in place in `self.table`.
-            for vt_name in &region_plan.fat_only_vtables {
-                if let Some(vt_item) = self.table.get_mut(vt_name) {
-                    if let Some(log) = table_undo.as_deref_mut() {
-                        log.record_body(vt_name, vt_item.jir.body.clone());
-                    }
-                    remap_vtable_item(vt_item);
-                }
-            }
-
-            // Clone and remap `shared_vtables` into `self.table` and build `fat_vtables` index.
-            if !vtable_clone_names.is_empty() {
-                let mut fat_vt_idx = self.indexes.vtables.clone();
-                for (orig_vt, clone_vt) in &vtable_clone_names {
-                    if let Some(orig_item) = self.table.get(orig_vt).cloned() {
-                        let mut cloned_vt =
-                            crate::plan::native_types::clone_link_item(orig_item, clone_vt);
-                        remap_vtable_item(&mut cloned_vt);
-                        if let Some(BodyKind::Vtable {
-                            concrete,
-                            trait_ref,
-                            ..
-                        }) = cloned_vt.jir.body.as_ref().map(|b| &b.kind)
-                        {
-                            fat_vt_idx
-                                .insert((*concrete, *trait_ref), clone_vt.as_str().to_owned());
-                        }
-                        self.table.insert(clone_vt.clone(), cloned_vt);
-                        installed.fat_items.insert(clone_vt.clone());
-                        installed.added_items.insert(clone_vt.clone());
-                    }
-                }
-                installed.fat_vtables = Some(fat_vt_idx);
-            }
-
-            // Install thin `$f2b` downward exit adapters for large shared single-`&str`-param
-            // callees kept in `!R` (`fat_str = false`).
-            for (exit_name, &str_param_idx) in &region_plan.exit_str_params {
-                let Some(exit_item) = self.table.get(exit_name).cloned() else {
-                    continue;
-                };
-                let Some(Ok(exit_func)) = funcs.get(exit_name) else {
-                    continue;
-                };
-                let exit_id = exit_func.item;
-                let param_count = exit_func.sig.arguments.len();
-                let has_loc = exit_func.sig.abi.caller_location;
-                let mut adapter_name = JsName::new(format!("{}$f2b", exit_name.as_str()));
-                while self.table.contains_key(&adapter_name) || self.defined.contains(&adapter_name)
-                {
-                    next_hash += 1;
-                    adapter_name = JsName::new(format!("{}$f2b{next_hash}", exit_name.as_str()));
-                }
-                let synth_id = loop {
-                    let id = ItemId {
-                        definition: DefinitionId {
-                            crate_id: u64::MAX - 2,
-                            local_hash: next_hash,
-                        },
-                        instantiation: 0,
-                    };
-                    next_hash += 1;
-                    if !self.indexes.items.contains_key(&id) {
-                        break id;
-                    }
-                };
-                let mut params: Vec<String> = (0..param_count).map(|i| format!("$p{i}")).collect();
-                let mut call_args: Vec<jsast::Expr> = (0..param_count)
-                    .map(|i| {
-                        let p = jsast::id(format!("$p{i}"));
-                        if i == str_param_idx {
-                            jsast::cond(
-                                jsast::binary(
-                                    jsast::BinOp::StrictEq,
-                                    jsast::member(p.clone(), rcgjs_object::ptr::LEN),
-                                    jsast::num(0),
-                                ),
-                                jsast::string(""),
-                                jsast::rt_call(
-                                    "bstr_of",
-                                    vec![
-                                        jsast::member(p.clone(), rcgjs_object::ptr::BUF),
-                                        jsast::member(p.clone(), rcgjs_object::ptr::OFF),
-                                        jsast::member(p, rcgjs_object::ptr::LEN),
-                                    ],
-                                ),
-                            )
-                        } else {
-                            p
-                        }
-                    })
-                    .collect();
-                if has_loc {
-                    params.push("$loc".to_owned());
-                    call_args.push(jsast::id("$loc"));
-                }
-                let adapter_body = NativeBody {
-                    parameters: params,
-                    statements: vec![jsast::ret(jsast::call(
-                        jsast::id(exit_name.as_str()),
-                        call_args,
-                    ))],
-                };
-                let mut adapter_item =
-                    crate::plan::native_types::clone_link_item(exit_item, &adapter_name);
-                if let Some(body) = adapter_item.jir.body.as_mut() {
-                    body.item = synth_id;
-                }
-                if let Some(summary) = adapter_item.jir.summary.as_mut() {
-                    summary.key.item = Some(synth_id);
-                }
-                if let Some(mut entry) = self.indexes.items.get(&exit_id).cloned() {
-                    entry.name = adapter_name.as_str().to_owned();
-                    entry.standard = None;
-                    self.indexes.items.insert(synth_id, entry);
-                    installed.added_item_ids.push(synth_id);
-                }
-                self.table.insert(adapter_name.clone(), adapter_item);
-                repr_bodies.insert(adapter_name.clone(), adapter_body);
-                installed.fat_items.insert(adapter_name.clone());
-                installed.added_items.insert(adapter_name.clone());
-                installed
-                    .fat_call_retargets
-                    .insert(synth_id, adapter_name.clone());
-                installed.abi_excluded_ids.insert(exit_id);
-                installed.abi_excluded_ids.insert(synth_id);
-                clone_name_map.insert(exit_name.clone(), (adapter_name.clone(), synth_id));
-                orig_id_to_clone.insert(exit_id, (adapter_name, synth_id));
-            }
-
-            // Retarget direct calls and drops inside all `fat_items` functions from `orig_id`
-            // (or `orig_name`) -> `clone_id` so `fat_items` exclusively call `$fstr` clones and
-            // `$f2b` exit adapters.
-            if !clone_name_map.is_empty() {
-                for fname in &installed.fat_items {
-                    let Some(Ok(func)) = funcs.get_mut(fname) else {
-                        continue;
-                    };
-                    let Some(interns) = self.table.get(fname).and_then(|i| i.jir.interns()) else {
-                        continue;
-                    };
-                    for block in &mut func.blocks {
-                        for op in block.all_ops_mut() {
-                            match &mut op.kind {
-                                OpKind::Call {
-                                    callee: Callee::Direct { item, link_name },
-                                    ..
-                                }
-                                | OpKind::Drop {
-                                    glue: DropGlue::Direct { item, link_name },
-                                    ..
-                                } => {
-                                    if let Some(&(_, clone_id)) = orig_id_to_clone.get(item) {
-                                        *item = clone_id;
-                                    } else if let Some(target_str) = interns.str(*link_name) {
-                                        if let Some(&(_, clone_id)) = clone_name_map.get(target_str)
-                                        {
-                                            *item = clone_id;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Install thin `$b2f` boundary entry adapters for any `!R -> R` entry with 1 `&str` param.
-            for (entry_name, &str_param_idx) in &region_plan.entry_str_params {
-                let Some(entry_item) = self.table.get(entry_name).cloned() else {
-                    continue;
-                };
-                let Some(Ok(entry_func)) = funcs.get(entry_name) else {
-                    continue;
-                };
-                let entry_id = entry_func.item;
-                let param_count = entry_func.sig.arguments.len();
-                let has_loc = entry_func.sig.abi.caller_location;
-                let mut adapter_name = JsName::new(format!("{}$b2f", entry_name.as_str()));
-                while self.table.contains_key(&adapter_name) || self.defined.contains(&adapter_name)
-                {
-                    next_hash += 1;
-                    adapter_name = JsName::new(format!("{}$b2f{next_hash}", entry_name.as_str()));
-                }
-                let mut params: Vec<String> = (0..param_count).map(|i| format!("$p{i}")).collect();
-                let mut call_args: Vec<jsast::Expr> = (0..param_count)
-                    .map(|i| {
-                        let p = jsast::id(format!("$p{i}"));
-                        if i == str_param_idx {
-                            jsast::rt_call("bstr_bytes", vec![p])
-                        } else {
-                            p
-                        }
-                    })
-                    .collect();
-                if has_loc {
-                    params.push("$loc".to_owned());
-                    call_args.push(jsast::id("$loc"));
-                }
-                let adapter_body = NativeBody {
-                    parameters: params,
-                    statements: vec![jsast::ret(jsast::call(
-                        jsast::id(entry_name.as_str()),
-                        call_args,
-                    ))],
-                };
-                let adapter_item =
-                    crate::plan::native_types::clone_link_item(entry_item, &adapter_name);
-                self.table.insert(adapter_name.clone(), adapter_item);
-                repr_bodies.insert(adapter_name.clone(), adapter_body);
-                installed.fat_items.insert(adapter_name.clone());
-                installed.added_items.insert(adapter_name.clone());
-                installed.bstr_call_retargets.insert(entry_id, adapter_name);
-                installed.abi_excluded_ids.insert(entry_id);
-            }
-        }
-
-        // 1. Align `NativeMap` `KeyLowering::FatStrRef` lookups with `{ s: byteString, cap }`
-        //    `NativeString` keys so non-ASCII keys match identically.
-        if self.indexes.heap.native_string_enabled {
-            for body in repr_bodies.values_mut() {
-                crate::lower::bstr::rewrite_bytes_str_to_bstr_of(&mut body.statements);
-            }
-        }
-
-        // 1b. Record authenticated `core::char::encode_utf8_raw*` names (and `$fstr` clones)
-        //     for constant-char `starts_with`/`ends_with`/`eq` folding inside `fat_str` items.
-        for (id, entry) in &self.indexes.items {
-            if !entry.is_core {
-                continue;
-            }
-            let is_encode_utf8 = entry
-                .name
-                .starts_with("core$char$methods$encode_utf8_raw$h")
-                || entry
-                    .name
-                    .starts_with("core$char$methods$encode_utf8_raw_unchecked$h")
-                || entry.name.starts_with("core$char$encode_utf8_raw$h")
-                || entry
-                    .name
-                    .starts_with("core$char$encode_utf8_raw_unchecked$h")
-                || entry.name.starts_with("core$char$methods$encode_utf8$h");
-            if is_encode_utf8 {
-                let _ = id;
-                opt_ctx.encode_utf8.insert(entry.name.clone());
-                if let Some(cloned) = opt_ctx.vtable_remaps.get(&entry.name).cloned() {
-                    opt_ctx.encode_utf8.insert(cloned);
-                }
-            }
-        }
-
-        // Helper for region-scoped mode: allocate a dedicated `$fstr` `NativeBody` clone so `!R`
-        // callers never invoke a fat-slice body while `R` callers retarget cleanly to the clone.
-        let mut fat_std_name_retargets: BTreeMap<JsName, ItemId> = BTreeMap::new();
-        let mut fat_std_id_retargets: BTreeMap<ItemId, ItemId> = BTreeMap::new();
-
-        // 2. Install fast `Uint8Array` fat-slice `NativeBody`s for all live `is_fast_str_op()`
-        //    items when Tier A typed heap is active and raw byte views are absent.
-        let fast_direct_bytes = self.indexes.heap.typed_heap_enabled
-            && !self.indexes.heap.non_rc_raw_alloc_reachable
-            && !self.indexes.byte_views.raw_byte_derefs;
-        opt_ctx.fast_direct_bytes = fast_direct_bytes;
-        let offered_set: BTreeSet<JsName> = self.names.iter().cloned().collect();
-        if fast_direct_bytes {
-            let mut fast_ops = Vec::new();
-            for (name, item) in self.table.iter() {
-                if !self.live.contains(name)
-                    || !offered_set.contains(name)
-                    || repr_bodies.contains_key(name)
-                {
-                    continue;
-                }
-                let Some(body) = item.jir.body.as_ref() else {
-                    continue;
-                };
-                let BodySemantic::Standard(op) = body.semantic else {
-                    continue;
-                };
-                if !op.is_fast_str_op() {
-                    continue;
-                }
-                if let Some((native_body, cmp_variants)) =
-                    build_fat_str_fast_op_body(op, item, body)
-                {
-                    fast_ops.push((name.clone(), body.item, op, native_body, cmp_variants));
-                }
-            }
-            for (name, orig_id, op, native_body, cmp_variants) in fast_ops {
-                let installed_name = if installed.enabled {
-                    let Some(orig_item) = self.table.get(&name).cloned() else {
-                        continue;
-                    };
-                    let mut clone_name = JsName::new(format!("{}$fstr", name.as_str()));
-                    while self.table.contains_key(&clone_name) || self.defined.contains(&clone_name)
-                    {
-                        next_hash += 1;
-                        clone_name = JsName::new(format!("{}$fstr{next_hash}", name.as_str()));
-                    }
-                    let synth_id = loop {
-                        let id = ItemId {
-                            definition: DefinitionId {
-                                crate_id: u64::MAX - 2,
-                                local_hash: next_hash,
-                            },
-                            instantiation: 0,
-                        };
-                        next_hash += 1;
-                        if !self.indexes.items.contains_key(&id) {
-                            break id;
-                        }
-                    };
-                    let mut cloned_item =
-                        crate::plan::native_types::clone_link_item(orig_item, &clone_name);
-                    if let Some(body) = cloned_item.jir.body.as_mut() {
-                        body.item = synth_id;
-                    }
-                    if let Some(summary) = cloned_item.jir.summary.as_mut() {
-                        summary.key.item = Some(synth_id);
-                    }
-                    if let Some(mut entry) = self.indexes.items.get(&orig_id).cloned() {
-                        entry.name = clone_name.as_str().to_owned();
-                        entry.standard = None;
-                        self.indexes.items.insert(synth_id, entry);
-                        installed.added_item_ids.push(synth_id);
-                    }
-                    self.table.insert(clone_name.clone(), cloned_item);
-                    repr_bodies.insert(clone_name.clone(), native_body);
-                    installed.fat_items.insert(clone_name.clone());
-                    installed.added_items.insert(clone_name.clone());
-                    installed
-                        .fat_call_retargets
-                        .insert(synth_id, clone_name.clone());
-                    installed.abi_excluded_ids.insert(synth_id);
-                    fat_std_name_retargets.insert(name, synth_id);
-                    fat_std_id_retargets.insert(orig_id, synth_id);
-                    clone_name
-                } else {
-                    repr_bodies.insert(name.clone(), native_body);
-                    name
-                };
-                match op {
-                    StandardOperation::BstrEq => {
-                        opt_ctx.str_eq.insert(installed_name.as_str().to_owned());
-                    }
-                    StandardOperation::BstrCmp => {
-                        if let Some(variants) = cmp_variants {
-                            opt_ctx
-                                .str_cmp
-                                .insert(installed_name.as_str().to_owned(), variants);
-                        }
-                    }
-                    StandardOperation::BstrStartsWith => {
-                        opt_ctx
-                            .str_starts_with
-                            .insert(installed_name.as_str().to_owned());
-                    }
-                    StandardOperation::BstrEndsWith => {
-                        opt_ctx
-                            .str_ends_with
-                            .insert(installed_name.as_str().to_owned());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // 3. Bridge the 10 `&str`-crossing `NativeString` operations inside `fat_str = true`
-        //    functions (`fat_items` when region-scoped, or all functions when whole-program):
-        //    in region-scoped mode, install dedicated `$fstr` bridge `NativeBody`s and retarget
-        //    calls inside `fat_items` while leaving `!R` untouched; in whole-program mode,
-        //    install directly on the callee items.
-        if self.indexes.heap.native_string_enabled {
-            let mut bridge_targets: BTreeMap<JsName, StandardOperation> = BTreeMap::new();
-            let mut unbridgeable = false;
-            if !installed.enabled {
-                for (name, item) in self.table.iter() {
-                    if !self.live.contains(name) || !offered_set.contains(name) {
-                        continue;
-                    }
-                    if let Some(BodySemantic::Standard(op)) =
-                        item.jir.body.as_ref().map(|b| b.semantic)
-                    {
-                        if is_fat_str_bridged_nstr_op(op) {
-                            bridge_targets.insert(name.clone(), op);
-                        }
-                    }
-                }
-            }
-            for (fname, entry) in funcs.iter() {
-                if repr_bodies.contains_key(fname)
-                    || (installed.enabled && !installed.fat_items.contains(fname))
-                {
-                    continue;
-                }
-                let Ok(func) = entry else { continue };
-                let Some(interns) = self.table.get(fname).and_then(|item| item.jir.interns())
-                else {
-                    continue;
-                };
-                for block in &func.blocks {
-                    for op in block.all_ops() {
-                        if let OpKind::Call {
-                            callee,
-                            semantic: CallSemantic::Standard(std_op),
-                            ..
-                        } = &op.kind
-                        {
-                            if !is_fat_str_bridged_nstr_op(*std_op) {
-                                continue;
-                            }
-                            let Callee::Direct { link_name, .. } = callee else {
-                                unbridgeable = true;
-                                continue;
-                            };
-                            let Some(target_str) = interns.str(*link_name) else {
-                                unbridgeable = true;
-                                continue;
-                            };
-                            let target_name = JsName::new(target_str.to_owned());
-                            if !offered_set.contains(&target_name)
-                                || !self.table.contains_key(&target_name)
-                            {
-                                unbridgeable = true;
-                                continue;
-                            }
-                            bridge_targets.entry(target_name).or_insert(*std_op);
-                        }
-                    }
-                }
-            }
-            if unbridgeable {
-                // Fail closed if any `&str`-crossing `NativeString` call cannot be routed to a
-                // bridged `NativeBody` (e.g. under partial `lane_only` filtering).
-                self.indexes.heap.native_string_enabled = false;
-            } else {
-                for (target_name, op) in bridge_targets {
-                    let installed_name = if installed.enabled {
-                        let Some(orig_item) = self.table.get(&target_name).cloned() else {
-                            continue;
-                        };
-                        let orig_id = orig_item.jir.body.as_ref().map(|b| b.item);
-                        let mut clone_name = JsName::new(format!("{}$fstr", target_name.as_str()));
-                        while self.table.contains_key(&clone_name)
-                            || self.defined.contains(&clone_name)
-                        {
-                            next_hash += 1;
-                            clone_name =
-                                JsName::new(format!("{}$fstr{next_hash}", target_name.as_str()));
-                        }
-                        let synth_id = loop {
-                            let id = ItemId {
-                                definition: DefinitionId {
-                                    crate_id: u64::MAX - 2,
-                                    local_hash: next_hash,
-                                },
-                                instantiation: 0,
-                            };
-                            next_hash += 1;
-                            if !self.indexes.items.contains_key(&id) {
-                                break id;
-                            }
-                        };
-                        let mut cloned_item =
-                            crate::plan::native_types::clone_link_item(orig_item, &clone_name);
-                        if let Some(body) = cloned_item.jir.body.as_mut() {
-                            body.item = synth_id;
-                        }
-                        if let Some(summary) = cloned_item.jir.summary.as_mut() {
-                            summary.key.item = Some(synth_id);
-                        }
-                        if let Some(oid) = orig_id {
-                            if let Some(mut entry) = self.indexes.items.get(&oid).cloned() {
-                                entry.name = clone_name.as_str().to_owned();
-                                entry.standard = None;
-                                self.indexes.items.insert(synth_id, entry);
-                                installed.added_item_ids.push(synth_id);
-                            }
-                            fat_std_id_retargets.insert(oid, synth_id);
-                        }
-                        self.table.insert(clone_name.clone(), cloned_item);
-                        repr_bodies.insert(clone_name.clone(), build_fat_str_nstr_bridge_body(op));
-                        installed.fat_items.insert(clone_name.clone());
-                        installed.added_items.insert(clone_name.clone());
-                        installed
-                            .fat_call_retargets
-                            .insert(synth_id, clone_name.clone());
-                        installed.abi_excluded_ids.insert(synth_id);
-                        fat_std_name_retargets.insert(target_name, synth_id);
-                        clone_name
-                    } else {
-                        if !repr_bodies.contains_key(&target_name) {
-                            repr_bodies
-                                .insert(target_name.clone(), build_fat_str_nstr_bridge_body(op));
-                        }
-                        target_name
-                    };
-                    match op {
-                        StandardOperation::NativeStrAsStr | StandardOperation::StringAsStr => {
-                            opt_ctx
-                                .nstr_as_str
-                                .insert(installed_name.as_str().to_owned());
-                        }
-                        StandardOperation::NativeStrFromStr => {
-                            opt_ctx
-                                .nstr_from_str
-                                .insert(installed_name.as_str().to_owned());
-                        }
-                        StandardOperation::NativeStrPushStr => {
-                            opt_ctx
-                                .nstr_push_str
-                                .insert(installed_name.as_str().to_owned());
-                        }
-                        _ => {}
-                    }
-                }
-                for (fname, entry) in funcs.iter_mut() {
-                    if repr_bodies.contains_key(fname)
-                        || (installed.enabled && !installed.fat_items.contains(fname))
-                    {
-                        continue;
-                    }
-                    let Ok(func) = entry else { continue };
-                    for block in &mut func.blocks {
-                        for op in block.all_ops_mut() {
-                            if let OpKind::Call { semantic, .. } = &mut op.kind {
-                                if matches!(
-                                    semantic,
-                                    CallSemantic::Standard(std_op)
-                                        if is_fat_str_bridged_nstr_op(*std_op)
-                                ) {
-                                    *semantic = CallSemantic::Ordinary;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Retarget calls inside `fat_items` to the dedicated `$fstr` fast-str and bridge clones.
-        if installed.enabled && !fat_std_name_retargets.is_empty() {
-            for fname in &installed.fat_items {
-                if repr_bodies.contains_key(fname) {
-                    continue;
-                }
-                let Some(Ok(func)) = funcs.get_mut(fname) else {
-                    continue;
-                };
-                let Some(interns) = self.table.get(fname).and_then(|i| i.jir.interns()) else {
-                    continue;
-                };
-                for block in &mut func.blocks {
-                    for op in block.all_ops_mut() {
-                        if let OpKind::Call {
-                            callee: Callee::Direct { item, link_name },
-                            ..
-                        } = &mut op.kind
-                        {
-                            if let Some(&synth_id) = fat_std_id_retargets.get(item) {
-                                *item = synth_id;
-                            } else if let Some(target_str) = interns.str(*link_name) {
-                                if let Some(&synth_id) = fat_std_name_retargets.get(target_str) {
-                                    *item = synth_id;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Register all added region items (`$fstr` clones, vtables, `$b2f` adapters, bridges).
-        if !installed.added_items.is_empty() {
-            for added in &installed.added_items {
-                self.names.push(added.clone());
-                self.defined.insert(added.clone());
-                self.live.insert(added.clone());
-            }
-            self.names.sort();
-            self.names.dedup();
-        }
-
-        (installed, opt_ctx)
+        let fat_str = self.indexes.fat_str();
+        let byte_views = self.indexes.byte_views();
+        let mut env = FatRegionEnv {
+            table: self.table,
+            defined: &mut self.defined,
+            live: &mut self.live,
+            names: &mut self.names,
+            items: &mut self.indexes.items,
+            vtables: &self.indexes.vtables,
+            byte_views,
+            heap: &mut self.indexes.heap_state.heap,
+            fat_str,
+            opts: self.opts,
+        };
+        install_fat_region_and_bodies(&mut env, funcs, repr_bodies, region_plan, table_undo)
     }
 
     fn refresh_heap_post_repr(
@@ -1669,27 +989,22 @@ impl<'a> LaneDriver<'a> {
         funcs: &BTreeMap<JsName, Result<Func, Decline>>,
         repr_bodies: &BTreeMap<JsName, NativeBody>,
         enum_plan: &EnumReprPlan,
-        pre_repr_native_string: bool,
-        pre_repr_native_vec: bool,
+        pre_repr_native_modes: NativeContainerModes,
     ) {
-        let (byte_views, mut heap, plain_box_only) = refresh_heap_analyses(
+        let mut snapshot = refresh_heap_analyses(
             self.table,
             funcs,
             repr_bodies,
             self.opts,
             enum_plan,
-            self.indexes.fat_str,
-            self.indexes.str_prov_string_obs,
+            self.indexes.str_prov,
         );
         if !repr_bodies.is_empty() {
-            // `repr.bodies` were emitted against `pre_repr_native_string` / `pre_repr_native_vec`;
-            // keep the post-repr heap plan in lockstep so native bodies and lowered items agree.
-            heap.native_string_enabled &= pre_repr_native_string;
-            heap.native_vec_enabled &= pre_repr_native_vec;
+            // `repr.bodies` were emitted against `pre_repr_native_modes`; keep the post-repr heap
+            // plan in lockstep so native bodies and lowered items agree.
+            pre_repr_native_modes.clamp_heap(&mut snapshot.heap);
         }
-        self.indexes.byte_views = byte_views;
-        self.indexes.heap = heap;
-        self.indexes.plain_box_only = plain_box_only;
+        self.indexes.heap_state = snapshot;
     }
 
     /// Stage 3: plan and locally cost-screen the Phase B2 flat direct-call ABI and install ABI
@@ -1721,18 +1036,21 @@ impl<'a> LaneDriver<'a> {
             }
         }
         abi_excluded.extend(stage_b1.fat_region.abi_excluded_ids.iter().copied());
+        let precomputed_effects = (!stage_b1.effects_stale)
+            .then_some(stage_b1.effects.as_ref())
+            .flatten();
         let mut plan = if crate::lower::js::pass_disabled("abi_flat") {
             AbiPlan::default()
         } else {
             crate::profile::time("lane.B2.abi_flat", || {
-                crate::plan::abi_flat::plan_excluding_with_fat_str(
+                AbiPlan::plan_with_effects(
                     self.table,
                     &stage_b1.funcs,
                     self.opts,
                     &abi_excluded,
-                    self.indexes.fat_str,
-                    Some(&self.indexes.heap),
+                    self.indexes.op_policy(),
                     Some(&stage_b1.repr.committed_native_types),
+                    precomputed_effects,
                 )
             })
         };
@@ -1773,7 +1091,6 @@ impl<'a> LaneDriver<'a> {
     fn prepare_synthetic_names(
         &mut self,
         plan: &AbiPlan,
-        repr: &ReprOutcome,
         fat_region_enabled: bool,
         table_undo: &mut TableUndoLog,
     ) -> SyntheticNames {
@@ -1783,10 +1100,6 @@ impl<'a> LaneDriver<'a> {
         for register in plan.spill_names() {
             self.defined.insert(register.clone());
             self.live.insert(register.clone());
-        }
-        for const_name in repr.synth_consts.keys() {
-            self.defined.insert(const_name.clone());
-            self.live.insert(const_name.clone());
         }
         if let Some(sentinel) = plan.sentinel_err_name() {
             self.defined.insert(sentinel.clone());
@@ -1808,7 +1121,7 @@ impl<'a> LaneDriver<'a> {
             }
         }
         let mut bstr_const_items = Vec::new();
-        if (!self.indexes.fat_str || fat_region_enabled)
+        if (!self.indexes.fat_str() || fat_region_enabled)
             && crate::lower::bstr::enabled_for(self.opts)
             && !crate::lower::js::pass_disabled("bstr_opt")
         {
@@ -1897,7 +1210,7 @@ impl<'a> LaneDriver<'a> {
                         &stage_b1.repr.bodies,
                         &self.live,
                         self.opts,
-                        &self.indexes.heap,
+                        self.indexes.heap(),
                     ))
                 })
             } else {
@@ -2025,10 +1338,6 @@ impl<'a> LaneDriver<'a> {
         // nothing, so nothing it touched can decline. Each keeps its refusal accounting, so the
         // sidecar still says what was considered on a run that kept none of it.
         stage_b2.plan = stage_b2.plan.emptied();
-        for const_name in stage_b1.repr.synth_consts.keys() {
-            self.defined.remove(const_name);
-            self.live.remove(const_name);
-        }
         stage_b1.repr = stage_b1.repr.emptied();
         for clone in &stage_b2.abi_clone_names {
             self.table.remove(clone);
@@ -2096,7 +1405,7 @@ impl<'a> LaneDriver<'a> {
             self.opts.is_optimized().then_some(&mut stage_b1.table_undo),
         );
         stage_b1.o_stats = retry_o;
-        if self.opts.is_optimized() && self.opts.analyzes(OptimizerPass::AstDce) {
+        if self.opts.applies(OptimizerPass::AstDce) {
             let ctx = self.indexes.o_group_ctx();
             let post_o = o_group_with_cache(
                 self.table,
@@ -2109,64 +1418,30 @@ impl<'a> LaneDriver<'a> {
             );
             merge_o_stats(&mut stage_b1.o_stats, post_o);
         }
-        if self.indexes.fat_str && !self.indexes.str_prov_string_obs {
-            let post_prov = crate::analysis::str_provenance::analyze_plan(
-                self.table,
-                &funcs,
-                &stage_b1.repr.bodies,
-                &self.opts.roots,
-            );
-            self.indexes.str_prov_string_obs |= post_prov.string_provenance_observed;
-        }
+        self.refresh_str_prov_string_obs(&funcs, &stage_b1.repr.bodies);
         let (effects, o_range_asserts, o_range_comparisons) =
             retry_cache.map_or((None, 0, 0), |cache| {
                 let (summaries, asserts, comps) = cache.into_effects_and_range();
                 (Some(summaries), asserts, comps)
             });
         stage_b1.effects = effects;
+        stage_b1.effects_stale = false;
         stage_b1.o_range_asserts = o_range_asserts;
         stage_b1.o_range_comparisons = o_range_comparisons;
-        let (byte_views, mut heap, plain_box_only) = refresh_heap_analyses(
-            self.table,
+        self.refresh_heap_post_repr(
             &funcs,
             &stage_b1.repr.bodies,
-            self.opts,
             &stage_a.enum_plan,
-            self.indexes.fat_str,
-            self.indexes.str_prov_string_obs,
+            stage_b1.pre_repr_native_modes,
         );
-        if !stage_b1.repr.bodies.is_empty() {
-            heap.native_string_enabled &= stage_b1.pre_repr_native_string;
-            heap.native_vec_enabled &= stage_b1.pre_repr_native_vec;
-        }
-        self.indexes.byte_views = byte_views;
-        self.indexes.heap = heap;
-        self.indexes.plain_box_only = plain_box_only;
-        let region_plan = if self.indexes.fat_str
-            && self.opts.is_optimized()
-            && crate::lower::bstr::enabled_for(self.opts)
-            && !crate::lower::js::pass_disabled("bstr_opt")
-        {
-            crate::analysis::str_provenance::compute_fat_region(
-                self.table,
-                &funcs,
-                &stage_b1.repr.bodies,
-                &self.indexes.vtables,
-                &self.opts.roots,
-                self.indexes.heap.native_string_enabled,
-                self.indexes.heap.typed_heap_enabled
-                    && !self.indexes.heap.non_rc_raw_alloc_reachable
-                    && !self.indexes.byte_views.raw_byte_derefs,
-            )
-        } else {
-            crate::analysis::str_provenance::FatStrRegion::default()
-        };
+        let region_plan = self.compute_fat_region_plan(&funcs, &stage_b1.repr.bodies);
         let (fat_region, fat_str_opt) = self.install_fat_region_and_bodies(
             &mut funcs,
             &mut stage_b1.repr.bodies,
             &region_plan,
             self.opts.is_optimized().then_some(&mut stage_b1.table_undo),
         );
+        stage_b1.effects_stale |= !fat_region.added_items.is_empty();
         stage_b1.fat_region = fat_region;
         stage_b1.fat_str_opt = fat_str_opt;
         funcs
@@ -2174,10 +1449,6 @@ impl<'a> LaneDriver<'a> {
 
     /// Stage 6: hoist constant tables and ES2018 BigInts and insert synthesized spill, BigInt, and
     /// byte-string constant items into `self.table`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "installs outputs from stages A, B1, B2, and C into self.table"
-    )]
     fn install_synthesized_items(
         &mut self,
         lowered: &mut Vec<Lowered>,
@@ -2185,7 +1456,6 @@ impl<'a> LaneDriver<'a> {
         enum_plan: &EnumReprPlan,
         abi_clone_names: &BTreeSet<JsName>,
         fat_region: &InstalledFatRegion,
-        repr_synth_consts: &BTreeMap<JsName, jsast::Expr>,
         synth: SyntheticNames,
     ) -> bool {
         // The spill registers the plan needs are items like any other, and they have to be in the
@@ -2241,11 +1511,6 @@ impl<'a> LaneDriver<'a> {
         // references (`ConstTree::Reference`, e.g. `&RawWakerVTable::new(...)`) BEFORE
         // `hoist_consts::run` so internal tag encoding and `apply` process them in lockstep.
         let mut const_refs: BTreeMap<JsName, jsast::Expr> = BTreeMap::new();
-        for (const_name, expr) in repr_synth_consts {
-            const_refs
-                .entry(const_name.clone())
-                .or_insert_with(|| expr.clone());
-        }
         for (_, res, _, _) in lowered.iter_mut() {
             if let Ok(lowering) = res {
                 for (const_name, expr) in std::mem::take(&mut lowering.hoisted_consts) {
@@ -2253,7 +1518,7 @@ impl<'a> LaneDriver<'a> {
                 }
             }
         }
-        let rewrite_fat_str_consts = self.indexes.fat_str
+        let rewrite_fat_str_consts = self.indexes.fat_str()
             && self.opts.is_optimized()
             && crate::lower::bstr::enabled_for(self.opts)
             && !crate::lower::js::pass_disabled("bstr_opt");
@@ -2341,11 +1606,11 @@ impl<'a> LaneDriver<'a> {
                         &mut self.defined,
                         &mut self.live,
                         self.opts,
-                        self.indexes.fat_str,
+                        self.indexes.fat_str(),
                     )
                 });
             }
-            if self.indexes.fat_str
+            if self.indexes.fat_str()
                 && fat_region.enabled
                 && crate::lower::bstr::enabled_for(self.opts)
                 && !crate::lower::js::pass_disabled("bstr_opt")
@@ -2460,8 +1725,8 @@ impl<'a> LaneDriver<'a> {
                 &self.defined,
                 &self.live,
                 self.opts,
-                self.indexes.fat_str,
-                self.indexes.plain_box_only,
+                self.indexes.fat_str(),
+                self.indexes.heap_state.plain_box_only,
                 &stage_b1.fat_region,
                 &stage_b2.plan,
                 &stage_b1.fat_str_opt,
@@ -2595,7 +1860,7 @@ impl<'a> LaneDriver<'a> {
         {
             false
         } else {
-            self.indexes.fat_str
+            self.indexes.fat_str()
         };
 
         LaneRun {
@@ -2612,10 +1877,10 @@ impl<'a> LaneDriver<'a> {
             repr: stage_b1.repr_ran.then(|| stage_b1.repr.block.clone()),
             plan_retries: result.plan_retries,
             added_items,
-            byte_views: self.indexes.byte_views,
-            native_vec_enabled: self.indexes.heap.native_vec_enabled,
+            byte_views: self.indexes.heap_state.byte_views,
+            native_vec_enabled: self.indexes.heap_state.heap.native_vec_enabled,
             fat_str: final_fat_str,
-            heap: self.indexes.heap,
+            heap: self.indexes.heap_state.heap,
         }
     }
 }
@@ -2683,9 +1948,8 @@ fn refresh_heap_analyses(
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
     enum_plan: &EnumReprPlan,
-    fat_str: bool,
-    str_prov_string_obs: bool,
-) -> (ByteViewPlan, HeapPlan, bool) {
+    str_prov: StrProvState,
+) -> HeapSnapshot {
     let byte_views =
         crate::analysis::byte_views::analyze_reachable(table, funcs, native_bodies, &opts.roots);
     let analysis = crate::analysis::heap::analyze_reachable_with_str_prov_ex(
@@ -2694,8 +1958,8 @@ fn refresh_heap_analyses(
         native_bodies,
         opts,
         byte_views,
-        fat_str,
-        str_prov_string_obs,
+        str_prov.is_fat(),
+        str_prov.string_observed(),
     );
     let mut heap = analysis.plan;
     heap.smi_u32_fields = if byte_views.raw_byte_derefs {
@@ -2707,7 +1971,11 @@ fn refresh_heap_analyses(
             &enum_plan.smi_u32_fields,
         )
     };
-    (byte_views, heap, analysis.plain_box_only)
+    HeapSnapshot {
+        byte_views,
+        heap,
+        plain_box_only: analysis.plain_box_only,
+    }
 }
 
 /// What every lowering of one lane pass shares: the options and the program-wide indexes/analyses.
@@ -3220,27 +2488,27 @@ fn fold_unused_custom_panic_hook(
         }
         let origin = func
             .blocks
-            .get(rcgjs_object::jir::repr::RBlockId(0))
+            .get(mires_jir_ssa::repr::RBlockId(0))
             .and_then(|b| b.plain_ops.first().map(|op| op.origin))
             .unwrap_or(rcgjs_object::jir::OriginId(0));
         let mut values = rcgjs_object::index_vec::IndexVec::new();
-        let ret_val = values.push(rcgjs_object::jir::repr::ValueDef {
+        let ret_val = values.push(mires_jir_ssa::repr::ValueDef {
             ty: func.sig.result,
-            carrier: rcgjs_object::jir::repr::Carrier::Baseline,
+            carrier: mires_jir_ssa::repr::Carrier::Baseline,
             origin,
         });
         let mut blocks = rcgjs_object::index_vec::IndexVec::new();
-        blocks.push(rcgjs_object::jir::repr::RBlock {
-            id: rcgjs_object::jir::repr::RBlockId(0),
+        blocks.push(mires_jir_ssa::repr::RBlock {
+            id: mires_jir_ssa::repr::RBlockId(0),
             params: Vec::new(),
-            plain_ops: vec![rcgjs_object::jir::repr::Op {
+            plain_ops: vec![mires_jir_ssa::repr::Op {
                 result: Some(ret_val),
                 origin,
-                kind: rcgjs_object::jir::repr::OpKind::Const(
+                kind: mires_jir_ssa::repr::OpKind::Const(
                     rcgjs_object::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 1 },
                 ),
             }],
-            term: rcgjs_object::jir::repr::RTerm::Return(Some(ret_val)),
+            term: mires_jir_ssa::repr::RTerm::Return(Some(ret_val)),
         });
         func.sig.abi.inline = rcgjs_object::jir::semantic::InlineHint::Always;
         func.values = values;
@@ -3269,7 +2537,7 @@ fn fold_unused_custom_panic_hook(
         };
         for block in &mut func.blocks {
             for op in &mut block.plain_ops {
-                if let rcgjs_object::jir::repr::OpKind::Call {
+                if let mires_jir_ssa::repr::OpKind::Call {
                     callee: Callee::Direct { link_name, .. },
                     args,
                     ..
@@ -3280,15 +2548,15 @@ fn fold_unused_custom_panic_hook(
                             .str(*link_name)
                             .is_some_and(|s| folded_names.contains(s))
                     {
-                        op.kind = rcgjs_object::jir::repr::OpKind::Const(
+                        op.kind = mires_jir_ssa::repr::OpKind::Const(
                             rcgjs_object::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 1 },
                         );
                     }
                 }
             }
             let replace_invoke = match &block.term {
-                rcgjs_object::jir::repr::RTerm::Invoke { op, normal, .. } => match &op.kind {
-                    rcgjs_object::jir::repr::OpKind::Call {
+                mires_jir_ssa::repr::RTerm::Invoke { op, normal, .. } => match &op.kind {
+                    mires_jir_ssa::repr::OpKind::Call {
                         callee: Callee::Direct { link_name, .. },
                         args,
                         ..
@@ -3304,14 +2572,14 @@ fn fold_unused_custom_panic_hook(
                 _ => None,
             };
             if let Some((result, origin, normal_block, normal_args)) = replace_invoke {
-                block.plain_ops.push(rcgjs_object::jir::repr::Op {
+                block.plain_ops.push(mires_jir_ssa::repr::Op {
                     result,
                     origin,
-                    kind: rcgjs_object::jir::repr::OpKind::Const(
+                    kind: mires_jir_ssa::repr::OpKind::Const(
                         rcgjs_object::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 1 },
                     ),
                 });
-                block.term = rcgjs_object::jir::repr::RTerm::Goto(normal_block, normal_args);
+                block.term = mires_jir_ssa::repr::RTerm::Goto(normal_block, normal_args);
             }
         }
     }
@@ -4232,27 +3500,13 @@ fn prepare_apply(
             return Err((message, refs_disagreement(what)));
         }
     };
-    let mut printed = JsItem {
-        name: item.name.clone(),
-        kind: item.kind,
-        decl: lowered.decl,
-        refs,
-        zombies: Vec::new(),
-        linkage: item.linkage.clone(),
-        debug_path: item.debug_path.clone(),
-        order: item.order.clone(),
-        loc: lowered.loc,
-        names: lowered.names,
-        dts: lowered.dts,
-        optimization: Default::default(),
-        allocator_provider: Default::default(),
-        jir: crate::item::JsItemJir::Synthesized,
-    };
-    crate::minify::shorten_locals(std::slice::from_mut(&mut printed), opts.minify);
+    let mut decl = lowered.decl;
+    let mut names = lowered.names;
+    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
     // What the item costs minified, measured only when lane telemetry is requested so ordinary
     // links skip cloning, local-shortening, and compact-printing every item a second time.
     let bytes_min = if opts.needs_lane_telemetry() {
-        let mut measured = printed.decl.clone();
+        let mut measured = decl.clone();
         crate::minify::shorten_locals_for_measurement(&mut measured);
         jsast::program_to_string_with_str_repr(
             std::slice::from_ref(&measured),
@@ -4264,13 +3518,21 @@ fn prepare_apply(
     } else {
         0
     };
-    let (js, mappings) = printed.to_js_mapped(opts.comments, opts);
+    let (js, mappings) = jsast::render_item_mapped(
+        &decl,
+        item.kind,
+        &item.debug_path,
+        lowered.loc,
+        &names,
+        opts.comments,
+        opts,
+    );
     let bytes = js.len();
     Ok(PreparedApply {
         js,
-        refs: std::mem::take(&mut printed.refs),
+        refs,
         map: item_map(mappings),
-        dts: printed.dts,
+        dts: lowered.dts,
         zombies: lowered.zombies,
         applied: Applied {
             bytes,
@@ -4405,921 +3667,6 @@ pub(crate) fn refs_of(decl: &jsast::Stmt, name: &JsName) -> BTreeSet<JsName> {
         }
     });
     refs
-}
-
-/// Whether `op` is a `NativeString` / `str` case-mapping operation whose signature crosses
-/// between owned `String` (`{ s, cap }`) and `&str` (`{ $b, $o, $l }` under `fat_str = true`).
-fn is_fat_str_bridged_nstr_op(op: StandardOperation) -> bool {
-    matches!(
-        op,
-        StandardOperation::NativeStrFromStr
-            | StandardOperation::NativeStrAsStr
-            | StandardOperation::StringAsStr
-            | StandardOperation::NativeStrPushStr
-            | StandardOperation::NativeStrReplaceSlice
-            | StandardOperation::NativeStrToAsciiLowercase
-            | StandardOperation::NativeStrToAsciiUppercase
-            | StandardOperation::NativeStrRepeat
-            | StandardOperation::StrToLowercase
-            | StandardOperation::StrToUppercase
-    )
-}
-
-/// Helper expression: `s.$l === 0 ? "" : __rt.bstr_of(s.$b, s.$o, s.$l)`.
-fn fat_slice_to_bstr(s: jsast::Expr) -> jsast::Expr {
-    use rcgjs_object::ptr;
-    jsast::cond(
-        jsast::binary(
-            jsast::BinOp::StrictEq,
-            jsast::member(s.clone(), ptr::LEN),
-            jsast::num(0),
-        ),
-        jsast::string(""),
-        jsast::rt_call(
-            "bstr_of",
-            vec![
-                jsast::member(s.clone(), ptr::BUF),
-                jsast::member(s.clone(), ptr::OFF),
-                jsast::member(s, ptr::LEN),
-            ],
-        ),
-    )
-}
-
-/// Synthesizes the fat-slice bridge `NativeBody` for one `&str`-crossing `NativeString` operation.
-fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
-    use rcgjs_object::ptr;
-    match op {
-        StandardOperation::NativeStrFromStr => {
-            let s = jsast::id("$p0");
-            let t = jsast::id("$t");
-            NativeBody {
-                parameters: vec!["$p0".to_owned()],
-                statements: vec![
-                    jsast::const_("$t", fat_slice_to_bstr(s)),
-                    jsast::ret(jsast::object_of(vec![
-                        ("s", t.clone()),
-                        ("cap", jsast::member(t, "length")),
-                    ])),
-                ],
-            }
-        }
-        StandardOperation::NativeStrAsStr | StandardOperation::StringAsStr => NativeBody {
-            parameters: vec!["$p0".to_owned()],
-            statements: vec![jsast::ret(jsast::rt_call(
-                "bstr_bytes",
-                vec![jsast::member(jsast::id("$p0"), "s")],
-            ))],
-        },
-        StandardOperation::NativeStrPushStr => {
-            let dst = jsast::id("$p0");
-            let rhs = jsast::id("$p1");
-            NativeBody {
-                parameters: vec!["$p0".to_owned(), "$p1".to_owned()],
-                statements: vec![jsast::if_(
-                    jsast::binary(
-                        jsast::BinOp::StrictNe,
-                        jsast::member(rhs.clone(), ptr::LEN),
-                        jsast::num(0),
-                    ),
-                    vec![jsast::expr_stmt(jsast::compound_assign(
-                        jsast::CompoundOp::Add,
-                        jsast::member(dst, "s"),
-                        jsast::rt_call(
-                            "bstr_of",
-                            vec![
-                                jsast::member(rhs.clone(), ptr::BUF),
-                                jsast::member(rhs.clone(), ptr::OFF),
-                                jsast::member(rhs, ptr::LEN),
-                            ],
-                        ),
-                    ))],
-                )],
-            }
-        }
-        StandardOperation::NativeStrReplaceSlice => {
-            let s = jsast::id("$p0");
-            let start = jsast::id("$p1");
-            let end = jsast::id("$p2");
-            let rep = jsast::id("$p3");
-            let field = jsast::member(s, "s");
-            let t = jsast::id("$t");
-            let head = jsast::method_call(field.clone(), "slice", vec![jsast::num(0), start]);
-            let tail = jsast::method_call(field.clone(), "slice", vec![end]);
-            NativeBody {
-                parameters: vec![
-                    "$p0".to_owned(),
-                    "$p1".to_owned(),
-                    "$p2".to_owned(),
-                    "$p3".to_owned(),
-                ],
-                statements: vec![
-                    jsast::const_("$t", fat_slice_to_bstr(rep)),
-                    jsast::assign_stmt(
-                        field,
-                        jsast::binary(
-                            jsast::BinOp::Add,
-                            jsast::binary(jsast::BinOp::Add, head, t),
-                            tail,
-                        ),
-                    ),
-                ],
-            }
-        }
-        StandardOperation::NativeStrToAsciiLowercase => NativeBody {
-            parameters: vec!["$p0".to_owned()],
-            statements: vec![jsast::ret(jsast::rt_call(
-                "nstr_ascii_lower",
-                vec![fat_slice_to_bstr(jsast::id("$p0"))],
-            ))],
-        },
-        StandardOperation::NativeStrToAsciiUppercase => NativeBody {
-            parameters: vec!["$p0".to_owned()],
-            statements: vec![jsast::ret(jsast::rt_call(
-                "nstr_ascii_upper",
-                vec![fat_slice_to_bstr(jsast::id("$p0"))],
-            ))],
-        },
-        StandardOperation::NativeStrRepeat => NativeBody {
-            parameters: vec!["$p0".to_owned(), "$p1".to_owned()],
-            statements: vec![jsast::ret(jsast::rt_call(
-                "nstr_repeat",
-                vec![fat_slice_to_bstr(jsast::id("$p0")), jsast::id("$p1")],
-            ))],
-        },
-        StandardOperation::StrToLowercase | StandardOperation::StrToUppercase => {
-            let helper = if op == StandardOperation::StrToLowercase {
-                "bstr_to_lowercase"
-            } else {
-                "bstr_to_uppercase"
-            };
-            let t = jsast::id("$t");
-            NativeBody {
-                parameters: vec!["$p0".to_owned()],
-                statements: vec![
-                    jsast::const_(
-                        "$t",
-                        jsast::rt_call(helper, vec![fat_slice_to_bstr(jsast::id("$p0"))]),
-                    ),
-                    jsast::ret(jsast::object_of(vec![
-                        ("s", t.clone()),
-                        ("cap", jsast::member(t, "length")),
-                    ])),
-                ],
-            }
-        }
-        _ => unreachable!("non-bridged StandardOperation passed to build_fat_str_nstr_bridge_body"),
-    }
-}
-
-/// Resolves the `(Less, Equal, Greater)` enum values of `core::cmp::Ordering` for `BstrCmp`.
-fn ordering_variant_exprs(
-    item: &LinkItem,
-    body: &crate::jir::Body,
-) -> Option<(jsast::Expr, jsast::Expr, jsast::Expr)> {
-    let interns = item.jir.interns()?;
-    let table = &interns.types;
-    let ordering_ty = body.signature.result;
-    let variant = |name: &str| -> Option<jsast::Expr> {
-        let index = table
-            .variants(table.peeled(ordering_ty))
-            .iter()
-            .position(|v| crate::lower::js::value::variant_name(interns, v) == name)?;
-        crate::lower::js::value::enum_value(table, interns, ordering_ty, index as u32, Vec::new())
-    };
-    let less = variant("Less")?;
-    let equal = variant("Equal")?;
-    let greater = variant("Greater")?;
-    Some((less, equal, greater))
-}
-
-fn expr_has_free_idents(expr: &jsast::Expr) -> bool {
-    let mut found = false;
-    jsast::visit_free_idents(&jsast::expr_stmt(expr.clone()), &mut |_| found = true);
-    found
-}
-
-type OrderingExprs = (jsast::Expr, jsast::Expr, jsast::Expr);
-
-/// Synthesizes a fast zero-WeakMap `Uint8Array` fat-slice `NativeBody` for one `is_fast_str_op()`
-/// item (`rcgjs_str_eq`, `rcgjs_str_cmp`, `rcgjs_str_starts_with`, `rcgjs_str_ends_with`,
-/// `rcgjs_str_contains`, `rcgjs_str_find_char`, `rcgjs_str_rfind_char`, `rcgjs_str_find_str`,
-/// `rcgjs_str_rfind_str`).
-#[allow(
-    clippy::too_many_lines,
-    reason = "self-contained JS AST builders for all 9 core::str fast-op fat-slice bodies"
-)]
-fn build_fat_str_fast_op_body(
-    op: StandardOperation,
-    item: &LinkItem,
-    body: &crate::jir::Body,
-) -> Option<(NativeBody, Option<OrderingExprs>)> {
-    use jsast::{BinOp, CompoundOp, Stmt};
-    use rcgjs_object::ptr;
-
-    let a = jsast::id("$a");
-    let b = jsast::id("$b");
-    let unscaled_ab = jsast::binary(
-        BinOp::And,
-        jsast::binary(
-            BinOp::StrictEq,
-            jsast::member(a.clone(), ptr::SCALE),
-            jsast::undefined(),
-        ),
-        jsast::binary(
-            BinOp::StrictEq,
-            jsast::member(b.clone(), ptr::SCALE),
-            jsast::undefined(),
-        ),
-    );
-
-    match op {
-        StandardOperation::BstrEq => {
-            if body.signature.arguments.len() != 2 {
-                return None;
-            }
-            let n = jsast::id("$n");
-            let ab = jsast::id("$ab");
-            let bb = jsast::id("$bb");
-            let ao = jsast::id("$ao");
-            let bo = jsast::id("$bo");
-            let i = jsast::id("$i");
-            let stmts = vec![
-                jsast::const_("$n", jsast::member(a.clone(), ptr::LEN)),
-                jsast::if_(
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        n.clone(),
-                        jsast::member(b.clone(), ptr::LEN),
-                    ),
-                    vec![jsast::ret(jsast::boolean(false))],
-                ),
-                jsast::if_(
-                    jsast::binary(BinOp::StrictEq, n.clone(), jsast::num(0)),
-                    vec![jsast::ret(jsast::boolean(true))],
-                ),
-                jsast::const_("$ab", jsast::member(a.clone(), ptr::BUF)),
-                jsast::const_("$bb", jsast::member(b.clone(), ptr::BUF)),
-                jsast::const_("$ao", jsast::member(a.clone(), ptr::OFF)),
-                jsast::const_("$bo", jsast::member(b.clone(), ptr::OFF)),
-                jsast::if_(
-                    jsast::binary(
-                        BinOp::And,
-                        jsast::binary(BinOp::StrictEq, ab.clone(), bb.clone()),
-                        jsast::binary(BinOp::StrictEq, ao.clone(), bo.clone()),
-                    ),
-                    vec![jsast::ret(jsast::boolean(true))],
-                ),
-                jsast::if_(
-                    unscaled_ab,
-                    vec![
-                        jsast::let_("$i", jsast::num(0)),
-                        jsast::while_(
-                            jsast::binary(BinOp::Lt, i.clone(), n.clone()),
-                            vec![
-                                jsast::if_(
-                                    jsast::binary(
-                                        BinOp::StrictNe,
-                                        jsast::index(ab, jsast::binary(BinOp::Add, ao, i.clone())),
-                                        jsast::index(bb, jsast::binary(BinOp::Add, bo, i.clone())),
-                                    ),
-                                    vec![jsast::ret(jsast::boolean(false))],
-                                ),
-                                jsast::expr_stmt(jsast::compound_assign(
-                                    CompoundOp::Add,
-                                    i,
-                                    jsast::num(1),
-                                )),
-                            ],
-                        ),
-                        jsast::ret(jsast::boolean(true)),
-                    ],
-                ),
-                jsast::ret(jsast::binary(
-                    BinOp::StrictEq,
-                    jsast::rt_call("compare_bytes", vec![a, b, n]),
-                    jsast::num(0),
-                )),
-            ];
-            Some((
-                NativeBody {
-                    parameters: vec!["$a".to_owned(), "$b".to_owned()],
-                    statements: stmts,
-                },
-                None,
-            ))
-        }
-        StandardOperation::BstrCmp => {
-            if body.signature.arguments.len() != 2 {
-                return None;
-            }
-            let (less, equal, greater) = ordering_variant_exprs(item, body)?;
-            let inline_variants = (!expr_has_free_idents(&less)
-                && !expr_has_free_idents(&equal)
-                && !expr_has_free_idents(&greater))
-            .then(|| (less.clone(), equal.clone(), greater.clone()));
-            let al = jsast::id("$al");
-            let bl = jsast::id("$bl");
-            let n = jsast::id("$n");
-            let ab = jsast::id("$ab");
-            let bb = jsast::id("$bb");
-            let ao = jsast::id("$ao");
-            let bo = jsast::id("$bo");
-            let i = jsast::id("$i");
-            let d = jsast::id("$d");
-            let c = jsast::id("$c");
-            let stmts = vec![
-                jsast::const_("$al", jsast::member(a.clone(), ptr::LEN)),
-                jsast::const_("$bl", jsast::member(b.clone(), ptr::LEN)),
-                jsast::const_(
-                    "$n",
-                    jsast::cond(
-                        jsast::binary(BinOp::Lt, al.clone(), bl.clone()),
-                        al.clone(),
-                        bl.clone(),
-                    ),
-                ),
-                jsast::if_(
-                    jsast::binary(BinOp::StrictNe, n.clone(), jsast::num(0)),
-                    vec![
-                        jsast::const_("$ab", jsast::member(a.clone(), ptr::BUF)),
-                        jsast::const_("$bb", jsast::member(b.clone(), ptr::BUF)),
-                        jsast::const_("$ao", jsast::member(a.clone(), ptr::OFF)),
-                        jsast::const_("$bo", jsast::member(b.clone(), ptr::OFF)),
-                        jsast::if_(
-                            jsast::binary(
-                                BinOp::Or,
-                                jsast::binary(BinOp::StrictNe, ab.clone(), bb.clone()),
-                                jsast::binary(BinOp::StrictNe, ao.clone(), bo.clone()),
-                            ),
-                            vec![jsast::if_else(
-                                unscaled_ab,
-                                vec![
-                                    jsast::let_("$i", jsast::num(0)),
-                                    jsast::while_(
-                                        jsast::binary(BinOp::Lt, i.clone(), n.clone()),
-                                        vec![
-                                            jsast::const_(
-                                                "$d",
-                                                jsast::binary(
-                                                    BinOp::Sub,
-                                                    jsast::index(
-                                                        ab,
-                                                        jsast::binary(BinOp::Add, ao, i.clone()),
-                                                    ),
-                                                    jsast::index(
-                                                        bb,
-                                                        jsast::binary(BinOp::Add, bo, i.clone()),
-                                                    ),
-                                                ),
-                                            ),
-                                            jsast::if_(
-                                                jsast::binary(
-                                                    BinOp::StrictNe,
-                                                    d.clone(),
-                                                    jsast::num(0),
-                                                ),
-                                                vec![jsast::ret(jsast::cond(
-                                                    jsast::binary(BinOp::Lt, d, jsast::num(0)),
-                                                    less.clone(),
-                                                    greater.clone(),
-                                                ))],
-                                            ),
-                                            jsast::expr_stmt(jsast::compound_assign(
-                                                CompoundOp::Add,
-                                                i,
-                                                jsast::num(1),
-                                            )),
-                                        ],
-                                    ),
-                                ],
-                                vec![
-                                    jsast::const_(
-                                        "$c",
-                                        jsast::rt_call("compare_bytes", vec![a, b, n]),
-                                    ),
-                                    jsast::if_(
-                                        jsast::binary(BinOp::StrictNe, c.clone(), jsast::num(0)),
-                                        vec![jsast::ret(jsast::cond(
-                                            jsast::binary(BinOp::Lt, c, jsast::num(0)),
-                                            less.clone(),
-                                            greater.clone(),
-                                        ))],
-                                    ),
-                                ],
-                            )],
-                        ),
-                    ],
-                ),
-                jsast::ret(jsast::cond(
-                    jsast::binary(BinOp::Lt, al.clone(), bl.clone()),
-                    less,
-                    jsast::cond(jsast::binary(BinOp::Gt, al, bl), greater, equal),
-                )),
-            ];
-            Some((
-                NativeBody {
-                    parameters: vec!["$a".to_owned(), "$b".to_owned()],
-                    statements: stmts,
-                },
-                inline_variants,
-            ))
-        }
-        StandardOperation::BstrStartsWith | StandardOperation::BstrEndsWith => {
-            if body.signature.arguments.len() != 2 {
-                return None;
-            }
-            let is_ends = op == StandardOperation::BstrEndsWith;
-            let pl = jsast::id("$pl");
-            let hl = jsast::id("$hl");
-            let hb = jsast::id("$hb");
-            let pb = jsast::id("$pb");
-            let ho = jsast::id("$ho");
-            let po = jsast::id("$po");
-            let i = jsast::id("$i");
-            let ho_init = if is_ends {
-                jsast::binary(
-                    BinOp::Sub,
-                    jsast::binary(BinOp::Add, jsast::member(a.clone(), ptr::OFF), hl.clone()),
-                    pl.clone(),
-                )
-            } else {
-                jsast::member(a.clone(), ptr::OFF)
-            };
-            let fallback_a = if is_ends {
-                jsast::object_of(vec![(ptr::BUF, hb.clone()), (ptr::OFF, ho.clone())])
-            } else {
-                a.clone()
-            };
-            let stmts = vec![
-                jsast::const_("$pl", jsast::member(b.clone(), ptr::LEN)),
-                jsast::if_(
-                    jsast::binary(BinOp::StrictEq, pl.clone(), jsast::num(0)),
-                    vec![jsast::ret(jsast::boolean(true))],
-                ),
-                jsast::const_("$hl", jsast::member(a.clone(), ptr::LEN)),
-                jsast::if_(
-                    jsast::binary(BinOp::Lt, hl, pl.clone()),
-                    vec![jsast::ret(jsast::boolean(false))],
-                ),
-                jsast::const_("$hb", jsast::member(a, ptr::BUF)),
-                jsast::const_("$pb", jsast::member(b.clone(), ptr::BUF)),
-                jsast::const_("$ho", ho_init),
-                jsast::const_("$po", jsast::member(b.clone(), ptr::OFF)),
-                jsast::if_(
-                    jsast::binary(
-                        BinOp::And,
-                        jsast::binary(BinOp::StrictEq, hb.clone(), pb.clone()),
-                        jsast::binary(BinOp::StrictEq, ho.clone(), po.clone()),
-                    ),
-                    vec![jsast::ret(jsast::boolean(true))],
-                ),
-                jsast::if_(
-                    unscaled_ab,
-                    vec![
-                        jsast::let_("$i", jsast::num(0)),
-                        jsast::while_(
-                            jsast::binary(BinOp::Lt, i.clone(), pl.clone()),
-                            vec![
-                                jsast::if_(
-                                    jsast::binary(
-                                        BinOp::StrictNe,
-                                        jsast::index(hb, jsast::binary(BinOp::Add, ho, i.clone())),
-                                        jsast::index(pb, jsast::binary(BinOp::Add, po, i.clone())),
-                                    ),
-                                    vec![jsast::ret(jsast::boolean(false))],
-                                ),
-                                jsast::expr_stmt(jsast::compound_assign(
-                                    CompoundOp::Add,
-                                    i,
-                                    jsast::num(1),
-                                )),
-                            ],
-                        ),
-                        jsast::ret(jsast::boolean(true)),
-                    ],
-                ),
-                jsast::ret(jsast::binary(
-                    BinOp::StrictEq,
-                    jsast::rt_call("compare_bytes", vec![fallback_a, b, pl]),
-                    jsast::num(0),
-                )),
-            ];
-            Some((
-                NativeBody {
-                    parameters: vec!["$a".to_owned(), "$b".to_owned()],
-                    statements: stmts,
-                },
-                None,
-            ))
-        }
-        StandardOperation::BstrContains => {
-            if body.signature.arguments.len() != 2 {
-                return None;
-            }
-            let pl = jsast::id("$pl");
-            let hl = jsast::id("$hl");
-            let hb = jsast::id("$hb");
-            let pb = jsast::id("$pb");
-            let ho = jsast::id("$ho");
-            let po = jsast::id("$po");
-            let b0 = jsast::id("$b0");
-            let lim = jsast::id("$lim");
-            let i = jsast::id("$i");
-            let j = jsast::id("$j");
-            let ok = jsast::id("$ok");
-            let stmts = vec![
-                jsast::const_("$pl", jsast::member(b.clone(), ptr::LEN)),
-                jsast::if_(
-                    jsast::binary(BinOp::StrictEq, pl.clone(), jsast::num(0)),
-                    vec![jsast::ret(jsast::boolean(true))],
-                ),
-                jsast::const_("$hl", jsast::member(a.clone(), ptr::LEN)),
-                jsast::if_(
-                    jsast::binary(BinOp::Lt, hl.clone(), pl.clone()),
-                    vec![jsast::ret(jsast::boolean(false))],
-                ),
-                jsast::const_("$hb", jsast::member(a.clone(), ptr::BUF)),
-                jsast::const_("$pb", jsast::member(b.clone(), ptr::BUF)),
-                jsast::const_("$ho", jsast::member(a, ptr::OFF)),
-                jsast::const_("$po", jsast::member(b, ptr::OFF)),
-                jsast::const_("$b0", jsast::index(pb.clone(), po.clone())),
-                jsast::const_(
-                    "$lim",
-                    jsast::binary(
-                        BinOp::Sub,
-                        jsast::binary(BinOp::Add, ho.clone(), hl),
-                        pl.clone(),
-                    ),
-                ),
-                jsast::let_("$i", ho),
-                jsast::while_(
-                    jsast::binary(BinOp::Le, i.clone(), lim),
-                    vec![
-                        jsast::if_(
-                            jsast::binary(BinOp::StrictEq, jsast::index(hb.clone(), i.clone()), b0),
-                            vec![
-                                jsast::let_("$ok", jsast::boolean(true)),
-                                jsast::let_("$j", jsast::num(1)),
-                                jsast::while_(
-                                    jsast::binary(BinOp::Lt, j.clone(), pl),
-                                    vec![
-                                        jsast::if_(
-                                            jsast::binary(
-                                                BinOp::StrictNe,
-                                                jsast::index(
-                                                    hb,
-                                                    jsast::binary(BinOp::Add, i.clone(), j.clone()),
-                                                ),
-                                                jsast::index(
-                                                    pb,
-                                                    jsast::binary(BinOp::Add, po, j.clone()),
-                                                ),
-                                            ),
-                                            vec![
-                                                jsast::assign_stmt(
-                                                    ok.clone(),
-                                                    jsast::boolean(false),
-                                                ),
-                                                Stmt::Break(None),
-                                            ],
-                                        ),
-                                        jsast::expr_stmt(jsast::compound_assign(
-                                            CompoundOp::Add,
-                                            j,
-                                            jsast::num(1),
-                                        )),
-                                    ],
-                                ),
-                                jsast::if_(ok, vec![jsast::ret(jsast::boolean(true))]),
-                            ],
-                        ),
-                        jsast::expr_stmt(jsast::compound_assign(CompoundOp::Add, i, jsast::num(1))),
-                    ],
-                ),
-                jsast::ret(jsast::boolean(false)),
-            ];
-            Some((
-                NativeBody {
-                    parameters: vec!["$a".to_owned(), "$b".to_owned()],
-                    statements: stmts,
-                },
-                None,
-            ))
-        }
-        StandardOperation::BstrFindChar | StandardOperation::BstrRfindChar => {
-            if body.signature.arguments.len() != 4 {
-                return None;
-            }
-            let reverse = op == StandardOperation::BstrRfindChar;
-            let h = jsast::id("$h");
-            let start = jsast::id("$s");
-            let end = jsast::id("$e");
-            let ch = jsast::id("$c");
-            let hb = jsast::id("$hb");
-            let ho = jsast::id("$ho");
-            let i = jsast::id("$i");
-            let p = jsast::id("$p");
-            let pl = jsast::id("$pl");
-            let b0 = jsast::id("$b0");
-            let j = jsast::id("$j");
-            let ok = jsast::id("$ok");
-            let not_found = jsast::num(4_294_967_295.0);
-            let ascii_loop = if reverse {
-                vec![
-                    jsast::let_("$i", jsast::binary(BinOp::Sub, end.clone(), jsast::num(1))),
-                    jsast::while_(
-                        jsast::binary(BinOp::Ge, i.clone(), start.clone()),
-                        vec![
-                            jsast::if_(
-                                jsast::binary(
-                                    BinOp::StrictEq,
-                                    jsast::index(
-                                        hb.clone(),
-                                        jsast::binary(BinOp::Add, ho.clone(), i.clone()),
-                                    ),
-                                    ch.clone(),
-                                ),
-                                vec![jsast::ret(i.clone())],
-                            ),
-                            jsast::expr_stmt(jsast::compound_assign(
-                                CompoundOp::Sub,
-                                i.clone(),
-                                jsast::num(1),
-                            )),
-                        ],
-                    ),
-                    jsast::ret(not_found.clone()),
-                ]
-            } else {
-                vec![
-                    jsast::let_("$i", start.clone()),
-                    jsast::while_(
-                        jsast::binary(BinOp::Lt, i.clone(), end.clone()),
-                        vec![
-                            jsast::if_(
-                                jsast::binary(
-                                    BinOp::StrictEq,
-                                    jsast::index(
-                                        hb.clone(),
-                                        jsast::binary(BinOp::Add, ho.clone(), i.clone()),
-                                    ),
-                                    ch.clone(),
-                                ),
-                                vec![jsast::ret(i.clone())],
-                            ),
-                            jsast::expr_stmt(jsast::compound_assign(
-                                CompoundOp::Add,
-                                i.clone(),
-                                jsast::num(1),
-                            )),
-                        ],
-                    ),
-                    jsast::ret(not_found.clone()),
-                ]
-            };
-            let multi_init = if reverse {
-                jsast::binary(BinOp::Sub, end.clone(), pl.clone())
-            } else {
-                start.clone()
-            };
-            let multi_cond = if reverse {
-                jsast::binary(BinOp::Ge, i.clone(), start.clone())
-            } else {
-                jsast::binary(
-                    BinOp::Le,
-                    i.clone(),
-                    jsast::binary(BinOp::Sub, end.clone(), pl.clone()),
-                )
-            };
-            let multi_step = if reverse {
-                CompoundOp::Sub
-            } else {
-                CompoundOp::Add
-            };
-            let stmts = vec![
-                jsast::if_(
-                    jsast::binary(
-                        BinOp::Or,
-                        jsast::binary(BinOp::Gt, start, end.clone()),
-                        jsast::binary(BinOp::Gt, end, jsast::member(h.clone(), ptr::LEN)),
-                    ),
-                    vec![jsast::ret(not_found.clone())],
-                ),
-                jsast::const_("$hb", jsast::member(h.clone(), ptr::BUF)),
-                jsast::const_("$ho", jsast::member(h, ptr::OFF)),
-                jsast::if_(
-                    jsast::binary(BinOp::Lt, ch.clone(), jsast::num(128)),
-                    ascii_loop,
-                ),
-                jsast::const_("$p", jsast::rt_call("bstr_char", vec![ch])),
-                jsast::const_("$pl", jsast::member(p.clone(), "length")),
-                jsast::const_(
-                    "$b0",
-                    jsast::method_call(p.clone(), "charCodeAt", vec![jsast::num(0)]),
-                ),
-                jsast::let_("$i", multi_init),
-                jsast::while_(
-                    multi_cond,
-                    vec![
-                        jsast::if_(
-                            jsast::binary(
-                                BinOp::StrictEq,
-                                jsast::index(
-                                    hb.clone(),
-                                    jsast::binary(BinOp::Add, ho.clone(), i.clone()),
-                                ),
-                                b0,
-                            ),
-                            vec![
-                                jsast::let_("$ok", jsast::boolean(true)),
-                                jsast::let_("$j", jsast::num(1)),
-                                jsast::while_(
-                                    jsast::binary(BinOp::Lt, j.clone(), pl),
-                                    vec![
-                                        jsast::if_(
-                                            jsast::binary(
-                                                BinOp::StrictNe,
-                                                jsast::index(
-                                                    hb,
-                                                    jsast::binary(
-                                                        BinOp::Add,
-                                                        jsast::binary(BinOp::Add, ho, i.clone()),
-                                                        j.clone(),
-                                                    ),
-                                                ),
-                                                jsast::method_call(
-                                                    p,
-                                                    "charCodeAt",
-                                                    vec![j.clone()],
-                                                ),
-                                            ),
-                                            vec![
-                                                jsast::assign_stmt(
-                                                    ok.clone(),
-                                                    jsast::boolean(false),
-                                                ),
-                                                Stmt::Break(None),
-                                            ],
-                                        ),
-                                        jsast::expr_stmt(jsast::compound_assign(
-                                            CompoundOp::Add,
-                                            j,
-                                            jsast::num(1),
-                                        )),
-                                    ],
-                                ),
-                                jsast::if_(ok, vec![jsast::ret(i.clone())]),
-                            ],
-                        ),
-                        jsast::expr_stmt(jsast::compound_assign(multi_step, i, jsast::num(1))),
-                    ],
-                ),
-                jsast::ret(not_found),
-            ];
-            Some((
-                NativeBody {
-                    parameters: vec![
-                        "$h".to_owned(),
-                        "$s".to_owned(),
-                        "$e".to_owned(),
-                        "$c".to_owned(),
-                    ],
-                    statements: stmts,
-                },
-                None,
-            ))
-        }
-        StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr => {
-            if body.signature.arguments.len() != 4 {
-                return None;
-            }
-            let reverse = op == StandardOperation::BstrRfindStr;
-            let h = jsast::id("$h");
-            let start = jsast::id("$s");
-            let end = jsast::id("$e");
-            let needle = jsast::id("$p");
-            let pl = jsast::id("$pl");
-            let hb = jsast::id("$hb");
-            let ho = jsast::id("$ho");
-            let pb = jsast::id("$pb");
-            let po = jsast::id("$po");
-            let b0 = jsast::id("$b0");
-            let lim = jsast::id("$lim");
-            let i = jsast::id("$i");
-            let j = jsast::id("$j");
-            let ok = jsast::id("$ok");
-            let not_found = jsast::num(4_294_967_295.0);
-            let init_i = if reverse { lim.clone() } else { start.clone() };
-            let cond_i = if reverse {
-                jsast::binary(BinOp::Ge, i.clone(), start.clone())
-            } else {
-                jsast::binary(BinOp::Le, i.clone(), lim)
-            };
-            let step_i = if reverse {
-                CompoundOp::Sub
-            } else {
-                CompoundOp::Add
-            };
-            let invalid = jsast::binary(
-                BinOp::Or,
-                jsast::binary(
-                    BinOp::Or,
-                    jsast::binary(BinOp::StrictEq, pl.clone(), jsast::num(0)),
-                    jsast::binary(BinOp::Gt, start.clone(), end.clone()),
-                ),
-                jsast::binary(
-                    BinOp::Or,
-                    jsast::binary(BinOp::Gt, end.clone(), jsast::member(h.clone(), ptr::LEN)),
-                    jsast::binary(
-                        BinOp::Lt,
-                        jsast::binary(BinOp::Sub, end.clone(), start),
-                        pl.clone(),
-                    ),
-                ),
-            );
-            let stmts = vec![
-                jsast::const_("$pl", jsast::member(needle.clone(), ptr::LEN)),
-                jsast::if_(invalid, vec![jsast::ret(not_found.clone())]),
-                jsast::const_("$hb", jsast::member(h.clone(), ptr::BUF)),
-                jsast::const_("$ho", jsast::member(h, ptr::OFF)),
-                jsast::const_("$pb", jsast::member(needle.clone(), ptr::BUF)),
-                jsast::const_("$po", jsast::member(needle, ptr::OFF)),
-                jsast::const_("$b0", jsast::index(pb.clone(), po.clone())),
-                jsast::const_("$lim", jsast::binary(BinOp::Sub, end, pl.clone())),
-                jsast::let_("$i", init_i),
-                jsast::while_(
-                    cond_i,
-                    vec![
-                        jsast::if_(
-                            jsast::binary(
-                                BinOp::StrictEq,
-                                jsast::index(
-                                    hb.clone(),
-                                    jsast::binary(BinOp::Add, ho.clone(), i.clone()),
-                                ),
-                                b0,
-                            ),
-                            vec![
-                                jsast::let_("$ok", jsast::boolean(true)),
-                                jsast::let_("$j", jsast::num(1)),
-                                jsast::while_(
-                                    jsast::binary(BinOp::Lt, j.clone(), pl),
-                                    vec![
-                                        jsast::if_(
-                                            jsast::binary(
-                                                BinOp::StrictNe,
-                                                jsast::index(
-                                                    hb,
-                                                    jsast::binary(
-                                                        BinOp::Add,
-                                                        jsast::binary(BinOp::Add, ho, i.clone()),
-                                                        j.clone(),
-                                                    ),
-                                                ),
-                                                jsast::index(
-                                                    pb,
-                                                    jsast::binary(BinOp::Add, po, j.clone()),
-                                                ),
-                                            ),
-                                            vec![
-                                                jsast::assign_stmt(
-                                                    ok.clone(),
-                                                    jsast::boolean(false),
-                                                ),
-                                                Stmt::Break(None),
-                                            ],
-                                        ),
-                                        jsast::expr_stmt(jsast::compound_assign(
-                                            CompoundOp::Add,
-                                            j,
-                                            jsast::num(1),
-                                        )),
-                                    ],
-                                ),
-                                jsast::if_(ok, vec![jsast::ret(i.clone())]),
-                            ],
-                        ),
-                        jsast::expr_stmt(jsast::compound_assign(step_i, i, jsast::num(1))),
-                    ],
-                ),
-                jsast::ret(not_found),
-            ];
-            Some((
-                NativeBody {
-                    parameters: vec![
-                        "$h".to_owned(),
-                        "$s".to_owned(),
-                        "$e".to_owned(),
-                        "$p".to_owned(),
-                    ],
-                    statements: stmts,
-                },
-                None,
-            ))
-        }
-        _ => None,
-    }
 }
 
 /// Returns `true` if `expr` contains an `Expr::BigInt` literal anywhere inside its pure

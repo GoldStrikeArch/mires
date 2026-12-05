@@ -1,0 +1,716 @@
+//! Ergonomic, zero-`unsafe` React 19 bindings, hooks, events, client DOM mounting, SSR,
+//! `rsx!`, and `#[component]` runtime support for `mires`.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod dom;
+pub mod element;
+pub mod events;
+pub mod hooks;
+mod memo_cache;
+pub mod prelude;
+pub mod server;
+mod ssr;
+
+#[doc(hidden)]
+#[path = "private.rs"]
+pub mod __private;
+
+pub use mires_react_macro::{component, rsx};
+
+pub use dom::{create_root, hydrate_root, Root};
+pub use element::{Component, Element, IntoKey, IntoPropValue, IntoReactNode, ReactNode};
+pub use events::{
+    Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,
+    SyntheticEvent,
+};
+pub use hooks::{
+    create_context, use_context, use_dom_ref, use_effect, use_effect_with_cleanup, use_id,
+    use_memo, use_ref, use_state, Context, DepValue, EveryRender, IntoDeps, Memo, NodeRef, Ref,
+    State, StateSetter,
+};
+pub use server::{render_to_static_markup, render_to_string};
+
+#[cfg(test)]
+extern crate self as mires_react;
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::format;
+    use alloc::rc::Rc;
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+    use core::mem::size_of;
+
+    use mires::{HostBox, HostHandle, JsArray, JsFn, JsObject, JsString, JsValue};
+
+    use crate::prelude::*;
+
+    #[test]
+    fn opaque_react_handles_are_single_host_words_with_ts_types() {
+        assert_eq!(size_of::<Element>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<ReactNode>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<Component>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<Component<String>>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<SyntheticEvent>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<MouseEvent>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<ChangeEvent>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<FormEvent>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<KeyboardEvent>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<FocusEvent>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<NodeRef>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<Context<String>>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<Root>(), size_of::<HostHandle>());
+
+        assert_eq!(Element::__MIRES_TS_TYPE, "React.ReactElement");
+        assert_eq!(ReactNode::__MIRES_TS_TYPE, "React.ReactNode");
+        assert_eq!(Component::<()>::__MIRES_TS_TYPE, "React.ComponentType<any>");
+        assert_eq!(SyntheticEvent::__MIRES_TS_TYPE, "React.SyntheticEvent");
+        assert_eq!(MouseEvent::__MIRES_TS_TYPE, "React.MouseEvent");
+        assert_eq!(
+            ChangeEvent::__MIRES_TS_TYPE,
+            "React.ChangeEvent<HTMLInputElement>"
+        );
+        assert_eq!(FormEvent::__MIRES_TS_TYPE, "React.FormEvent");
+        assert_eq!(KeyboardEvent::__MIRES_TS_TYPE, "React.KeyboardEvent");
+        assert_eq!(FocusEvent::__MIRES_TS_TYPE, "React.FocusEvent");
+        assert_eq!(NodeRef::__MIRES_TS_TYPE, "React.RefObject<any>");
+        assert_eq!(Context::<i32>::__MIRES_TS_TYPE, "React.Context<any>");
+        assert_eq!(Root::__MIRES_TS_TYPE, "ReactDOM.Root");
+    }
+
+    #[test]
+    fn non_copy_type_params_keep_handles_copy_or_clone() {
+        fn assert_copy<T: Copy>() {}
+        fn assert_clone<T: Clone>() {}
+
+        struct NonCopyNonClone;
+
+        assert_copy::<Component<NonCopyNonClone>>();
+        assert_copy::<StateSetter<NonCopyNonClone>>();
+        assert_copy::<Context<NonCopyNonClone>>();
+        assert_copy::<Root>();
+        assert_copy::<NodeRef>();
+        assert_clone::<State<NonCopyNonClone>>();
+        assert_clone::<Memo<NonCopyNonClone>>();
+        assert_clone::<Ref<NonCopyNonClone>>();
+        assert_clone::<Callback<NonCopyNonClone>>();
+    }
+
+    #[test]
+    fn callback_clone_emit_from_and_noop_work_natively() {
+        let total = Rc::new(Cell::new(0_i32));
+        let total_ref = Rc::clone(&total);
+
+        let cb = Callback::new(move |delta: i32| {
+            total_ref.set(total_ref.get() + delta);
+        });
+        let cb2 = cb.clone();
+
+        cb.emit(10);
+        cb2.emit(32);
+        assert_eq!(total.get(), 42);
+
+        let from_closure: Callback<i32> = {
+            let total_ref = Rc::clone(&total);
+            (move |delta: i32| total_ref.set(total_ref.get() + delta)).into()
+        };
+        from_closure.emit(8);
+        assert_eq!(total.get(), 50);
+
+        struct NonClonePayload(i32);
+        let seen = Rc::new(Cell::new(0_i32));
+        let seen_ref = Rc::clone(&seen);
+        let non_clone_cb = Callback::new(move |p: NonClonePayload| {
+            seen_ref.set(p.0);
+        });
+        let non_clone_cb2 = non_clone_cb.clone();
+        non_clone_cb.emit(NonClonePayload(12));
+        assert_eq!(seen.get(), 12);
+        non_clone_cb2.emit(NonClonePayload(99));
+        assert_eq!(seen.get(), 99);
+
+        let noop: Callback<NonClonePayload> = Callback::noop();
+        noop.emit(NonClonePayload(1));
+        let default_cb: Callback<i32> = Callback::default();
+        default_cb.emit(123);
+        assert_eq!(format!("{default_cb:?}"), "Callback(\"..\")");
+    }
+
+    #[test]
+    fn host_box_state_and_ref_support_nested_shared_borrows_and_mutation() {
+        let state = State::from_box(HostBox::new(String::from("hello")));
+        let state_clone = state.clone();
+        assert_eq!(state.with(String::len), 5);
+        assert_eq!(state_clone.get(), "hello");
+        let combined = state.with(|a| state_clone.with(|b| a.len() + b.len()));
+        assert_eq!(combined, 10);
+
+        let memo = Memo::from_box(HostBox::new(vec![1_i32, 2, 3]));
+        let memo_clone = memo.clone();
+        assert_eq!(memo.with(Vec::len), 3);
+        assert_eq!(memo_clone.get(), vec![1, 2, 3]);
+
+        let r = Ref::from_box(HostBox::new(10_i32));
+        let r_clone = r.clone();
+        assert_eq!(r.get(), 10);
+        r.with_mut(|n| *n += 5);
+        assert_eq!(r_clone.with_ref(|n| *n), 15);
+        r.set(42);
+        assert_eq!(r_clone.get(), 42);
+        assert_eq!(r.replace(7), 42);
+        assert_eq!(r_clone.get(), 7);
+    }
+
+    #[test]
+    #[should_panic(expected = "already borrowed")]
+    fn ref_reentrant_mut_borrow_panics_on_host() {
+        let r = Ref::from_box(HostBox::new(1_i32));
+        r.with_ref(|_| {
+            r.with_mut(|n| *n += 1);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "only available on the mires JS target")]
+    fn use_id_panics_cleanly_on_native_host() {
+        let _ = use_id();
+    }
+
+    #[test]
+    #[should_panic(expected = "only available on the mires JS target")]
+    fn props_new_panics_cleanly_on_native_host() {
+        let _ = crate::__private::props_new();
+    }
+
+    #[test]
+    fn trait_implementations_and_private_contract_typecheck() {
+        fn assert_into_node<T: IntoReactNode>() {}
+        fn assert_into_prop<T: IntoPropValue>() {}
+        fn assert_into_key<T: IntoKey>() {}
+        fn assert_into_deps<T: IntoDeps>() {}
+        fn assert_into_event<E, H: IntoEventHandler<E>>() {}
+
+        assert_into_node::<ReactNode>();
+        assert_into_node::<Element>();
+        assert_into_node::<()>();
+        assert_into_node::<bool>();
+        assert_into_node::<&str>();
+        assert_into_node::<String>();
+        assert_into_node::<&String>();
+        assert_into_node::<JsString>();
+        assert_into_node::<JsValue>();
+        assert_into_node::<i8>();
+        assert_into_node::<i16>();
+        assert_into_node::<i32>();
+        assert_into_node::<i64>();
+        assert_into_node::<isize>();
+        assert_into_node::<u8>();
+        assert_into_node::<u16>();
+        assert_into_node::<u32>();
+        assert_into_node::<u64>();
+        assert_into_node::<usize>();
+        assert_into_node::<f32>();
+        assert_into_node::<f64>();
+        assert_into_node::<Option<Element>>();
+        assert_into_node::<Vec<Element>>();
+        assert_into_node::<&[ReactNode]>();
+
+        assert_into_prop::<bool>();
+        assert_into_prop::<i8>();
+        assert_into_prop::<i16>();
+        assert_into_prop::<i32>();
+        assert_into_prop::<i64>();
+        assert_into_prop::<isize>();
+        assert_into_prop::<u8>();
+        assert_into_prop::<u16>();
+        assert_into_prop::<u32>();
+        assert_into_prop::<u64>();
+        assert_into_prop::<usize>();
+        assert_into_prop::<f32>();
+        assert_into_prop::<f64>();
+        assert_into_prop::<&str>();
+        assert_into_prop::<String>();
+        assert_into_prop::<&String>();
+        assert_into_prop::<JsString>();
+        assert_into_prop::<JsValue>();
+        assert_into_prop::<JsObject>();
+        assert_into_prop::<JsArray<JsValue>>();
+        assert_into_prop::<JsArray<i32>>();
+        assert_into_prop::<Element>();
+        assert_into_prop::<ReactNode>();
+        assert_into_prop::<HostHandle>();
+        assert_into_prop::<NodeRef>();
+        assert_into_prop::<Option<&str>>();
+        assert_into_prop::<JsFn<(MouseEvent,), ()>>();
+
+        assert_into_key::<&str>();
+        assert_into_key::<String>();
+        assert_into_key::<&String>();
+        assert_into_key::<JsString>();
+        assert_into_key::<i8>();
+        assert_into_key::<i16>();
+        assert_into_key::<i32>();
+        assert_into_key::<i64>();
+        assert_into_key::<isize>();
+        assert_into_key::<u8>();
+        assert_into_key::<u16>();
+        assert_into_key::<u32>();
+        assert_into_key::<u64>();
+        assert_into_key::<usize>();
+        assert_into_key::<JsValue>();
+
+        assert_into_deps::<()>();
+        assert_into_deps::<EveryRender>();
+        assert_into_deps::<bool>();
+        assert_into_deps::<i32>();
+        assert_into_deps::<usize>();
+        assert_into_deps::<f64>();
+        assert_into_deps::<&str>();
+        assert_into_deps::<String>();
+        assert_into_deps::<&String>();
+        assert_into_deps::<JsString>();
+        assert_into_deps::<JsValue>();
+        assert_into_deps::<State<i32>>();
+        assert_into_deps::<&State<i32>>();
+        assert_into_deps::<Memo<i32>>();
+        assert_into_deps::<(i32,)>();
+        assert_into_deps::<(i32, &str)>();
+        assert_into_deps::<(i32, String, bool)>();
+        assert_into_deps::<(i32, &str, bool, JsValue)>();
+        assert_into_deps::<[i32; 3]>();
+
+        assert_into_event::<MouseEvent, fn(MouseEvent)>();
+        assert_into_event::<MouseEvent, Callback<MouseEvent>>();
+        assert_into_event::<MouseEvent, &Callback<MouseEvent>>();
+        assert_into_event::<MouseEvent, JsFn<(MouseEvent,), ()>>();
+        assert_into_event::<ChangeEvent, Callback<ChangeEvent>>();
+        assert_into_event::<KeyboardEvent, Callback<KeyboardEvent>>();
+        assert_into_event::<FormEvent, Callback<FormEvent>>();
+        assert_into_event::<FocusEvent, Callback<FocusEvent>>();
+        assert_into_event::<SyntheticEvent, Callback<SyntheticEvent>>();
+
+        struct SurfaceArgs {
+            el: Element,
+            node: ReactNode,
+            container: JsValue,
+            mouse: MouseEvent,
+            change: ChangeEvent,
+            key_ev: KeyboardEvent,
+            form_ev: FormEvent,
+            focus_ev: FocusEvent,
+            synth_ev: SyntheticEvent,
+        }
+
+        // Type-check runtime hooks, DOM, SSR, events, and `__private` helper signatures.
+        fn check_full_surface(args: SurfaceArgs) {
+            let SurfaceArgs {
+                el,
+                node,
+                container,
+                mouse,
+                change,
+                key_ev,
+                form_ev,
+                focus_ev,
+                synth_ev,
+            } = args;
+            let _ = (el.as_node(), el.into_value(), ReactNode::from(el));
+            let _ = ReactNode::from_iter([el, el]);
+            let _ = [el, el].into_iter().collect::<ReactNode>();
+
+            mouse.prevent_default();
+            mouse.stop_propagation();
+            let _ = (
+                mouse.target(),
+                mouse.current_target(),
+                mouse.button(),
+                mouse.client_x(),
+                mouse.client_y(),
+                mouse.alt_key(),
+                mouse.ctrl_key(),
+                mouse.meta_key(),
+                mouse.shift_key(),
+                SyntheticEvent::from(mouse),
+            );
+            let _ = (
+                change.target_value(),
+                change.target_checked(),
+                key_ev.key(),
+                key_ev.code(),
+                key_ev.alt_key(),
+                key_ev.ctrl_key(),
+                key_ev.meta_key(),
+                key_ev.shift_key(),
+                form_ev.target(),
+                focus_ev.current_target(),
+                synth_ev.target(),
+            );
+
+            let (count, set_count) = use_state(|| 0_i32);
+            set_count.set(1);
+            set_count.update(|n| *n + 1);
+            use_effect(|| {}, ());
+            use_effect(|| {}, EveryRender);
+            use_effect(|| {}, (count.get(), "k"));
+            use_effect_with_cleanup(|| Some(Box::new(|| {}) as Box<dyn FnOnce()>), ());
+            let _memo = use_memo(|| 123_i32, count.get());
+            let r = use_ref(|| String::from("abc"));
+            r.set(String::from("def"));
+            let dom_ref = use_dom_ref();
+            let _ = dom_ref.current();
+            let _id = use_id();
+
+            let ctx = create_context(0_i32);
+            let _provided: Element = ctx.provider(5, node);
+            let _ctx_val: State<i32> = use_context(&ctx);
+
+            let root = create_root(container);
+            root.render(el);
+            root.unmount();
+            let _hydrated = hydrate_root(container, el);
+
+            let _html: String = render_to_string(el);
+            let _static_html: String = render_to_static_markup(el);
+
+            let props = crate::__private::props_new();
+            crate::__private::props_set(&props, "id", "app");
+            crate::__private::props_set(&props, "ref", dom_ref);
+            crate::__private::props_set_event::<MouseEvent, _>(
+                &props,
+                "onClick",
+                |e: MouseEvent| {
+                    e.prevent_default();
+                },
+            );
+            crate::__private::props_set_children(&props, crate::__private::into_react_node("hi"));
+            crate::__private::props_set_children_slice(&props, &[node]);
+            let _ = crate::__private::children_from_slice(&[node]);
+            let packed = crate::__private::pack_rust_props(42_i32);
+            let _ = crate::__private::unpack_rust_props::<i32, i32>(packed.as_value(), |v| *v);
+            let f: JsFn<(JsValue,), Element> = JsFn::new(move |_raw: JsValue| el);
+            let _reg: Component<i32> =
+                crate::__private::register_component(f, "Demo", "demo::Demo");
+        }
+
+        let _keep: fn(SurfaceArgs) = check_full_surface;
+    }
+
+    #[test]
+    fn rsx_and_component_compile_with_inferred_event_closures_and_optional_string_literals() {
+        #[component]
+        fn DemoCard(title: String, subtitle: Option<String>, children: ReactNode) -> Element {
+            rsx! {
+                <section class="demo">
+                    <h2>{title}</h2>
+                    {subtitle.map(|s| rsx! { <p>{s}</p> })}
+                    <div>{children}</div>
+                </section>
+            }
+        }
+
+        fn check_ergonomics(on_toggle: Callback<MouseEvent>) -> Element {
+            rsx! {
+                <>
+                    <DemoCard title="No Subtitle">
+                        <input on_change={move |e| { let _ = e.target_value(); }} />
+                        <button on_click={on_toggle}>"Toggle"</button>
+                    </DemoCard>
+                    <DemoCard title="Lit Subtitle" subtitle="Direct string literal">
+                        <form on_submit={move |e| e.prevent_default()}>
+                            <button on_click={move |e| e.stop_propagation()}>"Submit"</button>
+                        </form>
+                    </DemoCard>
+                    <DemoCard title="Some Subtitle" subtitle={Some(String::from("Explicit Some"))}>
+                        <span>"ok"</span>
+                    </DemoCard>
+                    <DemoCard title="Owned Subtitle" subtitle={String::from("Direct String")}>
+                        <span>"ok"</span>
+                    </DemoCard>
+                    <DemoCard title="None Subtitle" subtitle={None}>
+                        <span>"ok"</span>
+                    </DemoCard>
+                </>
+            }
+        }
+
+        let _keep: fn(Callback<MouseEvent>) -> Element = check_ergonomics;
+    }
+
+    #[test]
+    fn memo_dep_and_memo_slot_autoref_dispatch_work_for_known_and_custom_types() {
+        use crate::__private::{
+            memo_eval_probe, MemoCache, MemoDep, MemoDepFallback as _, MemoDepProbe,
+            MemoEvalBoxed as _, MemoSlot, MemoSlotBoxed as _, MemoSlotProbe,
+        };
+
+        #[derive(Clone)]
+        struct CustomStruct {
+            _id: u32,
+        }
+
+        // Verify all documented `MemoDep` impls exist.
+        fn assert_memo_dep<T: MemoDep + ?Sized>() {}
+        assert_memo_dep::<bool>();
+        assert_memo_dep::<i8>();
+        assert_memo_dep::<i16>();
+        assert_memo_dep::<i32>();
+        assert_memo_dep::<i64>();
+        assert_memo_dep::<isize>();
+        assert_memo_dep::<u8>();
+        assert_memo_dep::<u16>();
+        assert_memo_dep::<u32>();
+        assert_memo_dep::<u64>();
+        assert_memo_dep::<usize>();
+        assert_memo_dep::<f32>();
+        assert_memo_dep::<f64>();
+        assert_memo_dep::<char>();
+        assert_memo_dep::<str>();
+        assert_memo_dep::<&str>();
+        assert_memo_dep::<String>();
+        assert_memo_dep::<&String>();
+        assert_memo_dep::<JsString>();
+        assert_memo_dep::<JsValue>();
+        assert_memo_dep::<JsObject>();
+        assert_memo_dep::<Element>();
+        assert_memo_dep::<ReactNode>();
+        assert_memo_dep::<NodeRef>();
+        assert_memo_dep::<HostHandle>();
+        assert_memo_dep::<State<CustomStruct>>();
+        assert_memo_dep::<Memo<CustomStruct>>();
+        assert_memo_dep::<Ref<CustomStruct>>();
+        assert_memo_dep::<StateSetter<CustomStruct>>();
+        assert_memo_dep::<Context<CustomStruct>>();
+        assert_memo_dep::<Component<CustomStruct>>();
+        assert_memo_dep::<Callback<CustomStruct>>();
+        assert_memo_dep::<Option<i32>>();
+        assert_memo_dep::<Option<String>>();
+
+        // Priority-1 inherent dispatch returns `Some`; Priority-2 fallback returns `None`.
+        assert!(MemoDepProbe(&42_i32).__mires_dep_key().is_some());
+        assert!(MemoDepProbe("hello").__mires_dep_key().is_some());
+        let owned = String::from("owned");
+        assert!(MemoDepProbe(&owned).__mires_dep_key().is_some());
+        let state = State::from_box(HostBox::new(CustomStruct { _id: 1 }));
+        assert!(MemoDepProbe(&state).__mires_dep_key().is_some());
+        let cb: Callback<i32> = Callback::noop();
+        assert!(MemoDepProbe(&cb).__mires_dep_key().is_some());
+        let opt_some: Option<u32> = Some(7);
+        let opt_none: Option<u32> = None;
+        assert!(MemoDepProbe(&opt_some).__mires_dep_key().is_some());
+        assert!(MemoDepProbe(&opt_none).__mires_dep_key().is_some());
+
+        let custom = CustomStruct { _id: 99 };
+        assert!(MemoDepProbe(&custom).__mires_dep_key().is_none());
+        let custom_vec = vec![1_i32, 2, 3];
+        assert!(MemoDepProbe(&custom_vec).__mires_dep_key().is_none());
+
+        #[allow(
+            clippy::needless_borrow,
+            reason = "verifies double-reference autoref dispatch syntax directly"
+        )]
+        {
+            assert!((&&MemoDepProbe(&42_i32)).__mires_dep_key().is_some());
+            assert!((&&MemoDepProbe(&custom)).__mires_dep_key().is_none());
+        }
+
+        // Verify all documented `MemoSlot` direct JS-value impls exist.
+        fn assert_memo_slot<T: MemoSlot>() {}
+        assert_memo_slot::<Element>();
+        assert_memo_slot::<ReactNode>();
+        assert_memo_slot::<JsValue>();
+        assert_memo_slot::<JsString>();
+        assert_memo_slot::<bool>();
+        assert_memo_slot::<i8>();
+        assert_memo_slot::<i16>();
+        assert_memo_slot::<i32>();
+        assert_memo_slot::<u8>();
+        assert_memo_slot::<u16>();
+        assert_memo_slot::<u32>();
+        assert_memo_slot::<isize>();
+        assert_memo_slot::<usize>();
+        assert_memo_slot::<f32>();
+        assert_memo_slot::<f64>();
+        assert_memo_slot::<&'static str>();
+        assert_memo_slot::<String>();
+        assert_memo_slot::<Option<Element>>();
+        assert_memo_slot::<Option<ReactNode>>();
+        assert_memo_slot::<Callback<i32>>();
+        assert_memo_slot::<(i32, Element)>();
+        assert_memo_slot::<(i32, Element, Element)>();
+        assert_memo_slot::<(i32, Element, Element, Element)>();
+        assert_memo_slot::<(i32, i32, i32, Element, bool)>();
+
+        // Autoref dispatch for `MemoSlotProbe`: direct JS values hit priority-1 (`true`),
+        // arbitrary `Clone + 'static` structs/vecs hit `MemoSlotBoxed` fallback (`false`).
+        assert!(MemoSlotProbe::<Element>::new().is_direct_slot());
+        assert!(MemoSlotProbe::for_val(&42_i32).is_direct_slot());
+        assert!(MemoSlotProbe::for_val(&owned).is_direct_slot());
+        assert!(MemoSlotProbe::for_val(&cb).is_direct_slot());
+        assert!(!MemoSlotProbe::for_val(&custom).is_direct_slot());
+        assert!(!MemoSlotProbe::for_val(&custom_vec).is_direct_slot());
+
+        // Autoref dispatch for `MemoEvalProbe` with inferred closure return types.
+        assert!(memo_eval_probe(|| 42_i32).is_direct_eval());
+        assert!(memo_eval_probe(|| String::from("ok")).is_direct_eval());
+        assert!(!memo_eval_probe(|| CustomStruct { _id: 1 }).is_direct_eval());
+        assert!(!memo_eval_probe(|| vec![1_i32, 2]).is_direct_eval());
+
+        // Type-check full runtime helper surface for Phase B codegen.
+        fn check_phase_b_helpers(el: Element, node: ReactNode, comp: Component<i32>) {
+            let cache = MemoCache::new(8);
+            let k = MemoDepProbe(&42_i32).__mires_dep_key().unwrap();
+            let dirty = cache.is_sentinel(0) || cache.dep_changed(0, k);
+            if dirty {
+                cache.set(0, k);
+            }
+            cache.set_element(1, el);
+            let _: Element = cache.get_element(1);
+            let cb = Callback::new(|_n: i32| {});
+            cache.set_callback(2, &cb);
+            let _: Callback<i32> = cache.get_callback(2);
+
+            let p_el = MemoSlotProbe::for_val(&el);
+            p_el.store_slot(cache, 3, &el);
+            let _: Element = MemoSlotProbe::<Element>::new().load_slot(cache, 3);
+
+            let custom_val = CustomStruct { _id: 7 };
+            let p_custom = MemoSlotProbe::for_val(&custom_val);
+            p_custom.store_slot(cache, 4, &custom_val);
+            let _: CustomStruct = MemoSlotProbe::<CustomStruct>::new().load_slot(cache, 4);
+
+            let _: Element = memo_eval_probe(|| el).eval_slot(cache, 5, dirty);
+            let _: CustomStruct =
+                memo_eval_probe(|| CustomStruct { _id: 8 }).eval_slot(cache, 6, dirty);
+
+            let props = crate::__private::obj2(
+                "className",
+                crate::__private::prop_val("card"),
+                "children",
+                crate::__private::arr2(
+                    crate::__private::node_val(node),
+                    crate::__private::node_val("hi"),
+                ),
+            );
+            crate::__private::prop_set(
+                &props,
+                "onClick",
+                crate::__private::event_closure_val::<MouseEvent, _>(|e| e.prevent_default()),
+            );
+            crate::__private::prop_set(
+                &props,
+                "onFocus",
+                crate::__private::event_val::<FocusEvent, _>(Callback::<FocusEvent>::noop()),
+            );
+            let key = crate::__private::into_key(1_i32);
+            let _ = crate::__private::jsx_tag_unkeyed("div", props);
+            let _ = crate::__private::jsx_tag_keyed("div", props, key);
+            let _ = crate::__private::jsxs_tag_unkeyed("div", props);
+            let _ = crate::__private::jsxs_tag_keyed("div", props, key);
+            let _ = crate::__private::jsx_fragment_unkeyed(props);
+            let _ = crate::__private::jsx_fragment_keyed(props, key);
+            let _ = crate::__private::jsxs_fragment_unkeyed(props);
+            let _ = crate::__private::jsxs_fragment_keyed(props, key);
+            let _ = crate::__private::jsx_component_unkeyed(comp, props);
+            let _ = crate::__private::jsx_component_keyed(comp, props, key);
+            let _ = crate::__private::jsxs_component_unkeyed(comp, props);
+            let _ = crate::__private::jsxs_component_keyed(comp, props, key);
+
+            // Breakthroughs #1-#4 runtime contracts: KeyedCache, scalar-array MemoDep, SSR helpers.
+            let arr_dep = [1_i32, 2, 3, 4];
+            assert!(MemoDepProbe(&arr_dep).__mires_dep_key().is_some());
+            let kc = crate::__private::KeyedCache::from_slot(cache, 7);
+            kc.begin_list();
+            let prev = kc.get_prev(key);
+            let _sub = crate::__private::KeyedCache::entry_child_cache(prev, 0);
+            kc.put_next(key, crate::__private::arr1(el.as_value()));
+            kc.finish_list();
+            let _ = crate::__private::set_fresh_element_key(el, key);
+            let _ = crate::__private::clone_element_with_key(el, key);
+            let _ = crate::__private::ssr_html_element(crate::__private::ssr_add(
+                crate::__private::ssr_attr_normal(" class=\"", "a"),
+                crate::__private::ssr_child(42_i32),
+            ));
+        }
+        let _keep: fn(Element, ReactNode, Component<i32>) = check_phase_b_helpers;
+    }
+
+    #[test]
+    fn breakthroughs_components_flattened_keyed_cache_context_and_ssr_typecheck() {
+        #[derive(Clone)]
+        struct ItemRow {
+            id: i32,
+            vals: [i32; 4],
+            label: String,
+        }
+
+        #[component]
+        fn LeafCell(cell_id: i32, val: i32, active: bool, on_pick: Callback<i32>) -> Element {
+            rsx! {
+                <td data-id={cell_id} aria-selected={active} on_click={move |_| on_pick.emit(cell_id)}>
+                    {val}
+                </td>
+            }
+        }
+
+        #[component]
+        fn NestedRow(row: ItemRow, active_id: i32, on_pick: Callback<i32>) -> Element {
+            let rid = row.id;
+            let cells: Vec<Element> = row
+                .vals
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let cid = rid * 4 + (i as i32);
+                    let cb = on_pick.clone();
+                    rsx! { <LeafCell key={i as i32} cell_id={cid} val={v} active={cid == active_id} on_pick={cb} /> }
+                })
+                .collect();
+            rsx! {
+                <tr data-row={rid} title={row.label}>
+                    {cells}
+                </tr>
+            }
+        }
+
+        #[component(export)]
+        pub fn GridApp() -> Element {
+            let (rows, _set_rows) = use_state(|| {
+                vec![ItemRow {
+                    id: 0,
+                    vals: [1, 2, 3, 4],
+                    label: String::from("r0"),
+                }]
+            });
+            let (active, set_active) = use_state(|| 0_i32);
+            let active_val = active.get();
+            let on_pick = Callback::new(move |id: i32| set_active.set(id));
+            let row_els: Vec<Element> = rows.with(|list| {
+                list.iter()
+                    .map(|r| {
+                        let cb = on_pick.clone();
+                        rsx! { <NestedRow key={r.id} row={r.clone()} active_id={active_val} on_pick={cb} /> }
+                    })
+                    .collect()
+            });
+            let ctx = create_context(active_val);
+            ctx.provider(
+                active_val,
+                rsx! {
+                    <div>
+                        <h1>"Grid"</h1>
+                        <table><tbody>{row_els}</tbody></table>
+                    </div>
+                },
+            )
+        }
+
+        let _keep: fn() -> Element = GridApp;
+    }
+}

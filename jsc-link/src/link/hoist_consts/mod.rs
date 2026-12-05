@@ -21,12 +21,14 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::item::{item_map, ItemKind, JsItem, JsName, LinkItem, Linkage};
+use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
-use crate::jsast::{self, walk_expr, walk_stmt, ArrowBody, Expr, Stmt, UnOp, Visit};
+use crate::jsast::{self, walk_expr, walk_stmt, ArrowBody, Expr, Stmt, Visit};
+use crate::lower::js::ast_util;
 use crate::lower::LoweredItem;
 use crate::opt::OptStats;
 use crate::opts::{EcmaTarget, Opts};
+use crate::sourcemap::item_map;
 
 pub(super) use bstr_const::{
     collect_ascii_const_names, rewrite_bstr_location_const_item, synthesize_bstr_const_item,
@@ -35,8 +37,8 @@ pub(super) use bstr_const::{
 use self::bigint_props::{fold_readonly_bigint_tables, split_bigint_props};
 use self::exclusions::collect_program_exclusions;
 use self::tables::{
-    collect_bound_idents, collect_declared_locals, collect_potential_table_locals, exact_int_lit,
-    find_read_only_local_init, is_scalar_array_lit, replace_ident_in_stmts,
+    collect_bound_idents, collect_declared_locals, collect_potential_table_locals, decl_binds_any,
+    exact_int_lit, find_read_only_local_init, is_pure_scalar_lit, is_scalar_array_lit,
     strip_hoisted_table_stmts, upgrade_readonly_static_int_arrays, wrap_typed_num_array, ConstEnv,
     ReadOnlyKind,
 };
@@ -62,67 +64,13 @@ pub(super) fn par_chunks(len: usize) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
-/// Applies `f` in-place to every element of `items` in parallel using safe scoped work-stealing
-/// over disjoint mutable chunks (respecting `RCGJS_THREADS`).
-pub(super) fn par_for_each_mut<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
-    let n = items.len();
-    let workers = crate::par::num_threads().min(n);
-    if workers <= 1 {
-        for item in items {
-            f(item);
-        }
-        return;
-    }
-    let n_chunks = (workers * 8).clamp(1, n);
-    let chunk_size = n.div_ceil(n_chunks).max(1);
-    let slots: Vec<std::sync::Mutex<Option<&mut [T]>>> = items
-        .chunks_mut(chunk_size)
-        .map(|chunk| std::sync::Mutex::new(Some(chunk)))
-        .collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let total = slots.len();
-    let f = &f;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                std::thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(scope, || loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= total {
-                            break;
-                        }
-                        let chunk = slots[idx]
-                            .lock()
-                            .expect("chunk slot lock poisoned")
-                            .take()
-                            .expect("each chunk is claimed at most once");
-                        for item in chunk {
-                            f(item);
-                        }
-                    })
-                    .expect("spawn hoist_consts worker thread")
-            })
-            .collect();
-        for handle in handles {
-            handle.join().expect("hoist_consts worker panicked");
-        }
-    });
-}
+pub(super) use crate::par::for_each_mut as par_for_each_mut;
 
 fn is_pure_factory_expr(expr: &Expr, allow_bigint: bool) -> bool {
+    if is_pure_scalar_lit(expr, allow_bigint) {
+        return true;
+    }
     match expr {
-        Expr::Num(_)
-        | Expr::RawNum(_)
-        | Expr::Str(_)
-        | Expr::Bool(_)
-        | Expr::Undefined
-        | Expr::Null => true,
-        Expr::BigInt(_) => allow_bigint,
-        Expr::Unary(op, inner) => {
-            matches!(op, UnOp::Neg | UnOp::Pos | UnOp::Not | UnOp::BitNot)
-                && is_pure_factory_expr(inner, allow_bigint)
-        }
         Expr::Call(callee, args) => {
             allow_bigint
                 && matches!(&**callee, Expr::Ident(n) if n == "BigInt")
@@ -165,18 +113,14 @@ fn is_u8_lut_lit(expr: &Expr) -> bool {
 }
 
 fn is_location_filename_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Str(_) => true,
-        Expr::Call(callee, args) if args.len() == 1 && matches!(&args[0], Expr::Str(_)) => {
-            matches!(
-                callee.as_ref(),
-                Expr::Member(ns, method)
-                    if matches!(ns.as_ref(), Expr::Ident(id) if id == "__rt")
-                        && matches!(method.as_str(), "str_bytes" | "bstr_bytes" | "bstr_bytes_const")
-            )
-        }
-        _ => false,
-    }
+    matches!(expr, Expr::Str(_))
+        || matches!(
+            ast_util::rt_call(expr),
+            Some((
+                "str_bytes" | "bstr_bytes" | "bstr_bytes_const",
+                [Expr::Str(_)]
+            ))
+        )
 }
 
 fn is_location_object(expr: &Expr) -> bool {
@@ -197,25 +141,14 @@ fn is_location_object(expr: &Expr) -> bool {
 }
 
 fn is_unreachable_abort_expr(expr: &Expr) -> bool {
-    let Expr::Call(callee, args) = expr else {
+    let Some(("abort_error", [Expr::New(err_ctor, err_args)])) = ast_util::rt_call(expr) else {
         return false;
     };
-    let Expr::Member(ns, method) = callee.as_ref() else {
-        return false;
-    };
-    if !matches!(ns.as_ref(), Expr::Ident(id) if id == "__rt") || method != "abort_error" {
-        return false;
-    }
-    let [Expr::New(err_ctor, err_args)] = args.as_slice() else {
-        return false;
-    };
-    if !matches!(err_ctor.as_ref(), Expr::Ident(id) if id == "Error") {
-        return false;
-    }
-    matches!(
-        err_args.as_slice(),
-        [Expr::Str(msg)] if msg == "rustc_codegen_js: entered unreachable code"
-    )
+    matches!(err_ctor.as_ref(), Expr::Ident(id) if id == "Error")
+        && matches!(
+            err_args.as_slice(),
+            [Expr::Str(msg)] if msg == "rustc_codegen_js: entered unreachable code"
+        )
 }
 
 fn is_hoistable_bstr(s: &str) -> bool {
@@ -439,29 +372,15 @@ fn fresh_item_name(
 pub(super) fn build_synthesized_link_item_for(
     name: JsName,
     kind: ItemKind,
-    decl: Stmt,
+    mut decl: Stmt,
     debug_path: &str,
     opts: &Opts,
 ) -> LinkItem {
     let refs = super::lane::refs_of(&decl, &name);
-    let mut js_item = JsItem {
-        name: name.clone(),
-        kind,
-        decl,
-        refs: refs.clone(),
-        zombies: Vec::new(),
-        linkage: Linkage::internal(),
-        debug_path: debug_path.to_owned(),
-        order: None,
-        loc: None,
-        names: Vec::new(),
-        dts: None,
-        optimization: Default::default(),
-        allocator_provider: Default::default(),
-        jir: Default::default(),
-    };
-    crate::minify::shorten_locals(std::slice::from_mut(&mut js_item), opts.minify);
-    let (js, mappings) = js_item.to_js_mapped(opts.comments, opts);
+    let mut names = Vec::new();
+    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
+    let (js, mappings) =
+        jsast::render_item_mapped(&decl, kind, debug_path, None, &names, opts.comments, opts);
     LinkItem {
         name,
         kind,
@@ -478,41 +397,6 @@ pub(super) fn build_synthesized_link_item_for(
         allocator_provider: Default::default(),
         jir: Default::default(),
     }
-}
-
-fn decl_shadows_ident(stmt: &Stmt, target: &str) -> bool {
-    struct V<'a> {
-        target: &'a str,
-        found: bool,
-    }
-    impl Visit for V<'_> {
-        fn visit_stmt(&mut self, s: &Stmt) {
-            if self.found {
-                return;
-            }
-            let hit = match s {
-                Stmt::Let(n, _) | Stmt::Const(n, _) => n == self.target,
-                Stmt::Lets(decls) => decls.iter().any(|(n, _)| n == self.target),
-                Stmt::TryCatch { binding, .. } => binding == self.target,
-                Stmt::FunctionDecl { name, params, .. } => {
-                    name == self.target || params.iter().any(|p| p == self.target)
-                }
-                _ => false,
-            };
-            if hit {
-                self.found = true;
-            } else {
-                walk_stmt(self, s);
-            }
-        }
-        fn visit_expr(&mut self, _: &Expr) {}
-    }
-    let mut v = V {
-        target,
-        found: false,
-    };
-    v.visit_stmt(stmt);
-    v.found
 }
 
 /// Collects immutable module-level `ItemKind::Const` items safe to reference from hoisted
@@ -750,7 +634,7 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
         };
         strip_hoisted_table_stmts(body, &rewrite.hoisted_set, TABLE_MIN_LEN, &const_env);
         for (local, hc_name) in rewrite.replacements {
-            replace_ident_in_stmts(body, &local, hc_name.as_str());
+            ast_util::rename_ident_stmts(body, &local, hc_name.as_str());
         }
         lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
     }
@@ -819,7 +703,7 @@ pub(crate) fn run(
         };
         for (_, res, _, _) in &lowered[range.clone()] {
             if let Ok(lowered_item) = res {
-                collector.allow_u8_lut = !decl_shadows_ident(&lowered_item.decl, "Uint8Array");
+                collector.allow_u8_lut = !decl_binds_any(&lowered_item.decl, &["Uint8Array"]);
                 collector.visit_stmt(&lowered_item.decl);
             }
         }
@@ -942,7 +826,7 @@ pub(crate) fn run(
     if !const_map.is_empty() || unreachable_fn.is_some() {
         par_for_each_mut(lowered, |(item_name, res, _, _)| {
             let Ok(lowered_item) = res else { return };
-            let allow_u8_lut = !decl_shadows_ident(&lowered_item.decl, "Uint8Array");
+            let allow_u8_lut = !decl_binds_any(&lowered_item.decl, &["Uint8Array"]);
             let mut rewriter = HoistRewriter {
                 allow_bigint,
                 bstr_strings,

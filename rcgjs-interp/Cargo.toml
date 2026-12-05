@@ -11,6 +11,7 @@ description = "Dev-only dual JIR-S / JIR-R reference interpreters over a shared 
 crate-type = ["rlib"]
 
 [dependencies]
+mires-jir-ssa = { path = "../mires-jir-ssa" }
 rcgjs-object = { path = "../rcgjs-object" }
 
 [dev-dependencies]

@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{
+use mires_jir_ssa::repr::{
     CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
 };
+use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
 };
@@ -2561,8 +2561,8 @@ impl<'a> ByteViewAnalyzer<'a> {
 mod tests {
     use super::*;
     use crate::lower::plan::NO_ORIGIN;
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RTerm, Root};
     use rcgjs_object::jir::interns::Interns;
-    use rcgjs_object::jir::repr::{FuncBuilder, OpKind, Proj, RTerm, Root};
     use rcgjs_object::jir::semantic::{
         AbiSignature, BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, ItemId,
         Signature, UnaryOp,

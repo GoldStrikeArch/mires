@@ -8,12 +8,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
+use mires_jsast::jsast::{self, BinOp, Expr, UnOp};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::types::{
     EnumRepr, FieldKey, IntRepr, NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable,
     VariantDescriptor,
 };
-use rcgjs_object::jsast::{self, BinOp, Expr, UnOp};
 
 use crate::item::{JsName, LinkItem};
 use crate::plan::abi_flat::{
@@ -90,6 +90,11 @@ pub fn simplify_i32_wrap(value: Expr) -> Expr {
             _,
         )
         | Expr::Unary(UnOp::BitNot, _) => value,
+        // `a >>> k` with `(k & 31) >= 1` is always an integer in `[0, 0x7fff_ffff]`, so signed
+        // `Int32` and unsigned `Uint32` are identical without a redundant `| 0`.
+        Expr::Binary(BinOp::UShr, _, r) if const_nonneg_i31(r).is_some_and(|k| (k & 31) >= 1) => {
+            value
+        }
         Expr::Call(callee, _)
             if matches!(
                 callee.as_ref(),
@@ -612,9 +617,9 @@ pub fn recursive_product_keys(
             let mut keys = Vec::with_capacity(components.len());
             for component in components {
                 keys.push(match component {
-                    LaneComponent::Buffer => rcgjs_object::ptr::BUF.to_owned(),
-                    LaneComponent::Offset => rcgjs_object::ptr::OFF.to_owned(),
-                    LaneComponent::Length => rcgjs_object::ptr::LEN.to_owned(),
+                    LaneComponent::Buffer => mires_jsast::ptr::BUF.to_owned(),
+                    LaneComponent::Offset => mires_jsast::ptr::OFF.to_owned(),
+                    LaneComponent::Length => mires_jsast::ptr::LEN.to_owned(),
                     LaneComponent::Value => return None,
                 });
             }
@@ -673,9 +678,9 @@ fn project_product_node(
             for component in components {
                 out.push(match component {
                     LaneComponent::Value => value.clone(),
-                    LaneComponent::Buffer => rcgjs_object::ptr::slot_buf(value.clone()),
-                    LaneComponent::Offset => rcgjs_object::ptr::slot_off(value.clone()),
-                    LaneComponent::Length => rcgjs_object::ptr::slot_len(value.clone()),
+                    LaneComponent::Buffer => mires_jsast::ptr::slot_buf(value.clone()),
+                    LaneComponent::Offset => mires_jsast::ptr::slot_off(value.clone()),
+                    LaneComponent::Length => mires_jsast::ptr::slot_len(value.clone()),
                 });
             }
         }
@@ -707,13 +712,13 @@ fn rebuild_product_node(
             match components.as_slice() {
                 [LaneComponent::Value] => lanes.next(),
                 [LaneComponent::Buffer, LaneComponent::Offset] => {
-                    Some(rcgjs_object::ptr::slot(lanes.next()?, lanes.next()?))
+                    Some(mires_jsast::ptr::slot(lanes.next()?, lanes.next()?))
                 }
                 [LaneComponent::Buffer, LaneComponent::Offset, LaneComponent::Length] => Some(
-                    rcgjs_object::ptr::fat_slice(lanes.next()?, lanes.next()?, lanes.next()?),
+                    mires_jsast::ptr::fat_slice(lanes.next()?, lanes.next()?, lanes.next()?),
                 ),
                 [LaneComponent::Buffer, LaneComponent::Length] => Some(
-                    rcgjs_object::ptr::fat_slice(lanes.next()?, jsast::num(0), lanes.next()?),
+                    mires_jsast::ptr::fat_slice(lanes.next()?, jsast::num(0), lanes.next()?),
                 ),
                 _ => None,
             }
@@ -1351,9 +1356,7 @@ pub fn clone_expr_with(
                         ])
                     })
                 }
-                RepresentationCandidate::BTreeMap | RepresentationCandidate::LinkedHashMap
-                    if nested_clone.map =>
-                {
+                RepresentationCandidate::BTreeMap if nested_clone.map => {
                     clone_once(value, "$cm", |v| {
                         jsast::cond(
                             jsast::binary(
@@ -1381,38 +1384,6 @@ pub fn clone_expr_with(
                                 jsast::undefined(),
                             ),
                             v.clone(),
-                            struct_clone(v),
-                        )
-                    })
-                }
-                RepresentationCandidate::IndexMap | RepresentationCandidate::IndexSet
-                    if nested_clone.map =>
-                {
-                    clone_once(value, "$cm", |v| {
-                        jsast::cond(
-                            jsast::binary(
-                                BinOp::StrictNe,
-                                jsast::member(v.clone(), "m"),
-                                jsast::undefined(),
-                            ),
-                            v.clone(),
-                            struct_clone(v),
-                        )
-                    })
-                }
-                RepresentationCandidate::MapIter if nested_clone.map => {
-                    clone_once(value, "$ci", |v| {
-                        jsast::cond(
-                            jsast::binary(
-                                BinOp::StrictNe,
-                                jsast::member(v.clone(), "a"),
-                                jsast::undefined(),
-                            ),
-                            jsast::object_of(vec![
-                                ("a", jsast::member(v.clone(), "a")),
-                                ("i", jsast::member(v.clone(), "i")),
-                                ("e", jsast::member(v.clone(), "e")),
-                            ]),
                             struct_clone(v),
                         )
                     })

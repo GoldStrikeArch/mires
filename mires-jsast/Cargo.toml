@@ -1,0 +1,23 @@
+[package]
+name = "mires-jsast"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Link-time JavaScript AST, printer, minifier, AST passes, source maps, .d.ts, and artifact manifests"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+mires-marker-abi = { path = "../mires-marker-abi" }
+rcgjs-object = { path = "../rcgjs-object" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true
+test-node = { path = "../test-node" }
+
+[lints]
+workspace = true

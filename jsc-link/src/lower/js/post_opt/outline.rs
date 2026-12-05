@@ -1,15 +1,15 @@
 //! Giant `switch`-arm outlining for large dispatch functions (`ReleaseSpeed` / `OptimizerMode::On`).
 //!
-//! Large Rust `match` dispatchers (such as `minisearch`'s operation dispatcher or `marked`'s token
-//! renderer) accumulate hundreds of locals and multiple `try/catch` blocks across cold/heavy arms,
-//! inflating V8 Ignition bytecode frames and delaying TurboFan tier-up even for tiny hot arms.
-//! Outlining self-contained heavy or `try/catch`-bearing switch arms into module-level helpers
-//! (`hoisted_consts`) shrinks the dispatcher's frame and lets each arm tier up independently.
+//! Large Rust `match` dispatchers can accumulate hundreds of locals and multiple `try/catch`
+//! blocks across cold/heavy arms, inflating V8 Ignition bytecode frames and delaying TurboFan
+//! tier-up even for tiny hot arms. Outlining self-contained heavy or `try/catch`-bearing switch
+//! arms into module-level helpers (`hoisted_consts`) shrinks the dispatcher's frame and lets each
+//! arm tier up independently.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use mires_jsast::jsast::{self, ArrowBody, Expr, Stmt, Visit};
 use rcgjs_object::item::JsName;
-use rcgjs_object::jsast::{self, ArrowBody, Expr, Stmt, Visit};
 
 use super::super::ast_util::{
     collect_fn_locals, tally_ident_mentions, visit_local_writes_stmts, LocalWrite,
@@ -647,7 +647,7 @@ fn outline_switch_cases(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgjs_object::jsast::BinOp;
+    use mires_jsast::jsast::BinOp;
 
     fn mk_try_arm(excl_count: usize, start_idx: usize) -> Vec<Stmt> {
         let mut try_body: Vec<Stmt> = (0..excl_count)

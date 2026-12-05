@@ -964,9 +964,9 @@ fn str_and_raw_table() -> (TypeTable, TypeId, TypeId, TypeId) {
 fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
     let (tbl, raw_u8, _str_ty, ref_str) = str_and_raw_table();
     let mut interns = Interns::default();
-    interns.strings.push("slice_from_parts".to_string()); // StrId(0)
-    interns.strings.push("byte_slice_ref".to_string()); // StrId(1)
-    interns.strings.push("unknown_runtime".to_string()); // StrId(2)
+    interns.intern_str("slice_from_parts"); // StrId(0)
+    interns.intern_str("byte_slice_ref"); // StrId(1)
+    interns.intern_str("unknown_runtime"); // StrId(2)
 
     // Positive: `slice_from_parts(ptr, 16)` -> `byte_slice_ref` -> `&[u8] -> &str` cast -> `PtrMetadata`.
     {
@@ -1963,12 +1963,8 @@ mod corpus {
             if !matches!(body.kind, BodyKind::Function { .. }) {
                 continue;
             }
-            if let Some(index) = interns
-                .strings
-                .iter()
-                .position(|string| string == &item.key.link_name)
-            {
-                results.insert(StrId(index as u32), body.signature.result);
+            if let Some(id) = interns.str_id(&item.key.link_name) {
+                results.insert(id, body.signature.result);
             }
             decoded.push((item.key.link_name.clone(), body, origins));
         }

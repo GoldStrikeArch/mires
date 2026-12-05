@@ -1,9 +1,9 @@
 //! Phase 5 universal native `{ s: byteString, cap: number }` `String` hooks and
 //! `str::to_{lower,upper}case` lowering.
 
-use rcgjs_object::jir::repr::ValueId;
+use mires_jir_ssa::repr::ValueId;
+use mires_jsast::jsast;
 use rcgjs_object::jir::semantic::StandardOperation;
-use rcgjs_object::jsast;
 
 use super::super::{JsCx, Res};
 use super::Lowered;
@@ -352,8 +352,8 @@ impl JsCx<'_> {
                     jsast::rt_call(
                         "bstr_of",
                         vec![
-                            jsast::member(ptr.clone(), rcgjs_object::ptr::BUF),
-                            jsast::member(ptr, rcgjs_object::ptr::OFF),
+                            jsast::member(ptr.clone(), mires_jsast::ptr::BUF),
+                            jsast::member(ptr, mires_jsast::ptr::OFF),
                             len,
                         ],
                     ),

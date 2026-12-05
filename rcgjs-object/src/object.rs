@@ -720,8 +720,7 @@ pub fn read(bytes: &[u8]) -> Result<Option<Object>, ObjectError> {
     let interns_plain = header
         .codec
         .decompress(&packed.data, packed.ulen as usize)?;
-    let mut interns: Interns = codec::decode(&interns_plain, "interns")?;
-    interns.rebuild_indices();
+    let interns: Interns = codec::decode(&interns_plain, "interns")?;
 
     let summaries: Vec<ItemSummary> =
         codec::decode(section(SectionId::Summaries)?, "summary index")?;

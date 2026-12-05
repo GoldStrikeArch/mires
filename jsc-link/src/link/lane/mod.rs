@@ -38,6 +38,7 @@
 //! flat direct-call plan), `repr`, and `plan_retries`.
 
 mod driver;
+mod fat_region;
 mod o_group;
 mod report;
 #[cfg(test)]

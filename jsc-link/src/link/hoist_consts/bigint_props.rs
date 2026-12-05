@@ -7,8 +7,12 @@ use crate::jsast::{
     self, walk_expr, walk_stmt, ArrowBody, BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
 };
 
+use crate::lower::js::ast_util;
+
 use super::exclusions::{collect_js_text_tokens_and_strings, ProgramExclusions};
-use super::tables::exact_int_lit;
+use super::tables::{
+    disqualify_non_lowered_refs, exact_int_lit, filter_readonly_array_items, stmts_bind_any,
+};
 use super::{par_chunks, par_for_each_mut, LoweredRow};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -217,57 +221,6 @@ fn to_clean_i32_expr(mut expr: Expr) -> Expr {
     }
 }
 
-fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
-    struct V<'a> {
-        target: &'a str,
-        found: bool,
-    }
-    impl Visit for V<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if self.found {
-                return;
-            }
-            let hit = match stmt {
-                Stmt::Let(n, _) => n == self.target,
-                Stmt::Lets(decls) => decls.iter().any(|(n, _)| n == self.target),
-                Stmt::TryCatch { binding, .. } => binding == self.target,
-                Stmt::FunctionDecl { name, params, .. } => {
-                    name == self.target || params.iter().any(|p| p == self.target)
-                }
-                Stmt::Raw(s) => s.contains(self.target),
-                _ => false,
-            };
-            if hit {
-                self.found = true;
-            } else {
-                walk_stmt(self, stmt);
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.found {
-                return;
-            }
-            let hit = match expr {
-                Expr::Ident(n) => n == self.target,
-                Expr::Arrow(params, _) => params.iter().any(|p| p == self.target),
-                Expr::Raw(s) => s.contains(self.target),
-                _ => false,
-            };
-            if hit {
-                self.found = true;
-            } else {
-                walk_expr(self, expr);
-            }
-        }
-    }
-    let mut v = V {
-        target,
-        found: false,
-    };
-    v.visit_expr(expr);
-    v.found
-}
-
 fn collect_fn_unpack_temps(params: &[String], body: &[Stmt]) -> BTreeMap<String, String> {
     struct TempScan {
         decl_count: BTreeMap<String, usize>,
@@ -337,7 +290,7 @@ fn collect_fn_unpack_temps(params: &[String], body: &[Stmt]) -> BTreeMap<String,
         fn record_assign(&mut self, name: &str, rhs: &Expr) {
             self.all_idents.insert(name.to_owned());
             if let Expr::Member(obj, prop) = rhs {
-                if is_pure_obj(obj) && !expr_mentions_ident(obj, name) {
+                if is_pure_obj(obj) && !ast_util::expr_mentions_ident(obj, name) {
                     self.visit_expr(obj);
                     match self.assign_prop.get(name) {
                         None => {
@@ -495,13 +448,13 @@ fn is_fixed_blacklisted_prop(name: &str) -> bool {
             | "sc"
             | "ptr"
             | "meta"
-            | rcgjs_object::ptr::BUF
-            | rcgjs_object::ptr::OFF
-            | rcgjs_object::ptr::LEN
-            | rcgjs_object::ptr::SCALE
-            | rcgjs_object::ptr::WINDOW
-            | rcgjs_object::ptr::PTR
-            | rcgjs_object::ptr::META
+            | mires_jsast::ptr::BUF
+            | mires_jsast::ptr::OFF
+            | mires_jsast::ptr::LEN
+            | mires_jsast::ptr::SCALE
+            | mires_jsast::ptr::WINDOW
+            | mires_jsast::ptr::PTR
+            | mires_jsast::ptr::META
     ) || name.ends_with("$lo")
         || name.ends_with("$hi")
 }
@@ -536,6 +489,40 @@ impl BigIntPropScanner<'_> {
             scanner: &'a mut BigIntPropScanner<'e>,
             temp_props: &'b BTreeMap<String, String>,
         }
+        impl<'a, 'b, 'e> S<'a, 'b, 'e> {
+            fn temp_prop_load<'x>(&self, name: &str, rhs: &'x Expr) -> Option<&'x Expr> {
+                match rhs {
+                    Expr::Member(obj, k)
+                        if self.temp_props.get(name).is_some_and(|p| p == k)
+                            && is_pure_obj(obj) =>
+                    {
+                        Some(obj.as_ref())
+                    }
+                    _ => None,
+                }
+            }
+
+            fn scan_prop_rhs(&mut self, prop: &str, rhs: &Expr) {
+                match classify_prop_rhs(rhs, prop) {
+                    Some(PackedRhs::Const) => {
+                        self.scanner.has_pack_write.insert(prop.to_owned());
+                    }
+                    Some(PackedRhs::Pack(lo, hi)) => {
+                        self.scanner.has_pack_write.insert(prop.to_owned());
+                        self.visit_expr(lo);
+                        self.visit_expr(hi);
+                    }
+                    Some(PackedRhs::MemberCopy(rhs_obj)) => {
+                        self.visit_expr(rhs_obj);
+                    }
+                    None => {
+                        self.scanner.exclude_prop_and_base(prop);
+                        self.visit_expr(rhs);
+                    }
+                }
+            }
+        }
+
         impl Visit for S<'_, '_, '_> {
             fn visit_stmt(&mut self, stmt: &Stmt) {
                 match stmt {
@@ -547,33 +534,19 @@ impl BigIntPropScanner<'_> {
                         }
                         .visit_stmts(body);
                     }
-                    Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match (lhs.as_ref(), rhs.as_ref()) {
-                        (Expr::Ident(v), Expr::Member(obj, k))
-                            if self.temp_props.get(v).is_some_and(|p| p == k)
-                                && is_pure_obj(obj) =>
-                        {
-                            self.visit_expr(obj);
+                    Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match lhs.as_ref() {
+                        Expr::Ident(v) => {
+                            if let Some(obj) = self.temp_prop_load(v, rhs) {
+                                self.visit_expr(obj);
+                            } else {
+                                self.visit_expr(lhs);
+                                self.visit_expr(rhs);
+                            }
                         }
-                        (Expr::Member(lhs_obj, k), _) => {
+                        Expr::Member(lhs_obj, k) => {
                             self.visit_expr(lhs_obj);
                             if is_pure_obj(lhs_obj) {
-                                match classify_prop_rhs(rhs, k) {
-                                    Some(PackedRhs::Const) => {
-                                        self.scanner.has_pack_write.insert(k.clone());
-                                    }
-                                    Some(PackedRhs::Pack(lo, hi)) => {
-                                        self.scanner.has_pack_write.insert(k.clone());
-                                        self.visit_expr(lo);
-                                        self.visit_expr(hi);
-                                    }
-                                    Some(PackedRhs::MemberCopy(rhs_obj)) => {
-                                        self.visit_expr(rhs_obj);
-                                    }
-                                    None => {
-                                        self.scanner.exclude_prop_and_base(k);
-                                        self.visit_expr(rhs);
-                                    }
-                                }
+                                self.scan_prop_rhs(k, rhs);
                             } else {
                                 self.scanner.exclude_prop_and_base(k);
                                 self.visit_expr(rhs);
@@ -584,23 +557,21 @@ impl BigIntPropScanner<'_> {
                             self.visit_expr(rhs);
                         }
                     },
-                    Stmt::Let(n, Some(Expr::Member(obj, k)))
-                        if self.temp_props.get(n).is_some_and(|p| p == k) && is_pure_obj(obj) =>
-                    {
-                        self.visit_expr(obj);
+                    Stmt::Let(n, Some(rhs)) => {
+                        if let Some(obj) = self.temp_prop_load(n, rhs) {
+                            self.visit_expr(obj);
+                        } else {
+                            self.visit_expr(rhs);
+                        }
                     }
                     Stmt::Lets(decls) => {
                         for (n, init) in decls {
                             if let Some(e) = init {
-                                if let Expr::Member(obj, k) = e {
-                                    if self.temp_props.get(n).is_some_and(|p| p == k)
-                                        && is_pure_obj(obj)
-                                    {
-                                        self.visit_expr(obj);
-                                        continue;
-                                    }
+                                if let Some(obj) = self.temp_prop_load(n, e) {
+                                    self.visit_expr(obj);
+                                } else {
+                                    self.visit_expr(e);
                                 }
-                                self.visit_expr(e);
                             }
                         }
                     }
@@ -632,21 +603,7 @@ impl BigIntPropScanner<'_> {
                                 self.visit_expr(val);
                                 continue;
                             }
-                            match classify_prop_rhs(val, k) {
-                                Some(PackedRhs::Const) => {
-                                    self.scanner.has_pack_write.insert(k.clone());
-                                }
-                                Some(PackedRhs::Pack(lo, hi)) => {
-                                    self.scanner.has_pack_write.insert(k.clone());
-                                    self.visit_expr(lo);
-                                    self.visit_expr(hi);
-                                }
-                                Some(PackedRhs::MemberCopy(rhs_obj)) => self.visit_expr(rhs_obj),
-                                None => {
-                                    self.scanner.exclude_prop_and_base(k);
-                                    self.visit_expr(val);
-                                }
-                            }
+                            self.scan_prop_rhs(k, val);
                         }
                     }
                     Expr::Member(obj, k) => {
@@ -715,6 +672,32 @@ impl BigIntPropRewriter<'_> {
         unreachable!("validated split_rhs_expr must match Const, Pack, or MemberCopy");
     }
 
+    fn split_temp_decl_init(
+        &mut self,
+        name: &str,
+        prop: &str,
+        init: Option<Expr>,
+    ) -> [(String, Option<Expr>); 2] {
+        self.changed = true;
+        match init {
+            None => [(format!("{name}$lo"), None), (format!("{name}$hi"), None)],
+            Some(Expr::Member(mut obj, _)) => {
+                self.visit_expr_mut(&mut obj);
+                [
+                    (
+                        format!("{name}$lo"),
+                        Some(Expr::Member(obj.clone(), format!("{prop}$lo"))),
+                    ),
+                    (
+                        format!("{name}$hi"),
+                        Some(Expr::Member(obj, format!("{prop}$hi"))),
+                    ),
+                ]
+            }
+            Some(_) => unreachable!("validated temp init"),
+        }
+    }
+
     /// Expands statement forms that split into multiple statements into `out`.
     /// Returns `None` if `stmt` was expanded and pushed into `out`, or `Some(stmt)` otherwise.
     fn try_expand_stmt(&mut self, stmt: Stmt, out: &mut Vec<Stmt>) -> Option<Stmt> {
@@ -726,24 +709,14 @@ impl BigIntPropRewriter<'_> {
                     .is_some_and(|p| self.split_props.contains(p)) =>
             {
                 let p = self.temp_props[&n].clone();
-                self.changed = true;
-                match init {
-                    None => out.push(Stmt::Lets(vec![
-                        (format!("{n}$lo"), None),
-                        (format!("{n}$hi"), None),
-                    ])),
-                    Some(Expr::Member(mut obj, _)) => {
-                        self.visit_expr_mut(&mut obj);
-                        out.push(Stmt::Let(
-                            format!("{n}$lo"),
-                            Some(Expr::Member(obj.clone(), format!("{p}$lo"))),
-                        ));
-                        out.push(Stmt::Let(
-                            format!("{n}$hi"),
-                            Some(Expr::Member(obj, format!("{p}$hi"))),
-                        ));
-                    }
-                    Some(_) => unreachable!("validated temp init"),
+                let had_init = init.is_some();
+                let [(lo_name, lo_init), (hi_name, hi_init)] =
+                    self.split_temp_decl_init(&n, &p, init);
+                if had_init {
+                    out.push(Stmt::Let(lo_name, lo_init));
+                    out.push(Stmt::Let(hi_name, hi_init));
+                } else {
+                    out.push(Stmt::Lets(vec![(lo_name, None), (hi_name, None)]));
                 }
                 None
             }
@@ -818,25 +791,7 @@ impl VisitMut for BigIntPropRewriter<'_> {
                         .filter(|p| self.split_props.contains(*p))
                         .cloned()
                     {
-                        self.changed = true;
-                        match init {
-                            None => {
-                                new_decls.push((format!("{n}$lo"), None));
-                                new_decls.push((format!("{n}$hi"), None));
-                            }
-                            Some(Expr::Member(mut obj, _)) => {
-                                self.visit_expr_mut(&mut obj);
-                                new_decls.push((
-                                    format!("{n}$lo"),
-                                    Some(Expr::Member(obj.clone(), format!("{p}$lo"))),
-                                ));
-                                new_decls.push((
-                                    format!("{n}$hi"),
-                                    Some(Expr::Member(obj, format!("{p}$hi"))),
-                                ));
-                            }
-                            Some(_) => unreachable!("validated temp lets init"),
-                        }
+                        new_decls.extend(self.split_temp_decl_init(&n, &p, init));
                     } else {
                         if let Some(e) = &mut init {
                             self.visit_expr_mut(e);
@@ -977,6 +932,7 @@ fn collect_fn_table_aliases(
         init_target: BTreeMap<String, String>,
         writes: BTreeMap<String, usize>,
         bad: BTreeSet<String>,
+        in_nested: bool,
     }
 
     impl AliasScan<'_> {
@@ -986,7 +942,7 @@ fn collect_fn_table_aliases(
                     self.bad.insert(id.clone());
                 }
                 Expr::Index(obj, idx) => {
-                    if !is_lhs {
+                    if !is_lhs && !self.in_nested {
                         if let Expr::Ident(_) = obj.as_ref() {
                             self.scan_expr(idx, false);
                             return;
@@ -996,7 +952,7 @@ fn collect_fn_table_aliases(
                     self.scan_expr(idx, false);
                 }
                 Expr::Member(obj, prop) => {
-                    if !is_lhs && prop == "length" {
+                    if !is_lhs && !self.in_nested && prop == "length" {
                         if let Expr::Ident(_) = obj.as_ref() {
                             return;
                         }
@@ -1016,7 +972,10 @@ fn collect_fn_table_aliases(
                     for p in params {
                         self.bad.insert(p.clone());
                     }
+                    let prev = self.in_nested;
+                    self.in_nested = true;
                     walk_expr(self, expr);
+                    self.in_nested = prev;
                 }
                 _ => walk_expr(self, expr),
             }
@@ -1027,14 +986,16 @@ fn collect_fn_table_aliases(
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
                 Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                    if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
-                        *self.writes.entry(dst.clone()).or_default() += 1;
-                        if self.cands.contains(src) && dst != src {
-                            self.init_target.insert(dst.clone(), src.clone());
+                    if !self.in_nested {
+                        if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
+                            *self.writes.entry(dst.clone()).or_default() += 1;
+                            if self.cands.contains(src) && dst != src {
+                                self.init_target.insert(dst.clone(), src.clone());
+                                return;
+                            }
+                            self.bad.insert(dst.clone());
                             return;
                         }
-                        self.bad.insert(dst.clone());
-                        return;
                     }
                     self.scan_expr(lhs, true);
                     self.scan_expr(rhs, false);
@@ -1068,7 +1029,10 @@ fn collect_fn_table_aliases(
                     for p in params {
                         self.bad.insert(p.clone());
                     }
+                    let prev = self.in_nested;
+                    self.in_nested = true;
                     walk_stmt(self, stmt);
+                    self.in_nested = prev;
                 }
                 Stmt::Raw(text) => {
                     let mut dummy = BTreeSet::new();
@@ -1087,50 +1051,10 @@ fn collect_fn_table_aliases(
         declared: BTreeMap::new(),
         init_target: BTreeMap::new(),
         writes: BTreeMap::new(),
-        bad: BTreeSet::new(),
-    };
-    for p in params {
-        scan.bad.insert(p.clone());
-    }
-    scan.visit_stmts(body);
-
-    // Exclude any alias captured inside a nested arrow/function.
-    struct CaptureScan<'a> {
-        bad: &'a mut BTreeSet<String>,
-        in_nested: bool,
-    }
-    impl Visit for CaptureScan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if let Stmt::FunctionDecl { .. } = stmt {
-                let prev = self.in_nested;
-                self.in_nested = true;
-                walk_stmt(self, stmt);
-                self.in_nested = prev;
-                return;
-            }
-            walk_stmt(self, stmt);
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if let Expr::Arrow(..) = expr {
-                let prev = self.in_nested;
-                self.in_nested = true;
-                walk_expr(self, expr);
-                self.in_nested = prev;
-                return;
-            }
-            if self.in_nested {
-                if let Expr::Ident(id) = expr {
-                    self.bad.insert(id.clone());
-                }
-            }
-            walk_expr(self, expr);
-        }
-    }
-    CaptureScan {
-        bad: &mut scan.bad,
+        bad: params.iter().cloned().collect(),
         in_nested: false,
-    }
-    .visit_stmts(body);
+    };
+    scan.visit_stmts(body);
 
     scan.init_target
         .into_iter()
@@ -1148,11 +1072,6 @@ fn collect_bigint_table_candidates(
     live: &BTreeSet<JsName>,
     exclusions: &ProgramExclusions,
 ) -> BTreeMap<String, Vec<(i32, i32)>> {
-    let lowered_ok: BTreeSet<&JsName> = lowered
-        .iter()
-        .filter_map(|(name, res, _, _)| res.is_ok().then_some(name))
-        .collect();
-
     let mut cand_tables: BTreeMap<String, Vec<(i32, i32)>> = BTreeMap::new();
     for (item_name, res, _, _) in lowered.iter() {
         let Ok(item) = res else { continue };
@@ -1213,17 +1132,10 @@ fn collect_bigint_table_candidates(
             cand_tables.insert(item_name.as_str().to_owned(), parsed);
         }
     }
-    if cand_tables.is_empty() {
-        return cand_tables;
-    }
-
-    // Disqualify any candidate referenced by a non-lowered live item.
-    for item in table.values() {
-        if !live.contains(&item.name) || lowered_ok.contains(&item.name) {
-            continue;
-        }
-        cand_tables
-            .retain(|c, _| !item.refs.iter().any(|r| r.as_str() == c) && !item.js.contains(c));
+    if !cand_tables.is_empty() {
+        disqualify_non_lowered_refs(table, lowered, live, |keep| {
+            cand_tables.retain(|c, _| keep(c));
+        });
     }
     cand_tables
 }
@@ -1232,143 +1144,9 @@ fn filter_readonly_bigint_tables(
     lowered: &[LoweredRow],
     cand_tables: &mut BTreeMap<String, Vec<(i32, i32)>>,
 ) {
-    // Whole-program read-only verification: every use of `T` across all other lowered items must
-    // be `T[idx]` (read), `T.length`, or `alias = T` (where `alias` is a read-only local alias).
-    let cand_names: BTreeSet<String> = cand_tables.keys().cloned().collect();
-    let chunks = par_chunks(lowered.len());
-    let disqualified_chunks: Vec<BTreeSet<String>> = crate::par::map(&chunks, |range| {
-        struct ReadOnlyCheck<'a> {
-            cands: &'a BTreeSet<String>,
-            aliases: &'a BTreeMap<String, String>,
-            disqualified: &'a mut BTreeSet<String>,
-        }
-        impl ReadOnlyCheck<'_> {
-            fn disqualify(&mut self, id: &str) {
-                if self.cands.contains(id) {
-                    self.disqualified.insert(id.to_owned());
-                }
-            }
-            fn expr(&mut self, e: &Expr, is_lhs: bool) {
-                match e {
-                    Expr::Ident(id) => self.disqualify(id),
-                    Expr::Index(obj, idx) => {
-                        if !is_lhs {
-                            if let Expr::Ident(id) = obj.as_ref() {
-                                if self.cands.contains(id) {
-                                    self.expr(idx, false);
-                                    return;
-                                }
-                            }
-                        }
-                        self.expr(obj, false);
-                        self.expr(idx, false);
-                    }
-                    Expr::Member(obj, prop) => {
-                        if !is_lhs && prop == "length" {
-                            if let Expr::Ident(id) = obj.as_ref() {
-                                if self.cands.contains(id) {
-                                    return;
-                                }
-                            }
-                        }
-                        self.expr(obj, false);
-                    }
-                    Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
-                        self.expr(l, true);
-                        self.expr(r, false);
-                    }
-                    Expr::Arrow(params, _) => {
-                        for p in params {
-                            self.disqualify(p);
-                        }
-                        walk_expr(self, e);
-                    }
-                    _ => walk_expr(self, e),
-                }
-            }
-        }
-        impl Visit for ReadOnlyCheck<'_> {
-            fn visit_stmt(&mut self, s: &Stmt) {
-                match s {
-                    Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                        if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
-                            if self.aliases.get(dst).is_some_and(|t| t == src) {
-                                return;
-                            }
-                        }
-                        self.expr(lhs, true);
-                        self.expr(rhs, false);
-                    }
-                    Stmt::Const(n, _) | Stmt::Let(n, _) => {
-                        self.disqualify(n);
-                        walk_stmt(self, s);
-                    }
-                    Stmt::Lets(decls) => {
-                        for (n, _) in decls {
-                            self.disqualify(n);
-                        }
-                        walk_stmt(self, s);
-                    }
-                    Stmt::TryCatch { binding, .. } => {
-                        self.disqualify(binding);
-                        walk_stmt(self, s);
-                    }
-                    Stmt::FunctionDecl { name, params, .. } => {
-                        self.disqualify(name);
-                        for p in params {
-                            self.disqualify(p);
-                        }
-                        walk_stmt(self, s);
-                    }
-                    _ => walk_stmt(self, s),
-                }
-            }
-            fn visit_expr(&mut self, e: &Expr) {
-                self.expr(e, false);
-            }
-        }
-
-        let mut disqualified = BTreeSet::new();
-        let empty_aliases = BTreeMap::new();
-        for (item_name, res, _, _) in &lowered[range.clone()] {
-            let Ok(item) = res else { continue };
-            if cand_names.contains(item_name.as_str()) {
-                continue;
-            }
-            if let Stmt::FunctionDecl {
-                name, params, body, ..
-            } = &item.decl
-            {
-                if cand_names.contains(name) || params.iter().any(|p| cand_names.contains(p)) {
-                    for c in &cand_names {
-                        if c == name || params.iter().any(|p| p == c) {
-                            disqualified.insert(c.clone());
-                        }
-                    }
-                }
-                let aliases = collect_fn_table_aliases(params, body, &cand_names);
-                let mut checker = ReadOnlyCheck {
-                    cands: &cand_names,
-                    aliases: &aliases,
-                    disqualified: &mut disqualified,
-                };
-                checker.visit_stmts(body);
-            } else {
-                let mut checker = ReadOnlyCheck {
-                    cands: &cand_names,
-                    aliases: &empty_aliases,
-                    disqualified: &mut disqualified,
-                };
-                checker.visit_stmt(&item.decl);
-            }
-        }
-        disqualified
-    });
-    for part in disqualified_chunks {
-        for bad in part {
-            cand_tables.remove(&bad);
-        }
-    }
+    let mut valid_names: BTreeSet<String> = cand_tables.keys().cloned().collect();
+    filter_readonly_array_items(lowered, &mut valid_names, Some(collect_fn_table_aliases));
+    cand_tables.retain(|name, _| valid_names.contains(name));
 }
 
 fn rewrite_fn_bigint_table_reads(
@@ -1378,38 +1156,9 @@ fn rewrite_fn_bigint_table_reads(
     valid_names: &BTreeSet<String>,
 ) -> bool {
     // Skip if function shadows `BigInt` or `Number`.
-    let mut bound = BTreeSet::new();
-    for p in params.iter() {
-        bound.insert(p.clone());
-    }
-    struct DeclScan<'a>(&'a mut BTreeSet<String>);
-    impl Visit for DeclScan<'_> {
-        fn visit_stmt(&mut self, s: &Stmt) {
-            match s {
-                Stmt::Let(n, _) | Stmt::Const(n, _) => {
-                    self.0.insert(n.clone());
-                }
-                Stmt::Lets(ds) => {
-                    for (n, _) in ds {
-                        self.0.insert(n.clone());
-                    }
-                }
-                Stmt::TryCatch { binding, .. } => {
-                    self.0.insert(binding.clone());
-                }
-                Stmt::FunctionDecl { name, params, .. } => {
-                    self.0.insert(name.clone());
-                    for p in params {
-                        self.0.insert(p.clone());
-                    }
-                }
-                _ => {}
-            }
-            walk_stmt(self, s);
-        }
-    }
-    DeclScan(&mut bound).visit_stmts(body);
-    if bound.contains("BigInt") || bound.contains("Number") {
+    if params.iter().any(|p| p == "BigInt" || p == "Number")
+        || stmts_bind_any(body, &["BigInt", "Number"])
+    {
         return false;
     }
 

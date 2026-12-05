@@ -1,5 +1,5 @@
-//! `rcgjs-object`: the rustc-free schema shared by the `rustc_codegen_js` producer and the
-//! `jsc-link` consumer.
+//! `rcgjs-object`: the slim rustc-free wire schema shared by the `rustc_codegen_mires` producer
+//! and the `jsc-link` consumer.
 //!
 //! # JIR-S
 //!
@@ -26,15 +26,14 @@
 //! [`jir::decline`] is the one vocabulary of reasons a body, type, operation, or optimization is
 //! not taken further; its `Display` reproduces v1's report strings.
 //!
-//! # What else lives here
+//! # Wire scope
 //!
-//! Beyond the schema, this crate holds every module of the compiler that never needed rustc: the
-//! JavaScript AST and its printer ([`jsast`]), the minifier ([`minify`]), the item-local AST passes
-//! ([`optimizer`], [`sroa`]), the object file's item model and reader/writer ([`item`]), the source
-//! map builder ([`sourcemap`]), the `.d.ts` writer ([`dts`]), and the parsed `-Cllvm-args` options
-//! ([`opts`]). That is what makes `jsc-link` —
-//! the consumer that turns a set of objects into a finished program — a plain cargo crate with a
-//! plain `cargo test`, and it is why this crate, not the backend, is the shared contract.
+//! This crate intentionally carries only the wire contract shared across producer and consumer:
+//! the JIR-S schema ([`jir`]), typed index vectors ([`index_vec`]), the object file item model and
+//! reader/writer ([`item`], [`object`]), the link manifest ([`manifest`]), parsed `-Cllvm-args`
+//! options ([`opts`]), shared identifier/location helpers ([`ident`]), `.d.ts` wire types
+//! ([`dts`]), and deployment entry roles ([`artifact`]). Consumer-only JIR-R SSA, JS AST,
+//! minifier, AST passes, and emitters live in `mires-jir-ssa` and `mires-jsast`.
 //!
 //! # Append-only rule
 //!
@@ -47,19 +46,11 @@
 
 pub mod artifact;
 pub mod dts;
-pub mod evaluation;
-pub mod host;
+pub mod ident;
 pub mod index_vec;
 pub mod item;
 pub mod jir;
-pub mod jsast;
-pub mod jslex;
-pub mod lane_report;
+pub use mires_marker_abi::jslex;
 pub mod manifest;
-pub mod minify;
 pub mod object;
-pub mod optimizer;
 pub mod opts;
-pub mod ptr;
-pub mod sourcemap;
-pub mod sroa;

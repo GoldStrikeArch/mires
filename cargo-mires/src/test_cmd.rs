@@ -10,13 +10,13 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::cli::{PanicFmt, PanicMode, Profile, TestCliOptions};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata;
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
-use crate::wrapper::{self, WrapperConfig, WrapperMode};
+use crate::util::{append_ext, fingerprint, target_rustflags_env_name};
+use crate::wrapper::{self, CodegenConfig, WrapperConfig, WrapperMode};
 
 /// Node.js module runner invoked for each compiled test binary.
 const NODE_TEST_RUNNER_JS: &str = "\
@@ -271,21 +271,22 @@ fn compile_mires_tests(
 
     let dev_checks = !profile.is_release();
     let wrapper_config_json = WrapperConfig {
-        mode: WrapperMode::Test,
+        mode: WrapperMode::Test(CodegenConfig {
+            backend: toolchain.dylib_path.clone(),
+            producer: toolchain.dylib_sha256.clone(),
+            overflow_checks: dev_checks,
+            debug_assertions: dev_checks,
+            emit_args,
+            link_args: link_args.iter().map(|s| (*s).to_owned()).collect(),
+            jsc_link: toolchain.jsc_link_path.clone(),
+            record_file: None,
+        }),
         target: toolchain.target_arg.clone(),
         target_name: toolchain.target_name.clone(),
         is_json_target: toolchain.is_json_target,
         sysroot: toolchain.sysroot_dir.clone(),
-        backend: toolchain.dylib_path.clone(),
-        producer: toolchain.dylib_sha256.clone(),
         panic,
-        overflow_checks: dev_checks,
-        debug_assertions: dev_checks,
-        emit_args,
-        link_args: link_args.iter().map(|s| (*s).to_owned()).collect(),
         cfgs: effective,
-        jsc_link: toolchain.jsc_link_path.clone(),
-        record_file: None,
         verbose: opts.verbose,
     }
     .to_env_json()?;
@@ -462,9 +463,7 @@ fn execute_mires_binaries(
 }
 
 fn stage_mjs_module(executable: &Path) -> Result<PathBuf> {
-    let mut os = executable.as_os_str().to_os_string();
-    os.push(".mjs");
-    let mjs_path = PathBuf::from(os);
+    let mjs_path = append_ext(executable, ".mjs");
     fs::copy(executable, &mjs_path).map_err(|err| {
         io_err(
             format!(
@@ -975,27 +974,6 @@ fn parse_single_libtest_line(
         }
     }
     None
-}
-
-fn target_rustflags_env_name(target_name: &str) -> String {
-    let upper: String = target_name
-        .chars()
-        .map(|c| match c {
-            '-' | '.' => '_',
-            other => other.to_ascii_uppercase(),
-        })
-        .collect();
-    format!("CARGO_TARGET_{upper}_RUSTFLAGS")
-}
-
-fn fingerprint(parts: &[&str]) -> String {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update(part.as_bytes());
-        hasher.update([0u8]);
-    }
-    let hex = format!("{:x}", hasher.finalize());
-    hex[..16].to_owned()
 }
 
 #[cfg(test)]

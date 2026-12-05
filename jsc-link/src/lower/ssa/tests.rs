@@ -2011,11 +2011,7 @@ mod fixtures {
             if !matches!(body.kind, BodyKind::Function { .. }) {
                 continue;
             }
-            let link_name = interns
-                .strings
-                .iter()
-                .position(|s| s == &item.key.link_name)
-                .map(|index| StrId(index as u32));
+            let link_name = interns.str_id(&item.key.link_name);
             if let Some(link_name) = link_name {
                 results.insert(link_name, body.signature.result);
             }

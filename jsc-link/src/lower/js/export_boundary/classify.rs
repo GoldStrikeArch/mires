@@ -5,14 +5,15 @@
 //! JS→Rust emission ([`super::emit_in`]), and Rust→JS emission ([`super::emit_out`]) all
 //! exhaustively match on one canonical ADT instead of maintaining parallel type switches.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jsast::jsast::{self, Expr};
 use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::types::{
     AllocatorIdentity, BoundaryKind, EnumRepr, ExportFieldSchema, FieldDescriptor, FieldKey,
-    NominalForm, PinnedBoundary, PointerForm, TypeId, TypeKind, TypeTable, VariantDescriptor,
+    NominalForm, PinnedBoundary, PointerForm, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    VariantDescriptor,
 };
-use rcgjs_object::jsast::{self, Expr};
 
 use super::BoundaryCx;
 use crate::lower::js::value;
@@ -38,6 +39,40 @@ pub(super) enum WireStyle {
     ExportChecked,
     /// `#[derive(ToJs, FromJs)]` serde-JSON-compatible wire style (`BodySemantic::JsCodec*`).
     JsonCodec,
+}
+
+/// Parameterized JS→Rust container and field validation policy derived from [`WireStyle`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct InputPolicy {
+    /// Reject mismatched container shapes (`!Array.isArray`, `!is_plain_object`, wrong length, etc.).
+    pub(super) check_shape: bool,
+    /// Wrap each field / element decode in `try { ... } catch (e) { throw new TypeError("<path>: " + msg); }`.
+    pub(super) wrap_field_errors: bool,
+    /// Enforce strict JSON-codec semantics (ZSTs decode via `CodecUnit`, missing required fields throw).
+    pub(super) strict_codec: bool,
+}
+
+impl WireStyle {
+    #[inline]
+    pub(super) const fn input_policy(self) -> InputPolicy {
+        match self {
+            Self::Export => InputPolicy {
+                check_shape: false,
+                wrap_field_errors: false,
+                strict_codec: false,
+            },
+            Self::ExportChecked => InputPolicy {
+                check_shape: true,
+                wrap_field_errors: false,
+                strict_codec: false,
+            },
+            Self::JsonCodec => InputPolicy {
+                check_shape: true,
+                wrap_field_errors: true,
+                strict_codec: true,
+            },
+        }
+    }
 }
 
 /// Direction, `&str` representation mode, and wire style for a boundary conversion query.
@@ -394,6 +429,7 @@ impl MarshalPlan<'_> {
 }
 
 /// Structural info extracted for `core::option::Option<T>`.
+#[derive(Clone, Copy)]
 pub(super) struct OptionInfo {
     pub(super) ty: TypeId,
     pub(super) none_idx: u32,
@@ -1012,6 +1048,24 @@ fn classify_enum_node<'a>(
     }
 }
 
+/// Whether a transparent wrapper `ty` should be peeled to its inner field type in `style`.
+pub(super) fn should_peel_transparent(
+    cx: &BoundaryCx<'_>,
+    ty: TypeId,
+    desc: &TypeDescriptor,
+    style: WireStyle,
+) -> bool {
+    !(has_export_schema(cx, ty)
+        || (style == WireStyle::JsonCodec
+            && matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    form: NominalForm::Struct,
+                    ..
+                }
+            )))
+}
+
 /// Peels `TypeKind::Pattern`, non-special transparent wrappers (unless carrying an `ExportSchema`
 /// or a nominal struct in `JsonCodec`), and immutable `Thin` references to obtain the canonical
 /// `TypeId` key for [`super::MarshalPool`] helper lookup.
@@ -1032,16 +1086,7 @@ pub(super) fn canonical_key_for(cx: &BoundaryCx<'_>, mut ty: TypeId, style: Wire
             continue;
         }
         if let Some(transparent) = desc.js.transparent {
-            let preserve_struct = has_export_schema(cx, ty)
-                || (style == WireStyle::JsonCodec
-                    && matches!(
-                        desc.kind,
-                        TypeKind::Adt {
-                            form: NominalForm::Struct,
-                            ..
-                        }
-                    ));
-            if !preserve_struct {
+            if should_peel_transparent(cx, ty, desc, style) {
                 ty = transparent.ty;
                 continue;
             }
@@ -1105,14 +1150,12 @@ fn is_string_ty(table: &TypeTable, ty: TypeId) -> bool {
         .is_some_and(|desc| desc.meta.boundary_kind == BoundaryKind::String)
 }
 
-fn map_entries_info(table: &TypeTable, ty: TypeId) -> Option<MapEntriesInfo> {
+fn struct_adt_args(
+    table: &TypeTable,
+    ty: TypeId,
+    expected_args: usize,
+) -> Option<(&TypeDescriptor, &[TypeId])> {
     let desc = table.get(ty)?;
-    if !matches!(
-        desc.meta.boundary_kind,
-        BoundaryKind::JsMapEntries | BoundaryKind::JsBTreeMapEntries
-    ) {
-        return None;
-    }
     let TypeKind::Adt {
         form: NominalForm::Struct,
         args,
@@ -1121,7 +1164,43 @@ fn map_entries_info(table: &TypeTable, ty: TypeId) -> Option<MapEntriesInfo> {
     else {
         return None;
     };
-    if args.len() != 2 {
+    (args.len() == expected_args).then_some((desc, args.as_slice()))
+}
+
+fn enum_variants_and_repr(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<(TypeId, &TypeDescriptor, &[VariantDescriptor], EnumRepr)> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    let TypeKind::Adt {
+        form: NominalForm::Enum,
+        variants,
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    let repr = table.enum_repr(peeled)?;
+    Some((peeled, desc, variants.as_slice(), repr))
+}
+
+fn find_field_by_name<'a>(
+    interns: &Interns,
+    fields: &'a [FieldDescriptor],
+    name: &str,
+) -> Option<&'a FieldDescriptor> {
+    fields
+        .iter()
+        .find(|f| field_key_str(interns, f.key).as_deref() == Some(name))
+}
+
+fn map_entries_info(table: &TypeTable, ty: TypeId) -> Option<MapEntriesInfo> {
+    let (desc, args) = struct_adt_args(table, ty, 2)?;
+    if !matches!(
+        desc.meta.boundary_kind,
+        BoundaryKind::JsMapEntries | BoundaryKind::JsBTreeMapEntries
+    ) {
         return None;
     }
     let transparent = desc.js.transparent?;
@@ -1136,26 +1215,16 @@ fn map_entries_info(table: &TypeTable, ty: TypeId) -> Option<MapEntriesInfo> {
 }
 
 fn set_entries_info(table: &TypeTable, ty: TypeId) -> Option<SetEntriesInfo> {
-    let desc = table.get(ty)?;
+    let (desc, args) = struct_adt_args(table, ty, 1)?;
     if !matches!(
         desc.meta.boundary_kind,
         BoundaryKind::JsSetEntries | BoundaryKind::JsBTreeSetEntries
     ) {
         return None;
     }
-    let TypeKind::Adt {
-        form: NominalForm::Struct,
-        args,
-        ..
-    } = &desc.kind
-    else {
-        return None;
-    };
-    if args.len() != 1 {
-        return None;
-    }
     let transparent = desc.js.transparent?;
     let (elem_ty, is_global) = vec_elem_and_global(table, transparent.ty)?;
+    let _ = args;
     Some(SetEntriesInfo {
         vec_ty: transparent.ty,
         elem_ty,
@@ -1165,10 +1234,9 @@ fn set_entries_info(table: &TypeTable, ty: TypeId) -> Option<SetEntriesInfo> {
 
 fn box_info(table: &TypeTable, ty: TypeId) -> Option<BoxInfo> {
     let desc = table.get(ty)?;
-    if desc.meta.boundary_kind != BoundaryKind::Box {
-        return None;
-    }
-    if desc.meta.allocator == AllocatorIdentity::Custom {
+    if desc.meta.boundary_kind != BoundaryKind::Box
+        || desc.meta.allocator == AllocatorIdentity::Custom
+    {
         return None;
     }
     let TypeKind::Adt { args, .. } = &desc.kind else {
@@ -1196,19 +1264,8 @@ fn box_info(table: &TypeTable, ty: TypeId) -> Option<BoxInfo> {
 }
 
 fn mires_js_hashmap_info(table: &TypeTable, ty: TypeId) -> Option<MiresJsHashMapInfo> {
-    let desc = table.get(ty)?;
+    let (desc, args) = struct_adt_args(table, ty, 2)?;
     if desc.meta.boundary_kind != BoundaryKind::HostHashMap {
-        return None;
-    }
-    let TypeKind::Adt {
-        form: NominalForm::Struct,
-        args,
-        ..
-    } = &desc.kind
-    else {
-        return None;
-    };
-    if args.len() != 2 {
         return None;
     }
     Some(MiresJsHashMapInfo {
@@ -1218,19 +1275,8 @@ fn mires_js_hashmap_info(table: &TypeTable, ty: TypeId) -> Option<MiresJsHashMap
 }
 
 fn mires_js_hashset_info(table: &TypeTable, ty: TypeId) -> Option<MiresJsHashSetInfo> {
-    let desc = table.get(ty)?;
+    let (desc, args) = struct_adt_args(table, ty, 1)?;
     if desc.meta.boundary_kind != BoundaryKind::HostHashSet {
-        return None;
-    }
-    let TypeKind::Adt {
-        form: NominalForm::Struct,
-        args,
-        ..
-    } = &desc.kind
-    else {
-        return None;
-    };
-    if args.len() != 1 {
         return None;
     }
     Some(MiresJsHashSetInfo { elem_ty: args[0] })
@@ -1238,99 +1284,43 @@ fn mires_js_hashset_info(table: &TypeTable, ty: TypeId) -> Option<MiresJsHashSet
 
 fn std_hashmap_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<StdHashMapInfo> {
     let peeled = table.peeled(ty);
-    let desc = table.get(peeled)?;
-    if desc.meta.boundary_kind != BoundaryKind::StdHashMap {
+    if table.get(peeled)?.meta.boundary_kind != BoundaryKind::StdHashMap {
         return None;
     }
-    let TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants,
-        ..
-    } = &desc.kind
-    else {
-        return None;
-    };
-    let [variant] = variants.as_slice() else {
-        return None;
-    };
-    let mut slots_field = None;
-    let mut has_len = false;
-    let mut has_tombstones = false;
-    for field in &variant.fields {
-        match field_key_str(interns, field.key).as_deref() {
-            Some("slots") => slots_field = Some((field.key, field.ty)),
-            Some("len") => has_len = true,
-            Some("tombstones") => has_tombstones = true,
-            _ => {}
-        }
-    }
-    if !has_len || !has_tombstones {
-        return None;
-    }
-    let (slots_field_key, slots_vec_ty) = slots_field?;
-    let (slot_ty_raw, slots_is_global) = vec_elem_and_global(table, slots_vec_ty)?;
-    let slot_ty = table.peeled(slot_ty_raw);
-    let slot_desc = table.get(slot_ty)?;
-    let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants: slot_variants,
-        ..
-    } = &slot_desc.kind
-    else {
-        return None;
-    };
-    let slot_repr = table.enum_repr(slot_ty)?;
+    let fields = struct_fields(table, peeled)?;
+    let slots = find_field_by_name(interns, fields, "slots")?;
+    find_field_by_name(interns, fields, "len")?;
+    find_field_by_name(interns, fields, "tombstones")?;
+    let (slot_ty_raw, slots_is_global) = vec_elem_and_global(table, slots.ty)?;
+    let (slot_ty, _, slot_variants, slot_repr) = enum_variants_and_repr(table, slot_ty_raw)?;
     let (occupied_idx, occupied_variant) = slot_variants
         .iter()
         .enumerate()
         .find(|(_, v)| interns.str(v.name) == Some("Occupied"))?;
-    let mut key_field = None;
-    let mut val_field = None;
-    for field in &occupied_variant.fields {
-        match field_key_str(interns, field.key).as_deref() {
-            Some("key") => key_field = Some((field.key, field.ty)),
-            Some("value") => val_field = Some((field.key, field.ty)),
-            _ => {}
-        }
-    }
-    let (key_field_key, key_ty) = key_field?;
-    let (val_field_key, val_ty) = val_field?;
+    let key_field = find_field_by_name(interns, &occupied_variant.fields, "key")?;
+    let val_field = find_field_by_name(interns, &occupied_variant.fields, "value")?;
     Some(StdHashMapInfo {
-        slots_field_key,
-        slots_vec_ty,
+        slots_field_key: slots.key,
+        slots_vec_ty: slots.ty,
         slots_is_global,
         slot_ty,
         slot_repr,
         occupied_idx: occupied_idx as u32,
-        key_field_key,
-        key_ty,
-        val_field_key,
-        val_ty,
+        key_field_key: key_field.key,
+        key_ty: key_field.ty,
+        val_field_key: val_field.key,
+        val_ty: val_field.ty,
     })
 }
 
 fn std_hashset_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<StdHashSetInfo> {
     let peeled = table.peeled(ty);
-    let desc = table.get(peeled)?;
-    if desc.meta.boundary_kind != BoundaryKind::StdHashSet {
+    if table.get(peeled)?.meta.boundary_kind != BoundaryKind::StdHashSet {
         return None;
     }
-    let TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants,
-        ..
-    } = &desc.kind
-    else {
-        return None;
-    };
-    let [variant] = variants.as_slice() else {
-        return None;
-    };
-    let map_field = variant
-        .fields
-        .iter()
-        .find(|f| field_key_str(interns, f.key).as_deref() == Some("map"))
-        .or_else(|| variant.fields.iter().find(|f| !table.is_zst(f.ty)))?;
+    let fields = struct_fields(table, peeled)?;
+    let map_field = find_field_by_name(interns, fields, "map")
+        .or_else(|| fields.iter().find(|f| !table.is_zst(f.ty)))?;
     let map = std_hashmap_info(table, interns, map_field.ty)?;
     Some(StdHashSetInfo {
         map_field_key: map_field.key,
@@ -1338,57 +1328,62 @@ fn std_hashset_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<
     })
 }
 
-/// Finds the exact `Option<val_ty>` descriptor used inside `mires_js::collections::map::MapEntry<V>`
-/// when present in `table`.
-pub(super) fn find_map_entry_option(
-    table: &TypeTable,
-    interns: &Interns,
-    val_ty: TypeId,
-) -> Option<OptionInfo> {
-    for desc in table.descriptors() {
-        if desc.meta.boundary != PinnedBoundary::Host {
-            continue;
-        }
-        let TypeKind::Adt {
-            form: NominalForm::Struct,
-            args,
-            variants,
-            ..
-        } = &desc.kind
-        else {
-            continue;
-        };
-        let [variant] = variants.as_slice() else {
-            continue;
-        };
-        if interns.str(variant.name) == Some("MapEntry") && args.first().copied() == Some(val_ty) {
-            if let Some(field) = variant
-                .fields
-                .iter()
-                .find(|f| field_key_str(interns, f.key).as_deref() == Some("value"))
-            {
-                if let Some(opt) = option_info(table, interns, field.ty) {
-                    return Some(opt);
+/// Pre-indexed `Option<V>` lookup table for `mires_js::collections::map::MapEntry<V>`, built once
+/// per [`TypeTable`] in a single linear pass instead of 2× `O(|TypeTable|)` scans per map type.
+pub(super) struct MapEntryOptionIndex {
+    map_entry: BTreeMap<TypeId, OptionInfo>,
+    fallback: BTreeMap<TypeId, OptionInfo>,
+}
+
+impl MapEntryOptionIndex {
+    pub(super) fn build(table: &TypeTable, interns: &Interns) -> Self {
+        let mut map_entry = BTreeMap::new();
+        let mut fallback = BTreeMap::new();
+        for desc in table.descriptors() {
+            if desc.meta.boundary == PinnedBoundary::Host {
+                if let TypeKind::Adt {
+                    form: NominalForm::Struct,
+                    args,
+                    variants,
+                    ..
+                } = &desc.kind
+                {
+                    if let ([variant], Some(&val_ty)) = (variants.as_slice(), args.first()) {
+                        if interns.str(variant.name) == Some("MapEntry")
+                            && !map_entry.contains_key(&val_ty)
+                        {
+                            if let Some(opt) = find_field_by_name(interns, &variant.fields, "value")
+                                .and_then(|f| option_info(table, interns, f.ty))
+                            {
+                                map_entry.insert(val_ty, opt);
+                            }
+                        }
+                    }
                 }
             }
-        }
-    }
-    for desc in table.descriptors() {
-        if let Some(opt) = option_info(table, interns, desc.id) {
-            if opt.inner_ty == val_ty {
-                return Some(opt);
+            if let Some(opt) = option_info(table, interns, desc.id) {
+                fallback.entry(opt.inner_ty).or_insert(opt);
             }
         }
+        Self {
+            map_entry,
+            fallback,
+        }
     }
-    None
+
+    pub(super) fn get(&self, val_ty: TypeId) -> Option<OptionInfo> {
+        self.map_entry
+            .get(&val_ty)
+            .or_else(|| self.fallback.get(&val_ty))
+            .copied()
+    }
 }
 
 fn vec_elem_and_global(table: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
     let desc = table.get(ty)?;
-    if desc.meta.boundary_kind != BoundaryKind::Vec {
-        return None;
-    }
-    if desc.meta.allocator == AllocatorIdentity::Custom {
+    if desc.meta.boundary_kind != BoundaryKind::Vec
+        || desc.meta.allocator == AllocatorIdentity::Custom
+    {
         return None;
     }
     let TypeKind::Adt { args, .. } = &desc.kind else {
@@ -1399,20 +1394,8 @@ fn vec_elem_and_global(table: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> 
 }
 
 pub(super) fn option_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<OptionInfo> {
-    let peeled = table.peeled(ty);
-    let desc = table.get(peeled)?;
-    if desc.meta.boundary_kind != BoundaryKind::Option {
-        return None;
-    }
-    let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
-        ..
-    } = &desc.kind
-    else {
-        return None;
-    };
-    if variants.len() != 2 {
+    let (peeled, desc, variants, repr) = enum_variants_and_repr(table, ty)?;
+    if desc.meta.boundary_kind != BoundaryKind::Option || variants.len() != 2 {
         return None;
     }
     let mut none_idx = None;
@@ -1426,7 +1409,6 @@ pub(super) fn option_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> O
     }
     let (none_idx, some_idx) = (none_idx?, some_idx?);
     let some_field = variants[some_idx as usize].fields.first()?;
-    let repr = table.enum_repr(peeled)?;
     Some(OptionInfo {
         ty: peeled,
         none_idx,
@@ -1438,20 +1420,8 @@ pub(super) fn option_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> O
 }
 
 pub(super) fn result_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<ResultInfo> {
-    let peeled = table.peeled(ty);
-    let desc = table.get(peeled)?;
-    if desc.meta.boundary_kind != BoundaryKind::Result {
-        return None;
-    }
-    let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
-        ..
-    } = &desc.kind
-    else {
-        return None;
-    };
-    if variants.len() != 2 {
+    let (peeled, desc, variants, repr) = enum_variants_and_repr(table, ty)?;
+    if desc.meta.boundary_kind != BoundaryKind::Result || variants.len() != 2 {
         return None;
     }
     let (ok_idx, err_idx) = if variants[0].result_ok {
@@ -1459,9 +1429,7 @@ pub(super) fn result_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> O
     } else if variants[1].result_ok {
         (1u32, 0u32)
     } else {
-        let n0 = interns.str(variants[0].name);
-        let n1 = interns.str(variants[1].name);
-        match (n0, n1) {
+        match (interns.str(variants[0].name), interns.str(variants[1].name)) {
             (Some("Ok"), Some("Err")) => (0u32, 1u32),
             (Some("Err"), Some("Ok")) => (1u32, 0u32),
             _ => return None,
@@ -1469,7 +1437,6 @@ pub(super) fn result_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> O
     };
     let ok_field = variants[ok_idx as usize].fields.first()?;
     let err_field = variants[err_idx as usize].fields.first()?;
-    let repr = table.enum_repr(peeled)?;
     Some(ResultInfo {
         ty: peeled,
         ok_idx,
@@ -1570,25 +1537,8 @@ pub(super) fn raw_vec_layout(table: &TypeTable, interns: &Interns, vec_ty: TypeI
         return default();
     };
     // Check whether `RawVec` directly holds `{ ptr, cap }` or wraps `inner: RawVecInner`.
-    let has_direct_ptr = raw_fields
-        .iter()
-        .any(|f| field_key_str(interns, f.key).as_deref() == Some("ptr"));
-    if has_direct_ptr {
-        let mut ptr_key = "ptr".to_owned();
-        let mut cap_key = "cap".to_owned();
-        let mut inner_extra_keys = Vec::new();
-        for f in raw_fields {
-            let Some(name) = field_key_str(interns, f.key) else {
-                continue;
-            };
-            if name == "ptr" {
-                ptr_key = name;
-            } else if name == "cap" {
-                cap_key = name;
-            } else {
-                inner_extra_keys.push(name);
-            }
-        }
+    if find_field_by_name(interns, raw_fields, "ptr").is_some() {
+        let (ptr_key, cap_key, inner_extra_keys) = extract_ptr_cap_keys(interns, raw_fields);
         return RawVecLayout {
             buf_key,
             len_key,
@@ -1615,23 +1565,9 @@ pub(super) fn raw_vec_layout(table: &TypeTable, interns: &Interns, vec_ty: TypeI
     let Some((inner_key, inner_ty)) = inner_field else {
         return default();
     };
-    let mut ptr_key = "ptr".to_owned();
-    let mut cap_key = "cap".to_owned();
-    let mut inner_extra_keys = Vec::new();
-    if let Some(inner_fields) = struct_fields(table, inner_ty) {
-        for f in inner_fields {
-            let Some(name) = field_key_str(interns, f.key) else {
-                continue;
-            };
-            if name == "ptr" {
-                ptr_key = name;
-            } else if name == "cap" {
-                cap_key = name;
-            } else {
-                inner_extra_keys.push(name);
-            }
-        }
-    }
+    let (ptr_key, cap_key, inner_extra_keys) = struct_fields(table, inner_ty)
+        .map(|fields| extract_ptr_cap_keys(interns, fields))
+        .unwrap_or_else(|| ("ptr".to_owned(), "cap".to_owned(), Vec::new()));
     RawVecLayout {
         buf_key,
         len_key,
@@ -1642,6 +1578,28 @@ pub(super) fn raw_vec_layout(table: &TypeTable, interns: &Interns, vec_ty: TypeI
         cap_key,
         inner_extra_keys,
     }
+}
+
+fn extract_ptr_cap_keys(
+    interns: &Interns,
+    fields: &[FieldDescriptor],
+) -> (String, String, Vec<String>) {
+    let mut ptr_key = "ptr".to_owned();
+    let mut cap_key = "cap".to_owned();
+    let mut extra_keys = Vec::new();
+    for f in fields {
+        let Some(name) = field_key_str(interns, f.key) else {
+            continue;
+        };
+        if name == "ptr" {
+            ptr_key = name;
+        } else if name == "cap" {
+            cap_key = name;
+        } else {
+            extra_keys.push(name);
+        }
+    }
+    (ptr_key, cap_key, extra_keys)
 }
 
 impl RawVecLayout {

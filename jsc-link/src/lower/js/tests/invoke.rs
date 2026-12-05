@@ -206,8 +206,8 @@ fn check_emission(
     cases: usize,
     label: &str,
 ) {
+    use mires_jsast::{minify, optimizer, sroa};
     use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
-    use rcgjs_object::{minify, optimizer, sroa};
     let summary = summary(&[]);
     let name = JsName::new("entry".to_owned());
     for dispatch in [false, true] {

@@ -1,5 +1,5 @@
-//! Transactional per-function rewrite helper: optional read-only plan -> clone -> mutate ->
-//! verify -> witness check -> commit or rollback.
+//! Transactional per-function rewrite helper: clone -> mutate -> verify -> witness check ->
+//! commit or rollback.
 
 use crate::jir::repr::Func;
 use crate::jir::TypeTable;
@@ -48,37 +48,6 @@ pub(crate) fn try_rewrite_func<T>(
         func: candidate,
         payload,
     }
-}
-
-/// Inspects `func` read-only via `plan`, cloning `func` only when `plan` returns `Some(p)`, then
-/// applies `apply(&mut candidate, p)` and validates the candidate with [`Func::verify_carriers`]
-/// (under [`observed_carriers`]) and `check_witnesses` (when [`witness::enabled`] is true).
-///
-/// Skipping the clone when `plan` returns `None` avoids deep-copying [`Func`] on functions where
-/// a pass has no eligible rewrite sites.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "plan-then-clone transactional helper for passes that inspect &Func before mutating"
-    )
-)]
-pub(crate) fn try_rewrite_func_plan<P, T>(
-    func: &Func,
-    table: &TypeTable,
-    plan: impl FnOnce(&Func) -> Option<P>,
-    apply: impl FnOnce(&mut Func, P) -> Option<T>,
-    check_witnesses: impl FnOnce(&Func, &T) -> bool,
-) -> TxOutcome<T> {
-    let Some(planned) = plan(func) else {
-        return TxOutcome::Unchanged;
-    };
-    try_rewrite_func(
-        func,
-        table,
-        |candidate| apply(candidate, planned),
-        check_witnesses,
-    )
 }
 
 #[cfg(test)]
@@ -164,45 +133,35 @@ mod tests {
     }
 
     #[test]
-    fn plan_none_skips_apply_and_returns_unchanged() {
+    fn unchanged_when_mutate_returns_none() {
         let func = const_func(1);
         let table = i32_table();
-        let mut apply_called = false;
         let mut witness_called = false;
-        let outcome: TxOutcome<u32> = try_rewrite_func_plan(
+        let outcome: TxOutcome<u32> = try_rewrite_func(
             &func,
             &table,
-            |_| Option::<()>::None,
-            |_, ()| {
-                apply_called = true;
-                Some(1)
-            },
+            |_| None,
             |_, _| {
                 witness_called = true;
                 true
             },
         );
         assert!(matches!(outcome, TxOutcome::Unchanged));
-        assert!(!apply_called);
         assert!(!witness_called);
     }
 
     #[test]
-    fn plan_some_commits_valid_rewrite_and_rolls_back_invalid() {
+    fn commits_valid_rewrite_and_rolls_back_invalid() {
         let func = const_func(1);
         let table = i32_table();
 
-        let committed = try_rewrite_func_plan(
+        let committed = try_rewrite_func(
             &func,
             &table,
-            |f| (!f.blocks[RBlockId(0)].plain_ops.is_empty()).then_some(42u128),
-            |candidate, new_bits| {
+            |candidate| {
                 candidate.blocks[RBlockId(0)].plain_ops[0].kind =
-                    OpKind::Const(ConstTree::Scalar {
-                        bits: new_bits,
-                        bytes: 4,
-                    });
-                Some(new_bits)
+                    OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 });
+                Some(42u128)
             },
             |_, _| true,
         );
@@ -218,11 +177,10 @@ mod tests {
         }
 
         // Introduce an undefined ValueId so carrier verification rejects and rolls back.
-        let rolled_back = try_rewrite_func_plan(
+        let rolled_back = try_rewrite_func(
             &func,
             &table,
-            |_| Some(()),
-            |candidate, ()| {
+            |candidate| {
                 candidate.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(999)));
                 Some(())
             },

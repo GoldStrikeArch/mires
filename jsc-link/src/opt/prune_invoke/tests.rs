@@ -4,13 +4,14 @@
 )]
 
 use super::*;
-use crate::item::{item_map, LinkJir, Linkage};
+use crate::item::{LinkJir, Linkage};
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
 use crate::jir::repr::FuncBuilder;
 use crate::jir::semantic::{AbiSignature, DefinitionId, Signature, TypeId};
 use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
 use crate::jir::OriginId;
+use crate::sourcemap::item_map;
 
 const O: OriginId = OriginId(0);
 const UNIT: TypeId = TypeId(0);

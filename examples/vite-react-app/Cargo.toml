@@ -8,5 +8,5 @@ publish = false
 
 [dependencies]
 mires = { path = "../../mires" }
-mires-react = { path = "../../mires-react" }
-mires-web = { path = "../../mires-web" }
+mires-react = { path = "../../ecosystem/mires-react" }
+mires-web = { path = "../../ecosystem/mires-web" }

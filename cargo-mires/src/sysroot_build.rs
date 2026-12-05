@@ -5,30 +5,19 @@
 //! Linux, and Windows with zero `bash`, `rsync`, or external `patch` tools.
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+pub use mires_config::SysrootKeyInput;
+
 use crate::cli::{PanicFmt, PanicMode, Profile};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::patch;
-use crate::sysroot::{scrub_cargo_env, sha256_file};
+use crate::sysroot::scrub_cargo_env;
 use crate::toolchain;
-
-/// Inputs needed to compute a sysroot cache key (matching `scripts/sysroot-cache.sh`).
-#[derive(Clone, Debug)]
-pub struct SysrootKeyInput<'a> {
-    pub sources_root: &'a Path,
-    pub dylib_path: &'a Path,
-    pub channel: &'a str,
-    pub panic: PanicMode,
-    pub panic_fmt: PanicFmt,
-    pub target_spec: Option<&'a Path>,
-    pub emit_args_raw: &'a str,
-    pub rust_opt_level: Option<&'a str>,
-}
+use crate::util::target_rustflags_env_name;
 
 /// Request to ensure or build a native sysroot on disk.
 #[derive(Clone, Debug)]
@@ -57,70 +46,8 @@ pub fn normalize_sysroot_emit_args(raw: &str, _panic: PanicMode) -> String {
 
 /// Compute the 64-character SHA-256 sysroot cache key matching `scripts/sysroot-cache.sh` byte-for-byte.
 pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<String> {
-    if !input.dylib_path.is_file() {
-        return Err(MiresError::Toolchain(format!(
-            "backend dylib not found at `{}`",
-            input.dylib_path.display()
-        )));
-    }
-    let spec_path = match input.panic {
-        PanicMode::Unwind => {
-            let spec = input.target_spec.map(Path::to_path_buf).unwrap_or_else(|| {
-                input
-                    .sources_root
-                    .join("targets")
-                    .join("mires32-unwind.json")
-            });
-            if !spec.is_file() {
-                return Err(MiresError::Toolchain(format!(
-                    "unwind panic mode requires target spec `{}`",
-                    spec.display()
-                )));
-            }
-            Some(spec)
-        }
-        PanicMode::Abort => None,
-    };
-
-    let backend_hash = sha256_file(input.dylib_path)?;
-    let patches_hash = mires_config::patches_digest(&input.sources_root.join("patches"))
-        .map_err(MiresError::Toolchain)?;
-    let mires_std_hash = mires_config::mires_crate_digest(input.sources_root, "mires-std")
-        .map_err(MiresError::Toolchain)?;
-    let mires_test_hash = mires_config::mires_crate_digest(input.sources_root, "mires-test")
-        .map_err(MiresError::Toolchain)?;
     let rustc_identity = query_rustc_identity(input.channel)?;
-    let target = input.panic.target_name();
-    let rust_opt = input.rust_opt_level.unwrap_or("default");
-    let args = normalize_sysroot_emit_args(input.emit_args_raw, input.panic);
-
-    let mut material = String::new();
-    let _ = writeln!(material, "cache-format=1");
-    let _ = writeln!(material, "backend={backend_hash}");
-    let _ = writeln!(material, "patches={patches_hash}");
-    let _ = writeln!(material, "mires-std={mires_std_hash}");
-    let _ = writeln!(material, "mires-test={mires_test_hash}");
-    let _ = writeln!(material, "channel={}", input.channel);
-    let _ = writeln!(material, "rustc={rustc_identity}");
-    let _ = writeln!(material, "target={target}");
-    let _ = writeln!(material, "rust-opt={rust_opt}");
-    let _ = writeln!(material, "js-args={args}");
-
-    if let Some(spec) = spec_path {
-        let spec_hash = sha256_file(&spec)?;
-        let unwind_patches_hash =
-            mires_config::patches_digest(&input.sources_root.join("patches").join("unwind"))
-                .map_err(MiresError::Toolchain)?;
-        let _ = writeln!(material, "panic=unwind");
-        let _ = writeln!(material, "target-spec={spec_hash}");
-        let _ = writeln!(material, "unwind-patches={unwind_patches_hash}");
-    }
-
-    if input.panic_fmt == PanicFmt::Minimal {
-        let _ = writeln!(material, "panic-fmt=minimal");
-    }
-
-    Ok(mires_config::sha256_bytes(material.as_bytes()))
+    mires_config::compute_sysroot_key(input, &rustc_identity).map_err(MiresError::Toolchain)
 }
 
 /// Check whether a sysroot directory has all expected core libraries (`core`,
@@ -389,16 +316,7 @@ fn compile_stdlib_crates(
     }
 
     let rustflags_vec = build_sysroot_rustflags(req, normalized_args, panic_fmt);
-    let target_env_var = format!(
-        "CARGO_TARGET_{}_RUSTFLAGS",
-        target_name
-            .chars()
-            .map(|c| match c {
-                '-' | '.' => '_',
-                other => other.to_ascii_uppercase(),
-            })
-            .collect::<String>()
-    );
+    let target_env_var = target_rustflags_env_name(target_name);
     let has_whitespace_flag = rustflags_vec
         .iter()
         .any(|f| f.chars().any(char::is_whitespace));

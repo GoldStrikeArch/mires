@@ -11,31 +11,36 @@ use rustc_span::Span;
 
 pub(crate) use rcgjs_object::item::*;
 
-use crate::jsast::{self, Expr};
-
-/// A place to record zombies from code that has no [`crate::base::FnCx`] — constants, statics.
+/// A place to record zombies from code that has no JIR encoder (e.g., `global_asm!`).
 #[derive(Default)]
 pub(crate) struct ZombieLog {
     list: std::cell::RefCell<Vec<Zombie>>,
 }
 
 impl ZombieLog {
-    /// Records a zombie and returns the poison expression that stands in for the value.
+    /// Records a zombie and returns a formatted `__rt.js_abort("...")` poison expression.
     pub(crate) fn record(
         &self,
         tcx: TyCtxt<'_>,
         span: Span,
         kind: ZombieKind,
         message: String,
-    ) -> Expr {
+    ) -> String {
         let loc = tcx.sess.source_map().span_to_diagnostic_string(span);
+        let mut expr = String::from("__rt.js_abort(");
+        rcgjs_object::ident::write_js_string(
+            &mut expr,
+            &message,
+            rcgjs_object::opts::StrRepr::Bytes,
+        );
+        expr.push(')');
         self.list.borrow_mut().push(Zombie {
             loc,
-            message: message.clone(),
+            message,
             span: Some(span_key(span)),
             kind,
         });
-        jsast::rt_call("js_abort", vec![jsast::string(message)])
+        expr
     }
 
     pub(crate) fn take(&self) -> Vec<Zombie> {

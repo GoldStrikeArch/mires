@@ -1,0 +1,777 @@
+//! Compiled direct-to-HTML SSR runtime support for `mires-react`.
+//!
+//! When `mires_react::server::render_to_string` receives an [`Element`] whose component function
+//! carries a compiled `__miresSsr` renderer, it renders directly to an HTML string without
+//! allocating React VDOM objects or entering React's fiber/stream SSR engine. Any unsupported
+//! dynamic construct (such as `use_id()` or a foreign JS component) throws an internal bailout
+//! sentinel that cleanly falls back to `react-dom/server`'s `renderToString`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+#[cfg(mires)]
+use mires::HostBox;
+use mires::{js_bindings, HostHandle, JsArray, JsFn, JsObject, JsString, JsValue};
+
+#[cfg(mires)]
+use crate::__private::{js_map_delete, js_map_get, js_map_has, js_map_new, js_map_set, symbol_for};
+use crate::element::{Component, Element, ReactNode};
+#[cfg(mires)]
+use crate::hooks::State;
+use crate::hooks::{Context, NodeRef};
+
+js_bindings! {
+    #[js(call = "Array.isArray", global)]
+    fn js_is_array(val: JsValue) -> bool;
+
+    #[js(method = "join")]
+    fn js_arr_join(arr: JsValue, sep: &str) -> JsValue;
+
+    #[js(method = "call")]
+    fn js_fn_call1(func: JsValue, this_arg: JsValue, arg0: JsValue) -> JsValue;
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn ssr_state() -> JsValue {
+    mires::js_once(|| mires::js_obj2("a", JsValue::erase(false), "m", js_map_new()).as_value())
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn ssr_bailout_sentinel() -> JsValue {
+    mires::js_once(|| symbol_for("mires.ssr_bailout"))
+}
+
+/// Returns `true` while executing inside a compiled direct-to-HTML SSR pass.
+#[inline(always)]
+#[must_use]
+pub(crate) fn is_ssr_active() -> bool {
+    #[cfg(mires)]
+    {
+        mires::js_prop_get(ssr_state(), "a").is_truthy()
+    }
+    #[cfg(not(mires))]
+    {
+        false
+    }
+}
+
+/// Immediately aborts the active compiled SSR pass and falls back to `react-dom/server`.
+#[inline(never)]
+pub(crate) fn bailout_to_react_ssr() -> ! {
+    #[cfg(mires)]
+    {
+        mires::throw_value(ssr_bailout_sentinel())
+    }
+    #[cfg(not(mires))]
+    {
+        panic!("mires-react compiled SSR bailout is only available on the mires JS target")
+    }
+}
+
+/// Cached no-op React state setter returned by `use_state` during compiled SSR.
+#[cfg(mires)]
+#[inline(always)]
+#[must_use]
+pub(crate) fn noop_setter_fn() -> JsFn<(JsValue,), ()> {
+    mires::js_once(|| JsFn::new(|_: JsValue| {}))
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn html_escape_fn() -> JsValue {
+    mires::js_once(|| {
+        mires::js!(
+            r#"(() => {
+  const re = /[&<>"']/;
+  return (s) => {
+    const str = typeof s === "string" ? s : "" + s;
+    const m = re.exec(str);
+    if (m === null) return str;
+    let out = "";
+    let last = 0;
+    for (let i = m.index, n = str.length; i < n; i++) {
+      let esc;
+      switch (str.charCodeAt(i)) {
+        case 34: esc = "&quot;"; break;
+        case 38: esc = "&amp;"; break;
+        case 39: esc = "&#x27;"; break;
+        case 60: esc = "&lt;"; break;
+        case 62: esc = "&gt;"; break;
+        default: continue;
+      }
+      if (last !== i) out += str.slice(last, i);
+      out += esc;
+      last = i + 1;
+    }
+    return last !== str.length ? out + str.slice(last) : out;
+  };
+})()"#
+        )
+    })
+}
+
+/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) on a JS string value matching
+/// React 19 `renderToString`.
+#[inline]
+#[must_use]
+fn escape_html_js(val: JsValue) -> JsValue {
+    #[cfg(mires)]
+    {
+        js_fn_call1(html_escape_fn(), JsValue::undefined(), val)
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = val;
+        panic!("mires_react::ssr::escape_html_str is only available on the mires JS target")
+    }
+}
+
+/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) into a JS string value.
+#[inline(always)]
+#[must_use]
+pub fn escape_html_str(text: &str) -> JsValue {
+    #[cfg(mires)]
+    {
+        escape_html_js(JsValue::erase(text))
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = text;
+        panic!("mires_react::ssr::escape_html_str is only available on the mires JS target")
+    }
+}
+
+/// Joins an owned `Vec<T>` of pre-rendered SSR HTML string handles via zero-copy
+/// `vec_into_js_array` + `Array.prototype.join("")`.
+#[inline(always)]
+#[must_use]
+fn join_html_vec<T: mires::HostValue + Copy>(vec: Vec<T>) -> JsValue {
+    if vec.is_empty() {
+        return JsValue::erase("");
+    }
+    js_arr_join(mires::vec_into_js_array(vec), "")
+}
+
+/// Concatenates two JS values as strings via pure JS `+` (`rcgjs.host.add`).
+#[inline(always)]
+#[must_use]
+pub fn ssr_add(a: JsValue, b: JsValue) -> JsValue {
+    a + b
+}
+
+/// Wraps a rendered SSR HTML string `JsValue` into an [`Element`] carrier.
+#[inline(always)]
+#[must_use]
+pub fn ssr_html_element(html: JsValue) -> Element {
+    Element::from_value_unchecked(html)
+}
+
+/// Wraps a rendered SSR HTML string `JsValue` into a [`ReactNode`] carrier.
+#[inline(always)]
+#[must_use]
+pub fn ssr_html_node(html: JsValue) -> ReactNode {
+    ReactNode::from_value(html)
+}
+
+/// Runs `body` with `ctx` bound to `value` on the active SSR context stack, restoring the previous
+/// binding even if `body` throws or bails out.
+#[must_use]
+pub fn ssr_with_context<T: 'static>(
+    ctx: &Context<T>,
+    value: T,
+    body: impl FnOnce() -> Element,
+) -> Element {
+    #[cfg(mires)]
+    {
+        let map = mires::js_prop_get(ssr_state(), "m");
+        let key = ctx.as_value();
+        let had = js_map_has(map, key);
+        let prev = if had {
+            js_map_get(map, key)
+        } else {
+            JsValue::undefined()
+        };
+        js_map_set(map, key, HostBox::new(value).as_value());
+        let body_slot = core::cell::RefCell::new(Some(body));
+        let res = mires::try_host(|| {
+            let f = body_slot
+                .borrow_mut()
+                .take()
+                .expect("ssr_with_context body called once");
+            f().as_value()
+        });
+        if had {
+            js_map_set(map, key, prev);
+        } else {
+            let _ = js_map_delete(map, key);
+        }
+        match res {
+            Ok(el) => Element::from_value_unchecked(el),
+            Err(err) => mires::throw_value(err),
+        }
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (ctx, value);
+        body()
+    }
+}
+
+/// Reads the active SSR context value for `ctx`, falling back to the context's default value.
+#[cfg(mires)]
+#[must_use]
+pub(crate) fn ssr_read_context<T: 'static>(ctx: &Context<T>) -> State<T> {
+    let map = mires::js_prop_get(ssr_state(), "m");
+    let key = ctx.as_value();
+    let raw = if js_map_has(map, key) {
+        js_map_get(map, key)
+    } else {
+        let def = mires::js_prop_get(key, "__miresDefault");
+        if def.is_undefined() {
+            bailout_to_react_ssr();
+        }
+        def
+    };
+    State::from_raw_box(HostBox::<T>::from_value_unchecked(raw))
+}
+
+/// Attempts to render `element` using its attached compiled `__miresSsr` function.
+///
+/// Returns `Ok(Some(html))` on direct SSR success, `None` when `element` does not carry a compiled
+/// SSR entry point or bailed out (e.g. `use_id()` or foreign JS component), and rethrows any real
+/// application exception.
+#[cfg(mires)]
+#[must_use]
+pub(crate) fn try_compiled_ssr(element: Element) -> Option<JsString> {
+    let el_val = element.as_value();
+    if !el_val.is_object() {
+        return None;
+    }
+    let el_type = mires::js_prop_get(el_val, "type");
+    if !el_type.is_function() {
+        return None;
+    }
+    let ssr_fn = mires::js_prop_get(el_type, "__miresSsr");
+    if !ssr_fn.is_function() {
+        return None;
+    }
+    let props = mires::js_prop_get(el_val, "props");
+    let state = ssr_state();
+    let prev_active = mires::js_prop_get(state, "a");
+    mires::js_prop_set(state, "a", JsValue::erase(true));
+    let res = mires::try_host(move || js_fn_call1(ssr_fn, JsValue::undefined(), props));
+    mires::js_prop_set(state, "a", prev_active);
+    match res {
+        Ok(html) if html.is_string() => Some(html.read::<JsString>()),
+        Ok(_) => None,
+        Err(err) if err.strictly_equals(ssr_bailout_sentinel()) => None,
+        Err(err) => mires::throw_value(err),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed SSR child serialization (`SsrChild`)
+// ---------------------------------------------------------------------------------------------
+
+/// Renders a Rust child expression directly into a JS HTML string for compiled SSR.
+pub trait SsrChild: Sized {
+    /// Converts `self` into an escaped/pre-rendered JS HTML string value.
+    fn into_ssr_html(self) -> JsValue;
+
+    /// Specialized `Vec<Self>` -> HTML string join (zero-copy `vec_into_js_array` + `.join("")`
+    /// for `Vec<Element>` / `Vec<ReactNode>`).
+    #[doc(hidden)]
+    #[inline]
+    fn __mires_vec_into_ssr_html(vec: Vec<Self>) -> JsValue {
+        let mut out = JsValue::erase("");
+        for item in vec {
+            out = out + item.into_ssr_html();
+        }
+        out
+    }
+}
+
+/// Converts any [`SsrChild`] into its JS HTML string representation.
+#[inline(always)]
+#[must_use]
+pub fn ssr_child<C: SsrChild>(child: C) -> JsValue {
+    child.into_ssr_html()
+}
+
+impl SsrChild for Element {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        let v = self.as_value();
+        if v.is_string() {
+            v
+        } else {
+            bailout_to_react_ssr()
+        }
+    }
+
+    #[inline(always)]
+    fn __mires_vec_into_ssr_html(vec: Vec<Self>) -> JsValue {
+        join_html_vec(vec)
+    }
+}
+
+impl SsrChild for ReactNode {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        let v = self.as_value();
+        if v.is_string() {
+            v
+        } else if v.is_null() || v.is_undefined() || v.is_boolean() {
+            JsValue::erase("")
+        } else if v.is_number() {
+            JsValue::erase("") + v
+        } else if js_is_array(v) {
+            js_arr_join(v, "")
+        } else {
+            bailout_to_react_ssr()
+        }
+    }
+
+    #[inline(always)]
+    fn __mires_vec_into_ssr_html(vec: Vec<Self>) -> JsValue {
+        join_html_vec(vec)
+    }
+}
+
+impl SsrChild for () {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        JsValue::erase("")
+    }
+}
+
+impl SsrChild for bool {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        JsValue::erase("")
+    }
+}
+
+impl SsrChild for &str {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        escape_html_str(self)
+    }
+}
+
+impl SsrChild for String {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        escape_html_str(self.as_str())
+    }
+}
+
+impl SsrChild for &String {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        escape_html_str(self.as_str())
+    }
+}
+
+impl SsrChild for JsString {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        escape_html_js(self.as_value())
+    }
+}
+
+impl SsrChild for JsValue {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        ReactNode::from_value(self).into_ssr_html()
+    }
+}
+
+macro_rules! impl_ssr_child_number {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl SsrChild for $ty {
+                #[inline(always)]
+                fn into_ssr_html(self) -> JsValue {
+                    JsValue::erase("") + JsValue::erase(self)
+                }
+            }
+        )*
+    };
+}
+
+impl_ssr_child_number!(i8, i16, i32, isize, u8, u16, u32, usize, f32, f64);
+
+macro_rules! impl_ssr_child_bigint {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl SsrChild for $ty {
+                #[inline(always)]
+                fn into_ssr_html(self) -> JsValue {
+                    JsString::from_host(self).as_value()
+                }
+            }
+        )*
+    };
+}
+
+impl_ssr_child_bigint!(i64, u64);
+
+impl<T: SsrChild> SsrChild for Option<T> {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        match self {
+            Some(node) => node.into_ssr_html(),
+            None => JsValue::erase(""),
+        }
+    }
+}
+
+impl<T: SsrChild> SsrChild for Vec<T> {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        T::__mires_vec_into_ssr_html(self)
+    }
+}
+
+impl<T: Clone + SsrChild> SsrChild for &[T] {
+    #[inline(always)]
+    fn into_ssr_html(self) -> JsValue {
+        let mut out = JsValue::erase("");
+        for item in self {
+            out = out + item.clone().into_ssr_html();
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed SSR HTML attribute serialization (`SsrAttrVal`)
+// ---------------------------------------------------------------------------------------------
+
+/// Renders a dynamic HTML attribute value directly into a JS string chunk for compiled SSR.
+pub trait SsrAttrVal: Sized {
+    /// Renders a normal attribute whose pre-formatted prefix is `" name=\""`.
+    fn render_ssr_normal(self, prefix: &str) -> JsValue;
+
+    /// Renders a boolean HTML attribute whose static output when true is `" name=\"\""`.
+    fn render_ssr_bool(self, static_attr: &str) -> JsValue;
+
+    /// Renders an `aria-*` or `data-*` attribute whose pre-formatted prefix is `" name=\""`.
+    fn render_ssr_data_aria(self, prefix: &str) -> JsValue;
+}
+
+/// Renders a dynamic normal HTML attribute (`prefix` is `" name=\""`).
+#[inline(always)]
+#[must_use]
+pub fn ssr_attr_normal<V: SsrAttrVal>(prefix: &str, value: V) -> JsValue {
+    value.render_ssr_normal(prefix)
+}
+
+/// Renders a dynamic boolean HTML attribute (`static_attr` is `" name=\"\""`).
+#[inline(always)]
+#[must_use]
+pub fn ssr_attr_bool<V: SsrAttrVal>(static_attr: &str, value: V) -> JsValue {
+    value.render_ssr_bool(static_attr)
+}
+
+/// Renders a dynamic `aria-*` or `data-*` attribute (`prefix` is `" name=\""`).
+#[inline(always)]
+#[must_use]
+pub fn ssr_attr_data_aria<V: SsrAttrVal>(prefix: &str, value: V) -> JsValue {
+    value.render_ssr_data_aria(prefix)
+}
+
+impl SsrAttrVal for bool {
+    #[inline(always)]
+    fn render_ssr_normal(self, _prefix: &str) -> JsValue {
+        JsValue::erase("")
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, static_attr: &str) -> JsValue {
+        if self {
+            JsValue::erase(static_attr)
+        } else {
+            JsValue::erase("")
+        }
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, prefix: &str) -> JsValue {
+        JsValue::erase(prefix) + JsValue::erase(if self { "true\"" } else { "false\"" })
+    }
+}
+
+impl SsrAttrVal for &str {
+    #[inline(always)]
+    fn render_ssr_normal(self, prefix: &str) -> JsValue {
+        JsValue::erase(prefix) + escape_html_str(self) + JsValue::erase("\"")
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, static_attr: &str) -> JsValue {
+        if self.is_empty() {
+            JsValue::erase("")
+        } else {
+            JsValue::erase(static_attr)
+        }
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, prefix: &str) -> JsValue {
+        self.render_ssr_normal(prefix)
+    }
+}
+
+impl SsrAttrVal for String {
+    #[inline(always)]
+    fn render_ssr_normal(self, prefix: &str) -> JsValue {
+        self.as_str().render_ssr_normal(prefix)
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, static_attr: &str) -> JsValue {
+        self.as_str().render_ssr_bool(static_attr)
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, prefix: &str) -> JsValue {
+        self.as_str().render_ssr_data_aria(prefix)
+    }
+}
+
+impl SsrAttrVal for &String {
+    #[inline(always)]
+    fn render_ssr_normal(self, prefix: &str) -> JsValue {
+        self.as_str().render_ssr_normal(prefix)
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, static_attr: &str) -> JsValue {
+        self.as_str().render_ssr_bool(static_attr)
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, prefix: &str) -> JsValue {
+        self.as_str().render_ssr_data_aria(prefix)
+    }
+}
+
+impl SsrAttrVal for JsString {
+    #[inline(always)]
+    fn render_ssr_normal(self, prefix: &str) -> JsValue {
+        JsValue::erase(prefix) + escape_html_js(self.as_value()) + JsValue::erase("\"")
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, static_attr: &str) -> JsValue {
+        if self.as_value().is_truthy() {
+            JsValue::erase(static_attr)
+        } else {
+            JsValue::erase("")
+        }
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, prefix: &str) -> JsValue {
+        self.render_ssr_normal(prefix)
+    }
+}
+
+macro_rules! impl_ssr_attr_number {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl SsrAttrVal for $ty {
+                #[inline(always)]
+                fn render_ssr_normal(self, prefix: &str) -> JsValue {
+                    JsValue::erase(prefix) + JsValue::erase(self) + JsValue::erase("\"")
+                }
+
+                #[inline(always)]
+                fn render_ssr_bool(self, static_attr: &str) -> JsValue {
+                    if JsValue::erase(self).is_truthy() {
+                        JsValue::erase(static_attr)
+                    } else {
+                        JsValue::erase("")
+                    }
+                }
+
+                #[inline(always)]
+                fn render_ssr_data_aria(self, prefix: &str) -> JsValue {
+                    self.render_ssr_normal(prefix)
+                }
+            }
+        )*
+    };
+}
+
+impl_ssr_attr_number!(i8, i16, i32, isize, u8, u16, u32, usize, f32, f64);
+
+macro_rules! impl_ssr_attr_bigint {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl SsrAttrVal for $ty {
+                #[inline(always)]
+                fn render_ssr_normal(self, prefix: &str) -> JsValue {
+                    JsValue::erase(prefix) + JsString::from_host(self).as_value() + JsValue::erase("\"")
+                }
+
+                #[inline(always)]
+                fn render_ssr_bool(self, static_attr: &str) -> JsValue {
+                    if self != 0 {
+                        JsValue::erase(static_attr)
+                    } else {
+                        JsValue::erase("")
+                    }
+                }
+
+                #[inline(always)]
+                fn render_ssr_data_aria(self, prefix: &str) -> JsValue {
+                    self.render_ssr_normal(prefix)
+                }
+            }
+        )*
+    };
+}
+
+impl_ssr_attr_bigint!(i64, u64);
+
+impl SsrAttrVal for JsValue {
+    #[inline(always)]
+    fn render_ssr_normal(self, prefix: &str) -> JsValue {
+        if self.is_null() || self.is_undefined() || self.is_boolean() {
+            JsValue::erase("")
+        } else if self.is_number() {
+            JsValue::erase(prefix) + self + JsValue::erase("\"")
+        } else if self.is_string() {
+            JsValue::erase(prefix) + escape_html_js(self) + JsValue::erase("\"")
+        } else {
+            bailout_to_react_ssr()
+        }
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, static_attr: &str) -> JsValue {
+        if self.is_truthy() {
+            JsValue::erase(static_attr)
+        } else {
+            JsValue::erase("")
+        }
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, prefix: &str) -> JsValue {
+        if self.is_null() || self.is_undefined() {
+            JsValue::erase("")
+        } else if self.is_boolean() {
+            self.is_truthy().render_ssr_data_aria(prefix)
+        } else {
+            self.render_ssr_normal(prefix)
+        }
+    }
+}
+
+impl<T: SsrAttrVal> SsrAttrVal for Option<T> {
+    #[inline(always)]
+    fn render_ssr_normal(self, prefix: &str) -> JsValue {
+        match self {
+            Some(v) => v.render_ssr_normal(prefix),
+            None => JsValue::erase(""),
+        }
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, static_attr: &str) -> JsValue {
+        match self {
+            Some(v) => v.render_ssr_bool(static_attr),
+            None => JsValue::erase(""),
+        }
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, prefix: &str) -> JsValue {
+        match self {
+            Some(v) => v.render_ssr_data_aria(prefix),
+            None => JsValue::erase(""),
+        }
+    }
+}
+
+macro_rules! impl_ssr_attr_bailout {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl SsrAttrVal for $ty {
+                #[inline(always)]
+                fn render_ssr_normal(self, _prefix: &str) -> JsValue {
+                    bailout_to_react_ssr()
+                }
+
+                #[inline(always)]
+                fn render_ssr_bool(self, _static_attr: &str) -> JsValue {
+                    bailout_to_react_ssr()
+                }
+
+                #[inline(always)]
+                fn render_ssr_data_aria(self, _prefix: &str) -> JsValue {
+                    bailout_to_react_ssr()
+                }
+            }
+        )*
+    };
+}
+
+impl_ssr_attr_bailout!(JsObject, Element, ReactNode, HostHandle, NodeRef);
+
+impl<T> SsrAttrVal for JsArray<T> {
+    #[inline(always)]
+    fn render_ssr_normal(self, _prefix: &str) -> JsValue {
+        bailout_to_react_ssr()
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, _static_attr: &str) -> JsValue {
+        bailout_to_react_ssr()
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, _prefix: &str) -> JsValue {
+        bailout_to_react_ssr()
+    }
+}
+
+impl<P> SsrAttrVal for Component<P> {
+    #[inline(always)]
+    fn render_ssr_normal(self, _prefix: &str) -> JsValue {
+        bailout_to_react_ssr()
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, _static_attr: &str) -> JsValue {
+        bailout_to_react_ssr()
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, _prefix: &str) -> JsValue {
+        bailout_to_react_ssr()
+    }
+}
+
+impl<A, R> SsrAttrVal for JsFn<A, R> {
+    #[inline(always)]
+    fn render_ssr_normal(self, _prefix: &str) -> JsValue {
+        bailout_to_react_ssr()
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, _static_attr: &str) -> JsValue {
+        bailout_to_react_ssr()
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, _prefix: &str) -> JsValue {
+        bailout_to_react_ssr()
+    }
+}

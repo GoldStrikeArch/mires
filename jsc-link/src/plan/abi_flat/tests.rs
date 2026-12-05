@@ -848,7 +848,7 @@ fn the_callee_rewrite_takes_fields_and_returns_out_fields() {
     ));
     let spills = func.blocks[RBlockId(0)]
         .all_ops()
-        .filter(|op| matches!(op.kind, OpKind::SpillWrite { index: 1, .. }))
+        .filter(|op| matches!(op.kind, OpKind::SpillWrite { index, .. } if index.get() == 1))
         .count();
     assert_eq!(spills, 1);
     assert!(matches!(
@@ -882,7 +882,7 @@ fn the_caller_rewrite_passes_fields_and_reads_the_spill_back() {
     assert_eq!(
         func.blocks[RBlockId(0)]
             .all_ops()
-            .filter(|op| matches!(op.kind, OpKind::SpillRead(1)))
+            .filter(|op| matches!(op.kind, OpKind::SpillRead(slot) if slot.get() == 1))
             .count(),
         1
     );
@@ -911,7 +911,7 @@ fn the_callee_rewrite_returns_an_aggregate_as_lanes() {
     assert_eq!(
         func.blocks[RBlockId(0)]
             .all_ops()
-            .filter(|op| matches!(op.kind, OpKind::SpillWrite { index: 1, .. }))
+            .filter(|op| matches!(op.kind, OpKind::SpillWrite { index, .. } if index.get() == 1))
             .count(),
         1
     );
@@ -936,7 +936,7 @@ fn the_caller_rewrite_rebuilds_a_flat_result_for_sroa() {
     assert!(call.result.is_some_and(|value| value != aggregate));
     assert!(func.blocks[RBlockId(0)]
         .all_ops()
-        .any(|op| matches!(op.kind, OpKind::SpillRead(1))));
+        .any(|op| matches!(op.kind, OpKind::SpillRead(slot) if slot.get() == 1)));
     assert!(func.blocks[RBlockId(0)].all_ops().any(|op| {
         op.result == Some(aggregate) && matches!(op.kind, OpKind::Aggregate { ty: PAIR, .. })
     }));
@@ -1384,18 +1384,12 @@ fn scalar_ref_and_mut_enum_rewrite_verify_and_unbox() {
     );
     ref_i32_desc.js.pointer_form = Some(PointerForm::Slot);
     interns.types.insert(ref_i32_desc);
-    let loading_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("Loading".to_owned());
-    let ready_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("Ready".to_owned());
-    let idle_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("Idle".to_owned());
-    let p_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("progress".to_owned());
-    let r_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("retries".to_owned());
-    let v_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("value".to_owned());
+    let loading_name = interns.intern_str("Loading");
+    let ready_name = interns.intern_str("Ready");
+    let idle_name = interns.intern_str("Idle");
+    let p_name = interns.intern_str("progress");
+    let r_name = interns.intern_str("retries");
+    let v_name = interns.intern_str("value");
     let mut state_desc = descriptor(
         state_ty,
         TypeKind::Adt {
@@ -1841,12 +1835,9 @@ fn mut_enum_rewrite_preserves_scalar_return_value() {
         repr: crate::jir::types::IntRepr::Number,
     });
     interns.types.insert(i32_desc);
-    let idle_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("Idle".to_owned());
-    let active_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("Active".to_owned());
-    let val_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("v".to_owned());
+    let idle_name = interns.intern_str("Idle");
+    let active_name = interns.intern_str("Active");
+    let val_name = interns.intern_str("v");
     let mut state_desc = descriptor(
         state_ty,
         TypeKind::Adt {
@@ -1963,21 +1954,16 @@ fn mutated_recursive_by_value_param_is_not_flattened() {
     });
     interns.types.insert(u32_desc);
 
-    let mut push_str = |s: &str| {
-        let id = StrId(interns.strings.len() as u32);
-        interns.strings.push(s.to_owned());
-        id
-    };
-    let a_name = push_str("a");
-    let b_name = push_str("b");
-    let inner_name = push_str("inner");
-    let extra_name = push_str("extra");
-    let inner_v = push_str("Inner");
-    let outer_v = push_str("Outer");
-    let mutate_direct_link = push_str("mutate_outer_direct");
-    let mutate_borrow_link = push_str("mutate_outer_borrow");
-    let read_only_link = push_str("read_outer_only");
-    let touch_ref_link = push_str("touch_outer_ref");
+    let a_name = interns.intern_str("a");
+    let b_name = interns.intern_str("b");
+    let inner_name = interns.intern_str("inner");
+    let extra_name = interns.intern_str("extra");
+    let inner_v = interns.intern_str("Inner");
+    let outer_v = interns.intern_str("Outer");
+    let mutate_direct_link = interns.intern_str("mutate_outer_direct");
+    let mutate_borrow_link = interns.intern_str("mutate_outer_borrow");
+    let read_only_link = interns.intern_str("read_outer_only");
+    let touch_ref_link = interns.intern_str("touch_outer_ref");
 
     let inner_fields = vec![
         FieldDescriptor {
@@ -2356,16 +2342,11 @@ fn product_node_keeps_raw_slot_pointers_and_zst_refs_as_single_value() {
     raw_desc.js.pointer_form = Some(PointerForm::Slot);
     interns.types.insert(raw_desc);
 
-    let mut push_str = |s: &str| {
-        let id = StrId(interns.strings.len() as u32);
-        interns.strings.push(s.to_owned());
-        id
-    };
-    let ptr_name = push_str("pointer");
-    let nn_v = push_str("NonNull");
-    let tpl_name = push_str("template");
-    let args_name = push_str("args");
-    let args_v = push_str("Arguments");
+    let ptr_name = interns.intern_str("pointer");
+    let nn_v = interns.intern_str("NonNull");
+    let tpl_name = interns.intern_str("template");
+    let args_name = interns.intern_str("args");
+    let args_v = interns.intern_str("Arguments");
 
     let nn_fields = vec![FieldDescriptor {
         key: FieldKey::Transparent,
@@ -2914,7 +2895,7 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
     if let Some(entry_item) = discovered_table.get_mut(&JsName::new("entry".to_owned())) {
         entry_item.linkage = Linkage::exported("entry".to_owned()).with_chunk(
             "island".to_owned(),
-            rcgjs_object::artifact::EntryRole::Island,
+            mires_jsast::artifact::EntryRole::Island,
         );
     }
     let discovered_plan = plan_excluding(
@@ -5794,7 +5775,8 @@ fn v9_audit_opaque_native_types_and_merged_tagged_lane_object_flag() {
         "Option<StdHashMap> must never expand HashMap's internal Rust fields"
     );
 
-    // `MapIter` (`needs_drop == false`, `candidate == MapIter`) must never expand in `product_node`.
+    // A special-repr container (`needs_drop == false`, `candidate == BTreeMap`) must never expand
+    // in `product_node`.
     let mut iter_d = TypeDescriptor {
         id: t_map_iter,
         name: None,
@@ -5815,7 +5797,7 @@ fn v9_audit_opaque_native_types_and_merged_tagged_lane_object_flag() {
             ..Default::default()
         },
         meta: TypeMeta {
-            candidate: RepresentationCandidate::MapIter,
+            candidate: RepresentationCandidate::BTreeMap,
             ..TypeMeta::default()
         },
         js: mk_base_facts(t_map_iter, true),
@@ -5837,6 +5819,6 @@ fn v9_audit_opaque_native_types_and_merged_tagged_lane_object_flag() {
     assert_eq!(
         product_node(&interns.types, t_map_iter, 0),
         None,
-        "MapIter must never expand baseline fields in product_node"
+        "special-repr BTreeMap must never expand baseline fields in product_node"
     );
 }

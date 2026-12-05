@@ -13,9 +13,9 @@ use crate::jir::types::{
     PointerForm, RepresentationCandidate, TypeDescriptor, TypeMeta, VariantDescriptor,
 };
 use crate::jir::{CallerLocation, OriginId};
+use mires_jir_ssa::repr::{RAssertMessage, RTerm};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::AllocatorProvider;
-use rcgjs_object::jir::repr::{RAssertMessage, RTerm};
 use rcgjs_object::object::Linkage;
 
 const UNIT: TypeId = TypeId(1);

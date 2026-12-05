@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use serde::Serialize;
+use mires_config::{CompileJsonOutput, IPC_JSON_SCHEMA};
 
 use crate::build;
 use crate::cli::{
@@ -18,6 +18,9 @@ use crate::cli::{
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
+use crate::util::{
+    append_ext, find_artifact_manifest, find_dts_sidecar, print_program_artifact_summary,
+};
 
 /// Fully resolved settings for a single-file compilation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,24 +44,6 @@ pub struct ResolvedCompileConfig {
     pub cfgs: Vec<String>,
     pub message_format: MessageFormat,
     pub verbose: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct CompileJsonOutput {
-    schema: u32,
-    input: PathBuf,
-    crate_name: String,
-    profile: String,
-    format: String,
-    runtime: String,
-    edition: String,
-    out_dir: PathBuf,
-    program: PathBuf,
-    source_map: Option<PathBuf>,
-    dts: Option<PathBuf>,
-    runtime_file: Option<PathBuf>,
-    manifest_path: Option<PathBuf>,
-    elapsed_secs: f64,
 }
 
 /// Execute `cargo mires compile <input.rs>`.
@@ -179,17 +164,24 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
     let elapsed_secs = started.elapsed().as_secs_f64();
     match cfg.message_format {
         MessageFormat::Human => {
-            print_compile_summary(
-                &cfg,
+            let header = format!(
+                "Compiled `{}` ({}, {} runtime, profile={}) in {elapsed_secs:.2}s:",
+                cfg.input.display(),
+                cfg.format,
+                cfg.runtime,
+                cfg.profile
+            );
+            print_program_artifact_summary(
+                &header,
+                &cfg.out,
                 source_map.as_deref(),
                 dts.as_deref(),
                 runtime_file.as_deref(),
-                elapsed_secs,
             );
         }
         MessageFormat::Json => {
             let output = CompileJsonOutput {
-                schema: 1,
+                schema: IPC_JSON_SCHEMA,
                 input: cfg.input,
                 crate_name: cfg.crate_name,
                 profile: cfg.profile.as_str().to_owned(),
@@ -415,78 +407,10 @@ pub fn derive_crate_name(stem: &str) -> String {
     name
 }
 
-fn dts_sidecar_path(program_path: &Path) -> PathBuf {
-    match program_path.extension().and_then(|e| e.to_str()) {
-        Some("mjs") => program_path.with_extension("d.mts"),
-        _ => program_path.with_extension("d.ts"),
-    }
-}
-
-fn find_dts_sidecar(program_path: &Path) -> Option<PathBuf> {
-    let primary = dts_sidecar_path(program_path);
-    if primary.is_file() {
-        return Some(primary);
-    }
-    let fallback = program_path.with_extension("d.ts");
-    fallback.is_file().then_some(fallback)
-}
-
-fn find_artifact_manifest(program_path: &Path) -> Option<PathBuf> {
-    [
-        append_ext(program_path, ".artifacts.json"),
-        append_ext(program_path, ".manifest.json"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
-}
-
-fn append_ext(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn print_compile_summary(
-    cfg: &ResolvedCompileConfig,
-    source_map: Option<&Path>,
-    dts: Option<&Path>,
-    runtime_file: Option<&Path>,
-    elapsed_secs: f64,
-) {
-    println!(
-        "Compiled `{}` ({}, {} runtime, profile={}) in {elapsed_secs:.2}s:",
-        cfg.input.display(),
-        cfg.format,
-        cfg.runtime,
-        cfg.profile
-    );
-    let mut emitted: Vec<(&Path, u64)> = Vec::new();
-    let size_of = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    emitted.push((&cfg.out, size_of(&cfg.out)));
-    if let Some(map) = source_map {
-        emitted.push((map, size_of(map)));
-    }
-    if let Some(decl) = dts {
-        emitted.push((decl, size_of(decl)));
-    }
-    if let Some(rt) = runtime_file {
-        emitted.push((rt, size_of(rt)));
-    }
-
-    let max_width = emitted
-        .iter()
-        .map(|(p, _)| p.display().to_string().len())
-        .max()
-        .unwrap_or(0);
-    for (path, bytes) in emitted {
-        let display = path.display().to_string();
-        println!("  {display:<max_width$}  {:>9}", build::format_size(bytes));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::dts_sidecar_path;
 
     fn sample_toolchain(is_json_target: bool) -> ToolchainInfo {
         ToolchainInfo {

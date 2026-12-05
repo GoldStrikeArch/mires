@@ -125,9 +125,9 @@ pub(crate) fn write(input: &ReportInput<'_>) {
     out.push_str(", \"requested\": ");
     write_passes(&mut out, opts.requested_passes());
     out.push_str(", \"analyzed\": ");
-    write_passes(&mut out, opts.analyzed_passes());
+    write_passes(&mut out, opts.enabled_passes());
     out.push_str(", \"emission_enabled\": ");
-    write_passes(&mut out, opts.emission_enabled_passes());
+    write_passes(&mut out, opts.enabled_passes());
     out.push_str(", \"applied\": ");
     write_passes(
         &mut out,
@@ -363,7 +363,7 @@ fn actually_applied_passes(
         })
     };
 
-    opts.emission_enabled_passes()
+    opts.enabled_passes()
         .filter(|pass| match pass {
             OptimizerPass::Sroa => applied("sroa"),
             OptimizerPass::AstDce => applied("ast-dce"),

@@ -1,8 +1,8 @@
 //! Strongly typed vector indexed by a newtype index ([`Idx`]).
 //!
-//! Prevents accidentally indexing a block table with a [`crate::jir::repr::ValueId`] or a value
-//! table with a [`crate::jir::repr::CellId`] while keeping the exact memory layout and postcard
-//! wire representation of a plain `Vec<T>`.
+//! Prevents accidentally indexing a block table with a [`crate::jir::semantic::LocalId`] or a
+//! local table with a [`crate::jir::semantic::BlockId`] while keeping the exact memory layout and
+//! postcard wire representation of a plain `Vec<T>`.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -308,27 +308,39 @@ impl<'de, I: Idx, T: Deserialize<'de>> Deserialize<'de> for IndexVec<I, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jir::repr::{CellId, RBlockId, ValueId};
     use crate::jir::semantic::{BlockId, LocalId};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TestIdx(u32);
+
+    impl Idx for TestIdx {
+        fn new(idx: usize) -> Self {
+            Self(idx as u32)
+        }
+
+        fn index(self) -> usize {
+            self.0 as usize
+        }
+    }
 
     #[test]
     fn basic_operations_and_iteration() {
-        let mut values: IndexVec<ValueId, &str> = IndexVec::with_capacity(4);
+        let mut values: IndexVec<TestIdx, &str> = IndexVec::with_capacity(4);
         assert!(values.is_empty());
         let v0 = values.push("zero");
         let v1 = values.push("one");
-        assert_eq!(v0, ValueId(0));
-        assert_eq!(v1, ValueId(1));
+        assert_eq!(v0, TestIdx(0));
+        assert_eq!(v1, TestIdx(1));
         assert_eq!(values.len(), 2);
         assert_eq!(values[v0], "zero");
         assert_eq!(values.get(v1), Some(&"one"));
-        assert_eq!(values.get(ValueId(2)), None);
+        assert_eq!(values.get(TestIdx(2)), None);
 
         *values.get_mut(v1).unwrap() = "ONE";
         assert_eq!(values[v1], "ONE");
 
         let pairs: Vec<_> = values.iter_enumerated().map(|(i, s)| (i, *s)).collect();
-        assert_eq!(pairs, vec![(ValueId(0), "zero"), (ValueId(1), "ONE")]);
+        assert_eq!(pairs, vec![(TestIdx(0), "zero"), (TestIdx(1), "ONE")]);
         assert_eq!(values.indices().collect::<Vec<_>>(), vec![v0, v1]);
 
         for (idx, slot) in values.iter_enumerated_mut() {
@@ -341,15 +353,15 @@ mod tests {
 
     #[test]
     fn from_elem_and_serde_match_vec_wire_format() {
-        let cells: IndexVec<CellId, u32> = IndexVec::from_elem(42, 3);
+        let cells: IndexVec<LocalId, u32> = IndexVec::from_elem(42, 3);
         assert_eq!(cells.as_slice(), &[42, 42, 42]);
 
         let raw = vec![10u32, 20, 30];
-        let indexed: IndexVec<RBlockId, u32> = IndexVec::from(raw.clone());
+        let indexed: IndexVec<BlockId, u32> = IndexVec::from(raw.clone());
         let raw_bytes = postcard::to_allocvec(&raw).unwrap();
         let indexed_bytes = postcard::to_allocvec(&indexed).unwrap();
         assert_eq!(raw_bytes, indexed_bytes);
-        let round_tripped: IndexVec<RBlockId, u32> = postcard::from_bytes(&indexed_bytes).unwrap();
+        let round_tripped: IndexVec<BlockId, u32> = postcard::from_bytes(&indexed_bytes).unwrap();
         assert_eq!(round_tripped, indexed);
 
         let locals: IndexVec<LocalId, u32> = IndexVec::from_fn(2, |id: LocalId| id.0 * 10);

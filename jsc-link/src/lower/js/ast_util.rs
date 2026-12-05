@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
-use rcgjs_object::jsast::{
+use mires_jsast::jsast::{
     self, try_walk_expr, try_walk_stmt, walk_block_mut, walk_expr, walk_expr_mut, walk_stmt,
     walk_stmt_mut, ArrowBody, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut,
 };
@@ -146,11 +146,6 @@ pub fn num_expr_i32(v: i32) -> Expr {
     }
 }
 
-/// If `expr` is an exact non-negative safe integer literal (`0..=2^53 - 1`), returns its `u64` value.
-pub fn exact_u64(expr: &Expr) -> Option<u64> {
-    exact_int_lit(expr).and_then(|v| u64::try_from(v).ok())
-}
-
 /// If `expr` is an exact byte literal (`0..=255`), returns its `u8` value.
 pub fn exact_u8(expr: &Expr) -> Option<u8> {
     exact_int_lit(expr).and_then(|v| u8::try_from(v).ok())
@@ -257,6 +252,7 @@ pub fn expr_mentions_any_local_ident(expr: &Expr, set: &HashSet<String>) -> bool
 
 /// Whether `expr` writes `target` via assignment or compound assignment (conservatively `true` for
 /// `Expr::Raw`; skips writes shadowed inside nested `Expr::Arrow` / `Stmt::FunctionDecl`).
+#[cfg(test)]
 pub fn expr_writes_ident(expr: &Expr, target: &str) -> bool {
     let mut written = false;
     let res = visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
@@ -1193,29 +1189,11 @@ pub fn count_ident_reads_stmts(stmts: &[Stmt], target: &str) -> usize {
     count
 }
 
-/// Tallies read occurrences of every identifier in `stmt` (excluding plain assignment LHS).
-pub fn tally_ident_reads_stmt(stmt: &Stmt, counts: &mut HashMap<String, usize>) {
-    IdentReadVisitor(|id: &str| *counts.entry(id.to_owned()).or_insert(0) += 1).visit_stmt(stmt);
-}
-
 /// Tallies read occurrences of every identifier in `stmts` (excluding plain assignment LHS).
 pub fn tally_ident_reads_stmts(stmts: &[Stmt]) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
     IdentReadVisitor(|id: &str| *counts.entry(id.to_owned()).or_insert(0) += 1).visit_stmts(stmts);
     counts
-}
-
-/// Counts total `Expr::Ident(target)` mentions across `stmts` (both reads and assignment LHS).
-pub fn count_ident_mentions(stmts: &[Stmt], target: &str) -> usize {
-    let mut n = 0usize;
-    for stmt in stmts {
-        jsast::visit_idents(stmt, &mut |id| {
-            if id == target {
-                n += 1;
-            }
-        });
-    }
-    n
 }
 
 /// Tallies total `Expr::Ident` mentions across `stmts` (both reads and assignment LHS).
@@ -1224,19 +1202,6 @@ pub fn tally_ident_mentions(stmts: &[Stmt]) -> HashMap<String, usize> {
     for stmt in stmts {
         jsast::visit_idents(stmt, &mut |name| {
             *mentions.entry(name.to_owned()).or_default() += 1;
-        });
-    }
-    mentions
-}
-
-/// Like [`tally_ident_mentions`], recording only identifiers in `filter`.
-pub fn tally_ident_mentions_in(stmts: &[Stmt], filter: &HashSet<String>) -> HashMap<String, usize> {
-    let mut mentions = HashMap::new();
-    for stmt in stmts {
-        jsast::visit_idents(stmt, &mut |name| {
-            if filter.contains(name) {
-                *mentions.entry(name.to_owned()).or_default() += 1;
-            }
         });
     }
     mentions
@@ -1344,6 +1309,7 @@ impl<F: FnMut(&str) -> ControlFlow<()>> TryVisit for ClosureCaptureVisitor<F> {
 /// Collects every local in `locals` referenced inside any nested `Expr::Arrow` or
 /// `Stmt::FunctionDecl` within `stmts`, parameterized by [`ClosureShadowMode`].
 /// Conservatively returns all of `locals` if verbatim JS (`Stmt::Raw` / `Expr::Raw`) is present.
+#[cfg(test)]
 pub fn collect_closure_captured(
     stmts: &[Stmt],
     locals: &HashSet<String>,
@@ -1651,6 +1617,7 @@ pub fn visit_local_blocks_mut(
 
 /// Replaces read occurrences of `target` with `repl` inside `stmt`, skipping plain assignment
 /// LHS `target = ...` and nested function/arrow bodies.
+#[cfg(test)]
 pub fn subst_ident_stmt(stmt: &mut Stmt, target: &str, repl: &Expr) {
     subst_ident_stmts(std::slice::from_mut(stmt), target, repl);
 }
@@ -1731,7 +1698,7 @@ pub fn rename_idents_local_stmts(stmts: &mut [Stmt], rename: &HashMap<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgjs_object::jsast::{BinOp, CompoundOp, SwitchCase};
+    use mires_jsast::jsast::{BinOp, CompoundOp, SwitchCase};
 
     fn set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| (*s).to_owned()).collect()

@@ -4,7 +4,9 @@ use std::{
     process::Command,
 };
 
-pub use mires_config::{DiscoverChunks, Modules as ModuleFormat, PanicMode, Profile, RuntimeMode};
+pub use mires_config::{
+    DiscoverChunks, Modules as ModuleFormat, PanicFmt, PanicMode, Profile, RuntimeMode,
+};
 
 use crate::{BuildError, Result};
 

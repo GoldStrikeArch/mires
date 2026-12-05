@@ -1,5 +1,5 @@
 //! Two interpreters over one abstract heap: one evaluates a JIR-S [`rcgjs_object::jir::semantic::Body`], the
-//! other a JIR-R [`rcgjs_object::jir::repr::Func`], with the same [`Value`] model, the same [`Trap`]s, and the
+//! other a JIR-R [`mires_jir_ssa::repr::Func`], with the same [`Value`] model, the same [`Trap`]s, and the
 //! same trace [`Event`]s, so a lowering from one to the other is testable as `run_body(..) ==
 //! run_func(..)`.
 //!
@@ -26,8 +26,8 @@ pub use value::*;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use mires_jir_ssa::repr::Func;
 use rcgjs_object::jir::interns::{Interns, StrId};
-use rcgjs_object::jir::repr::Func;
 use rcgjs_object::jir::semantic::{DirectItemRef, TypeId};
 use rcgjs_object::jir::types::TypeTable;
 

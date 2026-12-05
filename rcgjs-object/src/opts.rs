@@ -107,38 +107,7 @@ impl OptimizerMode {
     }
 }
 
-/// How aggressively emitted JavaScript is minified (`js-minify`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum MinifyMode {
-    /// Readable output with original local and item names.
-    #[default]
-    Off,
-    /// Compact printing and shortened local names; top-level item names are preserved so a
-    /// profile or grep still names Rust items.
-    Locals,
-    /// Compact printing, shortened local names, and link-time item renaming.
-    All,
-}
-
-impl MinifyMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Locals => "locals",
-            Self::All => "on",
-        }
-    }
-
-    /// Whether compact printing and local minification are active.
-    pub const fn is_enabled(self) -> bool {
-        !matches!(self, Self::Off)
-    }
-
-    /// Whether link-time item renaming is also active.
-    pub const fn renames_items(self) -> bool {
-        matches!(self, Self::All)
-    }
-}
+pub use mires_config::MinifyMode;
 
 /// How a Rust `str` is held at run time (`js-str`).
 ///
@@ -324,29 +293,6 @@ impl OptimizerPassMask {
     }
 }
 
-/// Normalizes a `js-opt-passes=` value into canonical compiler execution order.
-///
-/// Unknown pass names are returned unchanged so invalid inputs stay distinct in sysroot cache keys.
-/// Matches `scripts/sysroot-cache.sh`'s `jsc_normalize_opt_passes`.
-pub fn normalize_optimizer_passes(value: &str) -> String {
-    if matches!(value, "all" | "none") {
-        return value.to_owned();
-    }
-    let Some(mask) = OptimizerPassMask::parse(value) else {
-        return value.to_owned();
-    };
-    if mask == OptimizerPassMask::NONE {
-        return "none".to_owned();
-    }
-    if mask == OptimizerPassMask::ALL {
-        return "all".to_owned();
-    }
-    mask.ordered()
-        .map(OptimizerPass::as_str)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 impl Default for OptimizerPassMask {
     fn default() -> Self {
         Self::ALL
@@ -402,8 +348,6 @@ pub struct Opts {
     pub comments: bool,
     /// Whether the finished program gets a `.map` and a `sourceMappingURL` comment.
     pub source_map: bool,
-    /// Def path prefixes whose items are left out of `--emit`ted JS fixtures.
-    pub emit_skip: Vec<String>,
     /// Minification level: off, locals-only, or locals + link-time item renaming. See `minify.rs`.
     pub minify: MinifyMode,
     /// The syntax ceiling the item printer must satisfy.
@@ -524,7 +468,6 @@ impl Default for Opts {
             queue: true,
             comments: true,
             source_map: false,
-            emit_skip: Vec::new(),
             minify: MinifyMode::Off,
             ecma_target: EcmaTarget::Latest,
             modules: Modules::Script,
@@ -575,17 +518,6 @@ impl Opts {
         self.is_optimized() && matches!(self.profile, Some(Profile::ReleaseSpeed))
     }
 
-    /// Whether hoisted top-level function locals should be emitted with `var` instead of `let`.
-    ///
-    /// Disabled by default: modern V8 (TurboFan/Maglev) and JavaScriptCore (DFG/FTL) already
-    /// eliminate TDZ checks on function-top `let` declarations, while widening function locals to
-    /// `var` regresses JSC register allocation/tier-up (e.g. `toml` and `pulldown-cmark` on Bun)
-    /// and yields no net gain on V8 over keeping lexical `let` inside functions alongside
-    /// [`Self::esm_var_statics`] at module scope.
-    pub const fn var_hoisted_locals(&self) -> bool {
-        false
-    }
-
     /// Whether a rendered source file is inside the configured workspace.
     pub fn is_workspace_source(&self, file: &str) -> bool {
         let Some(root) = &self.workspace_root else {
@@ -603,12 +535,7 @@ impl Opts {
             || std::env::var_os("RCGJS_COST_PROFILE").is_some_and(|v| v == "1")
     }
 
-    /// Whether `pass` runs its analysis in this compilation.
-    pub fn analyzes(&self, pass: OptimizerPass) -> bool {
-        self.is_optimized() && self.optimizer_passes.contains(pass)
-    }
-
-    /// Whether `pass` may change emitted JavaScript in this compilation.
+    /// Whether `pass` is enabled in this compilation.
     pub fn applies(&self, pass: OptimizerPass) -> bool {
         self.is_optimized() && self.optimizer_passes.contains(pass)
     }
@@ -617,16 +544,11 @@ impl Opts {
         self.optimizer_passes.ordered()
     }
 
-    pub fn analyzed_passes(&self) -> impl Iterator<Item = OptimizerPass> {
-        let enabled = self.is_optimized();
-        self.optimizer_passes.ordered().filter(move |_| enabled)
-    }
-
-    /// Passes allowed to change output in this compilation.
+    /// Passes enabled in this compilation.
     ///
     /// This is not the set that actually changed a reachable item. The final linker derives that
     /// set from emitted optimization evidence for the report.
-    pub fn emission_enabled_passes(&self) -> impl Iterator<Item = OptimizerPass> {
+    pub fn enabled_passes(&self) -> impl Iterator<Item = OptimizerPass> {
         let enabled = self.is_optimized();
         self.optimizer_passes.ordered().filter(move |_| enabled)
     }
@@ -767,7 +689,7 @@ fn parse_flag(arg: &str, opts: &mut Opts, dcx: &dyn Diagnostics) {
             None => bad_value(dcx, key, value, "on`, `off"),
         },
         "js-emit-skip" => match value {
-            Some(prefix) if !prefix.is_empty() => opts.emit_skip.push(prefix.to_owned()),
+            Some(prefix) if !prefix.is_empty() => {}
             other => bad_value(dcx, key, other, "a def path prefix"),
         },
         "js-minify" => match value {
@@ -1246,7 +1168,6 @@ mod tests {
         assert_eq!(dev.optimizer_passes, OptimizerPassMask::ALL);
         assert!(!dev.is_optimized());
         assert!(!dev.esm_var_statics());
-        assert!(!dev.var_hoisted_locals());
         assert_eq!(dev.ecma_target, EcmaTarget::Latest);
         assert_eq!(dev.str_repr, StrRepr::Bytes);
         assert_eq!(dev.minify, MinifyMode::Off);
@@ -1297,7 +1218,6 @@ mod tests {
             assert_eq!(opts.ecma_target, expected_target, "{name}");
             assert_eq!(opts.optimizer_passes, expected_passes, "{name}");
             assert_eq!(opts.esm_var_statics(), expected_var, "{name}");
-            assert!(!opts.var_hoisted_locals(), "{name}");
             assert_eq!(opts.str_repr, StrRepr::Bytes, "{name}");
             assert_eq!(opts.minify, MinifyMode::All, "{name}");
             assert!(opts.minify.is_enabled(), "{name}");
@@ -1444,14 +1364,12 @@ mod tests {
         assert_eq!(unprofiled_opt.ecma_target, EcmaTarget::Latest);
         assert!(unprofiled_opt.applies(OptimizerPass::LinkDedup));
         assert!(!unprofiled_opt.esm_var_statics());
-        assert!(!unprofiled_opt.var_hoisted_locals());
 
         // `ReleaseSpeed` defaults to `Latest` and disables `LinkDedup` while keeping all other
         // optimizer passes enabled.
         let speed = opts_of("js-profile=release-speed");
         assert_eq!(speed.ecma_target, EcmaTarget::Latest);
         assert!(!speed.applies(OptimizerPass::LinkDedup));
-        assert!(!speed.analyzes(OptimizerPass::LinkDedup));
         for pass in [
             OptimizerPass::Sroa,
             OptimizerPass::AstDce,
@@ -1461,7 +1379,6 @@ mod tests {
             assert!(speed.applies(pass), "{pass:?}");
         }
         assert!(speed.esm_var_statics());
-        assert!(!speed.var_hoisted_locals());
 
         // `ReleaseSize` keeps `Es2018` and `LinkDedup` enabled.
         let size = opts_of("js-profile=release-size");
@@ -1470,7 +1387,6 @@ mod tests {
             assert!(size.applies(pass), "{pass:?}");
         }
         assert!(!size.esm_var_statics());
-        assert!(!size.var_hoisted_locals());
 
         // Explicit `js-ecma-target=2018` beats `release-speed` on either side.
         for line in [
@@ -1516,7 +1432,6 @@ mod tests {
 
         // Disabling the optimizer turns off `esm_var_statics` too.
         assert!(!opts_of("js-profile=release-speed js-opt=off").esm_var_statics());
-        assert!(!opts_of("js-profile=release-speed js-opt=off").var_hoisted_locals());
 
         // Malformed delta specs report an error.
         for bad in [
@@ -1684,36 +1599,26 @@ mod tests {
             Some(OptimizerPassMask::NONE)
         );
         assert_eq!(OptimizerPassMask::parse("unknown"), None);
-        assert_eq!(
-            normalize_optimizer_passes("link-dedup,sroa,sroa"),
-            "sroa,link-dedup"
-        );
-        assert_eq!(
-            normalize_optimizer_passes(
-                "link-dedup,native-representations,future-poller,ast-dce,sroa"
-            ),
-            "all"
-        );
-        assert_eq!(normalize_optimizer_passes("none"), "none");
-        assert_eq!(normalize_optimizer_passes("unknown"), "unknown");
     }
 
     #[test]
-    fn optimizer_modes_control_analysis_and_application() {
+    fn optimizer_modes_control_pass_application() {
         let mut opts = Opts {
             optimizer_passes: OptimizerPassMask::parse("ast-dce").unwrap(),
             ..Opts::default()
         };
         assert!(!opts.is_optimized());
-        assert!(!opts.analyzes(OptimizerPass::AstDce));
         assert!(!opts.applies(OptimizerPass::AstDce));
+        assert_eq!(opts.enabled_passes().count(), 0);
 
         opts.optimizer = OptimizerMode::On;
         assert!(opts.is_optimized());
-        assert!(opts.analyzes(OptimizerPass::AstDce));
         assert!(opts.applies(OptimizerPass::AstDce));
-        assert!(!opts.analyzes(OptimizerPass::FuturePoller));
         assert!(!opts.applies(OptimizerPass::FuturePoller));
+        assert_eq!(
+            opts.enabled_passes().collect::<Vec<_>>(),
+            vec![OptimizerPass::AstDce]
+        );
     }
 
     #[test]

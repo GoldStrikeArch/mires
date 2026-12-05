@@ -14,6 +14,7 @@ mod sysroot;
 mod sysroot_build;
 mod test_cmd;
 mod toolchain;
+mod util;
 mod watch;
 mod wrapper;
 

@@ -1,0 +1,1131 @@
+//! Bundled `runtime/shim.js` index, helper dependency closure, and `__rt` member discovery.
+//!
+//! Owns the embedded `runtime/shim.js` source ([`SHIM`]), parses it once per process into
+//! [`ShimIndex`], and scans JavaScript programs via [`rcgjs_object::jslex`] to discover direct
+//! and transitive runtime helper dependencies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use rcgjs_object::jslex::{self, TokenKind};
+
+static SHIM_MEMBERS_PARSES: AtomicU64 = AtomicU64::new(0);
+static SHIM_CLOSURE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(members_parses, closure_calls)` observed in this process.
+pub fn shim_counts() -> (u64, u64) {
+    (
+        SHIM_MEMBERS_PARSES.load(Ordering::Relaxed),
+        SHIM_CLOSURE_CALLS.load(Ordering::Relaxed),
+    )
+}
+
+/// The consumer-side runtime, whose members price helper closures and supply emitted shims.
+pub const SHIM: &str = include_str!("../../runtime/shim.js");
+
+/// SHA-256 hex digest of the bundled `runtime/shim.js` source.
+pub fn runtime_source_sha256() -> String {
+    mires_jsast::artifact::sha256(SHIM.as_bytes())
+}
+
+/// Every `__rt` member's source bytes, by name: the price of a `Helper(member)` facility node.
+///
+/// Parsed from the bundled `runtime/shim.js` exactly as `scripts/minimal-shim.mjs` slices
+/// members, so the byte a helper is priced at is the byte `minimal-shim` ships.
+pub fn helper_bytes() -> BTreeMap<String, u64> {
+    shim()
+        .members
+        .iter()
+        .map(|(name, source)| (name.clone(), source.len() as u64))
+        .collect()
+}
+
+/// The transitive runtime members reached by `direct`, using the same member statements and
+/// reference closure as `scripts/minimal-shim.mjs`.
+pub fn helper_closure(direct: &BTreeSet<String>) -> BTreeSet<String> {
+    shim().closure(direct)
+}
+
+/// Every runtime helper directly mentioned by a compact program.
+pub fn runtime_members(program: &str) -> BTreeSet<String> {
+    referenced_members(program)
+}
+
+/// Deterministic source for the transitive runtime-helper closure of `direct`.
+pub fn helper_program(direct: &BTreeSet<String>) -> String {
+    let shim = shim();
+    let mut program = String::new();
+    for member in shim.closure(direct) {
+        if let Some(source) = shim.members.get(&member) {
+            program.push_str(source);
+            program.push('\n');
+        }
+    }
+    program
+}
+
+/// The bundled `runtime/shim.js`, parsed once per process.
+pub fn shim() -> &'static ShimIndex {
+    static SHIM_INDEX: OnceLock<ShimIndex> = OnceLock::new();
+    SHIM_INDEX.get_or_init(|| ShimIndex::of(SHIM))
+}
+
+/// One shim source's member statements, and each member's direct dependencies under
+/// `minimal-shim.mjs`'s closure rule. Neither depends on which members a program reaches, so a
+/// closure is a walk over this index rather than a re-parse.
+pub struct ShimIndex {
+    /// Member names in original `runtime/shim.js` declaration order.
+    pub order: Vec<String>,
+    /// Every member's statement, by name (parsed by `shim_members_ordered`).
+    pub members: BTreeMap<String, String>,
+    /// Top-level lexical helper bindings (`const`/`let`/`var`/`function`) -> owning runtime member.
+    bindings: BTreeMap<String, String>,
+    /// The members each member's statement reaches directly: the runtime members it references,
+    /// and the owner of every lexical helper binding it mentions.
+    dependencies: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ShimIndex {
+    pub fn of(source: &str) -> ShimIndex {
+        let (order, members) = shim_members_ordered(source);
+        // Match minimal-shim's source groups: lexical helper declarations travel
+        // with the runtime member preceding them, even when another member calls them.
+        let mut bindings = BTreeMap::new();
+        for (name, source) in &members {
+            for line in source.lines() {
+                let Some(declaration) = ["const ", "let ", "var ", "function "]
+                    .into_iter()
+                    .find_map(|prefix| line.strip_prefix(prefix))
+                else {
+                    continue;
+                };
+                let binding = declaration
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                    .next()
+                    .filter(|candidate| jslex::is_ascii_ident(candidate));
+                if let Some(binding) = binding {
+                    bindings.insert(binding.to_owned(), name.clone());
+                }
+            }
+        }
+        let mut index = ShimIndex {
+            order,
+            members,
+            bindings,
+            dependencies: BTreeMap::new(),
+        };
+        index.dependencies = index
+            .members
+            .iter()
+            .map(|(name, statement)| (name.clone(), index.statement_dependencies(statement)))
+            .collect();
+        index
+    }
+
+    /// Direct runtime member dependencies of any JS statement (both `(globalThis.)?__rt.<member>`
+    /// references and top-level lexical helper bindings owned by another runtime member).
+    pub fn statement_dependencies(&self, statement: &str) -> BTreeSet<String> {
+        let mut dependencies = BTreeSet::new();
+        scan_js(statement, |event| match event {
+            JsScanEvent::RtMember(member) => {
+                dependencies.insert(member.to_owned());
+            }
+            JsScanEvent::Ident(token) => {
+                if let Some(owner) = self.bindings.get(token) {
+                    dependencies.insert(owner.clone());
+                }
+            }
+        });
+        dependencies
+    }
+
+    /// `direct` and every member it transitively depends on. A name that is not a member is
+    /// kept and has no dependencies.
+    pub fn closure(&self, direct: &BTreeSet<String>) -> BTreeSet<String> {
+        SHIM_CLOSURE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let mut needed = direct.clone();
+        let mut queue: Vec<&str> = direct.iter().map(String::as_str).collect();
+        while let Some(name) = queue.pop() {
+            let Some(dependencies) = self.dependencies.get(name) else {
+                continue;
+            };
+            for dependency in dependencies {
+                if needed.insert(dependency.clone()) {
+                    queue.push(dependency);
+                }
+            }
+        }
+        needed
+    }
+}
+
+/// Every member statement in any shim source, alongside original declaration order.
+/// Split out so the parser and closure are testable.
+///
+/// The shim's rigid shape (its own documented contract, relied on by `minimal-shim.mjs`): one
+/// opening `globalThis.__rt = { name: body, … };` literal, then one top-level
+/// `globalThis.__rt.name = …` assignment per member, each ending immediately before the next
+/// member's leading comments.
+fn shim_members_ordered(source: &str) -> (Vec<String>, BTreeMap<String, String>) {
+    SHIM_MEMBERS_PARSES.fetch_add(1, Ordering::Relaxed);
+    let lines: Vec<&str> = source.lines().collect();
+    let mut order = Vec::new();
+    let mut members = BTreeMap::new();
+
+    let open = lines
+        .iter()
+        .position(|line| line.starts_with("globalThis.__rt = {"))
+        .expect("the shim opens with `globalThis.__rt = {`");
+    let close = lines[open..]
+        .iter()
+        .position(|line| *line == "};")
+        .map(|offset| open + offset)
+        .expect("the shim's opening object literal is closed");
+
+    // The literal's entries, spelled as the standalone assignment minimal-shim publishes them as.
+    let mut entry: Option<(String, Vec<&str>)> = None;
+    let flush = |entry: &mut Option<(String, Vec<&str>)>,
+                 order: &mut Vec<String>,
+                 members: &mut BTreeMap<String, String>| {
+        if let Some((name, body)) = entry.take() {
+            let body = body.join("\n");
+            let body = body.trim_end().trim_end_matches(',');
+            let statement = format!("globalThis.__rt.{name} = {body};");
+            if !members.contains_key(&name) {
+                order.push(name.clone());
+            }
+            members.insert(name, statement);
+        }
+    };
+    for line in &lines[open + 1..close] {
+        if let Some((name, rest)) = literal_entry(line) {
+            flush(&mut entry, &mut order, &mut members);
+            entry = Some((name, vec![rest]));
+        } else if let Some((_, body)) = entry.as_mut() {
+            if !line.trim_start().starts_with("//") {
+                body.push(line);
+            }
+        }
+    }
+    flush(&mut entry, &mut order, &mut members);
+
+    // The later members: assignment start to the last non-blank, non-comment line before the next.
+    let starts: Vec<(usize, String)> = lines
+        .iter()
+        .enumerate()
+        .skip(close + 1)
+        .filter_map(|(index, line)| Some((index, assignment_name(line)?)))
+        .collect();
+    for (position, (from, name)) in starts.iter().enumerate() {
+        let mut to = starts
+            .get(position + 1)
+            .map_or(lines.len(), |(next, _)| *next)
+            - 1;
+        while to > *from && (lines[to].trim().is_empty() || lines[to].starts_with("//")) {
+            to -= 1;
+        }
+        if !members.contains_key(name) {
+            order.push(name.clone());
+        }
+        members.insert(name.clone(), lines[*from..=to].join("\n"));
+    }
+    (order, members)
+}
+
+#[cfg(test)]
+fn shim_members(source: &str) -> BTreeMap<String, String> {
+    shim_members_ordered(source).1
+}
+
+/// The closure of `direct` over any shim source, parsed here. The bundled shim's closure is
+/// [`helper_closure`], served from its parsed-once index.
+#[cfg(test)]
+fn shim_helper_closure(source: &str, direct: &BTreeSet<String>) -> BTreeSet<String> {
+    ShimIndex::of(source).closure(direct)
+}
+
+/// Every runtime member reference in JavaScript source, skipping strings, template literal text,
+/// comments, and regular expression literals. Mirrors `scripts/minimal-shim.mjs::referencedMembers`.
+pub fn referenced_members(source: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    scan_js(source, |event| {
+        if let JsScanEvent::RtMember(member) = event {
+            found.insert(member.to_owned());
+        }
+    });
+    found
+}
+
+#[derive(Clone, Copy)]
+enum JsScanEvent<'a> {
+    RtMember(&'a str),
+    Ident(&'a str),
+}
+
+/// Scans JavaScript source once outside string literals, template literal text, comments, and
+/// regular expression literals, emitting [`JsScanEvent::RtMember`] for every
+/// `(globalThis.)?__rt.<name>` reference and [`JsScanEvent::Ident`] for every standalone
+/// (non-property-access) identifier.
+///
+/// Mirrors `scripts/minimal-shim.mjs::scanJs` so linker manifests and shim extraction agree
+/// exactly on runtime member references and lexical helper dependencies.
+fn scan_js<'a>(source: &'a str, mut on_event: impl FnMut(JsScanEvent<'a>)) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RtState {
+        None,
+        Dot,
+        GlobalThis,
+        GlobalThisDot,
+        Rt,
+        RtDot,
+    }
+
+    let mut rt_state = RtState::None;
+    jslex::for_each_non_trivia_token(source, |tok, text| match tok.kind {
+        TokenKind::Ident => {
+            let was_after_dot = matches!(
+                rt_state,
+                RtState::Dot | RtState::GlobalThisDot | RtState::RtDot
+            );
+            if rt_state == RtState::RtDot {
+                if jslex::is_ascii_ident(text) {
+                    on_event(JsScanEvent::RtMember(text));
+                }
+                rt_state = RtState::None;
+            } else if rt_state == RtState::GlobalThisDot && text == "__rt" {
+                rt_state = RtState::Rt;
+            } else if !was_after_dot {
+                if jslex::is_ascii_ident(text) {
+                    on_event(JsScanEvent::Ident(text));
+                }
+                rt_state = match text {
+                    "globalThis" => RtState::GlobalThis,
+                    "__rt" => RtState::Rt,
+                    _ => RtState::None,
+                };
+            } else {
+                rt_state = RtState::None;
+            }
+        }
+        TokenKind::Punct if matches!(text, "." | "?.") => {
+            rt_state = match rt_state {
+                RtState::GlobalThis => RtState::GlobalThisDot,
+                RtState::Rt => RtState::RtDot,
+                _ => RtState::Dot,
+            };
+        }
+        _ => {
+            rt_state = RtState::None;
+        }
+    });
+}
+
+/// `  name: rest` at the top of one opening-literal entry, or `None`.
+fn literal_entry(line: &str) -> Option<(String, &str)> {
+    let rest = line.strip_prefix("  ")?;
+    if rest.starts_with(' ') {
+        return None;
+    }
+    let colon = rest.find(':')?;
+    let name = &rest[..colon];
+    jslex::is_ascii_ident(name).then(|| (name.to_owned(), rest[colon + 1..].trim_start()))
+}
+
+/// `globalThis.__rt.name =` at the top of one member assignment, or `None`.
+fn assignment_name(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("globalThis.__rt.")?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    (jslex::is_ascii_ident(name) && rest[end..].trim_start().starts_with('='))
+        .then(|| name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_helper_dependencies_retain_the_owning_member() {
+        let source = "globalThis.__rt = {\n};\n\
+globalThis.__rt.inner = value => value;\n\
+globalThis.__rt.unused = () => 0;\n\
+globalThis.__rt.owner = () => 0;\n\
+const localHelper = value => globalThis.__rt.inner(value);\n\
+globalThis.__rt.caller = () => localHelper(7);\n";
+        assert_eq!(
+            shim_helper_closure(source, &BTreeSet::from(["caller".to_owned()])),
+            ["caller", "inner", "owner"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+        );
+    }
+
+    /// The shim parser prices every member the runtime installs, the opening literal's entries
+    /// spelled exactly as `minimal-shim.mjs` publishes them.
+    #[test]
+    fn the_shim_members_are_priced() {
+        let members = helper_bytes();
+        assert_eq!(
+            members.get("js_log_i32").copied(),
+            Some("globalThis.__rt.js_log_i32 = (x) => console.log(x);".len() as u64)
+        );
+        for member in ["js_abort", "str_bytes", "bytes_str", "native_f64_to_string"] {
+            assert!(
+                members.get(member).is_some_and(|bytes| *bytes > 0),
+                "missing or empty member {member}"
+            );
+        }
+        // Deterministic: two parses agree exactly.
+        assert_eq!(members, helper_bytes());
+    }
+
+    #[test]
+    fn helper_costs_follow_transitive_runtime_references() {
+        let source = r#"globalThis.__rt = {
+  leaf: () => 1,
+  middle: () => __rt.leaf(),
+};
+
+globalThis.__rt.root = () => globalThis.__rt.middle();
+"#;
+        let direct = BTreeSet::from(["root".to_owned()]);
+        assert_eq!(
+            shim_helper_closure(source, &direct),
+            BTreeSet::from(["leaf".to_owned(), "middle".to_owned(), "root".to_owned()])
+        );
+        assert_eq!(
+            referenced_members("x__rt.nope(); obj.__rt.nope(); __rt.yes();"),
+            BTreeSet::from(["yes".to_owned()])
+        );
+    }
+
+    /// The closure as it was computed before the shim was indexed: a fresh parse, and the
+    /// dependencies of each member re-derived as the walk reaches it.
+    fn uncached_closure(source: &str, direct: &BTreeSet<String>) -> BTreeSet<String> {
+        let members = shim_members(source);
+        let mut bindings = BTreeMap::new();
+        for (name, source) in &members {
+            for line in source.lines() {
+                let Some(declaration) = ["const ", "let ", "var ", "function "]
+                    .into_iter()
+                    .find_map(|prefix| line.strip_prefix(prefix))
+                else {
+                    continue;
+                };
+                let binding = declaration
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                    .next()
+                    .filter(|candidate| jslex::is_ascii_ident(candidate));
+                if let Some(binding) = binding {
+                    bindings.insert(binding.to_owned(), name.clone());
+                }
+            }
+        }
+        let mut needed = direct.clone();
+        let mut queue: Vec<String> = direct.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            let Some(statement) = members.get(&name) else {
+                continue;
+            };
+            let mut dependencies = BTreeSet::new();
+            scan_js(statement, |event| match event {
+                JsScanEvent::RtMember(member) => {
+                    dependencies.insert(member.to_owned());
+                }
+                JsScanEvent::Ident(token) => {
+                    if let Some(owner) = bindings.get(token) {
+                        dependencies.insert(owner.clone());
+                    }
+                }
+            });
+            for dependency in dependencies {
+                if needed.insert(dependency.clone()) {
+                    queue.push(dependency);
+                }
+            }
+        }
+        needed
+    }
+
+    /// `helper_program` before the shim was indexed.
+    fn uncached_helper_program(direct: &BTreeSet<String>) -> String {
+        let members = shim_members(SHIM);
+        let closure = uncached_closure(SHIM, direct);
+        let mut program = String::new();
+        for member in closure {
+            if let Some(source) = members.get(&member) {
+                program.push_str(source);
+                program.push('\n');
+            }
+        }
+        program
+    }
+
+    /// The parsed-once shim answers exactly what a fresh parse per call did: for no member,
+    /// every member alone, members `minimal-shim.mjs` would be handed by real programs, names
+    /// the shim does not define, and every member at once.
+    #[test]
+    fn the_indexed_shim_matches_a_fresh_parse() {
+        let members = shim_members(SHIM);
+        let declares = |line: &str| {
+            ["const ", "let ", "function "]
+                .iter()
+                .any(|p| line.starts_with(p))
+        };
+        assert!(
+            members
+                .values()
+                .flat_map(|statement| statement.lines())
+                .any(declares),
+            "the shim declares lexical helpers, so the binding rule is exercised"
+        );
+        let set = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let mut directs = vec![
+            BTreeSet::new(),
+            set(&["js_log_i32", "js_abort"]),
+            set(&["str_bytes", "bytes_str", "native_f64_to_string"]),
+            set(&["not_a_member", "bytes_str"]),
+            set(&["not_a_member"]),
+            members.keys().cloned().collect(),
+        ];
+        directs.extend(members.keys().map(|name| set(&[name.as_str()])));
+        let mut reaches_further = false;
+        for direct in &directs {
+            let closure = helper_closure(direct);
+            assert_eq!(closure, uncached_closure(SHIM, direct), "{direct:?}");
+            assert_eq!(
+                helper_program(direct),
+                uncached_helper_program(direct),
+                "{direct:?}"
+            );
+            reaches_further |= closure.len() > direct.len();
+        }
+        assert!(reaches_further, "some member depends on another");
+        assert_eq!(
+            helper_bytes(),
+            members
+                .iter()
+                .map(|(name, source)| (name.clone(), source.len() as u64))
+                .collect::<BTreeMap<_, _>>()
+        );
+    }
+
+    #[test]
+    fn plain_vec_closure_excludes_byte_view_machinery() {
+        let bytes = helper_bytes();
+        assert!(
+            !bytes.contains_key("_alloc_byte_proxy"),
+            "eager proxy helper must stay deleted from runtime/shim.js"
+        );
+        let vec_direct: BTreeSet<String> = [
+            "alloc",
+            "alloc_zeroed",
+            "realloc",
+            "dealloc",
+            "unscale",
+            "unscale_scalar",
+            "unscale_pod_scalar",
+            "unscale_uninit",
+            "retype",
+            "scale",
+            "slice_from_parts",
+            "byte_slice_ref",
+            "copy",
+            "copy_nonoverlapping",
+            "write_bytes",
+            "ptr_eq",
+            "ptr_cmp",
+            "addr",
+            "offset",
+            "thin",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let closure = helper_closure(&vec_direct);
+        for forbidden in [
+            "_bv_enable",
+            "_byte_view",
+            "_byte_load",
+            "_byte_store",
+            "_prep_copy",
+            "_unwrap_view",
+            "_alloc_byte_proxy",
+        ] {
+            assert!(
+                !closure.contains(forbidden),
+                "plain Vec/Box helper set unexpectedly pulled `{forbidden}`: {closure:?}"
+            );
+        }
+        for trigger in ["scale_scalar", "byte_sign", "read_byte", "write_byte"] {
+            let direct: BTreeSet<String> = [trigger.to_owned()].into_iter().collect();
+            let trigger_closure = helper_closure(&direct);
+            assert!(
+                trigger_closure.contains("_bv_enable"),
+                "`{trigger}` must pull `_bv_enable`: {trigger_closure:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn referenced_members_skips_strings_templates_comments_and_regex() {
+        let js = r#"
+const a = "__rt.not_a_helper";
+const b = '__rt.also_fake';
+const c = "escaped \" __rt.escaped_fake";
+// __rt.comment
+/* __rt.block */
+const d = `__rt.tpl`;
+const e = `escaped \${__rt.esc_tpl} ${__rt.inside_tpl}`;
+const f = `${ { k: 1 } } __rt.after_obj ${`inner ${__rt.nested_tpl} __rt.fake_inner`} __rt.fake_outer`;
+const g = /__rt.regex/;
+const h = /[a/]__rt.in_class/gi;
+if (cond) /__rt.after_if/.test(s);
+function r() { return /__rt.after_ret/.test(s); }
+const div1 = (x + y) / __rt.after_div();
+const div2 = x / __rt.after_ident_div();
+const div3 = x++ / __rt.after_inc_div();
+const div4 = obj.return / __rt.after_prop_div();
+const arr = [...__rt.spread];
+foo__rt.bar();
+obj.__rt.prop();
+obj.globalThis.__rt.prop2();
+λ__rt.unicode_prefix();
+__rt.real();
+globalThis.__rt.global_real();
+"#;
+        let expected: BTreeSet<String> = [
+            "inside_tpl",
+            "nested_tpl",
+            "after_div",
+            "after_ident_div",
+            "after_inc_div",
+            "after_prop_div",
+            "spread",
+            "real",
+            "global_real",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(referenced_members(js), expected);
+    }
+
+    #[test]
+    fn shim_index_skips_lexical_bindings_in_comments_strings_and_properties() {
+        let source = r#"globalThis.__rt = {
+};
+globalThis.__rt.owner = () => 0;
+const localHelper = () => 42;
+globalThis.__rt.clean = (obj) => {
+  // localHelper
+  /* localHelper */
+  const s = "localHelper";
+  const t = `localHelper`;
+  const r = /localHelper/;
+  return [s, t, r, obj.localHelper];
+};
+globalThis.__rt.tpl_caller = () => `${localHelper()}`;
+"#;
+        assert_eq!(
+            shim_helper_closure(source, &BTreeSet::from(["clean".to_owned()])),
+            BTreeSet::from(["clean".to_owned()])
+        );
+        assert_eq!(
+            shim_helper_closure(source, &BTreeSet::from(["tpl_caller".to_owned()])),
+            BTreeSet::from(["owner".to_owned(), "tpl_caller".to_owned()])
+        );
+    }
+
+    #[test]
+    fn bstr_and_byte_store_closures_do_not_leak_unrelated_helpers() {
+        let units = helper_closure(&BTreeSet::from(["_bstr_units".to_owned()]));
+        for forbidden in ["bytes_str", "_ASCII_CHUNK", "_decoder"] {
+            assert!(
+                !units.contains(forbidden),
+                "`_bstr_units` unexpectedly pulled `{forbidden}`: {units:?}"
+            );
+        }
+        assert!(
+            !helper_program(&BTreeSet::from(["_bstr_units".to_owned()]))
+                .contains("_bstr_utf8_to_latin1"),
+            "`_bstr_units` should not carry `bstr_in`'s `_bstr_utf8_to_latin1` helper"
+        );
+
+        let bstr_in = helper_closure(&BTreeSet::from(["bstr_in".to_owned()]));
+        for forbidden in ["bytes_str", "_ASCII_CHUNK", "_decoder"] {
+            assert!(
+                !bstr_in.contains(forbidden),
+                "`bstr_in` unexpectedly pulled `{forbidden}`: {bstr_in:?}"
+            );
+        }
+
+        let bstr_out = helper_closure(&BTreeSet::from(["bstr_out".to_owned()]));
+        assert!(
+            !bstr_out.contains("bytes_is_ascii"),
+            "`bstr_out` unexpectedly pulled `bytes_is_ascii`: {bstr_out:?}"
+        );
+
+        let bstr_utf8_bytes = helper_closure(&BTreeSet::from(["bstr_utf8_bytes".to_owned()]));
+        assert!(
+            !bstr_utf8_bytes.contains("_bstr_sub_reset"),
+            "`bstr_utf8_bytes` unexpectedly pulled `_bstr_sub_reset`: {bstr_utf8_bytes:?}"
+        );
+
+        let bstr_of = helper_closure(&BTreeSet::from(["bstr_of".to_owned()]));
+        for forbidden in ["bytes_str", "_ASCII_CHUNK", "_decoder"] {
+            assert!(
+                !bstr_of.contains(forbidden),
+                "`bstr_of` unexpectedly pulled `{forbidden}`: {bstr_of:?}"
+            );
+        }
+        assert!(
+            !helper_program(&BTreeSet::from(["bstr_of".to_owned()])).contains("_bstr_buf_from"),
+            "`bstr_of` / `_bstr_sub_reset` should not carry `bstr_bytes`'s `_bstr_buf_from` helper"
+        );
+
+        let byte_store = helper_closure(&BTreeSet::from(["_byte_store".to_owned()]));
+        assert!(
+            !byte_store.contains("_byte_load"),
+            "`_byte_store` unexpectedly pulled `_byte_load`: {byte_store:?}"
+        );
+    }
+
+    #[test]
+    fn shim_lexical_helpers_have_no_cross_model_leaks() {
+        let shim = shim();
+        let assert_no_leaks = |seed: &str, forbidden: &[&str]| {
+            assert!(
+                shim.members.contains_key(seed),
+                "audited shim member `{seed}` is missing from runtime/shim.js"
+            );
+            let closure = shim.closure(&BTreeSet::from([seed.to_owned()]));
+            for &name in forbidden {
+                assert!(
+                    !closure.contains(name),
+                    "`{seed}` closure unexpectedly pulled `{name}`: {closure:?}"
+                );
+            }
+            closure
+        };
+
+        const UTF16_HELPERS: &[&str] = &[
+            "str_bytes",
+            "str_bytes_mut",
+            "bytes_str",
+            "str_len",
+            "_ASCII_CHUNK",
+            "_str_memo",
+            "_str_memo_clear",
+        ];
+        const BYTE_VIEW_HELPERS: &[&str] = &[
+            "_bv_enable",
+            "_byte_view",
+            "_byte_load",
+            "_byte_store",
+            "_prep_copy",
+            "_unwrap_view",
+        ];
+        const GENERAL_HEAP_HELPERS: &[&str] = &["alloc", "dealloc", "realloc", "_blocks", "_addrs"];
+        const BSTR_CODECS: &[&str] = &[
+            "bstr_in",
+            "bstr_out",
+            "bstr_bytes",
+            "_bstr_memo",
+            "_bstr_sub_reset",
+            "_encoder",
+            "_decoder",
+        ];
+
+        // 1) Byte-string (`js-str=bytes`) helpers must never pull UTF-16, byte-view,
+        //    general heap, NativeVec, or Tier-A machinery, nor leak unrelated sibling codecs.
+        let units = assert_no_leaks("_bstr_units", UTF16_HELPERS);
+        assert_eq!(units, BTreeSet::from(["_bstr_units".to_owned()]));
+        assert!(
+            !helper_program(&BTreeSet::from(["_bstr_units".to_owned()]))
+                .contains("_bstr_utf8_to_latin1"),
+            "`_bstr_units` must not carry `bstr_in`'s `_bstr_utf8_to_latin1` lexical helper"
+        );
+
+        for seed in [
+            "_bstr_units",
+            "bstr_in",
+            "bstr_out",
+            "bstr_of",
+            "bstr_bytes",
+            "bstr_utf8_bytes",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
+            assert_no_leaks(seed, &["_nv_et", "_nv_ea", "t_alloc_arr"]);
+        }
+        assert_no_leaks(
+            "bstr_in",
+            &[
+                "_decoder",
+                "_bstr_memo",
+                "_bstr_sub_reset",
+                "bstr_out",
+                "bstr_bytes",
+            ],
+        );
+        assert_no_leaks(
+            "bstr_out",
+            &[
+                "_encoder",
+                "_bstr_memo",
+                "_bstr_sub_reset",
+                "bstr_in",
+                "bytes_is_ascii",
+                "_bstr_units",
+            ],
+        );
+        assert_no_leaks(
+            "bstr_of",
+            &["_encoder", "_decoder", "bstr_in", "bstr_out", "bstr_bytes"],
+        );
+        assert!(
+            !helper_program(&BTreeSet::from(["bstr_of".to_owned()])).contains("_bstr_buf_from"),
+            "`bstr_of` must not carry `bstr_bytes`'s `_bstr_buf_from` lexical helper"
+        );
+        assert_no_leaks(
+            "bstr_utf8_bytes",
+            &["_decoder", "_bstr_sub_reset", "bstr_bytes"],
+        );
+
+        // 2) `_byte_store` must stay completely self-contained (separate `_fbuf_w` scratch).
+        let byte_store = assert_no_leaks("_byte_store", UTF16_HELPERS);
+        assert_eq!(byte_store, BTreeSet::from(["_byte_store".to_owned()]));
+
+        // 3) Flat NativeVec (`nv_*`) helpers must stay isolated from UTF-16, byte-string,
+        //    byte-view, general WeakMap heap, and sibling TypedArray element widths.
+        for seed in [
+            "nv_with_cap_u32",
+            "nv_zeroed_u32",
+            "nv_grow_u32",
+            "nv_reserve_u32",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
+            assert_no_leaks(
+                seed,
+                &[
+                    "_boxes",
+                    "nv_with_cap_u8",
+                    "nv_with_cap_f64",
+                    "nv_grow_u8",
+                    "nv_reserve_f64",
+                ],
+            );
+        }
+
+        // 4) Native `{ s, cap }` String (`nstr_*`) helpers must stay isolated from UTF-16,
+        //    byte-string codecs/memos, byte-views, and the general heap.
+        for seed in [
+            "nstr_with_cap",
+            "nstr_reserve",
+            "nstr_into_vec",
+            "nstr_into_nvec",
+            "nstr_ascii_lower",
+            "nstr_ascii_upper",
+            "nstr_repeat",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
+            assert_no_leaks(seed, &["_boxes"]);
+        }
+        assert_no_leaks("nstr_ascii_lower", &["nstr_ascii_upper"]);
+        assert_no_leaks("nstr_ascii_upper", &["nstr_ascii_lower"]);
+
+        // 5) Tier-A typed heap (`t_*`) helpers must stay isolated from string models,
+        //    byte-views, and the slow-path general WeakMap heap.
+        for seed in [
+            "t_alloc_arr",
+            "t_alloc_z",
+            "t_box_new_tracked",
+            "t_realloc_ta",
+            "t_realloc_arr",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
+        }
+        for seed in [
+            "t_box_new_blk",
+            "t_box_new_blk_tracked",
+            "t_alloc_ta_blk",
+            "t_alloc_arr_blk",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, &["alloc", "dealloc", "realloc", "_addrs"]);
+            if seed != "t_box_new_blk_tracked" {
+                assert_no_leaks(seed, &["_boxes"]);
+            }
+        }
+
+        // 6) Monomorphic `slice_sort_*` helpers stay mutually isolated and `slice_sort_val`
+        //    must stay completely self-contained (zero `_boxes` or `_blk_get` dependencies).
+        let sort_val = assert_no_leaks(
+            "slice_sort_val",
+            &[
+                "slice_sort",
+                "slice_sort_ind",
+                "slice_sort_str",
+                "_boxes",
+                "_blk_get",
+            ],
+        );
+        assert_eq!(sort_val, BTreeSet::from(["slice_sort_val".to_owned()]));
+        for seed in ["slice_sort_ind", "slice_sort_str"] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(
+                seed,
+                &["alloc", "dealloc", "realloc", "_addrs", "slice_sort"],
+            );
+        }
+        assert_no_leaks("slice_sort_ind", &["slice_sort_val", "slice_sort_str"]);
+        assert_no_leaks("slice_sort_str", &["slice_sort_val", "slice_sort_ind"]);
+    }
+
+    fn has_non_abort_throw(source: &str) -> bool {
+        let mut tokens: Vec<(TokenKind, &str)> = Vec::new();
+        jslex::for_each_non_trivia_token(source, |tok, text| {
+            tokens.push((tok.kind, text));
+        });
+        for (i, &(kind, text)) in tokens.iter().enumerate() {
+            if kind != TokenKind::Ident || text != "throw" {
+                continue;
+            }
+            if i > 0 && tokens[i - 1] == (TokenKind::Punct, ".") {
+                continue;
+            }
+            if tokens.get(i + 1) == Some(&(TokenKind::Punct, ":")) {
+                continue;
+            }
+            let rest = &tokens[i + 1..];
+            let is_short_abort = matches!(
+                rest.get(..4),
+                Some([
+                    (TokenKind::Ident, "__rt"),
+                    (TokenKind::Punct, "."),
+                    (TokenKind::Ident, "abort_error"),
+                    (TokenKind::Punct, "("),
+                ])
+            );
+            let is_global_abort = matches!(
+                rest.get(..6),
+                Some([
+                    (TokenKind::Ident, "globalThis"),
+                    (TokenKind::Punct, "."),
+                    (TokenKind::Ident, "__rt"),
+                    (TokenKind::Punct, "."),
+                    (TokenKind::Ident, "abort_error"),
+                    (TokenKind::Punct, "("),
+                ])
+            );
+            if !is_short_abort && !is_global_abort {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn prune_invoke_non_throwing_allowlist_matches_real_shim_members() {
+        let shim = shim();
+
+        // 1) Zero duplicate member definitions in `runtime/shim.js`.
+        let lines: Vec<&str> = SHIM.lines().collect();
+        let open = lines
+            .iter()
+            .position(|line| line.starts_with("globalThis.__rt = {"))
+            .expect("opening literal");
+        let close = lines[open..]
+            .iter()
+            .position(|line| *line == "};")
+            .map(|offset| open + offset)
+            .expect("closing brace");
+        let mut seen = BTreeSet::new();
+        for line in &lines[open + 1..close] {
+            if let Some((name, _)) = literal_entry(line) {
+                assert!(
+                    seen.insert(name.clone()),
+                    "duplicate opening-literal member `{name}` in runtime/shim.js"
+                );
+            }
+        }
+        for line in &lines[close + 1..] {
+            if let Some(name) = assignment_name(line) {
+                assert!(
+                    seen.insert(name.clone()),
+                    "duplicate top-level member `{name}` in runtime/shim.js"
+                );
+            }
+        }
+        assert_eq!(seen.len(), shim.order.len());
+        assert_eq!(seen.len(), shim.members.len());
+
+        // 2) Every `__rt.<name>` referenced inside `runtime/shim.js` exists in `shim.members`
+        //    (except compiler-elided virtual `native_str_wf`, only used by legacy UTF-16
+        //    `str_to_lowercase` / `str_to_uppercase`).
+        for (owner, statement) in &shim.members {
+            for target in referenced_members(statement) {
+                if shim.members.contains_key(&target) {
+                    continue;
+                }
+                assert!(
+                    target == "native_str_wf"
+                        && matches!(owner.as_str(), "str_to_lowercase" | "str_to_uppercase"),
+                    "shim member `{owner}` references undefined `__rt.{target}`"
+                );
+            }
+        }
+
+        // 3) Sanity-check the non-abort throw scanner against known throwing helpers.
+        for throwing in [
+            "bstr_utf8_bytes",
+            "bstr_str_in",
+            "fstr_str_in",
+            "js_panic_error",
+            "js_throw_error",
+            "u8array_length",
+        ] {
+            let src = shim
+                .members
+                .get(throwing)
+                .unwrap_or_else(|| panic!("expected throwing member `{throwing}` in shim.js"));
+            assert!(
+                has_non_abort_throw(src),
+                "throw scanner must detect bare throw in `{throwing}`"
+            );
+        }
+
+        // 4) Deliberately excluded throwing / callback / Proxy helpers must exist in shim.js
+        //    and MUST NOT be accepted by `rt_helper::is_non_throwing_sysroot_member`.
+        const EXCLUDED_THROWING: &[&str] = &[
+            "bstr_utf8_bytes",
+            "bstr_str_in",
+            "fstr_str_in",
+            "bstr_ref",
+            "bstr_ref_in",
+            "bstr_sub",
+            "bstr_sub_from",
+            "bstr_sub_to",
+            "js_panic_error",
+            "js_throw_error",
+            "js_catch_unwind",
+            "u8array_length",
+            "u8array_into_bytes",
+            "host_add",
+            "host_spawn",
+        ];
+        for &excluded in EXCLUDED_THROWING {
+            assert!(
+                shim.members.contains_key(excluded),
+                "excluded throwing member `{excluded}` is missing from runtime/shim.js"
+            );
+            assert!(
+                !crate::rt_helper::is_non_throwing_sysroot_member(excluded),
+                "throwing/callback/Proxy helper `{excluded}` must never enter non-throwing allowlist"
+            );
+        }
+
+        // 5) Representative core shim members across every allowlisted family must exist in
+        //    `shim.members` and remain accepted by `is_non_throwing_sysroot_member`.
+        for expected in [
+            "alloc",
+            "dealloc",
+            "realloc",
+            "alloc_zeroed",
+            "alloc_error",
+            "js_abort",
+            "abort_error",
+            "copy",
+            "copy_nonoverlapping",
+            "write_bytes",
+            "compare_bytes",
+            "overwrite",
+            "_put",
+            "box",
+            "slice_from_parts",
+            "sfp",
+            "str_bytes",
+            "bytes_str",
+            "bstr_in",
+            "bstr_out",
+            "bstr_of",
+            "bstr_bytes",
+            "bstr_get",
+            "bstr_trim",
+            "nstr_into_vec",
+            "nstr_ascii_lower",
+            "nstr_ascii_upper",
+            "t_box_new_tracked",
+            "t_alloc_arr",
+            "t_alloc_z",
+            "t_realloc_ta",
+            "t_realloc_arr",
+            "t_dealloc_maybe",
+            "nv_with_cap_u32",
+            "nv_zeroed_u32",
+            "nv_grow_u32",
+            "nv_reserve_u32",
+            "nv_zeroed_arr_p",
+        ] {
+            assert!(
+                shim.members.contains_key(expected),
+                "allowlisted shim member `{expected}` was removed or renamed in runtime/shim.js"
+            );
+            assert!(
+                crate::rt_helper::is_non_throwing_sysroot_member(expected),
+                "expected `{expected}` to remain in non-throwing allowlist"
+            );
+        }
+
+        // 6) Every real shim member accepted by `is_non_throwing_sysroot_member` must
+        //    have a transitive closure free of bare non-abort throws and excluded helpers.
+        let allowlisted_real: Vec<&str> = shim
+            .members
+            .keys()
+            .map(String::as_str)
+            .filter(|name| crate::rt_helper::is_non_throwing_sysroot_member(name))
+            .collect();
+        assert!(
+            allowlisted_real.len() >= 150,
+            "expected at least 150 allowlisted real shim members, found {}",
+            allowlisted_real.len()
+        );
+        for name in allowlisted_real {
+            let closure = shim.closure(&BTreeSet::from([name.to_owned()]));
+            for dep in &closure {
+                assert!(
+                    !EXCLUDED_THROWING.contains(&dep.as_str()),
+                    "allowlisted non-throwing member `{name}` transitively reaches excluded `{dep}`"
+                );
+                if let Some(src) = shim.members.get(dep) {
+                    assert!(
+                        !has_non_abort_throw(src),
+                        "allowlisted non-throwing member `{name}` transitively reaches non-abort \
+                         `throw` in `{dep}`"
+                    );
+                }
+            }
+        }
+    }
+}

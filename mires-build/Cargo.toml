@@ -10,18 +10,13 @@ homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "build-script", "codegen", "mires"]
 categories = ["development-tools::build-utils", "web-programming"]
 
-[features]
-default = []
-single-file = ["dep:rcgjs-object", "mires-config/sysroot"]
-
 [dependencies]
-# The `Display` impls for `BuildError`, which carry the fix-it commands.
+# The `Display` impls for `BuildError`.
 thiserror = "2.0.19"
-mires-config = { path = "../mires-config" }
+mires-config = { path = "../mires-config", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-rcgjs-object = { path = "../rcgjs-object", optional = true }
 
 [lints]
 workspace = true

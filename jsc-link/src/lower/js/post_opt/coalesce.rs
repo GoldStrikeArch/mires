@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp, Visit};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp, Visit};
 
 use super::super::ast_util::{
     math_member, rename_idents_local_stmts, visit_local_writes_stmts_with, FunctionSafetyScan,
@@ -839,10 +839,9 @@ pub(crate) fn coalesce_disjoint_locals_decl(decl: &mut Stmt, is_recursive: bool)
     } = decl
     {
         // Coalesce recursive functions with large frames (>220 uninit temps) so deep recursion
-        // stays within V8's stack budget, AND coalesce giant non-recursive unrolled functions
-        // (>=400 uninit temps, e.g. SHA-256/SHA-512 `compress_block`) so V8 Ignition stays out
-        // of Wide/ExtraWide 16-bit register operand bloat and TurboFan optimizes cleanly, without
-        // touching normal hot functions (`d3-hierarchy`, `diff`).
+        // stays within V8's stack budget, AND coalesce giant non-recursive functions
+        // (>=400 uninit temps) so V8 Ignition stays out of Wide/ExtraWide 16-bit register operand
+        // bloat and TurboFan optimizes cleanly, without touching normal-sized functions.
         let min_candidates = if is_recursive || body_calls_self(name, body) {
             221
         } else {

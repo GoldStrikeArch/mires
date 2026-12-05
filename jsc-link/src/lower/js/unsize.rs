@@ -22,13 +22,13 @@
 
 use std::collections::BTreeMap;
 
+use mires_jir_ssa::repr::{OpKind, ValueId};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::repr::{OpKind, ValueId};
 use rcgjs_object::jir::semantic::DefinitionId;
 use rcgjs_object::jir::types::{
     EnumRepr, FieldKey, IntRepr, NominalForm, RepresentationCandidate, TypeId, TypeKind,
 };
-use rcgjs_object::jsast::{self, BinOp, Expr, Stmt};
 
 use super::{decline, value, JsCx, Res};
 
@@ -107,13 +107,13 @@ impl JsCx<'_> {
                 Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. }),
             ) => {
                 let (setup, fat) =
-                    self.reread(value, &[rcgjs_object::ptr::PTR, rcgjs_object::ptr::META]);
+                    self.reread(value, &[mires_jsast::ptr::PTR, mires_jsast::ptr::META]);
                 let super_meta = jsast::index(
-                    jsast::member(fat.clone(), rcgjs_object::ptr::META),
+                    jsast::member(fat.clone(), mires_jsast::ptr::META),
                     jsast::num(f64::from(slot_idx)),
                 );
-                let rebuilt = rcgjs_object::ptr::fat_dyn(
-                    jsast::member(fat, rcgjs_object::ptr::PTR),
+                let rebuilt = mires_jsast::ptr::fat_dyn(
+                    jsast::member(fat, mires_jsast::ptr::PTR),
                     super_meta,
                 );
                 Ok(super::ptr::sequenced(setup, rebuilt))
@@ -921,33 +921,33 @@ impl JsCx<'_> {
         let pointee_peeled = table.peeled(pointee);
         let (raw_data, raw_meta) = match value::kind(table, pointee_peeled) {
             Some(TypeKind::Dynamic { .. }) => {
-                let d = jsast::member(p_id.clone(), rcgjs_object::ptr::PTR);
+                let d = jsast::member(p_id.clone(), mires_jsast::ptr::PTR);
                 let d = if fat_is_ref {
                     jsast::rt_call("unref", vec![d])
                 } else {
                     d
                 };
-                (d, jsast::member(p_id, rcgjs_object::ptr::META))
+                (d, jsast::member(p_id, mires_jsast::ptr::META))
             }
             _ if table.unsized_tail(pointee_peeled).is_some() => {
-                let d = jsast::member(p_id.clone(), rcgjs_object::ptr::PTR);
+                let d = jsast::member(p_id.clone(), mires_jsast::ptr::PTR);
                 let d = if fat_is_ref {
                     jsast::rt_call("box", vec![d])
                 } else {
                     d
                 };
-                (d, jsast::member(p_id, rcgjs_object::ptr::META))
+                (d, jsast::member(p_id, mires_jsast::ptr::META))
             }
             Some(TypeKind::Slice(elem)) => {
                 let d = if table.is_zst(*elem) {
-                    rcgjs_object::ptr::slot_buf(p_id.clone())
+                    mires_jsast::ptr::slot_buf(p_id.clone())
                 } else {
-                    rcgjs_object::ptr::slot(
-                        rcgjs_object::ptr::slot_buf(p_id.clone()),
-                        rcgjs_object::ptr::slot_off(p_id.clone()),
+                    mires_jsast::ptr::slot(
+                        mires_jsast::ptr::slot_buf(p_id.clone()),
+                        mires_jsast::ptr::slot_off(p_id.clone()),
                     )
                 };
-                (d, rcgjs_object::ptr::slot_len(p_id))
+                (d, mires_jsast::ptr::slot_len(p_id))
             }
             Some(TypeKind::Str) => {
                 let slice_id = if !self.is_fat_str_ptr(fat_ty) {
@@ -958,19 +958,19 @@ impl JsCx<'_> {
                 let (setup, s) = self.reread(
                     slice_id,
                     &[
-                        rcgjs_object::ptr::BUF,
-                        rcgjs_object::ptr::OFF,
-                        rcgjs_object::ptr::LEN,
+                        mires_jsast::ptr::BUF,
+                        mires_jsast::ptr::OFF,
+                        mires_jsast::ptr::LEN,
                     ],
                 );
                 let d = super::ptr::sequenced(
                     setup,
-                    rcgjs_object::ptr::slot(
-                        rcgjs_object::ptr::slot_buf(s.clone()),
-                        rcgjs_object::ptr::slot_off(s.clone()),
+                    mires_jsast::ptr::slot(
+                        mires_jsast::ptr::slot_buf(s.clone()),
+                        mires_jsast::ptr::slot_off(s.clone()),
                     ),
                 );
-                (d, rcgjs_object::ptr::slot_len(s))
+                (d, mires_jsast::ptr::slot_len(s))
             }
             _ => return Ok(None),
         };
@@ -1013,9 +1013,9 @@ impl JsCx<'_> {
         let to_is_mut = value::is_mutable_ptr(table, fat_ty);
         let pointee_peeled = table.peeled(pointee);
         let rebuilt = match value::kind(table, pointee_peeled) {
-            Some(TypeKind::Dynamic { .. }) if !to_is_ref => rcgjs_object::ptr::fat_dyn(data, meta),
+            Some(TypeKind::Dynamic { .. }) if !to_is_ref => mires_jsast::ptr::fat_dyn(data, meta),
             _ if table.unsized_tail(pointee_peeled).is_some() && !to_is_ref => {
-                rcgjs_object::ptr::fat_dyn(data, meta)
+                mires_jsast::ptr::fat_dyn(data, meta)
             }
             Some(TypeKind::Slice(_) | TypeKind::Str) => {
                 let fat = self.build_fat(
@@ -1546,7 +1546,7 @@ fn is_zombie_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Call(callee, args) if args.is_empty() => matches!(
             callee.as_ref(),
-            Expr::Arrow(_, rcgjs_object::jsast::ArrowBody::Block(stmts))
+            Expr::Arrow(_, mires_jsast::jsast::ArrowBody::Block(stmts))
                 if stmts.iter().any(|s| matches!(s, Stmt::Throw(_)))
         ),
         _ => false,
@@ -2035,9 +2035,10 @@ impl ReprClass {
 
 #[cfg(test)]
 mod type_id_tests {
+    use mires_jir_ssa::repr::{Func, FuncBuilder, OpKind, RBlockId, RTerm, ValueId};
+    use mires_jsast::jsast::{self, Style};
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::interns::Interns;
-    use rcgjs_object::jir::repr::{Func, FuncBuilder, OpKind, RBlockId, RTerm, ValueId};
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, BodyKind, BodySemantic, CastKind, ConstTree, DefinitionId,
         GlobalReference, ItemId, Signature,
@@ -2047,13 +2048,12 @@ mod type_id_tests {
         FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
         PointerForm, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
     };
-    use rcgjs_object::jsast::{self, Style};
     use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
     use rcgjs_object::opts::{EcmaTarget, Opts};
     use structurizer::Region;
 
     use crate::lower::js::{function, host};
-    use crate::lower::plan::{BlockPayload, OpRef, Plan, NO_ORIGIN};
+    use crate::lower::plan::{BlockPayload, Plan, NO_ORIGIN};
     use crate::lower::LowerInput;
 
     const UNIT: TypeId = TypeId(1);
@@ -2350,15 +2350,10 @@ mod type_id_tests {
         let opts = Opts::default();
         let js_name = JsName::new(name.to_owned());
         let region = Region::Seq(vec![
-            Region::Block(BlockPayload {
-                block: Some(RBlockId(0)),
-                ops: (0..func.blocks[RBlockId(0)].op_count())
-                    .map(|index| OpRef {
-                        block: RBlockId(0),
-                        index: index as u32,
-                    })
-                    .collect(),
-                edge: None,
+            Region::Block(BlockPayload::Block {
+                id: RBlockId(0),
+                op_count: func.blocks[RBlockId(0)].op_count() as u32,
+                trailing_edge: None,
             }),
             Region::Return,
         ]);

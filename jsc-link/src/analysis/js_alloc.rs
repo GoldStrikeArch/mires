@@ -623,9 +623,6 @@ impl FuncOriginIndex {
                             push_use(&mut uses, field, MatUse::Reason("nested-product-field"));
                         }
                     }
-                    OpKind::Materialize(v) => {
-                        push_use(&mut uses, *v, MatUse::Reason("explicit-materialization"));
-                    }
                     _ => {}
                 }
             }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
-use rcgjs_object::artifact::{ArtifactManifest, Entry, EntryRole};
+use mires_jsast::artifact::{ArtifactManifest, Entry, EntryRole};
 
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};

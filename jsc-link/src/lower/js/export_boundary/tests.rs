@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 
+use mires_jir_ssa::repr::Func;
+use mires_jsast::jsast::{self, Stmt};
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::Func;
 use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
 use rcgjs_object::jir::types::{
     AllocatorIdentity, BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr,
@@ -11,7 +12,6 @@ use rcgjs_object::jir::types::{
     RepresentationCandidate, TransparentField, TypeDescriptor, TypeId, TypeKind, TypeMeta,
     VariantDescriptor,
 };
-use rcgjs_object::jsast::{self, Stmt};
 
 use crate::analysis::heap::HeapPlan;
 

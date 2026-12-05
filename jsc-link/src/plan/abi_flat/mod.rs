@@ -50,9 +50,9 @@ mod zero_offset;
 mod tests;
 
 #[cfg(test)]
-pub use plan::plan_excluding;
+pub use plan::{plan_excluding, plan_excluding_with_fat_str};
 #[allow(unused_imports, reason = "re-exported public flat-ABI planner API")]
-pub use plan::{plan_excluding_with_fat_str, AbiDecision, AbiPlan, CrossCrateEvidence};
+pub use plan::{AbiDecision, AbiPlan, CrossCrateEvidence};
 #[cfg(test)]
 pub use rewrite::rewrite_callee;
 #[allow(unused_imports, reason = "re-exported for linker and flat-ABI tests")]

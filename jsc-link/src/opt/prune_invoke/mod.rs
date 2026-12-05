@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::OnceLock;
 
+use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
+
 use super::witness::{self, InvokePruneReason, InvokePrunedSite};
 use crate::analysis::refs::{self, RefScan};
 use crate::item::AllocatorProvider;
@@ -23,6 +25,7 @@ use crate::jir::semantic::{
     ItemId, StandardOperation, UnaryOp, VtableEntry,
 };
 use crate::jir::types::{TypeId, TypeKind, TypeTable};
+use crate::rt_helper::RtHelper;
 
 /// Statistics and witness outcomes for one [`run_checked`] pass.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -38,207 +41,10 @@ pub(crate) struct PruneInvokeStats {
 /// immediately rethrows (`if (__rt.is_abort($caught)) throw $caught;`) without running `Drop`s.
 /// Consulted ONLY for `Callee::Runtime { sysroot: true, .. }`.
 ///
-/// Deliberately excluded after line-by-line audit of `runtime/shim.js`:
-/// - `bstr_utf8_bytes`, `bstr_str_in`: throw bare `TypeError` on non-string values.
-/// - `bstr_ref`, `bstr_ref_in`: construct Proxy membranes / call `bstr_str_in` / `Reflect.*`.
-/// - `bstr_sub`, `bstr_sub_from`, `bstr_sub_to`: invoke caller-supplied `fail` callback argument.
+/// Delegates to [`crate::rt_helper::is_non_throwing_sysroot_member`], the single canonical
+/// source of truth for `__rt.*` purity and throw metadata.
 pub(crate) fn is_non_throwing_sysroot_shim_member(sym: &str) -> bool {
-    matches!(
-        sym,
-        "alloc"
-            | "dealloc"
-            | "realloc"
-            | "alloc_zeroed"
-            | "alloc_error"
-            | "panic"
-            | "abort"
-            | "abort_error"
-            | "js_abort"
-            | "unreachable"
-            | "memcpy"
-            | "memmove"
-            | "memset"
-            | "memcmp"
-            | "bcmp"
-            | "strlen"
-            | "copy"
-            | "copy_nonoverlapping"
-            | "write_bytes"
-            | "compare_bytes"
-            | "overwrite"
-            | "_put"
-            | "box"
-            | "prefix"
-            | "unproject"
-            | "pod_unproject_or"
-            | "field_ptr"
-            | "unproject_field"
-            | "unproject_field_or"
-            | "pod_stride_view"
-            | "union_field"
-            | "erase"
-            | "unref"
-            | "unscale"
-            | "unscale_scalar"
-            | "unscale_pod_scalar"
-            | "unscale_uninit"
-            | "unscale_1_ind"
-            | "dyn_from_raw"
-            | "scale"
-            | "scale_scalar"
-            | "byte_sign"
-            | "read_byte"
-            | "write_byte"
-            | "read_byte_at"
-            | "write_byte_at"
-            | "retype"
-            | "retype_rc"
-            | "offset"
-            | "offset_from"
-            | "ptr_eq"
-            | "slice_ptr_eq"
-            | "fat_ptr_eq"
-            | "ptr_cmp"
-            | "slice_ptr_cmp"
-            | "fat_ptr_cmp"
-            | "addr"
-            | "slice_from_parts"
-            | "sfp"
-            | "nstr_into_vec"
-            | "nstr_ascii_lower"
-            | "nstr_ascii_upper"
-            | "bstr_cmp"
-            | "bstr_find_char"
-            | "bstr_rfind_char"
-            | "bstr_find_str"
-            | "bstr_rfind_str"
-            | "chunk_slice"
-            | "thin"
-            | "tail_raw"
-            | "tail_ref"
-            | "tail_slice"
-            | "tail_slice_raw"
-            | "read_array"
-            | "array_ref"
-            | "write_array"
-            | "unwindow"
-            | "unwindow_slice"
-            | "byte_slice_ref"
-            | "str_bytes"
-            | "str_bytes_mut"
-            | "detach_str_memo"
-            | "bytes_str"
-            | "str_len"
-            | "bstr_in"
-            | "bstr_out"
-            | "fstr_out"
-            | "bstr_char"
-            | "bstr_bytes"
-            | "bstr_bytes_mut"
-            | "bstr_of"
-            | "bstr_boundary"
-            | "bstr_get"
-            | "bstr_get_from"
-            | "bstr_get_to"
-            | "bytes_is_ascii"
-            | "bstr_trim"
-            | "bstr_trim_start"
-            | "bstr_trim_end"
-            | "sb_new"
-            | "sb_push"
-            | "sb_push_char"
-            | "sb_take"
-            | "map_new"
-            | "map_len"
-            | "map_clear"
-            | "map_has"
-            | "map_set"
-            | "map_get"
-            | "map_del"
-            | "map_keys"
-            | "map_values"
-            | "f2i"
-            | "f2i_big"
-            | "i2f32_big"
-            | "fmod"
-            | "fmodf"
-            | "clone"
-            | "u8array_from_bytes"
-            | "native_f64_to_string"
-            | "native_f32_to_string"
-            | "fmt_float_fixed"
-            | "fmt_int_hex"
-            | "fmt_int_dec"
-            | "rcgjs_fmt_float_parts"
-            | "parse_f64"
-            | "parse_f32"
-            | "native_vec_new"
-            | "typed_vec_push"
-            | "native_vec_set_capacity"
-            | "native_vec_set_len"
-            | "ptr_is_null"
-            | "host_str_to_lowercase"
-            | "host_str_to_uppercase"
-            | "_put_plain"
-            | "_put_tracked"
-            | "t_box_new_tracked"
-            | "t_alloc_arr"
-            | "t_alloc_z"
-            | "t_realloc_ta"
-            | "t_realloc_ta_checked"
-            | "t_realloc_arr"
-            | "t_realloc_arr_checked"
-            | "t_dealloc_maybe"
-            | "nv_grow_u8"
-            | "nv_grow_i8"
-            | "nv_grow_u16"
-            | "nv_grow_i16"
-            | "nv_grow_u32"
-            | "nv_grow_i32"
-            | "nv_grow_f32"
-            | "nv_grow_f64"
-            | "nv_with_cap_u8"
-            | "nv_with_cap_i8"
-            | "nv_with_cap_u16"
-            | "nv_with_cap_i16"
-            | "nv_with_cap_u32"
-            | "nv_with_cap_i32"
-            | "nv_with_cap_f32"
-            | "nv_with_cap_f64"
-            | "nv_zeroed_u8"
-            | "nv_zeroed_i8"
-            | "nv_zeroed_u16"
-            | "nv_zeroed_i16"
-            | "nv_zeroed_u32"
-            | "nv_zeroed_i32"
-            | "nv_zeroed_f32"
-            | "nv_zeroed_f64"
-            | "nv_reserve_u8"
-            | "nv_reserve_i8"
-            | "nv_reserve_u16"
-            | "nv_reserve_i16"
-            | "nv_reserve_u32"
-            | "nv_reserve_i32"
-            | "nv_reserve_f32"
-            | "nv_reserve_f64"
-            | "nv_zeroed_arr_p"
-            | "nv_zeroed_arr_fn_p"
-            | "nv_zeroed_arr_fn_tracked_p"
-            | "nv_resize_zero_ta"
-            | "nv_with_cap_arr"
-            | "nv_zeroed_arr"
-            | "nv_box_track_arr"
-            | "nv_box_track_slot"
-            | "nv_from_raw_ta"
-            | "nv_from_raw_arr"
-            | "nv_grow_one_arr"
-            | "nv_reserve_arr"
-            | "nv_try_reserve_ta"
-            | "nv_try_reserve_arr"
-            | "nv_shrink_ta"
-            | "nv_shrink_arr"
-            | "nstr_into_nvec"
-    )
+    crate::rt_helper::is_non_throwing_sysroot_member(sym)
 }
 
 pub(crate) fn type_contains_fn_ptr(
@@ -320,10 +126,10 @@ pub(crate) fn program_uses_js_panic_error(
                 };
                 match callee {
                     Callee::Runtime { member, .. } => {
-                        interns.str(*member) == Some("js_panic_error")
+                        interns.str(*member) == Some(RtHelper::JsPanicError.js_name())
                     }
                     Callee::Foreign { symbol, .. } => {
-                        interns.str(*symbol) == Some("js_panic_error")
+                        interns.str(*symbol) == Some(RtHelper::JsPanicError.js_name())
                     }
                     _ => false,
                 }
@@ -343,7 +149,7 @@ fn panic_impl_reaches_js_panic_error(
         if !visited.insert(cur) {
             continue;
         }
-        if cur == "js_panic_error" {
+        if cur == RtHelper::JsPanicError.js_name() {
             return true;
         }
         let Some(item) = table.get(cur) else {
@@ -357,13 +163,13 @@ fn panic_impl_reaches_js_panic_error(
                     };
                     match callee {
                         Callee::Runtime { member, .. } => {
-                            if interns.str(*member) == Some("js_panic_error") {
+                            if interns.str(*member) == Some(RtHelper::JsPanicError.js_name()) {
                                 return true;
                             }
                         }
                         Callee::Foreign { symbol, .. } => {
                             if let Some(sym) = interns.str(*symbol) {
-                                if sym == "js_panic_error" {
+                                if sym == RtHelper::JsPanicError.js_name() {
                                     return true;
                                 }
                                 if table.contains_key(sym) {
@@ -398,23 +204,23 @@ fn panic_impl_reaches_js_panic_error(
 
 pub(crate) fn host_payload_cannot_throw(payload: &HostPayload, interns: &Interns) -> bool {
     match payload {
-        HostPayload::Map { marker } => interns.str(*marker).is_some_and(|m| {
-            matches!(
-                m,
-                "new"
-                    | "len"
-                    | "clear"
-                    | "has"
-                    | "set"
-                    | "get"
-                    | "getmut"
-                    | "try_get"
-                    | "try_getmut"
-                    | "del"
-                    | "keys"
-                    | "values"
-            )
-        }),
+        HostPayload::Map { marker } => interns
+            .str(*marker)
+            .and_then(MapIntrinsic::from_marker)
+            .is_some_and(|intrinsic| match intrinsic {
+                MapIntrinsic::New
+                | MapIntrinsic::Len
+                | MapIntrinsic::Clear
+                | MapIntrinsic::Has
+                | MapIntrinsic::Set
+                | MapIntrinsic::Del
+                | MapIntrinsic::Get
+                | MapIntrinsic::GetMut
+                | MapIntrinsic::TryGet
+                | MapIntrinsic::TryGetMut
+                | MapIntrinsic::Keys
+                | MapIntrinsic::Values => true,
+            }),
         HostPayload::Marker {
             section, helpers, ..
         } => {
@@ -423,11 +229,78 @@ pub(crate) fn host_payload_cannot_throw(payload: &HostPayload, interns: &Interns
             }
             interns
                 .str(*section)
-                .and_then(|s| s.strip_prefix("rcgjs.host."))
-                .is_some_and(|marker| {
-                    matches!(marker, "arrlit" | "rawpack" | "ssresc")
-                        || rcgjs_object::host::HostOperation::from_marker(marker)
-                            .is_some_and(|op| !op.may_throw())
+                .and_then(HostIntrinsic::from_section)
+                .is_some_and(|intrinsic| match intrinsic {
+                    HostIntrinsic::Undefined
+                    | HostIntrinsic::Null
+                    | HostIntrinsic::IsUndefined
+                    | HostIntrinsic::IsNull
+                    | HostIntrinsic::Truthy
+                    | HostIntrinsic::StrictEq
+                    | HostIntrinsic::IsBoolean
+                    | HostIntrinsic::IsNumber
+                    | HostIntrinsic::IsBigInt
+                    | HostIntrinsic::IsString
+                    | HostIntrinsic::IsFunction
+                    | HostIntrinsic::IsObject
+                    | HostIntrinsic::IsInteger
+                    | HostIntrinsic::Erase
+                    | HostIntrinsic::Uint8ArrayFromBytes
+                    | HostIntrinsic::Abort
+                    | HostIntrinsic::ArrLit
+                    | HostIntrinsic::RawToJs
+                    | HostIntrinsic::RawFromJs => true,
+                    HostIntrinsic::Add
+                    | HostIntrinsic::IsError
+                    | HostIntrinsic::BigIntRange
+                    | HostIntrinsic::Read
+                    | HostIntrinsic::BadRead
+                    | HostIntrinsic::Invoke
+                    | HostIntrinsic::Construct
+                    | HostIntrinsic::Try
+                    | HostIntrinsic::Throw
+                    | HostIntrinsic::Uint8ArrayLength
+                    | HostIntrinsic::Uint8ArrayIntoBytes
+                    | HostIntrinsic::Base64Url
+                    | HostIntrinsic::Base64UrlNative
+                    | HostIntrinsic::Base64UrlSupported
+                    | HostIntrinsic::ObjLit
+                    | HostIntrinsic::SlotGet
+                    | HostIntrinsic::SlotSet
+                    | HostIntrinsic::PropGet
+                    | HostIntrinsic::PropSet
+                    | HostIntrinsic::VecArr
+                    | HostIntrinsic::Callback0
+                    | HostIntrinsic::Callback1
+                    | HostIntrinsic::Callback2
+                    | HostIntrinsic::Callback3
+                    | HostIntrinsic::Callback4
+                    | HostIntrinsic::CallbackMut
+                    | HostIntrinsic::CallbackOnce
+                    | HostIntrinsic::CallbackDisposable
+                    | HostIntrinsic::CallbackScoped
+                    | HostIntrinsic::CallbackScopedMut
+                    | HostIntrinsic::CallbackScopedOnce
+                    | HostIntrinsic::LocalWaker
+                    | HostIntrinsic::Microtask
+                    | HostIntrinsic::Settled
+                    | HostIntrinsic::Promise
+                    | HostIntrinsic::Task
+                    | HostIntrinsic::Spawn
+                    | HostIntrinsic::SpawnScoped
+                    | HostIntrinsic::FuturePromise
+                    | HostIntrinsic::FutureNativePromise
+                    | HostIntrinsic::BoxNew
+                    | HostIntrinsic::BoxRef
+                    | HostIntrinsic::BoxMut
+                    | HostIntrinsic::BoxVal
+                    | HostIntrinsic::BoxTake
+                    | HostIntrinsic::BoxDrop
+                    | HostIntrinsic::BoxAlive
+                    | HostIntrinsic::Init
+                    | HostIntrinsic::Once
+                    | HostIntrinsic::ImportChunk
+                    | HostIntrinsic::Map(_) => false,
                 })
         }
         _ => false,
@@ -801,7 +674,7 @@ impl IndirectScope<'_> {
     }
 }
 
-struct SolvedMayThrow {
+pub(crate) struct SolvedMayThrow {
     node_throws: Vec<bool>,
     dyn_drop_node: Option<u32>,
     virtual_nodes: HashMap<u32, u32>,
@@ -853,7 +726,7 @@ fn merge_ref_scan(dst: &mut RefScan, src: RefScan) {
 }
 
 /// Whole-program scope and monotone throw-reachability solver for `prune_invoke`.
-struct ThrowAnalysis<'a> {
+pub(crate) struct ThrowAnalysis<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
     live: &'a BTreeSet<JsName>,
@@ -871,7 +744,7 @@ struct ThrowAnalysis<'a> {
 }
 
 impl<'a> ThrowAnalysis<'a> {
-    fn new(
+    pub(crate) fn new(
         table: &'a BTreeMap<JsName, LinkItem>,
         funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
         live: &'a BTreeSet<JsName>,
@@ -1232,7 +1105,7 @@ impl<'a> ThrowAnalysis<'a> {
         }
     }
 
-    fn solve_may_throw(&self) -> SolvedMayThrow {
+    pub(crate) fn solve_may_throw(&self) -> SolvedMayThrow {
         let n = self.ok_entries.len();
         let init_results: Vec<InitFunc> = if n >= PRUNE_PAR_FUNC_THRESHOLD {
             crate::par::map(&self.ok_entries, |&(name, func, interns)| {
@@ -1326,7 +1199,7 @@ impl<'a> ThrowAnalysis<'a> {
         }
     }
 
-    fn op_throws_solved(
+    pub(crate) fn op_throws_solved(
         &self,
         func: &Func,
         op: &Op,
@@ -2101,6 +1974,81 @@ where
         Err("noop unwind DAG never reaches Throw(None)".to_owned())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod host_intrinsic_tests {
+    use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
+
+    use super::*;
+    use crate::jir::semantic::{DefinitionId, DirectItemRef};
+
+    #[test]
+    fn host_payload_cannot_throw_matches_host_operation_and_map_intrinsics() {
+        let mut interns = Interns::new();
+        let def = DefinitionId {
+            crate_id: 1,
+            local_hash: 1,
+        };
+        let helper_key = interns.intern_str("poll_once");
+        let helper_link = interns.intern_str("poll_once_fn");
+        let helper_ref = DirectItemRef {
+            item: ItemId {
+                definition: def,
+                instantiation: 1,
+            },
+            link_name: helper_link,
+        };
+
+        for &map in MapIntrinsic::ALL {
+            let marker = interns.intern_str(map.marker_name());
+            assert!(
+                host_payload_cannot_throw(&HostPayload::Map { marker }, &interns),
+                "MapIntrinsic::{map:?} must be non-throwing"
+            );
+        }
+        let unknown_map = interns.intern_str("unknown_map_op");
+        assert!(!host_payload_cannot_throw(
+            &HostPayload::Map {
+                marker: unknown_map,
+            },
+            &interns
+        ));
+
+        for &intrinsic in HostIntrinsic::ALL {
+            let section = interns.intern_str(intrinsic.section_name());
+            let payload = HostPayload::Marker {
+                section,
+                def,
+                helpers: Vec::new(),
+            };
+            let expected = if intrinsic.is_map() {
+                false
+            } else {
+                matches!(
+                    intrinsic,
+                    HostIntrinsic::ArrLit | HostIntrinsic::RawToJs | HostIntrinsic::RawFromJs
+                ) || mires_jsast::host::HostOperation::from_marker(intrinsic.marker_name())
+                    .is_some_and(|op| !op.may_throw())
+            };
+            assert_eq!(
+                host_payload_cannot_throw(&payload, &interns),
+                expected,
+                "throw classification mismatch for {intrinsic:?}"
+            );
+
+            // Any marker carrying sibling helpers must remain conservatively throwing.
+            let with_helpers = HostPayload::Marker {
+                section,
+                def,
+                helpers: vec![(helper_key, helper_ref)],
+            };
+            assert!(
+                !host_payload_cannot_throw(&with_helpers, &interns),
+                "marker {intrinsic:?} with helpers must not be classified non-throwing"
+            );
+        }
     }
 }
 

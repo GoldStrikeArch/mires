@@ -645,9 +645,7 @@ impl Analysis {
                 ..
             }
             | OpKind::CellAlloc(_)
-            | OpKind::SetDiscriminant { .. }
-            | OpKind::Materialize(_)
-            | OpKind::Convert { .. } => true,
+            | OpKind::SetDiscriminant { .. } => true,
             OpKind::Drop {
                 glue: DropGlue::Direct { link_name, .. },
                 ..

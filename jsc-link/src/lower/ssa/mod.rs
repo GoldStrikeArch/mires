@@ -219,7 +219,7 @@ fn find_use_after_move_locals(
                     set_bit(&mut moved, v);
                 }
             }
-            for &succ in &cfg.doms.succs[bi] {
+            for &succ in &cfg.doms.succs[bid] {
                 let dst = &mut moved_in[succ.0 as usize];
                 for (d, &s) in dst.iter_mut().zip(&moved) {
                     let next = *d | s;
@@ -583,13 +583,9 @@ impl Analysis {
     }
 
     fn copy_nonoverlapping(&self, interns: &Interns) -> Option<StrId> {
-        *self.copy_nonoverlapping.get_or_init(|| {
-            interns
-                .strings
-                .iter()
-                .position(|s| s == "copy_nonoverlapping")
-                .map(|index| StrId(index as u32))
-        })
+        *self
+            .copy_nonoverlapping
+            .get_or_init(|| interns.str_id("copy_nonoverlapping"))
     }
 }
 

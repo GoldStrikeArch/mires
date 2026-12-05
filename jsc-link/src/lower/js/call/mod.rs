@@ -34,13 +34,13 @@ mod typed_heap;
 #[cfg(test)]
 mod tests;
 
+use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
+use mires_jsast::jsast::{self, Expr, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::repr::{Op, OpKind, Proj, Root, ValueId};
 use rcgjs_object::jir::semantic::{CallSemantic, Callee, DropGlue, ItemId, StandardOperation};
-use rcgjs_object::jsast::{self, Expr, Stmt};
-use rcgjs_object::ptr;
 
 use super::ptr::sequenced;
 use super::{decline, emit, host, intrinsics, value, JsCx, Res, CALLER_LOCATION_PARAM};
@@ -655,6 +655,10 @@ impl JsCx<'_> {
         args: &[ValueId],
         mut arguments: Vec<Expr>,
     ) -> Res<Lowered> {
+        let name = self.link_name(member)?;
+        if let Some(expr) = super::intrinsics::try_lower_math_runtime_call(&name, &arguments) {
+            return Ok(Lowered::value(expr));
+        }
         // An `extern "C"` item is the host's (`__rt.<symbol>`): under `js-str=bytes` every `str`
         // an argument reaches is decoded to the host text it encodes and every `str` the result
         // reaches is encoded into the byte string Rust holds (`lower/bstr.rs`).
@@ -671,7 +675,7 @@ impl JsCx<'_> {
                 )?;
             }
         }
-        let call = jsast::rt_call(self.link_name(member)?, arguments);
+        let call = jsast::rt_call(name, arguments);
         match op.result {
             Some(result) if self.str_host_mode().is_some() => Ok(Lowered::value(host::crossing(
                 self,

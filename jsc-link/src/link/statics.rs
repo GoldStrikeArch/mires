@@ -89,14 +89,14 @@ use crate::jslex::{self, TokenKind};
 /// be initialized as a whole.
 pub(crate) enum Placed<'a> {
     Item(&'a LinkItem),
-    /// Two or more bindings that name each other, or one that names itself, in the order the walk
-    /// discovered them (the first is the one the walk entered the cycle through).
+    /// Two or more bindings that name each other, or one that names itself, in deterministic
+    /// `names` order.
     Cycle(Vec<&'a LinkItem>),
 }
 
 /// The bindings among `names` in initialization order: a depth-first post-order over the
 /// references between bindings that `members` holds, with each strongly connected component kept
-/// together (Tarjan's algorithm).
+/// together (Tarjan's algorithm via [`crate::analysis::graph::tarjan_scc`]).
 ///
 /// On a graph without cycles every component is one binding and is emitted when its walk
 /// finishes, which is exactly the post-order the plain walk produced; that is what keeps every
@@ -106,103 +106,54 @@ pub(crate) fn layout<'a>(
     members: &HashSet<&'a JsName>,
     names: &[&'a JsName],
 ) -> Vec<Placed<'a>> {
-    let mut walk = Walk {
-        table,
-        members,
-        next: 0,
-        index: HashMap::new(),
-        low: HashMap::new(),
-        stack: Vec::new(),
-        on_stack: HashSet::new(),
-        out: Vec::new(),
-    };
+    let mut items: Vec<&'a LinkItem> = Vec::new();
+    let mut index_of: HashMap<&'a JsName, usize> = HashMap::new();
     for name in names {
         let Some((key, item)) = table.get_key_value(*name) else {
             continue;
         };
-        if item.kind.is_binding() && members.contains(key) && !walk.index.contains_key(key) {
-            walk.connect(key);
+        if item.kind.is_binding() && members.contains(key) && !index_of.contains_key(key) {
+            index_of.insert(key, items.len());
+            items.push(item);
         }
     }
-    walk.out
-}
-
-/// The state of [`layout`]'s walk.
-struct Walk<'a, 'm> {
-    table: &'a BTreeMap<JsName, LinkItem>,
-    members: &'m HashSet<&'a JsName>,
-    next: usize,
-    /// The order each binding was entered in.
-    index: HashMap<&'a JsName, usize>,
-    /// The smallest entry order reachable from each binding through the bindings still on the
-    /// stack.
-    low: HashMap<&'a JsName, usize>,
-    stack: Vec<&'a JsName>,
-    on_stack: HashSet<&'a JsName>,
-    out: Vec<Placed<'a>>,
-}
-
-impl<'a> Walk<'a, '_> {
-    fn connect(&mut self, name: &'a JsName) {
-        let entered = self.next;
-        self.next += 1;
-        self.index.insert(name, entered);
-        self.low.insert(name, entered);
-        self.stack.push(name);
-        self.on_stack.insert(name);
-
-        let item = &self.table[name];
-        let mut names_itself = names_itself(item);
+    // Include any member binding reachable from `names` even if omitted from `names`.
+    let mut cursor = 0;
+    while cursor < items.len() {
+        let item = items[cursor];
+        cursor += 1;
         for referenced in &item.refs {
-            let Some((key, target)) = self.table.get_key_value(referenced) else {
+            let Some((key, target)) = table.get_key_value(referenced) else {
                 continue;
             };
-            if !target.kind.is_binding() || !self.members.contains(key) {
-                continue;
+            if target.kind.is_binding() && members.contains(key) && !index_of.contains_key(key) {
+                index_of.insert(key, items.len());
+                items.push(target);
             }
-            if key == name {
-                names_itself = true;
-                continue;
-            }
-            match self.index.get(key) {
-                None => {
-                    self.connect(key);
-                    let reached = self.low[key];
-                    self.lower(name, reached);
+        }
+    }
+
+    let sccs = crate::analysis::graph::tarjan_scc(items.len(), |idx| {
+        items[idx]
+            .refs
+            .iter()
+            .filter_map(|referenced| index_of.get(referenced).copied())
+            .filter(move |&target| target != idx)
+    });
+    sccs.into_iter()
+        .map(|scc| {
+            if scc.len() == 1 {
+                let item = items[scc[0]];
+                if item.refs.contains(&item.name) || names_itself(item) {
+                    Placed::Cycle(vec![item])
+                } else {
+                    Placed::Item(item)
                 }
-                Some(&seen) if self.on_stack.contains(key) => self.lower(name, seen),
-                Some(_) => {}
+            } else {
+                Placed::Cycle(scc.into_iter().map(|idx| items[idx]).collect())
             }
-        }
-
-        if self.low[name] != entered {
-            return;
-        }
-        let mut component = Vec::new();
-        while let Some(member) = self.stack.pop() {
-            self.on_stack.remove(member);
-            component.push(&self.table[member]);
-            if member == name {
-                break;
-            }
-        }
-        if component.len() == 1 && !names_itself {
-            self.out.push(Placed::Item(component[0]));
-        } else {
-            // Popped last-entered first; the cycle is listed from the binding the walk entered it
-            // through.
-            component.reverse();
-            self.out.push(Placed::Cycle(component));
-        }
-    }
-
-    fn lower(&mut self, name: &'a JsName, to: usize) {
-        let low = self
-            .low
-            .get_mut(name)
-            .expect("an entered binding has a low link");
-        *low = (*low).min(to);
-    }
+        })
+        .collect()
 }
 
 /// Whether a `static`'s initializer names the static itself: `static S: Node = Node { me: &S }`.
@@ -717,7 +668,7 @@ fn format_path_expr(root: &str, path: &[PathStep]) -> String {
     let mut out = String::from(root);
     for step in path {
         match step {
-            PathStep::Prop(key) if rcgjs_object::jsast::is_plain_ident(key) => {
+            PathStep::Prop(key) if mires_jsast::jsast::is_plain_ident(key) => {
                 out.push('.');
                 out.push_str(key);
             }

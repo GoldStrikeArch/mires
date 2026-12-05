@@ -167,12 +167,8 @@ fn check_object(label: &str, bytes: &[u8], counts: &mut Counts, seen: &mut BTree
         if !body.kind.is_function() {
             continue;
         }
-        if let Some(index) = interns
-            .strings
-            .iter()
-            .position(|string| string == &item.key.link_name)
-        {
-            results.insert(StrId(index as u32), body.signature.result);
+        if let Some(id) = interns.str_id(&item.key.link_name) {
+            results.insert(id, body.signature.result);
         }
         decoded.push((item.key.link_name.clone(), body, origins));
     }
@@ -1948,7 +1944,7 @@ mod unit {
             b.terminate(entry, RTerm::Return(Some(result)));
             let mut func = b.finish();
             for value in std::iter::once(native).chain(native_read) {
-                func.values[value].carrier = Carrier::SliceView;
+                func.values[value].carrier = Carrier::NativeBox;
             }
             let policy = crate::opt::observed_carriers(&func);
             func.verify_carriers(&table, policy).unwrap();
@@ -1968,7 +1964,7 @@ mod unit {
             assert_eq!(
                 func.values
                     .iter()
-                    .filter(|v| v.carrier == Carrier::SliceView)
+                    .filter(|v| v.carrier == Carrier::NativeBox)
                     .count(),
                 1 + usize::from(native_read.is_some()),
                 "{access}: retained carriers"
@@ -1977,7 +1973,7 @@ mod unit {
     }
 
     #[test]
-    fn retained_carriers_survive_parameters_copies_conversions_and_edges() {
+    fn retained_carriers_survive_parameters_copies_and_edges() {
         let table = slice_table();
         let mut b = FuncBuilder::new(
             ItemId {
@@ -2031,20 +2027,10 @@ mod unit {
                 default: (merge, vec![copied]),
             },
         );
-        let baseline = b.op(
-            merge,
-            OpKind::Convert {
-                v: merged,
-                from: Carrier::SliceView,
-                to: Carrier::Baseline,
-            },
-            VIEW,
-            OriginId(6),
-        );
-        b.terminate(merge, RTerm::Return(Some(baseline)));
+        b.terminate(merge, RTerm::Return(Some(merged)));
         let mut func = b.finish();
         for value in [native, copied, merged] {
-            func.values[value].carrier = Carrier::SliceView;
+            func.values[value].carrier = Carrier::NativeBox;
         }
         let policy = crate::opt::observed_carriers(&func);
         func.verify_carriers(&table, policy).unwrap();
@@ -2068,14 +2054,6 @@ mod unit {
                 .collect::<Vec<_>>(),
             retained,
             "retained values keep their carriers and origins even when IDs change",
-        );
-        assert_eq!(
-            func.blocks
-                .iter()
-                .flat_map(|block| block.all_ops())
-                .filter(|op| matches!(op.kind, OpKind::Convert { .. }))
-                .count(),
-            1,
         );
     }
 

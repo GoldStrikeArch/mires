@@ -5,51 +5,11 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub use mires_config::{
-    check_cfg_expr, is_valid_cfg_ident, DiscoverChunks, Modules as OutputFormat, PanicMode,
-    Profile, RuntimeMode,
+    check_cfg_expr, is_valid_cfg_ident, DiscoverChunks, MinifyMode, Modules as OutputFormat,
+    PanicFmt, PanicMode, Profile, RuntimeMode,
 };
 
 use crate::error::{MiresError, Result};
-
-/// Panic message formatting mode (`--panic-fmt minimal|full`).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum PanicFmt {
-    /// Strip `core::fmt::Formatter` from stdlib panic paths (`--cfg mires_panic_fmt_minimal`).
-    Minimal,
-    /// Format dynamic panic messages (e.g. `panic!("{x}")`, `Result::unwrap` Debug payloads).
-    Full,
-}
-
-impl PanicFmt {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Minimal => "minimal",
-            Self::Full => "full",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "minimal" => Some(Self::Minimal),
-            "full" => Some(Self::Full),
-            _ => None,
-        }
-    }
-
-    /// Profile default: `Full` in `dev`, `Minimal` in release profiles.
-    pub const fn default_for_profile(profile: Profile) -> Self {
-        match profile {
-            Profile::Dev => Self::Full,
-            Profile::ReleaseSpeed | Profile::ReleaseSize => Self::Minimal,
-        }
-    }
-}
-
-impl fmt::Display for PanicFmt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Output message format for `cargo mires build`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -108,40 +68,6 @@ impl Edition {
 }
 
 impl fmt::Display for Edition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Minification mode for `cargo mires link --minify`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum LinkMinifyMode {
-    #[default]
-    Off,
-    Locals,
-    On,
-}
-
-impl LinkMinifyMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Locals => "locals",
-            Self::On => "on",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "off" => Some(Self::Off),
-            "locals" => Some(Self::Locals),
-            "on" => Some(Self::On),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for LinkMinifyMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -366,7 +292,7 @@ pub struct LinkCliOptions {
     pub release: bool,
     pub profile: Option<Profile>,
     pub opt: Option<bool>,
-    pub minify: Option<LinkMinifyMode>,
+    pub minify: Option<MinifyMode>,
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
     pub test_main: Option<String>,
@@ -429,46 +355,16 @@ where
         "-h" | "--help" => Ok(Command::Help(None)),
         "help" => Ok(Command::Help(rest.first().cloned())),
         "-V" | "--version" => Ok(Command::Version),
-        "build" => parse_build_like(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("build".to_owned())),
-            ParsedSubcommand::Opts(opts) => Command::Build(opts),
-        }),
-        "check" => parse_build_like(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("check".to_owned())),
-            ParsedSubcommand::Opts(opts) => Command::Check(opts),
-        }),
-        "compile" => parse_compile(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("compile".to_owned())),
-            ParsedSubcommand::Opts(opts) => Command::Compile(opts),
-        }),
-        "link" => parse_link(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("link".to_owned())),
-            ParsedSubcommand::Opts(opts) => Command::Link(opts),
-        }),
-        "test" => parse_test(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("test".to_owned())),
-            ParsedSubcommand::Opts(opts) => Command::Test(opts),
-        }),
-        "watch" => parse_build_like(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("watch".to_owned())),
-            ParsedSubcommand::Opts(opts) => Command::Watch(opts),
-        }),
-        "sysroot" => parse_sysroot(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("sysroot".to_owned())),
-            ParsedSubcommand::Opts(opts) => Command::Sysroot(opts),
-        }),
-        "setup" => parse_setup(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("setup".to_owned())),
-            ParsedSubcommand::Opts(opts) => Command::Setup(opts),
-        }),
-        "toolchain" => parse_toolchain(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("toolchain".to_owned())),
-            ParsedSubcommand::Opts(cmd) => Command::Toolchain(cmd),
-        }),
-        "bindgen" => parse_bindgen(rest).map(|parsed| match parsed {
-            ParsedSubcommand::Help => Command::Help(Some("bindgen".to_owned())),
-            ParsedSubcommand::Opts(opts) => Command::Bindgen(opts),
-        }),
+        "build" => finish_subcommand("build", parse_build_like(rest), Command::Build),
+        "check" => finish_subcommand("check", parse_build_like(rest), Command::Check),
+        "compile" => finish_subcommand("compile", parse_compile(rest), Command::Compile),
+        "link" => finish_subcommand("link", parse_link(rest), Command::Link),
+        "test" => finish_subcommand("test", parse_test(rest), Command::Test),
+        "watch" => finish_subcommand("watch", parse_build_like(rest), Command::Watch),
+        "sysroot" => finish_subcommand("sysroot", parse_sysroot(rest), Command::Sysroot),
+        "setup" => finish_subcommand("setup", parse_setup(rest), Command::Setup),
+        "toolchain" => finish_subcommand("toolchain", parse_toolchain(rest), Command::Toolchain),
+        "bindgen" => finish_subcommand("bindgen", parse_bindgen(rest), Command::Bindgen),
         other => Err(MiresError::Cli(format!(
             "unknown subcommand `{other}` (expected `build`, `check`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, or `bindgen`)"
         ))),
@@ -480,88 +376,288 @@ enum ParsedSubcommand<T> {
     Opts(T),
 }
 
+fn finish_subcommand<T>(
+    topic: &'static str,
+    parsed: Result<ParsedSubcommand<T>>,
+    wrap: fn(T) -> Command,
+) -> Result<Command> {
+    parsed.map(|p| match p {
+        ParsedSubcommand::Help => Command::Help(Some(topic.to_owned())),
+        ParsedSubcommand::Opts(opts) => wrap(opts),
+    })
+}
+
+/// Cursor over a subcommand's CLI arguments with typed value extraction helpers.
+struct ArgParser<'a> {
+    args: &'a [String],
+    index: usize,
+}
+
+impl<'a> ArgParser<'a> {
+    const fn new(args: &'a [String]) -> Self {
+        Self { args, index: 0 }
+    }
+
+    fn next_arg(&mut self) -> Option<&'a str> {
+        let arg = self.args.get(self.index)?;
+        self.index += 1;
+        Some(arg.as_str())
+    }
+
+    fn remaining(&self) -> &'a [String] {
+        &self.args[self.index..]
+    }
+
+    fn take_value(&mut self, flag: &str, inline_value: Option<&str>) -> Result<String> {
+        if let Some(value) = inline_value {
+            if value.is_empty() {
+                return Err(MiresError::Cli(format!(
+                    "option `{flag}` requires a non-empty value"
+                )));
+            }
+            return Ok(value.to_owned());
+        }
+        let Some(value) = self.args.get(self.index) else {
+            return Err(MiresError::Cli(format!("option `{flag}` requires a value")));
+        };
+        self.index += 1;
+        Ok(value.clone())
+    }
+
+    fn take_path(&mut self, flag: &str, inline_value: Option<&str>) -> Result<PathBuf> {
+        Ok(PathBuf::from(self.take_value(flag, inline_value)?))
+    }
+
+    fn take_non_empty(
+        &mut self,
+        flag: &str,
+        inline_value: Option<&str>,
+        what: &str,
+    ) -> Result<String> {
+        let raw = self.take_value(flag, inline_value)?;
+        if raw.trim().is_empty() {
+            return Err(MiresError::Cli(format!(
+                "option `{flag}` requires a non-empty {what}"
+            )));
+        }
+        Ok(raw)
+    }
+
+    fn take_enum<T>(
+        &mut self,
+        flag: &str,
+        inline_value: Option<&str>,
+        parse: fn(&str) -> Option<T>,
+        expected: &str,
+    ) -> Result<T> {
+        let raw = self.take_value(flag, inline_value)?;
+        parse(&raw).ok_or_else(|| {
+            MiresError::Cli(format!(
+                "invalid value `{raw}` for `{flag}` (expected {expected})"
+            ))
+        })
+    }
+}
+
+/// Mutable slot bindings for CLI flags shared across `build`/`check`/`watch`, `compile`, `link`,
+/// `test`, and `sysroot`.
+///
+/// Only slots populated with `Some(...)` are accepted for the active subcommand; any other flag
+/// returns `Ok(false)` so the subcommand parser handles it or reports an unknown option.
+#[derive(Default)]
+struct CommonBuildFlags<'a> {
+    package: Option<&'a mut Option<String>>,
+    manifest_path: Option<&'a mut Option<PathBuf>>,
+    release: Option<&'a mut bool>,
+    profile: Option<&'a mut Option<Profile>>,
+    debug_names: Option<&'a mut bool>,
+    format: Option<&'a mut Option<OutputFormat>>,
+    runtime: Option<&'a mut Option<RuntimeMode>>,
+    shim_module: Option<&'a mut Option<String>>,
+    dts: Option<&'a mut Option<bool>>,
+    source_map: Option<&'a mut Option<bool>>,
+    panic: Option<&'a mut Option<PanicMode>>,
+    panic_fmt: Option<&'a mut Option<PanicFmt>>,
+    mires_root: Option<&'a mut Option<PathBuf>>,
+    features: Option<&'a mut Vec<String>>,
+    all_features: Option<&'a mut bool>,
+    no_default_features: Option<&'a mut bool>,
+    target_dir: Option<&'a mut Option<PathBuf>>,
+    cfgs: Option<&'a mut Vec<String>>,
+    chunks: Option<&'a mut Vec<String>>,
+    message_format: Option<&'a mut Option<MessageFormat>>,
+    verbose: Option<&'a mut bool>,
+}
+
+impl CommonBuildFlags<'_> {
+    fn try_parse(
+        self,
+        parser: &mut ArgParser<'_>,
+        flag: &str,
+        inline_value: Option<&str>,
+    ) -> Result<bool> {
+        match flag {
+            "-p" | "--package" if self.package.is_some() => {
+                *self.package.unwrap() = Some(parser.take_value(flag, inline_value)?);
+            }
+            "--manifest-path" if self.manifest_path.is_some() => {
+                *self.manifest_path.unwrap() = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--release" if self.release.is_some() => {
+                reject_value(flag, inline_value)?;
+                *self.release.unwrap() = true;
+            }
+            "--profile" if self.profile.is_some() => {
+                *self.profile.unwrap() = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    Profile::parse,
+                    "`dev`, `release`, `release-speed`, or `release-size`",
+                )?);
+            }
+            "--debug-names" if self.debug_names.is_some() => {
+                reject_value(flag, inline_value)?;
+                *self.debug_names.unwrap() = true;
+            }
+            "--format" if self.format.is_some() => {
+                *self.format.unwrap() = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    OutputFormat::parse,
+                    "`esm` or `script`",
+                )?);
+            }
+            "--runtime" if self.runtime.is_some() => {
+                *self.runtime.unwrap() = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    RuntimeMode::parse,
+                    "`inline`, `external`, or `none`",
+                )?);
+            }
+            "--shim-module" if self.shim_module.is_some() => {
+                *self.shim_module.unwrap() =
+                    Some(parser.take_non_empty(flag, inline_value, "module specifier")?);
+            }
+            "--dts" if self.dts.is_some() => {
+                reject_value(flag, inline_value)?;
+                *self.dts.unwrap() = Some(true);
+            }
+            "--no-dts" if self.dts.is_some() => {
+                reject_value(flag, inline_value)?;
+                *self.dts.unwrap() = Some(false);
+            }
+            "--source-map" if self.source_map.is_some() => {
+                reject_value(flag, inline_value)?;
+                *self.source_map.unwrap() = Some(true);
+            }
+            "--no-source-map" if self.source_map.is_some() => {
+                reject_value(flag, inline_value)?;
+                *self.source_map.unwrap() = Some(false);
+            }
+            "--panic" if self.panic.is_some() => {
+                *self.panic.unwrap() = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    PanicMode::parse,
+                    "`unwind` or `abort`",
+                )?);
+            }
+            "--panic-fmt" if self.panic_fmt.is_some() => {
+                *self.panic_fmt.unwrap() = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    PanicFmt::parse,
+                    "`minimal` or `full`",
+                )?);
+            }
+            "--mires-root" if self.mires_root.is_some() => {
+                *self.mires_root.unwrap() = Some(parser.take_path(flag, inline_value)?);
+            }
+            "-F" | "--features" if self.features.is_some() => {
+                self.features
+                    .unwrap()
+                    .push(parser.take_value(flag, inline_value)?);
+            }
+            "--all-features" if self.all_features.is_some() => {
+                reject_value(flag, inline_value)?;
+                *self.all_features.unwrap() = true;
+            }
+            "--no-default-features" if self.no_default_features.is_some() => {
+                reject_value(flag, inline_value)?;
+                *self.no_default_features.unwrap() = true;
+            }
+            "--target-dir" if self.target_dir.is_some() => {
+                *self.target_dir.unwrap() = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--cfg" if self.cfgs.is_some() => {
+                let raw = parser.take_value(flag, inline_value)?;
+                self.cfgs.unwrap().push(normalize_cfg_spec(&raw)?);
+            }
+            "--chunk" if self.chunks.is_some() => {
+                let raw = parser.take_value(flag, inline_value)?;
+                validate_chunk_arg(&raw)?;
+                self.chunks.unwrap().push(raw);
+            }
+            "--message-format" if self.message_format.is_some() => {
+                *self.message_format.unwrap() = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    MessageFormat::parse,
+                    "`human` or `json`",
+                )?);
+            }
+            "-v" | "--verbose" if self.verbose.is_some() => {
+                reject_value(flag, inline_value)?;
+                *self.verbose.unwrap() = true;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>> {
     let mut opts = BuildCliOptions::default();
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "-h" | "--help") {
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
 
         let (flag, inline_value) = split_flag(arg);
+        if (CommonBuildFlags {
+            package: Some(&mut opts.package),
+            manifest_path: Some(&mut opts.manifest_path),
+            release: Some(&mut opts.release),
+            profile: Some(&mut opts.profile),
+            debug_names: Some(&mut opts.debug_names),
+            format: Some(&mut opts.format),
+            runtime: Some(&mut opts.runtime),
+            shim_module: Some(&mut opts.shim_module),
+            dts: Some(&mut opts.dts),
+            source_map: Some(&mut opts.source_map),
+            panic: Some(&mut opts.panic),
+            panic_fmt: Some(&mut opts.panic_fmt),
+            mires_root: Some(&mut opts.mires_root),
+            features: Some(&mut opts.features),
+            all_features: Some(&mut opts.all_features),
+            no_default_features: Some(&mut opts.no_default_features),
+            target_dir: Some(&mut opts.target_dir),
+            cfgs: Some(&mut opts.cfgs),
+            chunks: Some(&mut opts.chunks),
+            message_format: Some(&mut opts.message_format),
+            verbose: Some(&mut opts.verbose),
+        })
+        .try_parse(&mut parser, flag, inline_value)?
+        {
+            continue;
+        }
+
         match flag {
-            "-p" | "--package" => {
-                opts.package = Some(take_value(args, &mut index, flag, inline_value)?);
-            }
-            "--manifest-path" => {
-                opts.manifest_path = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
-            }
-            "--release" => {
-                reject_value(flag, inline_value)?;
-                opts.release = true;
-            }
-            "--profile" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let profile = Profile::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--profile` \
-                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
-                    ))
-                })?;
-                opts.profile = Some(profile);
-            }
-            "--debug-names" => {
-                reject_value(flag, inline_value)?;
-                opts.debug_names = true;
-            }
-            "--format" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let format = OutputFormat::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--format` (expected `esm` or `script`)"
-                    ))
-                })?;
-                opts.format = Some(format);
-            }
-            "--runtime" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let runtime = RuntimeMode::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--runtime` (expected `inline`, `external`, or `none`)"
-                    ))
-                })?;
-                opts.runtime = Some(runtime);
-            }
             "--out-dir" => {
-                opts.out_dir = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
-            }
-            "--dts" => {
-                reject_value(flag, inline_value)?;
-                opts.dts = Some(true);
-            }
-            "--no-dts" => {
-                reject_value(flag, inline_value)?;
-                opts.dts = Some(false);
-            }
-            "--source-map" => {
-                reject_value(flag, inline_value)?;
-                opts.source_map = Some(true);
-            }
-            "--no-source-map" => {
-                reject_value(flag, inline_value)?;
-                opts.source_map = Some(false);
+                opts.out_dir = Some(parser.take_path(flag, inline_value)?);
             }
             "--npm" => {
                 reject_value(flag, inline_value)?;
@@ -570,52 +666,6 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
             "--no-npm" => {
                 reject_value(flag, inline_value)?;
                 opts.npm = Some(false);
-            }
-            "--panic" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let panic = PanicMode::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--panic` (expected `unwind` or `abort`)"
-                    ))
-                })?;
-                opts.panic = Some(panic);
-            }
-            "--panic-fmt" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let panic_fmt = PanicFmt::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--panic-fmt` (expected `minimal` or `full`)"
-                    ))
-                })?;
-                opts.panic_fmt = Some(panic_fmt);
-            }
-            "--mires-root" => {
-                opts.mires_root = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
-            }
-            "-F" | "--features" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                opts.features.push(raw);
-            }
-            "--all-features" => {
-                reject_value(flag, inline_value)?;
-                opts.all_features = true;
-            }
-            "--no-default-features" => {
-                reject_value(flag, inline_value)?;
-                opts.no_default_features = true;
-            }
-            "--target-dir" => {
-                opts.target_dir = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
             }
             "--lib" => {
                 reject_value(flag, inline_value)?;
@@ -627,7 +677,7 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                 opts.target_selection = TargetSelection::Lib;
             }
             "--bin" => {
-                let name = take_value(args, &mut index, flag, inline_value)?;
+                let name = parser.take_value(flag, inline_value)?;
                 if opts.target_selection == TargetSelection::Lib {
                     return Err(MiresError::Cli(
                         "cannot pass both `--lib` and `--bin`".to_owned(),
@@ -635,12 +685,8 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                 }
                 opts.target_selection = TargetSelection::Bin(name);
             }
-            "--cfg" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                opts.cfgs.push(normalize_cfg_spec(&raw)?);
-            }
             "--reexport" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let raw = parser.take_value(flag, inline_value)?;
                 if normalize_reexport_crate(&raw).is_none() {
                     return Err(MiresError::Cli(format!(
                         "invalid value `{raw}` for `--reexport` (expected a valid Rust crate name)"
@@ -648,61 +694,27 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                 }
                 opts.reexport.push(raw.trim().to_owned());
             }
-            "--chunk" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                validate_chunk_arg(&raw)?;
-                opts.chunks.push(raw);
-            }
             "--island" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let raw = parser.take_value(flag, inline_value)?;
                 validate_island_arg(&raw)?;
                 opts.islands.push(raw);
             }
             "--shared-chunk" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                if raw.trim().is_empty() {
-                    return Err(MiresError::Cli(
-                        "option `--shared-chunk` requires a non-empty chunk name".to_owned(),
-                    ));
-                }
-                opts.shared_chunk = Some(raw);
+                opts.shared_chunk =
+                    Some(parser.take_non_empty(flag, inline_value, "chunk name")?);
             }
             "--discover-chunks" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let mode = DiscoverChunks::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--discover-chunks` (expected `auto`, `on`, or `off`)"
-                    ))
-                })?;
-                opts.discover_chunks = Some(mode);
-            }
-            "--shim-module" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                if raw.trim().is_empty() {
-                    return Err(MiresError::Cli(
-                        "option `--shim-module` requires a non-empty module specifier".to_owned(),
-                    ));
-                }
-                opts.shim_module = Some(raw);
-            }
-            "--message-format" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let format = MessageFormat::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--message-format` (expected `human` or `json`)"
-                    ))
-                })?;
-                opts.message_format = Some(format);
-            }
-            "-v" | "--verbose" => {
-                reject_value(flag, inline_value)?;
-                opts.verbose = true;
+                opts.discover_chunks = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    DiscoverChunks::parse,
+                    "`auto`, `on`, or `off`",
+                )?);
             }
             other => {
                 return Err(MiresError::Cli(format!("unknown option `{other}`")));
             }
         }
-        index += 1;
     }
 
     Ok(ParsedSubcommand::Opts(opts))
@@ -711,159 +723,65 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
 fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>> {
     let mut opts = CompileCliOptions::default();
     let mut input: Option<PathBuf> = None;
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "-h" | "--help") {
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
 
         let (flag, inline_value) = split_flag(arg);
+        if (CommonBuildFlags {
+            release: Some(&mut opts.release),
+            profile: Some(&mut opts.profile),
+            debug_names: Some(&mut opts.debug_names),
+            format: Some(&mut opts.format),
+            runtime: Some(&mut opts.runtime),
+            shim_module: Some(&mut opts.shim_module),
+            dts: Some(&mut opts.dts),
+            source_map: Some(&mut opts.source_map),
+            panic: Some(&mut opts.panic),
+            panic_fmt: Some(&mut opts.panic_fmt),
+            cfgs: Some(&mut opts.cfgs),
+            mires_root: Some(&mut opts.mires_root),
+            message_format: Some(&mut opts.message_format),
+            verbose: Some(&mut opts.verbose),
+            ..Default::default()
+        })
+        .try_parse(&mut parser, flag, inline_value)?
+        {
+            continue;
+        }
+
         match flag {
             "-o" | "--out" => {
-                opts.out = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
-            }
-            "--release" => {
-                reject_value(flag, inline_value)?;
-                opts.release = true;
-            }
-            "--profile" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let profile = Profile::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--profile` \
-                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
-                    ))
-                })?;
-                opts.profile = Some(profile);
-            }
-            "--format" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let format = OutputFormat::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--format` (expected `esm` or `script`)"
-                    ))
-                })?;
-                opts.format = Some(format);
-            }
-            "--runtime" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let runtime = RuntimeMode::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--runtime` (expected `inline`, `external`, or `none`)"
-                    ))
-                })?;
-                opts.runtime = Some(runtime);
-            }
-            "--shim-module" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                if raw.trim().is_empty() {
-                    return Err(MiresError::Cli(
-                        "option `--shim-module` requires a non-empty module specifier".to_owned(),
-                    ));
-                }
-                opts.shim_module = Some(raw);
-            }
-            "--dts" => {
-                reject_value(flag, inline_value)?;
-                opts.dts = Some(true);
-            }
-            "--no-dts" => {
-                reject_value(flag, inline_value)?;
-                opts.dts = Some(false);
-            }
-            "--source-map" => {
-                reject_value(flag, inline_value)?;
-                opts.source_map = Some(true);
-            }
-            "--no-source-map" => {
-                reject_value(flag, inline_value)?;
-                opts.source_map = Some(false);
-            }
-            "--debug-names" => {
-                reject_value(flag, inline_value)?;
-                opts.debug_names = true;
-            }
-            "--panic" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let panic = PanicMode::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--panic` (expected `unwind` or `abort`)"
-                    ))
-                })?;
-                opts.panic = Some(panic);
-            }
-            "--panic-fmt" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let panic_fmt = PanicFmt::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--panic-fmt` (expected `minimal` or `full`)"
-                    ))
-                })?;
-                opts.panic_fmt = Some(panic_fmt);
+                opts.out = Some(parser.take_path(flag, inline_value)?);
             }
             "--extern" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let raw = parser.take_value(flag, inline_value)?;
                 validate_extern_arg(&raw)?;
                 opts.externs.push(raw);
             }
             "--search" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                if raw.trim().is_empty() {
-                    return Err(MiresError::Cli(
-                        "option `--search` requires a non-empty directory path".to_owned(),
-                    ));
-                }
+                let raw = parser.take_non_empty(flag, inline_value, "directory path")?;
                 opts.search_dirs.push(PathBuf::from(raw));
             }
             "--edition" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let edition = Edition::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--edition` (expected `2021` or `2024`)"
-                    ))
-                })?;
-                opts.edition = Some(edition);
-            }
-            "--cfg" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                opts.cfgs.push(normalize_cfg_spec(&raw)?);
+                opts.edition = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    Edition::parse,
+                    "`2021` or `2024`",
+                )?);
             }
             "--crate-name" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let raw = parser.take_value(flag, inline_value)?;
                 if !is_valid_cfg_ident(&raw) {
                     return Err(MiresError::Cli(format!(
                         "invalid value `{raw}` for `--crate-name` (expected a valid Rust identifier)"
                     )));
                 }
                 opts.crate_name = Some(raw);
-            }
-            "--mires-root" => {
-                opts.mires_root = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
-            }
-            "--message-format" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let format = MessageFormat::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--message-format` (expected `human` or `json`)"
-                    ))
-                })?;
-                opts.message_format = Some(format);
-            }
-            "-v" | "--verbose" => {
-                reject_value(flag, inline_value)?;
-                opts.verbose = true;
             }
             other if other.starts_with('-') => {
                 return Err(MiresError::Cli(format!(
@@ -879,7 +797,6 @@ fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>>
                 input = Some(PathBuf::from(positional));
             }
         }
-        index += 1;
     }
 
     opts.input = input
@@ -891,153 +808,68 @@ fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>>
 fn parse_link(args: &[String]) -> Result<ParsedSubcommand<LinkCliOptions>> {
     let mut opts = LinkCliOptions::default();
     let mut out: Option<PathBuf> = None;
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "-h" | "--help") {
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
 
         let (flag, inline_value) = split_flag(arg);
+        if (CommonBuildFlags {
+            chunks: Some(&mut opts.chunks),
+            format: Some(&mut opts.format),
+            runtime: Some(&mut opts.runtime),
+            shim_module: Some(&mut opts.shim_module),
+            release: Some(&mut opts.release),
+            profile: Some(&mut opts.profile),
+            dts: Some(&mut opts.dts),
+            source_map: Some(&mut opts.source_map),
+            mires_root: Some(&mut opts.mires_root),
+            verbose: Some(&mut opts.verbose),
+            ..Default::default()
+        })
+        .try_parse(&mut parser, flag, inline_value)?
+        {
+            continue;
+        }
+
         match flag {
             "-o" | "--out" => {
-                out = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
+                out = Some(parser.take_path(flag, inline_value)?);
             }
             "--obj" => {
-                opts.objects.push(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
+                opts.objects.push(parser.take_path(flag, inline_value)?);
             }
             "--rlib" => {
-                opts.rlibs.push(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
+                opts.rlibs.push(parser.take_path(flag, inline_value)?);
             }
             "--root" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                if raw.trim().is_empty() {
-                    return Err(MiresError::Cli(
-                        "option `--root` requires a non-empty symbol name".to_owned(),
-                    ));
-                }
-                opts.roots.push(raw);
-            }
-            "--chunk" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                validate_chunk_arg(&raw)?;
-                opts.chunks.push(raw);
-            }
-            "--format" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let format = OutputFormat::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--format` (expected `esm` or `script`)"
-                    ))
-                })?;
-                opts.format = Some(format);
-            }
-            "--runtime" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let runtime = RuntimeMode::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--runtime` (expected `inline`, `external`, or `none`)"
-                    ))
-                })?;
-                opts.runtime = Some(runtime);
-            }
-            "--shim-module" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                if raw.trim().is_empty() {
-                    return Err(MiresError::Cli(
-                        "option `--shim-module` requires a non-empty module specifier".to_owned(),
-                    ));
-                }
-                opts.shim_module = Some(raw);
-            }
-            "--release" => {
-                reject_value(flag, inline_value)?;
-                opts.release = true;
-            }
-            "--profile" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let profile = Profile::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--profile` \
-                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
-                    ))
-                })?;
-                opts.profile = Some(profile);
+                opts.roots
+                    .push(parser.take_non_empty(flag, inline_value, "symbol name")?);
             }
             "--opt" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let opt = match raw.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => {
-                        return Err(MiresError::Cli(format!(
-                            "invalid value `{raw}` for `--opt` (expected `on` or `off`)"
-                        )));
-                    }
-                };
-                opts.opt = Some(opt);
-            }
-            "--minify" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let minify = LinkMinifyMode::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--minify` (expected `on`, `locals`, or `off`)"
-                    ))
-                })?;
-                opts.minify = Some(minify);
-            }
-            "--dts" => {
-                reject_value(flag, inline_value)?;
-                opts.dts = Some(true);
-            }
-            "--no-dts" => {
-                reject_value(flag, inline_value)?;
-                opts.dts = Some(false);
-            }
-            "--source-map" => {
-                reject_value(flag, inline_value)?;
-                opts.source_map = Some(true);
-            }
-            "--no-source-map" => {
-                reject_value(flag, inline_value)?;
-                opts.source_map = Some(false);
-            }
-            "--test-main" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                if raw.trim().is_empty() {
-                    return Err(MiresError::Cli(
-                        "option `--test-main` requires a non-empty crate name".to_owned(),
-                    ));
-                }
-                opts.test_main = Some(raw);
-            }
-            "--mires-root" => {
-                opts.mires_root = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
+                opts.opt = Some(parser.take_enum(
                     flag,
                     inline_value,
-                )?));
+                    |raw| match raw {
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => None,
+                    },
+                    "`on` or `off`",
+                )?);
             }
-            "-v" | "--verbose" => {
-                reject_value(flag, inline_value)?;
-                opts.verbose = true;
+            "--minify" => {
+                opts.minify = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    MinifyMode::parse,
+                    "`on`, `locals`, or `off`",
+                )?);
+            }
+            "--test-main" => {
+                opts.test_main = Some(parser.take_non_empty(flag, inline_value, "crate name")?);
             }
             other => {
                 return Err(MiresError::Cli(format!(
@@ -1045,7 +877,6 @@ fn parse_link(args: &[String]) -> Result<ParsedSubcommand<LinkCliOptions>> {
                 )));
             }
         }
-        index += 1;
     }
 
     opts.out = out.ok_or_else(|| {
@@ -1106,94 +937,42 @@ fn validate_island_arg(raw: &str) -> Result<()> {
 
 fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
     let mut opts = TestCliOptions::default();
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
+    while let Some(arg) = parser.next_arg() {
         if arg == "--" {
-            opts.harness_args.extend(args[index + 1..].iter().cloned());
+            opts.harness_args.extend(parser.remaining().iter().cloned());
             break;
         }
-        if matches!(arg.as_str(), "-h" | "--help") {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
 
         let (flag, inline_value) = split_flag(arg);
+        if (CommonBuildFlags {
+            package: Some(&mut opts.package),
+            manifest_path: Some(&mut opts.manifest_path),
+            release: Some(&mut opts.release),
+            profile: Some(&mut opts.profile),
+            panic: Some(&mut opts.panic),
+            panic_fmt: Some(&mut opts.panic_fmt),
+            mires_root: Some(&mut opts.mires_root),
+            features: Some(&mut opts.features),
+            all_features: Some(&mut opts.all_features),
+            no_default_features: Some(&mut opts.no_default_features),
+            target_dir: Some(&mut opts.target_dir),
+            verbose: Some(&mut opts.verbose),
+            ..Default::default()
+        })
+        .try_parse(&mut parser, flag, inline_value)?
+        {
+            continue;
+        }
+
         match flag {
-            "-p" | "--package" => {
-                opts.package = Some(take_value(args, &mut index, flag, inline_value)?);
-            }
             "--workspace" => {
                 reject_value(flag, inline_value)?;
                 opts.workspace = true;
-            }
-            "--manifest-path" => {
-                opts.manifest_path = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
-            }
-            "--release" => {
-                reject_value(flag, inline_value)?;
-                opts.release = true;
-            }
-            "--profile" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let profile = Profile::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--profile` \
-                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
-                    ))
-                })?;
-                opts.profile = Some(profile);
-            }
-            "--panic" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let panic = PanicMode::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--panic` (expected `unwind` or `abort`)"
-                    ))
-                })?;
-                opts.panic = Some(panic);
-            }
-            "--panic-fmt" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let panic_fmt = PanicFmt::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--panic-fmt` (expected `minimal` or `full`)"
-                    ))
-                })?;
-                opts.panic_fmt = Some(panic_fmt);
-            }
-            "--mires-root" => {
-                opts.mires_root = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
-            }
-            "-F" | "--features" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                opts.features.push(raw);
-            }
-            "--all-features" => {
-                reject_value(flag, inline_value)?;
-                opts.all_features = true;
-            }
-            "--no-default-features" => {
-                reject_value(flag, inline_value)?;
-                opts.no_default_features = true;
-            }
-            "--target-dir" => {
-                opts.target_dir = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
             }
             "--lib" => {
                 reject_value(flag, inline_value)?;
@@ -1204,16 +983,18 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
                 opts.targets.tests = true;
             }
             "--test" => {
-                let name = take_value(args, &mut index, flag, inline_value)?;
-                opts.targets.test_names.push(name);
+                opts.targets
+                    .test_names
+                    .push(parser.take_value(flag, inline_value)?);
             }
             "--bins" => {
                 reject_value(flag, inline_value)?;
                 opts.targets.bins = true;
             }
             "--bin" => {
-                let name = take_value(args, &mut index, flag, inline_value)?;
-                opts.targets.bin_names.push(name);
+                opts.targets
+                    .bin_names
+                    .push(parser.take_value(flag, inline_value)?);
             }
             "--no-run" => {
                 reject_value(flag, inline_value)?;
@@ -1227,10 +1008,6 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
                 reject_value(flag, inline_value)?;
                 opts.compare_stdout = true;
             }
-            "-v" | "--verbose" => {
-                reject_value(flag, inline_value)?;
-                opts.verbose = true;
-            }
             other if other.starts_with('-') => {
                 return Err(MiresError::Cli(format!(
                     "unknown option `{other}` for `test`"
@@ -1240,7 +1017,6 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
                 opts.filters.push(positional.to_owned());
             }
         }
-        index += 1;
     }
 
     if opts.workspace && opts.package.is_some() {
@@ -1254,74 +1030,34 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
 
 fn parse_sysroot(args: &[String]) -> Result<ParsedSubcommand<SysrootCliOptions>> {
     let mut opts = SysrootCliOptions::default();
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "-h" | "--help") {
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
 
         let (flag, inline_value) = split_flag(arg);
+        if (CommonBuildFlags {
+            release: Some(&mut opts.release),
+            profile: Some(&mut opts.profile),
+            panic: Some(&mut opts.panic),
+            panic_fmt: Some(&mut opts.panic_fmt),
+            mires_root: Some(&mut opts.mires_root),
+            manifest_path: Some(&mut opts.manifest_path),
+            package: Some(&mut opts.package),
+            verbose: Some(&mut opts.verbose),
+            ..Default::default()
+        })
+        .try_parse(&mut parser, flag, inline_value)?
+        {
+            continue;
+        }
+
         match flag {
             "--clean" => {
                 reject_value(flag, inline_value)?;
                 opts.clean = true;
-            }
-            "--release" => {
-                reject_value(flag, inline_value)?;
-                opts.release = true;
-            }
-            "--profile" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let profile = Profile::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--profile` \
-                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
-                    ))
-                })?;
-                opts.profile = Some(profile);
-            }
-            "--panic" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let panic = PanicMode::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--panic` (expected `unwind` or `abort`)"
-                    ))
-                })?;
-                opts.panic = Some(panic);
-            }
-            "--panic-fmt" => {
-                let raw = take_value(args, &mut index, flag, inline_value)?;
-                let panic_fmt = PanicFmt::parse(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--panic-fmt` (expected `minimal` or `full`)"
-                    ))
-                })?;
-                opts.panic_fmt = Some(panic_fmt);
-            }
-            "--mires-root" => {
-                opts.mires_root = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
-            }
-            "--manifest-path" => {
-                opts.manifest_path = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
-            }
-            "-p" | "--package" => {
-                opts.package = Some(take_value(args, &mut index, flag, inline_value)?);
-            }
-            "-v" | "--verbose" => {
-                reject_value(flag, inline_value)?;
-                opts.verbose = true;
             }
             other => {
                 return Err(MiresError::Cli(format!(
@@ -1329,7 +1065,6 @@ fn parse_sysroot(args: &[String]) -> Result<ParsedSubcommand<SysrootCliOptions>>
                 )));
             }
         }
-        index += 1;
     }
 
     Ok(ParsedSubcommand::Opts(opts))
@@ -1337,32 +1072,26 @@ fn parse_sysroot(args: &[String]) -> Result<ParsedSubcommand<SysrootCliOptions>>
 
 fn parse_setup(args: &[String]) -> Result<ParsedSubcommand<SetupCliOptions>> {
     let mut opts = SetupCliOptions::default();
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "-h" | "--help") {
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
 
         let (flag, inline_value) = split_flag(arg);
         match flag {
             "--version" => {
-                opts.version = Some(take_value(args, &mut index, flag, inline_value)?);
+                opts.version = Some(parser.take_value(flag, inline_value)?);
             }
             "--from-archive" => {
-                opts.from_archive = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
+                opts.from_archive = Some(parser.take_path(flag, inline_value)?);
             }
             "--url" => {
-                opts.url = Some(take_value(args, &mut index, flag, inline_value)?);
+                opts.url = Some(parser.take_value(flag, inline_value)?);
             }
             "--sha256" => {
-                opts.sha256 = Some(take_value(args, &mut index, flag, inline_value)?);
+                opts.sha256 = Some(parser.take_value(flag, inline_value)?);
             }
             "--no-rustup" => {
                 reject_value(flag, inline_value)?;
@@ -1382,7 +1111,6 @@ fn parse_setup(args: &[String]) -> Result<ParsedSubcommand<SetupCliOptions>> {
                 )));
             }
         }
-        index += 1;
     }
 
     Ok(ParsedSubcommand::Opts(opts))
@@ -1419,22 +1147,16 @@ fn parse_toolchain_list(args: &[String]) -> Result<ParsedSubcommand<ToolchainCli
 
 fn parse_toolchain_path(args: &[String]) -> Result<ParsedSubcommand<ToolchainCliCommand>> {
     let mut opts = ToolchainPathOptions::default();
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "-h" | "--help") {
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
         let (flag, inline_value) = split_flag(arg);
         match flag {
             "--mires-root" => {
-                opts.mires_root = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
+                opts.mires_root = Some(parser.take_path(flag, inline_value)?);
             }
             other => {
                 return Err(MiresError::Cli(format!(
@@ -1442,7 +1164,6 @@ fn parse_toolchain_path(args: &[String]) -> Result<ParsedSubcommand<ToolchainCli
                 )));
             }
         }
-        index += 1;
     }
 
     Ok(ParsedSubcommand::Opts(ToolchainCliCommand::Path(opts)))
@@ -1450,11 +1171,10 @@ fn parse_toolchain_path(args: &[String]) -> Result<ParsedSubcommand<ToolchainCli
 
 fn parse_toolchain_clean(args: &[String]) -> Result<ParsedSubcommand<ToolchainCliCommand>> {
     let mut opts = ToolchainCleanOptions::default();
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "-h" | "--help") {
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
         let (flag, inline_value) = split_flag(arg);
@@ -1464,7 +1184,7 @@ fn parse_toolchain_clean(args: &[String]) -> Result<ParsedSubcommand<ToolchainCl
                 opts.all = true;
             }
             "--version" => {
-                opts.version = Some(take_value(args, &mut index, flag, inline_value)?);
+                opts.version = Some(parser.take_value(flag, inline_value)?);
             }
             other => {
                 return Err(MiresError::Cli(format!(
@@ -1472,7 +1192,6 @@ fn parse_toolchain_clean(args: &[String]) -> Result<ParsedSubcommand<ToolchainCl
                 )));
             }
         }
-        index += 1;
     }
 
     if opts.all && opts.version.is_some() {
@@ -1492,36 +1211,25 @@ fn parse_toolchain_package(args: &[String]) -> Result<ParsedSubcommand<Toolchain
     let mut include_cli = false;
     let mut no_sysroots = false;
     let mut verbose = false;
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "-h" | "--help") {
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
         let (flag, inline_value) = split_flag(arg);
         match flag {
             "--out" => {
-                out = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
+                out = Some(parser.take_path(flag, inline_value)?);
             }
             "--mires-root" => {
-                mires_root = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
+                mires_root = Some(parser.take_path(flag, inline_value)?);
             }
             "--version" => {
-                version = Some(take_value(args, &mut index, flag, inline_value)?);
+                version = Some(parser.take_value(flag, inline_value)?);
             }
             "--host" => {
-                host = Some(take_value(args, &mut index, flag, inline_value)?);
+                host = Some(parser.take_value(flag, inline_value)?);
             }
             "--include-cli" => {
                 reject_value(flag, inline_value)?;
@@ -1541,7 +1249,6 @@ fn parse_toolchain_package(args: &[String]) -> Result<ParsedSubcommand<Toolchain
                 )));
             }
         }
-        index += 1;
     }
 
     let out = out.ok_or_else(|| {
@@ -1564,38 +1271,27 @@ fn parse_toolchain_package(args: &[String]) -> Result<ParsedSubcommand<Toolchain
 fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>> {
     let mut input: Option<String> = None;
     let mut opts = BindgenCliOptions::default();
-    let mut index = 0;
+    let mut parser = ArgParser::new(args);
 
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "-h" | "--help") {
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
             return Ok(ParsedSubcommand::Help);
         }
         let (flag, inline_value) = split_flag(arg);
         match flag {
             "-o" | "--out" => {
-                opts.output = Some(PathBuf::from(take_value(
-                    args,
-                    &mut index,
-                    flag,
-                    inline_value,
-                )?));
+                opts.output = Some(parser.take_path(flag, inline_value)?);
             }
             "--module" => {
-                let value = take_value(args, &mut index, flag, inline_value)?;
-                if value.trim().is_empty() {
-                    return Err(MiresError::Cli(
-                        "`--module` requires a non-empty ES module specifier".to_owned(),
-                    ));
-                }
-                opts.module = Some(value);
+                opts.module =
+                    Some(parser.take_non_empty(flag, inline_value, "ES module specifier")?);
             }
             "--global" => {
                 reject_value(flag, inline_value)?;
                 opts.global = true;
             }
             "--include" => {
-                let value = take_value(args, &mut index, flag, inline_value)?;
+                let value = parser.take_value(flag, inline_value)?;
                 for item in value.split(',') {
                     let trimmed = item.trim();
                     if !trimmed.is_empty() {
@@ -1629,7 +1325,6 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
                 input = Some(positional.to_owned());
             }
         }
-        index += 1;
     }
 
     if opts.global && opts.module.is_some() {
@@ -1655,28 +1350,6 @@ fn split_flag(arg: &str) -> (&str, Option<&str>) {
         }
     }
     (arg, None)
-}
-
-fn take_value(
-    args: &[String],
-    index: &mut usize,
-    flag: &str,
-    inline_value: Option<&str>,
-) -> Result<String> {
-    if let Some(value) = inline_value {
-        if value.is_empty() {
-            return Err(MiresError::Cli(format!(
-                "option `{flag}` requires a non-empty value"
-            )));
-        }
-        return Ok(value.to_owned());
-    }
-    let next = *index + 1;
-    let Some(value) = args.get(next) else {
-        return Err(MiresError::Cli(format!("option `{flag}` requires a value")));
-    };
-    *index = next;
-    Ok(value.clone())
 }
 
 fn reject_value(flag: &str, inline_value: Option<&str>) -> Result<()> {
@@ -2510,7 +2183,7 @@ mod tests {
         assert!(opts.release);
         assert_eq!(opts.profile, Some(Profile::ReleaseSize));
         assert_eq!(opts.opt, Some(false));
-        assert_eq!(opts.minify, Some(LinkMinifyMode::Locals));
+        assert_eq!(opts.minify, Some(MinifyMode::Locals));
         assert_eq!(opts.dts, Some(true));
         assert_eq!(opts.source_map, Some(true));
         assert_eq!(opts.test_main.as_deref(), Some("my_crate"));

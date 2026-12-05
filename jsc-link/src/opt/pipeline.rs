@@ -282,23 +282,9 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
         }
     }
 
-    // PEA keeps admitted native roots opaque and preserves their copies, borrows and conversions
-    // while virtualizing unrelated baseline products. Field shapes and reconstructed edges are
-    // checked independently. Other carrier families still need executable composition coverage
-    // before admission, including their storage and ownership contracts.
-    let pea_carriers = func.values.iter().all(|def| {
-        matches!(
-            def.carrier,
-            crate::jir::repr::Carrier::Baseline
-                | crate::jir::repr::Carrier::HostString
-                | crate::jir::repr::Carrier::SliceView
-                | crate::jir::repr::Carrier::StringBuilder
-                | crate::jir::repr::Carrier::NativeVec
-                | crate::jir::repr::Carrier::NativeBox
-                | crate::jir::repr::Carrier::NativeMap
-        )
-    });
-    let runs_pea = opts.applies(OptimizerPass::Sroa) && passes.pea && pea_carriers;
+    // PEA keeps admitted native roots opaque and preserves their copies and borrows while
+    // virtualizing unrelated baseline products. All active carriers are admitted.
+    let runs_pea = opts.applies(OptimizerPass::Sroa) && passes.pea;
 
     // `dce` then the escape analysis, to a short fixpoint: the first `dce` threads the
     // variant-per-path merges the escape analysis then scalarizes, and a scalarized outer object
@@ -377,6 +363,26 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
             verified_cx(func, cx, "slice-forward")?;
             if dce::run_with(func, table, &dce_options, &mut witnesses) {
                 stats.ast_dce_changed = true;
+                verified_cx(func, cx, "ast-dce")?;
+            }
+        }
+    }
+
+    if runs_dce && passes.dce {
+        let gvn_changed = crate::profile::time("opt.gvn", || {
+            super::gvn::run_with_interns_and_effects(
+                func,
+                table,
+                Some(interns),
+                cx.effects,
+                &mut witnesses,
+            )
+        });
+        if gvn_changed {
+            pea_clean = false;
+            stats.ast_dce_changed = true;
+            verified_cx(func, cx, "gvn")?;
+            if dce::run_with(func, table, &dce_options, &mut witnesses) {
                 verified_cx(func, cx, "ast-dce")?;
             }
         }

@@ -2,11 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::{Interns, StrId};
-use rcgjs_object::jir::repr::{
-    CellId, Func, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
-};
 use rcgjs_object::jir::semantic::{Callee, DirectItemRef, DropGlue, TypeId};
 use rcgjs_object::jir::types::TypeTable;
 
@@ -41,18 +39,28 @@ pub fn run_func(
     }
 }
 
+type EdgeTarget = (RBlockId, Vec<ValueId>);
+
+/// Where a suspended caller resumes after a direct call returns or unwinds.
+enum CallSite {
+    /// Plain op call: resume at `next_op` inside `block`; unwind propagates to enclosing callers.
+    Plain { block: RBlockId, next_op: usize },
+    /// `RTerm::Invoke` terminator: branch to `normal` on return or `unwind` on catchable trap.
+    Invoke {
+        normal: EdgeTarget,
+        unwind: EdgeTarget,
+    },
+}
+
 /// A suspended direct caller. Frames use the interpreter heap, not the host call stack.
 struct Caller<'a> {
     func: &'a Func,
     values: IndexVec<ValueId, Option<HeapId>>,
     cells: IndexVec<CellId, Option<HeapId>>,
-    block: RBlockId,
-    next_op: usize,
     result: Option<ValueId>,
     callee: DirectItemRef,
     args: Vec<Value>,
-    normal_edge: Option<(RBlockId, Vec<ValueId>)>,
-    unwind_edge: Option<(RBlockId, Vec<ValueId>)>,
+    site: CallSite,
     pending_unwind: Option<Trap>,
 }
 
@@ -216,7 +224,7 @@ impl<'a> ReprInterpreter<'a> {
         let heap = self.slot(base)?;
         let location = Location::root(heap).child(super::value::Step::Field(field));
         let created = [(ty, variant)];
-        self.heap.slot(&location, Some(&created), self.table)
+        self.heap.slot(&location, Some((&created, self.table)))
     }
 
     fn define_result(&mut self, op: &Op, value: Value) -> Result<(), Trap> {
@@ -231,7 +239,6 @@ impl<'a> ReprInterpreter<'a> {
             OpKind::Const(_)
             | OpKind::Copy(_)
             | OpKind::Move(_)
-            | OpKind::Materialize(_)
             | OpKind::Binary { .. }
             | OpKind::Unary { .. }
             | OpKind::Cast { .. } => self.eval_scalar_op(op),
@@ -254,7 +261,6 @@ impl<'a> ReprInterpreter<'a> {
             | OpKind::Host { .. }
             | OpKind::Drop { .. }
             | OpKind::Assert { .. }
-            | OpKind::Convert { .. }
             | OpKind::Zombie(_)
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. } => self.eval_call_or_intrinsic(op),
@@ -267,7 +273,7 @@ impl<'a> ReprInterpreter<'a> {
                 let ty = self.ty(op.result.ok_or(Trap::Malformed("Const without a result"))?)?;
                 eval::const_tree(tree, ty, self.table, self.interns)?
             }
-            OpKind::Copy(v) | OpKind::Move(v) | OpKind::Materialize(v) => self.read(*v)?,
+            OpKind::Copy(v) | OpKind::Move(v) => self.read(*v)?,
             OpKind::Binary { op: bin, l, r, ty } => {
                 let result_ty = self.ty(op
                     .result
@@ -376,7 +382,7 @@ impl<'a> ReprInterpreter<'a> {
             OpKind::SetDiscriminant { base, variant } => {
                 let ty = self.ty(*base)?;
                 let heap = self.slot(*base)?;
-                let mut slot = self.heap.slot(&Location::root(heap), None, self.table)?;
+                let mut slot = self.heap.slot(&Location::root(heap), None)?;
                 eval::set_discriminant(&mut slot, *variant, ty, self.table)?;
                 return Ok(());
             }
@@ -413,7 +419,7 @@ impl<'a> ReprInterpreter<'a> {
                 if let PlaceRef::Loc(location) = &navigated.place {
                     let created = navigated.created.clone();
                     if !created.is_empty() {
-                        self.heap.slot(location, Some(&created), self.table)?;
+                        self.heap.slot(location, Some((&created, self.table)))?;
                     }
                 }
                 let addr = Heap::address_of(&navigated.place);
@@ -604,17 +610,9 @@ impl<'a> ReprInterpreter<'a> {
                     .as_bool()
                     .ok_or(Trap::Ub("assert on a non-bool"))?;
                 if cond != *expected {
-                    return Err(Trap::Assert(assert_kind(msg)));
+                    return Err(Trap::Assert(eval::assert_kind(msg)));
                 }
                 Ok(())
-            }
-            OpKind::Convert { v, .. } => {
-                // Carrier conversions change only JS runtime representation, not Rust semantic value.
-                let value = self.read(*v)?;
-                match op.result {
-                    Some(result) => self.define(result, value),
-                    None => Ok(()),
-                }
             }
             OpKind::Zombie(_) => Err(Trap::Unsupported("zombie")),
             // A spill register is a module-scope `let` the flat call ABI writes; the interpreter
@@ -680,9 +678,8 @@ impl<'a> ReprInterpreter<'a> {
         &mut self,
         callers: &mut Vec<Caller<'a>>,
         (callee_ref, callee_func, arg_vals): ResolvedCall<'a>,
-        block: RBlockId,
-        next_op: usize,
         result: Option<ValueId>,
+        site: CallSite,
     ) -> Result<Vec<Value>, Trap> {
         if callers.len() == 128 {
             return Err(Trap::Unsupported("direct-call depth limit"));
@@ -697,13 +694,10 @@ impl<'a> ReprInterpreter<'a> {
                 &mut self.cells,
                 IndexVec::from_elem(None, callee_func.cells.len()),
             ),
-            block,
-            next_op,
             result,
             callee: callee_ref,
             args: arg_vals.clone(),
-            normal_edge: None,
-            unwind_edge: None,
+            site,
             pending_unwind: self.pending_unwind.take(),
         });
         self.func = callee_func;
@@ -750,9 +744,11 @@ impl<'a> ReprInterpreter<'a> {
                         let arg_vals = self.push_caller_frame(
                             &mut callers,
                             resolved,
-                            block,
-                            next_op + 1,
                             op.result,
+                            CallSite::Plain {
+                                block,
+                                next_op: next_op + 1,
+                            },
                         )?;
                         block = RBlockId(0);
                         next_op = 0;
@@ -822,51 +818,44 @@ impl<'a> ReprInterpreter<'a> {
                                 args: caller.args,
                                 result: Ok(returned.clone()),
                             });
-                            if let Some((normal_blk, normal_args)) = caller.normal_edge {
-                                let eval_args = normal_args
-                                    .iter()
-                                    .map(|arg| self.read(*arg))
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                pending_invoke_result = caller.result.map(|r| (r, returned));
-                                block = normal_blk;
-                                next_op = 0;
-                                incoming = Some(eval_args);
-                            } else {
-                                if let Some(result) = caller.result {
-                                    self.define(result, returned)?;
+                            match caller.site {
+                                CallSite::Invoke {
+                                    normal: (normal_blk, normal_args),
+                                    ..
+                                } => {
+                                    let eval_args = normal_args
+                                        .iter()
+                                        .map(|arg| self.read(*arg))
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    pending_invoke_result = caller.result.map(|r| (r, returned));
+                                    block = normal_blk;
+                                    next_op = 0;
+                                    incoming = Some(eval_args);
                                 }
-                                block = caller.block;
-                                next_op = caller.next_op;
+                                CallSite::Plain {
+                                    block: caller_block,
+                                    next_op: caller_next_op,
+                                } => {
+                                    if let Some(result) = caller.result {
+                                        self.define(result, returned)?;
+                                    }
+                                    block = caller_block;
+                                    next_op = caller_next_op;
+                                }
                             }
                             continue;
                         }
                         RTerm::Invoke { op, normal, unwind } => {
-                            if let Some((callee_ref, callee_func, arg_vals)) =
-                                self.resolve_direct_call(op)?
-                            {
-                                if callers.len() == 128 {
-                                    return Err(Trap::Unsupported("direct-call depth limit"));
-                                }
-                                callers.push(Caller {
-                                    func: self.func,
-                                    values: std::mem::replace(
-                                        &mut self.values,
-                                        IndexVec::from_elem(None, callee_func.values.len()),
-                                    ),
-                                    cells: std::mem::replace(
-                                        &mut self.cells,
-                                        IndexVec::from_elem(None, callee_func.cells.len()),
-                                    ),
-                                    block,
-                                    next_op: 0,
-                                    result: op.result,
-                                    callee: callee_ref,
-                                    args: arg_vals.clone(),
-                                    normal_edge: Some((normal.0, normal.1.clone())),
-                                    unwind_edge: Some((unwind.0, unwind.1.clone())),
-                                    pending_unwind: self.pending_unwind.take(),
-                                });
-                                self.func = callee_func;
+                            if let Some(resolved) = self.resolve_direct_call(op)? {
+                                let arg_vals = self.push_caller_frame(
+                                    &mut callers,
+                                    resolved,
+                                    op.result,
+                                    CallSite::Invoke {
+                                        normal: (normal.0, normal.1.clone()),
+                                        unwind: (unwind.0, unwind.1.clone()),
+                                    },
+                                )?;
                                 block = RBlockId(0);
                                 next_op = 0;
                                 incoming = Some(arg_vals);
@@ -916,7 +905,11 @@ impl<'a> ReprInterpreter<'a> {
                     self.func = caller.func;
                     self.values = caller.values;
                     self.cells = caller.cells;
-                    if let Some((u_blk, u_args)) = caller.unwind_edge {
+                    if let CallSite::Invoke {
+                        unwind: (u_blk, u_args),
+                        ..
+                    } = caller.site
+                    {
                         self.pending_unwind = Some(unwind_trap);
                         let eval_args = u_args.iter().map(|arg| self.read(*arg)).collect::<Result<
                             Vec<_>,
@@ -969,21 +962,4 @@ fn is_thin_ptr_ty(ty: TypeId, table: &TypeTable) -> bool {
 
 fn is_catchable_unwind(trap: &Trap) -> bool {
     matches!(trap, Trap::Unwind | Trap::Assert(_))
-}
-
-fn assert_kind(message: &RAssertMessage) -> &'static str {
-    match message {
-        RAssertMessage::BoundsCheck { .. } => "bounds check",
-        RAssertMessage::Overflow { .. } => "arithmetic overflow",
-        RAssertMessage::OverflowNeg(_) => "negation overflow",
-        RAssertMessage::DivisionByZero(_) => "division by zero",
-        RAssertMessage::RemainderByZero(_) => "remainder by zero",
-        RAssertMessage::ResumedAfterReturn(_) => "resumed after return",
-        RAssertMessage::ResumedAfterPanic(_) => "resumed after panic",
-        RAssertMessage::ResumedAfterDrop(_) => "resumed after drop",
-        RAssertMessage::MisalignedPointer { .. } => "misaligned pointer",
-        RAssertMessage::NullPointer => "null pointer",
-        RAssertMessage::NullReference => "null reference",
-        RAssertMessage::InvalidEnum(_) => "invalid enum",
-    }
 }

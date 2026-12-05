@@ -4,9 +4,9 @@
 //! carrying enough structure for the whole-program pass in `link.rs` to work out what is reachable
 //! and what may therefore be dropped:
 //!
-//! * `refs` contains the item's free identifier uses, computed by
-//!   [`crate::jsast::visit_free_idents`]. Lexically bound locals are excluded even when they share
-//!   a name with another item. The linker follows names present in its item table and handles
+//! * `refs` contains the item's outgoing identifier references (collected from JIR
+//!   [`Body::link_dependencies`] for JIR items, or recorded explicitly for synthesized allocator
+//!   shims and extern imports). The linker follows names present in its item table and handles
 //!   compiler stubs separately; ordinary JavaScript builtins do not create item edges.
 //! * `zombies` are the things the backend could not lower. Recording rather than reporting them is
 //!   the whole point: a zombie in an item nothing reaches costs nothing, and only a zombie the
@@ -32,7 +32,8 @@
 //! wrong rather than rejected. The version turns that into a diagnostic naming the rebuild that
 //! fixes it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -40,8 +41,7 @@ use crate::jir::codec::Codec;
 use crate::jir::hash::HashAlgorithm;
 use serde::{Deserialize, Serialize};
 
-use crate::jsast::{self, Loc, Mapping, Stmt};
-use crate::opts::{EcmaTarget, MinifyMode, Opts, StrRepr};
+use crate::opts::StrRepr;
 
 pub use crate::jir::hash::Hash128;
 pub use crate::jir::interns::Interns;
@@ -321,12 +321,14 @@ impl JsItemJir {
     }
 }
 
-/// One named top level declaration, plus everything the link step needs to know about it.
+/// One named top level item, plus everything the link step needs to know about it.
 pub struct JsItem {
     pub name: JsName,
     pub kind: ItemKind,
-    pub decl: Stmt,
-    /// Every identifier the declaration mentions. Over-approximate; see the module docs.
+    /// Pre-formatted JavaScript text for synthesized / raw items (allocator shims, extern imports,
+    /// global-asm poison). Empty for JIR items whose JavaScript is lowered at link time.
+    pub js: String,
+    /// Every identifier this item references.
     pub refs: BTreeSet<JsName>,
     pub zombies: Vec<Zombie>,
     pub linkage: Linkage,
@@ -335,11 +337,6 @@ pub struct JsItem {
     /// Where this item has to be declared, for the kinds whose order is observable. `None` for
     /// everything else, which is ordered by dependency and then by name. See [`SourceOrder`].
     pub order: Option<SourceOrder>,
-    /// Where the item was declared, which is the location its header line maps to. `None` for a
-    /// synthesized item (a vtable, an allocator shim) and whenever source maps are off.
-    pub loc: Option<Loc>,
-    /// Emitted JavaScript name to the Rust name behind it, for the map's `names` table.
-    pub names: Vec<(String, String)>,
     /// The item's TypeScript signature, for `js-dts=on`. `Some` only for a function whose Rust
     /// signature and emitted parameter list agree; see the backend's `dts::signature`.
     pub dts: Option<crate::dts::Dts>,
@@ -355,36 +352,59 @@ pub struct JsItem {
 pub use crate::jir::JirItem;
 
 impl JsItem {
-    /// Builds an item, computing `refs` from the declaration.
-    pub fn new(
+    /// Builds a synthesized or raw JavaScript item (allocator shims, extern imports, poison items)
+    /// with pre-formatted `js` text and explicit outgoing `refs`.
+    pub fn new_raw(
         name: JsName,
         kind: ItemKind,
-        decl: Stmt,
+        js: String,
+        mut refs: BTreeSet<JsName>,
         zombies: Vec<Zombie>,
         linkage: Linkage,
         debug_path: String,
     ) -> JsItem {
-        let mut refs = BTreeSet::new();
-        jsast::visit_free_idents(&decl, &mut |ident| {
-            if ident != name.as_str() {
-                refs.insert(JsName::new(ident.to_owned()));
-            }
-        });
+        refs.remove(&name);
         JsItem {
             name,
             kind,
-            decl,
+            js,
             refs,
             zombies,
             linkage,
             debug_path,
             order: None,
-            loc: None,
-            names: Vec::new(),
             dts: None,
             optimization: OptimizationInfo::default(),
             allocator_provider: AllocatorProvider::Unknown,
             jir: JsItemJir::Synthesized,
+        }
+    }
+
+    /// Builds a JIR-backed item with empty baseline `js` (lowered at link time) and explicit
+    /// outgoing `refs`.
+    pub fn new_jir(
+        name: JsName,
+        kind: ItemKind,
+        mut refs: BTreeSet<JsName>,
+        zombies: Vec<Zombie>,
+        linkage: Linkage,
+        debug_path: String,
+        jir: JsItemJir,
+    ) -> JsItem {
+        refs.remove(&name);
+        JsItem {
+            name,
+            kind,
+            js: String::new(),
+            refs,
+            zombies,
+            linkage,
+            debug_path,
+            order: None,
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::Unknown,
+            jir,
         }
     }
 
@@ -417,147 +437,31 @@ impl JsItem {
         self
     }
 
-    /// Attaches what the source map needs: where the item was declared and what its names mean.
-    pub fn with_source(
-        mut self,
-        loc: Option<Loc>,
-        names: Vec<(String, String)>,
-        source_map: bool,
-    ) -> JsItem {
-        if let Some(loc) = &loc {
-            let location = format!("{}:{}:{}", loc.file, loc.line, loc.col + 1);
-            for miss in &mut self.optimization.misses {
-                if miss.location.is_none() {
-                    *miss = miss.clone().at_source(loc.file.clone(), location.clone());
-                }
-            }
-        }
-        if source_map {
-            self.loc = loc;
-            self.names = names;
-        }
-        self
-    }
-
     /// Attaches allocator provider identity (set on `__rust_no_alloc_shim_is_unstable`).
     pub fn with_allocator_provider(mut self, provider: AllocatorProvider) -> Self {
         self.allocator_provider = provider;
         self
     }
-
-    /// The item's JavaScript and the source map entries for it, relative to its own first line.
-    ///
-    /// The mappings are always computed the same way; with source maps off the item carries no
-    /// [`Stmt::Loc`] markers and no names, so the list comes out empty and the text is exactly what
-    /// [`jsast::program_to_string`] would have printed.
-    ///
-    /// A hoisted constant gets no header comment even with comments on: its debug path *is* its
-    /// value spelled again (`caller location file.rs:19:15` above `{ file: "file.rs", line: 19,
-    /// column: 15 }`), so the comment would be pure duplication of the one thing this milestone
-    /// exists to stop repeating. `emit-test.sh`'s filter already handles an item with no comment.
-    pub fn to_js_mapped_for(
-        &self,
-        comments: bool,
-        minify: MinifyMode,
-        target: EcmaTarget,
-        str_repr: StrRepr,
-    ) -> (String, Vec<Mapping>) {
-        let style = match minify.is_enabled() {
-            true => jsast::Style::Compact,
-            false => jsast::Style::Readable,
-        };
-        let print_opts = jsast::PrintOptions {
-            style,
-            target,
-            str_repr,
-            var_hoisted_locals: false,
-        };
-        self.to_js_mapped_with_options(comments, print_opts)
-    }
-
-    fn to_js_mapped_with_options(
-        &self,
-        comments: bool,
-        print_opts: jsast::PrintOptions,
-    ) -> (String, Vec<Mapping>) {
-        let comments = comments && self.kind != ItemKind::Const;
-        let names: std::collections::BTreeMap<String, String> =
-            self.names.iter().cloned().collect();
-        if comments {
-            let header = jsast::comment(self.debug_path.clone());
-            jsast::program_refs_to_string_mapped_with_options(
-                &[&header, &self.decl],
-                names,
-                self.loc.clone(),
-                print_opts,
-            )
-        } else {
-            jsast::program_to_string_mapped_with_options(
-                std::slice::from_ref(&self.decl),
-                names,
-                self.loc.clone(),
-                print_opts,
-            )
-        }
-    }
-
-    /// The item's JavaScript and source map entries, rendered using `opts`.
-    pub fn to_js_mapped(&self, comments: bool, opts: &Opts) -> (String, Vec<Mapping>) {
-        self.to_js_mapped_with_options(comments, jsast::PrintOptions::from_opts(opts))
-    }
-
-    /// The item's JavaScript, rendered with readable defaults (`MinifyMode::Off`,
-    /// `EcmaTarget::Latest`, `StrRepr::Bytes`).
-    pub fn to_js(&self, comments: bool) -> String {
-        self.to_js_mapped_for(
-            comments,
-            MinifyMode::Off,
-            EcmaTarget::Latest,
-            StrRepr::Bytes,
-        )
-        .0
-    }
 }
 
-/// Interns the sources and names of `mappings` into the compact [`ItemMap`] the object stores.
-///
-/// Public because the JIR lane builds a [`LinkItem`] out of a freshly lowered declaration at link
-/// time and has to intern its mappings by exactly the rule the object writer used, or an item's
-/// map would mean one thing on one lane and another on the other.
-pub fn item_map(mappings: Vec<Mapping>) -> ItemMap {
-    let mut map = ItemMap {
-        sources: Vec::new(),
-        names: Vec::new(),
-        segments: Vec::with_capacity(mappings.len()),
-    };
-    let mut source_index: HashMap<String, u32> = HashMap::new();
-    let mut name_index: HashMap<String, u32> = HashMap::new();
-    for mapping in mappings {
-        let source = intern(&mut map.sources, &mut source_index, mapping.loc.file);
-        let name = mapping
-            .name
-            .map(|name| intern(&mut map.names, &mut name_index, name));
-        map.segments.push(MapSegment {
-            line: mapping.gen_line,
-            col: mapping.gen_col,
-            source,
-            src_line: mapping.loc.line,
-            src_col: mapping.loc.col,
-            name,
+/// Formats `item`'s text section entry, prepending a `// <debug_path>` line comment when
+/// `comments` is enabled on a non-empty non-`Const` item.
+fn format_item_text<'a>(item: &'a JsItem, comments: bool) -> Cow<'a, str> {
+    if !comments || item.kind == ItemKind::Const || item.js.is_empty() {
+        return Cow::Borrowed(item.js.as_str());
+    }
+    let mut out = String::with_capacity(item.debug_path.len() + item.js.len() + 4);
+    out.push_str("// ");
+    for ch in item.debug_path.chars() {
+        out.push(if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            ' '
+        } else {
+            ch
         });
     }
-    map
-}
-
-/// The index of `value` in `list`, appending it if it is not there yet.
-fn intern(list: &mut Vec<String>, index: &mut HashMap<String, u32>, value: String) -> u32 {
-    if let Some(&id) = index.get(&value) {
-        return id;
-    }
-    let id = list.len() as u32;
-    list.push(value.clone());
-    index.insert(value, id);
-    id
+    out.push('\n');
+    out.push_str(&item.js);
+    Cow::Owned(out)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -847,12 +751,7 @@ pub fn write_object(
     let mut writer = Writer::new(header, prologue, interns);
     let mut baseline = Vec::with_capacity(items.len());
     for item in items {
-        let (js, mappings) = item.to_js_mapped_for(
-            comments,
-            MinifyMode::Off,
-            EcmaTarget::Latest,
-            StrRepr::Bytes,
-        );
+        let js = format_item_text(item, comments);
         let deps: Vec<String> = item.refs.iter().map(|r| r.as_str().to_owned()).collect();
         debug_assert!(deps.windows(2).all(|pair| pair[0] < pair[1]));
         let availability = item.jir.availability();
@@ -883,7 +782,7 @@ pub fn write_object(
                 })
                 .collect(),
             debug_path: item.debug_path.clone(),
-            map: item_map(mappings),
+            map: ItemMap::default(),
             dts: item.dts.clone(),
             optimization: item.optimization.clone(),
             allocator_provider: item.allocator_provider,
@@ -1065,10 +964,11 @@ mod tests {
     }
 
     fn object(provider: AllocatorProvider) -> Vec<u8> {
-        let item = JsItem::new(
+        let item = JsItem::new_raw(
             JsName::new("f".to_owned()),
             ItemKind::Fn,
-            jsast::function("f", Vec::new(), Vec::new()),
+            "function f() {}\n".to_owned(),
+            BTreeSet::new(),
             Vec::new(),
             Linkage::internal(),
             "crate::f".to_owned(),
@@ -1134,18 +1034,18 @@ mod tests {
     fn a_jir_body_round_trips_and_is_decoded_lazily() {
         let mut interns = Interns::new();
         let (body, origins) = crate::item::tests::jir::sample(&mut interns);
-        let item = JsItem::new(
+        let item = JsItem::new_jir(
             JsName::new("f".to_owned()),
             ItemKind::Fn,
-            jsast::function("f", Vec::new(), Vec::new()),
+            BTreeSet::new(),
             Vec::new(),
             Linkage::internal(),
             "crate::f".to_owned(),
-        )
-        .with_jir(JsItemJir::from(JirItem {
-            body: body.clone(),
-            origins: origins.clone(),
-        }));
+            JsItemJir::from(JirItem {
+                body: body.clone(),
+                origins: origins.clone(),
+            }),
+        );
         let bytes = write_object(
             "",
             &[item],
@@ -1157,6 +1057,7 @@ mod tests {
         );
         let mut items = read(&bytes).unwrap().unwrap();
         let item = &mut items[0];
+        assert!(item.js.is_empty(), "JIR items carry no baseline JS stub");
         let summary = item.jir.summary.as_ref().unwrap();
         assert!(summary.availability.is_available());
         assert_eq!(summary.key.item, Some(body.item));
@@ -1299,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn js_name_borrows_str_and_to_js_mapped_prints_comment_without_cloning_decl() {
+    fn js_name_borrows_str_and_raw_items_format_optional_comments() {
         let mut map = BTreeMap::new();
         map.insert(JsName::new("alpha".to_owned()), 1u32);
         assert_eq!(map.get("alpha"), Some(&1));
@@ -1307,109 +1208,41 @@ mod tests {
         let s: &str = name.as_ref();
         assert_eq!(s, "beta");
 
-        let item = JsItem::new(
+        let item = JsItem::new_raw(
             JsName::new("f".to_owned()),
             ItemKind::Fn,
-            jsast::function("f", Vec::new(), vec![jsast::ret(jsast::num(1))]),
+            "function f() {\n  return 1;\n}\n".to_owned(),
+            BTreeSet::from([JsName::new("f".to_owned()), JsName::new("g".to_owned())]),
             Vec::new(),
             Linkage::internal(),
             "crate::f".to_owned(),
         );
-        let opts = Opts::default();
-        let (with_comment, _) = item.to_js_mapped(true, &opts);
+        assert_eq!(item.refs, BTreeSet::from([JsName::new("g".to_owned())]));
+        let with_comment = write_object(
+            "",
+            std::slice::from_ref(&item),
+            true,
+            "crate",
+            &ObjectIdentity::default(),
+            Interns::new(),
+            &BTreeMap::new(),
+        );
+        let read_with = read(&with_comment).unwrap().unwrap();
         assert_eq!(
-            with_comment,
+            read_with[0].js,
             "// crate::f\nfunction f() {\n  return 1;\n}\n"
         );
-        let (without_comment, _) = item.to_js_mapped(false, &opts);
-        assert_eq!(without_comment, "function f() {\n  return 1;\n}\n");
-        assert_eq!(item.to_js(true), with_comment);
-        assert_eq!(item.to_js(false), without_comment);
-    }
-
-    #[test]
-    fn item_map_interns_sources_and_names_in_first_seen_order() {
-        let map = item_map(vec![
-            Mapping {
-                gen_line: 0,
-                gen_col: 0,
-                loc: Loc {
-                    file: "b.rs".to_owned(),
-                    line: 1,
-                    col: 2,
-                },
-                name: Some("beta".to_owned()),
-            },
-            Mapping {
-                gen_line: 1,
-                gen_col: 4,
-                loc: Loc {
-                    file: "a.rs".to_owned(),
-                    line: 3,
-                    col: 0,
-                },
-                name: None,
-            },
-            Mapping {
-                gen_line: 2,
-                gen_col: 2,
-                loc: Loc {
-                    file: "b.rs".to_owned(),
-                    line: 5,
-                    col: 1,
-                },
-                name: Some("alpha".to_owned()),
-            },
-            Mapping {
-                gen_line: 3,
-                gen_col: 0,
-                loc: Loc {
-                    file: "a.rs".to_owned(),
-                    line: 6,
-                    col: 2,
-                },
-                name: Some("beta".to_owned()),
-            },
-        ]);
-        assert_eq!(map.sources, vec!["b.rs", "a.rs"]);
-        assert_eq!(map.names, vec!["beta", "alpha"]);
-        assert_eq!(
-            map.segments,
-            vec![
-                MapSegment {
-                    line: 0,
-                    col: 0,
-                    source: 0,
-                    src_line: 1,
-                    src_col: 2,
-                    name: Some(0),
-                },
-                MapSegment {
-                    line: 1,
-                    col: 4,
-                    source: 1,
-                    src_line: 3,
-                    src_col: 0,
-                    name: None,
-                },
-                MapSegment {
-                    line: 2,
-                    col: 2,
-                    source: 0,
-                    src_line: 5,
-                    src_col: 1,
-                    name: Some(1),
-                },
-                MapSegment {
-                    line: 3,
-                    col: 0,
-                    source: 1,
-                    src_line: 6,
-                    src_col: 2,
-                    name: Some(0),
-                },
-            ]
+        let without_comment = write_object(
+            "",
+            std::slice::from_ref(&item),
+            false,
+            "crate",
+            &ObjectIdentity::default(),
+            Interns::new(),
+            &BTreeMap::new(),
         );
+        let read_without = read(&without_comment).unwrap().unwrap();
+        assert_eq!(read_without[0].js, "function f() {\n  return 1;\n}\n");
     }
 
     /// A hand-built JIR body for the object tests: `fn f(x: i32) -> i32 { x + 1 }`.

@@ -834,35 +834,6 @@ fn build_off_zero_body<'a>(
     }
 }
 
-fn borrowed_vec_is_slice_view(body: &OffZeroBody<'_>, mut v: ValueId) -> bool {
-    for _ in 0..=body.func.values.len().min(64) {
-        if body
-            .func
-            .values
-            .get(v)
-            .is_some_and(|d| d.carrier == Carrier::SliceView)
-        {
-            return true;
-        }
-        let Some(&(bi, oi)) = body.value_defs.get(&v) else {
-            return false;
-        };
-        let Some(op) = body.func.blocks[bi].op(oi) else {
-            return false;
-        };
-        match &op.kind {
-            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
-            OpKind::BorrowView {
-                root: Root::Value(src),
-                path,
-                ..
-            } if path.is_empty() || path.as_slice() == [Proj::Deref] => v = *src,
-            _ => return false,
-        }
-    }
-    true
-}
-
 fn is_const_zero_scalar(body: &OffZeroBody<'_>, mut v: ValueId) -> bool {
     for _ in 0..8 {
         let Some(&(bi, oi)) = body.value_defs.get(&v) else {
@@ -1052,16 +1023,11 @@ fn value_is_zero_offset_slice(
             ..
         } => match semantic {
             CallSemantic::Standard(
-                StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice,
+                StandardOperation::NativeVecAsSlice
+                | StandardOperation::NativeVecAsMutSlice
+                | StandardOperation::VecAsSlice
+                | StandardOperation::VecAsMutSlice,
             ) => receiver_is_native_global_vec(body, args),
-            CallSemantic::Standard(
-                StandardOperation::VecAsSlice | StandardOperation::VecAsMutSlice,
-            ) => {
-                receiver_is_native_global_vec(body, args)
-                    && args
-                        .first()
-                        .is_some_and(|a| !borrowed_vec_is_slice_view(body, *a))
-            }
             CallSemantic::Ordinary => match callee {
                 Callee::Direct { item, .. } => ret_zero.contains(item),
                 _ => false,

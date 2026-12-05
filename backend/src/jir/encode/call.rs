@@ -1,6 +1,8 @@
 //! Call-site encoding: callee resolution, ABI argument splatting, marker section decoding,
 //! host payloads, `#[track_caller]` locations, and drop glue.
 
+use std::collections::BTreeSet;
+
 use rustc_abi::Size;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir;
@@ -8,6 +10,7 @@ use rustc_middle::ty::{self, Instance, ScalarInt, Ty};
 use rustc_span::{Span, Symbol};
 
 use mires_marker_abi::block::PREFIX as BLOCK_PREFIX;
+use rcgjs_object::ident::{is_plain_ident, sanitize_ident, write_js_string};
 use rcgjs_object::jir::decline::EncodeDecline;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::{CallerLocation, OriginKind, SourceFact, SourceFactId};
@@ -15,7 +18,7 @@ use rcgjs_object::jir::semantic::{
     BasicBlock, BlockId, Call, CallSemantic, Callee, ConstTree, Constant, DirectItemRef, DropGlue,
     HostPayload, Operand, OperandKind, StandardOperation, Terminator, Unwind,
 };
-use rcgjs_object::jsast;
+use rcgjs_object::opts::StrRepr;
 
 use super::mir::{block_id, unwind_action};
 use super::origins::resolve_caller_location_span;
@@ -328,19 +331,18 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             let abi = function_ty.fn_sig(tcx).abi();
             // A Rust-ABI foreign declaration is a Rust symbol some other crate defines (`core`'s
             // `panic_impl`); everything else lowers to the `__rt` runtime shim.
-            let callee =
-                if abi == rustc_abi::ExternAbi::Rust && crate::jsast::is_plain_ident(symbol) {
-                    Callee::Foreign {
-                        definition: definition_id(tcx, definition),
-                        symbol: self.core.types.str(symbol),
-                    }
-                } else {
-                    let sysroot = is_sysroot_build(tcx) || is_sysroot_crate(tcx, definition.krate);
-                    Callee::Runtime {
-                        member: self.core.types.str(&crate::jsast::sanitize_ident(symbol)),
-                        sysroot,
-                    }
-                };
+            let callee = if abi == rustc_abi::ExternAbi::Rust && is_plain_ident(symbol) {
+                Callee::Foreign {
+                    definition: definition_id(tcx, definition),
+                    symbol: self.core.types.str(symbol),
+                }
+            } else {
+                let sysroot = is_sysroot_build(tcx) || is_sysroot_crate(tcx, definition.krate);
+                Callee::Runtime {
+                    member: self.core.types.str(&sanitize_ident(symbol)),
+                    sysroot,
+                }
+            };
             return Ok((callee, false, None));
         }
         let Some(arguments) = arguments.no_bound_vars() else {
@@ -656,10 +658,18 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         let js_name = JsName::new(local.clone());
         let source = module.to_owned();
         self.core.cgu.intern(js_name.clone(), || {
-            JsItem::new(
+            let mut js = if head == local {
+                format!("import {{ {head} }} from ")
+            } else {
+                format!("import {{ {head} as {local} }} from ")
+            };
+            write_js_string(&mut js, &source, StrRepr::Bytes);
+            js.push_str(";\n");
+            JsItem::new_raw(
                 js_name.clone(),
                 ItemKind::Import,
-                jsast::import_named(vec![(head.clone(), local.clone())], source.clone()),
+                js,
+                BTreeSet::new(),
                 Vec::new(),
                 Linkage {
                     fixed_name: Some(local.clone()),

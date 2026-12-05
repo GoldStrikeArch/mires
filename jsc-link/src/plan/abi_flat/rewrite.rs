@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::origin::OriginId;
 use crate::jir::repr::{
-    Carrier, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RTerm, Root, ValueDef,
-    ValueId,
+    Carrier, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RTerm, Root, SpillSlot,
+    ValueDef, ValueId,
 };
 use crate::jir::semantic::{Callee, ConstTree, TypeId};
 use crate::jir::types::TypeTable;
@@ -370,7 +370,7 @@ fn rewrite_callee_returns(
                 result: None,
                 origin,
                 kind: OpKind::SpillWrite {
-                    index: result_offset + index as u32 + 1,
+                    index: SpillSlot::from_zero_based(result_offset + index as u32),
                     v: value,
                 },
             });
@@ -852,7 +852,9 @@ fn emit_aggregate_result_rebuild(
                 func.blocks[cur_block].plain_ops.push(Op {
                     result: Some(value),
                     origin,
-                    kind: OpKind::SpillRead(lane),
+                    kind: OpKind::SpillRead(
+                        SpillSlot::new(lane).expect("non-zero aggregate spill lane"),
+                    ),
                 });
                 value
             };
@@ -905,8 +907,10 @@ impl CopyBackCx<'_> {
             .map(|(index, out_field)| match (index, sig.returns_out_field) {
                 (0, true) => primary.expect("a flat return defines a value"),
                 _ => {
-                    let register =
-                        sig.result_spills() + index as u32 + 1 - u32::from(sig.returns_out_field);
+                    let register = SpillSlot::new(
+                        sig.result_spills() + index as u32 + 1 - u32::from(sig.returns_out_field),
+                    )
+                    .expect("non-zero copy-back spill register");
                     let value = define(self.func, sig.out_ty(*out_field), origin);
                     self.func.blocks[*self.cur_block].plain_ops.push(Op {
                         result: Some(value),

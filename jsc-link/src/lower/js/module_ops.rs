@@ -1,13 +1,14 @@
 //! Lowering for module-level JS constant hoisting (`rcgjs.host.init`, `rcgjs.host.once`)
 //! and typed dynamic chunk loading (`rcgjs.host.importchunk`).
 
-use rcgjs_object::host::fnv1a64;
+use mires_jir_ssa::repr::{Carrier, Op, OpKind, ValueId};
+use mires_jsast::host::fnv1a64;
+use mires_jsast::jsast::{self, BinOp, Expr};
+use mires_marker_abi::host::HostIntrinsic;
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::repr::{Carrier, Op, OpKind, ValueId};
 use rcgjs_object::jir::semantic::{ConstTree, ItemId};
 use rcgjs_object::jir::types::TypeKind;
-use rcgjs_object::jsast::{self, BinOp, Expr};
 
 use super::{decline, JsCx, Res};
 
@@ -15,42 +16,47 @@ use super::{decline, JsCx, Res};
 const MAX_CONST_STR_HOPS: usize = 8;
 
 /// Whether `marker` (stripped of `rcgjs.host.`) is handled by this module.
-pub(super) fn is_marker(marker: &str) -> bool {
-    matches!(marker, "init" | "once" | "importchunk")
+#[cfg(test)]
+fn is_marker(marker: &str) -> bool {
+    HostIntrinsic::from_host_marker(marker).is_some_and(HostIntrinsic::is_module_op)
 }
 
 /// Lowers one `rcgjs.host.{init,once,importchunk}` marker call.
 pub(super) fn lower_marker(
     cx: &mut JsCx<'_>,
     _op: &Op,
-    marker: &str,
+    intrinsic: HostIntrinsic,
     args: &[ValueId],
 ) -> Res<Expr> {
-    match marker {
-        "init" => lower_init(cx, args),
-        "once" => lower_once(cx, args),
-        "importchunk" => lower_import_chunk(cx, args),
+    match intrinsic {
+        HostIntrinsic::Init => lower_init(cx, args),
+        HostIntrinsic::Once => lower_once(cx, args),
+        HostIntrinsic::ImportChunk => lower_import_chunk(cx, args),
         other => Err(decline(
             OpClass::Host,
-            format!("`rcgjs.host.{other}` is not a module_ops marker"),
+            format!("`{other}` is not a module_ops marker"),
         )),
     }
 }
 
 /// Resolves the zero-capture closure or `FnDef` initializer passed to `rcgjs.host.{init,once}`,
 /// returning `(callee_js_name, call_expr)`.
-fn resolve_zero_capture_init(cx: &JsCx<'_>, marker: &str, args: &[ValueId]) -> Res<(String, Expr)> {
+fn resolve_zero_capture_init(
+    cx: &JsCx<'_>,
+    intrinsic: HostIntrinsic,
+    args: &[ValueId],
+) -> Res<(String, Expr)> {
     let [init_arg] = args else {
         return Err(decline(
             OpClass::Host,
-            format!("`rcgjs.host.{marker}` takes one zero-capture initializer argument"),
+            format!("`{intrinsic}` takes one zero-capture initializer argument"),
         ));
     };
     let peeled = cx.table.peeled(cx.ty_of(*init_arg)?);
     let Some(desc) = cx.table.get(peeled) else {
         return Err(decline(
             OpClass::Host,
-            format!("`rcgjs.host.{marker}` initializer type is missing from the type table"),
+            format!("`{intrinsic}` initializer type is missing from the type table"),
         ));
     };
     match &desc.kind {
@@ -58,7 +64,7 @@ fn resolve_zero_capture_init(cx: &JsCx<'_>, marker: &str, args: &[ValueId]) -> R
             if !upvars.iter().all(|&upvar| cx.table.is_zst(upvar)) {
                 return Err(decline(
                     OpClass::Host,
-                    format!("`rcgjs.host.{marker}` initializer must not capture local variables"),
+                    format!("`{intrinsic}` initializer must not capture local variables"),
                 ));
             }
             let item = ItemId {
@@ -68,21 +74,19 @@ fn resolve_zero_capture_init(cx: &JsCx<'_>, marker: &str, args: &[ValueId]) -> R
             let Some(entry) = cx.items.get(&item) else {
                 return Err(decline(
                     OpClass::Host,
-                    format!(
-                        "`rcgjs.host.{marker}` initializer closure has no item in this program"
-                    ),
+                    format!("`{intrinsic}` initializer closure has no item in this program"),
                 ));
             };
             if entry.caller_location {
                 return Err(decline(
                     OpClass::Host,
-                    format!("`rcgjs.host.{marker}` initializer cannot require a caller location"),
+                    format!("`{intrinsic}` initializer cannot require a caller location"),
                 ));
             }
             if entry.abi_known && entry.params != 1 {
                 return Err(decline(
                     OpClass::Host,
-                    format!("`rcgjs.host.{marker}` initializer closure must take zero arguments"),
+                    format!("`{intrinsic}` initializer closure must take zero arguments"),
                 ));
             }
             let fn_name = entry.name.clone();
@@ -99,19 +103,14 @@ fn resolve_zero_capture_init(cx: &JsCx<'_>, marker: &str, args: &[ValueId]) -> R
                 if entry.caller_location {
                     return Err(decline(
                         OpClass::Host,
-                        format!(
-                            "`rcgjs.host.{marker}` initializer cannot require a caller location"
-                        ),
+                        format!("`{intrinsic}` initializer cannot require a caller location"),
                     ));
                 }
                 let expected_params = usize::from(entry.is_zst_closure_receiver);
                 if entry.abi_known && entry.params != expected_params {
                     return Err(decline(
                         OpClass::Host,
-                        format!(
-                            "`rcgjs.host.{marker}` initializer function item must take zero \
-                             arguments"
-                        ),
+                        format!("`{intrinsic}` initializer function item must take zero arguments"),
                     ));
                 }
             }
@@ -123,8 +122,7 @@ fn resolve_zero_capture_init(cx: &JsCx<'_>, marker: &str, args: &[ValueId]) -> R
                     decline(
                         OpClass::Host,
                         format!(
-                            "`rcgjs.host.{marker}` initializer function item has no item in this \
-                             program"
+                            "`{intrinsic}` initializer function item has no item in this program"
                         ),
                     )
                 })?
@@ -139,9 +137,7 @@ fn resolve_zero_capture_init(cx: &JsCx<'_>, marker: &str, args: &[ValueId]) -> R
         }
         _ => Err(decline(
             OpClass::Host,
-            format!(
-                "`rcgjs.host.{marker}` expects a zero-capture closure or function item initializer"
-            ),
+            format!("`{intrinsic}` expects a zero-capture closure or function item initializer"),
         )),
     }
 }
@@ -149,7 +145,7 @@ fn resolve_zero_capture_init(cx: &JsCx<'_>, marker: &str, args: &[ValueId]) -> R
 /// Lowers `rcgjs.host.init(init)` to a hoisted top-level `const $mires_init_<hash> = init_fn(...);`
 /// and returns `$mires_init_<hash>` at the call site with zero runtime check.
 fn lower_init(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
-    let (fn_name, init_call) = resolve_zero_capture_init(cx, "init", args)?;
+    let (fn_name, init_call) = resolve_zero_capture_init(cx, HostIntrinsic::Init, args)?;
     let const_name = JsName::new(format!("$mires_init_{:016x}", fnv1a64(&fn_name)));
     cx.state
         .hoisted_consts
@@ -161,7 +157,7 @@ fn lower_init(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 /// Lowers `rcgjs.host.once(init)` to a hoisted `{ i: 0, v: undefined }` cell and returns
 /// `cell.i ? cell.v : (cell.v = init_fn(...), cell.i = 1, cell.v)`.
 fn lower_once(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
-    let (fn_name, init_call) = resolve_zero_capture_init(cx, "once", args)?;
+    let (fn_name, init_call) = resolve_zero_capture_init(cx, HostIntrinsic::Once, args)?;
     let cell_name = JsName::new(format!("$mires_once_{:016x}", fnv1a64(&fn_name)));
     let cell_init = jsast::object(vec![
         ("i".to_owned(), jsast::num(0.0)),
@@ -293,16 +289,16 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, RBlockId, RTerm};
+    use mires_jsast::jsast;
     use rcgjs_object::jir::interns::{Interns, SigId};
     use rcgjs_object::jir::origin::CallerLocation;
-    use rcgjs_object::jir::repr::{FuncBuilder, OpKind, RBlockId, RTerm};
     use rcgjs_object::jir::semantic::{
         AbiSignature, CallSemantic, Callee, ConstTree, DefinitionId, DirectItemRef, HostPayload,
         InlineHint, ItemId, Signature, TypeId,
     };
     use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
     use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta};
-    use rcgjs_object::jsast;
     use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
     use rcgjs_object::opts::{ChunkExt, Opts, StrRepr};
     use test_node::Node;

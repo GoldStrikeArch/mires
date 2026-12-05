@@ -19,19 +19,28 @@ pub(crate) struct Order {
 
 impl Order {
     /// Walks the graph from the entry, dropping whatever it does not reach.
-    pub(crate) fn build<S, C>(cfg: &Cfg<S, C>) -> Result<Order, StructureError> {
+    ///
+    /// Reachable [`Term::Switch`] terminators have their `cases` canonicalized
+    /// in place (sorted ascending and deduplicated, keeping the first target
+    /// per value) after bounds validation, so decision-tree emission does not
+    /// re-clone or re-sort them.
+    pub(crate) fn build<S, C>(cfg: &mut Cfg<S, C>) -> Result<Order, StructureError> {
         let n = cfg.blocks.len();
         if n == 0 || cfg.entry.index() >= n {
             return Err(StructureError::EmptyCfg);
         }
         for (i, b) in cfg.blocks.iter().enumerate() {
-            for s in b.term.successors() {
-                if s.index() >= n {
-                    return Err(StructureError::BlockOutOfRange {
-                        from: Some(BlockId(i as u32)),
-                        target: s,
-                    });
+            let mut out_of_range = None;
+            b.term.for_each_successor(|s| {
+                if out_of_range.is_none() && s.index() >= n {
+                    out_of_range = Some(s);
                 }
+            });
+            if let Some(target) = out_of_range {
+                return Err(StructureError::BlockOutOfRange {
+                    from: Some(BlockId(i as u32)),
+                    target,
+                });
             }
         }
 
@@ -43,7 +52,7 @@ impl Order {
         let mut stack: Vec<(BlockId, usize)> = Vec::with_capacity(n);
 
         visited[cfg.entry.index()] = true;
-        succs[cfg.entry.index()] = live_successors(&cfg.blocks[cfg.entry.index()].term);
+        succs[cfg.entry.index()] = live_successors(&mut cfg.blocks[cfg.entry.index()].term);
         stack.push((cfg.entry, 0));
         while let Some((pc, i)) = stack.pop() {
             if i < succs[pc.index()].len() {
@@ -51,7 +60,7 @@ impl Order {
                 stack.push((pc, i + 1));
                 if !visited[next.index()] {
                     visited[next.index()] = true;
-                    succs[next.index()] = live_successors(&cfg.blocks[next.index()].term);
+                    succs[next.index()] = live_successors(&mut cfg.blocks[next.index()].term);
                     stack.push((next, 0));
                 }
             } else {
@@ -148,20 +157,32 @@ impl Order {
 
 /// Targets a terminator can actually transfer to at runtime.
 ///
-/// For [`Term::Switch`], duplicate case values are deduplicated keeping the
-/// first target listed — matching [`crate::dtree::build_switch`] so shadowed
-/// arms do not introduce unreachable phantom edges.
-fn live_successors<C>(term: &Term<C>) -> Vec<BlockId> {
+/// For [`Term::Switch`], `cases` are canonicalized in place (sorted ascending
+/// and deduplicated keeping the first target listed) — matching
+/// [`crate::dtree::build_switch_sorted`] so shadowed arms do not introduce
+/// unreachable phantom edges and emission needs no second sort.
+fn live_successors<C>(term: &mut Term<C>) -> Vec<BlockId> {
     match term {
+        Term::Goto(b) => vec![*b],
+        Term::Cond { then_, else_, .. } => {
+            if then_ == else_ {
+                vec![*then_]
+            } else if then_ < else_ {
+                vec![*then_, *else_]
+            } else {
+                vec![*else_, *then_]
+            }
+        }
         Term::Switch { cases, default, .. } => {
-            let mut sorted: Vec<(u128, BlockId)> = cases.clone();
-            sorted.sort_by_key(|(v, _)| *v);
-            sorted.dedup_by_key(|(v, _)| *v);
-            let mut targets: Vec<BlockId> = sorted.into_iter().map(|(_, b)| b).collect();
+            crate::dtree::canonicalize_switch_cases(cases);
+            let mut targets = Vec::with_capacity(cases.len() + 1);
+            for &(_, b) in cases.iter() {
+                targets.push(b);
+            }
             targets.push(*default);
             sorted_unique(targets)
         }
-        _ => sorted_unique(term.successors()),
+        Term::Return | Term::Unreachable | Term::Throw => Vec::new(),
     }
 }
 
@@ -188,7 +209,7 @@ mod tests {
 
     #[test]
     fn sort_in_post_order_places_unreachable_after_entry() {
-        let cfg: Cfg<(), ()> = Cfg {
+        let mut cfg: Cfg<(), ()> = Cfg {
             entry: BlockId(0),
             blocks: vec![
                 Block {
@@ -205,7 +226,7 @@ mod tests {
                 },
             ],
         };
-        let order = Order::build(&cfg).unwrap();
+        let order = Order::build(&mut cfg).unwrap();
         assert_eq!(order.order, vec![Some(0), Some(1), None]);
         assert_eq!(
             order.ord(BlockId(2)),
@@ -219,7 +240,7 @@ mod tests {
 
     #[test]
     fn shadowed_switch_target_is_not_a_live_edge_but_still_validated() {
-        let cfg: Cfg<(), ()> = Cfg {
+        let mut cfg: Cfg<(), ()> = Cfg {
             entry: BlockId(0),
             blocks: vec![
                 Block {
@@ -244,12 +265,12 @@ mod tests {
                 },
             ],
         };
-        let order = Order::build(&cfg).unwrap();
+        let order = Order::build(&mut cfg).unwrap();
         assert_eq!(order.order[2], None);
         assert!(order.order[1].is_some());
         assert!(order.order[3].is_some());
 
-        let bad: Cfg<(), ()> = Cfg {
+        let mut bad: Cfg<(), ()> = Cfg {
             entry: BlockId(0),
             blocks: vec![
                 Block {
@@ -267,7 +288,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            Order::build(&bad).err(),
+            Order::build(&mut bad).err(),
             Some(StructureError::BlockOutOfRange {
                 from: Some(BlockId(0)),
                 target: BlockId(99),

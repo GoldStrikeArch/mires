@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::item::{item_map, ItemKind, JsName, LinkItem, Linkage};
+use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::semantic::{CallSemantic, Callee, HostPayload, Terminator};
 use crate::jir::types::{FieldKey, NominalForm, TypeId, TypeKind};
 use crate::jir::{DefinitionId, Interns, ItemId};
@@ -13,6 +13,7 @@ use crate::jsast::{self, ArrowBody, BinOp, Expr, Stmt, SwitchCase, UnOp};
 use crate::lower::LoweredItem;
 use crate::opt::OptStats;
 use crate::opts::{EcmaTarget, OptimizerMode, Opts};
+use crate::sourcemap::item_map;
 
 use super::exclusions::{collect_js_text_tokens_and_strings, collect_program_exclusions};
 use super::{run, LoweredRow};

@@ -21,17 +21,17 @@
 //! the bit twiddling is the usual 32 bit folklore; at 64 and 128 bits it is a `BigInt` and the
 //! same operations are small loops.
 
-use rcgjs_object::evaluation::OperandEvaluation;
+use mires_jir_ssa::repr::{Carrier, CellId, Op, OpKind, Proj, RBlockId, Root, ValueId};
+use mires_jsast::evaluation::OperandEvaluation;
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::repr::{Carrier, CellId, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use rcgjs_object::jir::semantic::{BinaryOp, CastKind, ConstTree, DirectItemRef};
 use rcgjs_object::jir::types::{
     IntRepr, NominalForm, PointerForm, RepresentationCandidate, TypeId, TypeKind,
 };
-use rcgjs_object::jsast::{self, BinOp, Expr, Stmt};
-use rcgjs_object::ptr;
 
 use super::call::Lowered;
 use super::{decline, value, JsCx, Res};
@@ -114,11 +114,7 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
                 RepresentationCandidate::Vec
                 | RepresentationCandidate::String
                 | RepresentationCandidate::Box => cx.all_baseline_carriers(),
-                RepresentationCandidate::BTreeMap
-                | RepresentationCandidate::LinkedHashMap
-                | RepresentationCandidate::IndexMap
-                | RepresentationCandidate::IndexSet
-                | RepresentationCandidate::MapIter => {
+                RepresentationCandidate::BTreeMap => {
                     !cx.nested_clone.map && cx.all_baseline_carriers()
                 }
             };
@@ -418,6 +414,36 @@ fn unwrap_inline_rt_box(expr: Expr) -> Result<(Vec<Expr>, Expr), Expr> {
     }
 }
 
+/// Lowers sysroot `__mires_math_*` `extern "C"` calls directly to ES6 `Math.<method>(...)`
+/// without going through `__rt.*` shims.
+pub(super) fn try_lower_math_runtime_call(name: &str, args: &[Expr]) -> Option<Expr> {
+    let (method, arity) = match name {
+        "__mires_math_tan" => ("tan", 1),
+        "__mires_math_atan" => ("atan", 1),
+        "__mires_math_atan2" => ("atan2", 2),
+        "__mires_math_asin" => ("asin", 1),
+        "__mires_math_acos" => ("acos", 1),
+        "__mires_math_sinh" => ("sinh", 1),
+        "__mires_math_cosh" => ("cosh", 1),
+        "__mires_math_tanh" => ("tanh", 1),
+        "__mires_math_asinh" => ("asinh", 1),
+        "__mires_math_acosh" => ("acosh", 1),
+        "__mires_math_atanh" => ("atanh", 1),
+        "__mires_math_cbrt" => ("cbrt", 1),
+        "__mires_math_expm1" => ("expm1", 1),
+        "__mires_math_log1p" => ("log1p", 1),
+        "__mires_math_hypot" => ("hypot", 2),
+        _ => return None,
+    };
+    if args.len() != arity {
+        return None;
+    }
+    Some(jsast::call(
+        jsast::member(jsast::id("Math"), method),
+        args.to_vec(),
+    ))
+}
+
 /// Lowers one `OpKind::Intrinsic`.
 pub fn lower(
     cx: &mut JsCx<'_>,
@@ -441,6 +467,7 @@ pub fn lower(
     }
     let result_ty = op.result.map(|result| cx.ty_of(result)).transpose()?;
     let int32_only = op.result.is_some_and(|result| cx.is_int32_only(result));
+    let smi_i31 = op.result.is_some_and(|result| cx.is_smi_i31_u32(result));
     if cx.opts.is_optimized() {
         if let Some(lowered) =
             try_lower_unscale_scalar_access(cx, name, types, args, result_ty, int32_only)?
@@ -601,6 +628,7 @@ pub fn lower(
         args,
         result_ty,
         int32_only,
+        smi_i31,
         track_caller,
         captured,
         prelude,
@@ -658,6 +686,7 @@ struct Intrinsic<'a, 'b> {
     args: &'a [ValueId],
     result_ty: Option<TypeId>,
     int32_only: bool,
+    smi_i31: bool,
     track_caller: CallerLocation,
     captured: Option<Vec<Expr>>,
     prelude: Vec<Stmt>,
@@ -1486,10 +1515,12 @@ impl Intrinsic<'_, '_> {
     fn arithmetic(&mut self, name: &str, int: Int) -> Res<Outcome> {
         let lhs = self.arg(0)?;
         let rhs = self.arg(1)?;
-        let int32_only =
-            self.int32_only && int.repr == IntRepr::Number && !int.signed && int.bits == 32;
+        let i32_wrap = (self.int32_only || self.smi_i31)
+            && int.repr == IntRepr::Number
+            && !int.signed
+            && int.bits == 32;
         let truncate = |value: Expr| {
-            if int32_only {
+            if i32_wrap {
                 value::simplify_i32_wrap(value)
             } else {
                 value::mask(int.repr, int.signed, int.bits, value)
@@ -1531,7 +1562,12 @@ impl Intrinsic<'_, '_> {
             }
             "unchecked_shr" => {
                 let amount = self.shift_amount(int, rhs)?;
-                Outcome::Value(truncate(int.shift_right(strip32(lhs), strip32(amount))))
+                let shifted = int.shift_right(strip32(lhs), strip32(amount));
+                if int.repr == IntRepr::Number && !int.signed && int.bits == 32 && self.smi_i31 {
+                    Outcome::Value(shifted)
+                } else {
+                    Outcome::Value(truncate(shifted))
+                }
             }
             "saturating_add" | "saturating_sub" => {
                 self.saturating(name == "saturating_add", int)?
@@ -1989,11 +2025,12 @@ impl Intrinsic<'_, '_> {
             "copysign" => self.copysign(is_f32)?,
             "fma" | "fmuladd" => {
                 let (a, b, c) = (self.arg(0)?, self.arg(1)?, self.arg(2)?);
-                if is_f32 {
-                    fma_f32_expr(a, b, c)
+                let helper = if is_f32 {
+                    crate::rt_helper::RtHelper::Fmaf32
                 } else {
-                    fma_f64_expr(a, b, c)
-                }
+                    crate::rt_helper::RtHelper::Fmaf64
+                };
+                jsast::rt_call(helper.js_name(), vec![a, b, c])
             }
             "fadd_fast" | "fadd_algebraic" => binary(self, BinOp::Add)?,
             "fsub_fast" | "fsub_algebraic" => binary(self, BinOp::Sub)?,
@@ -3813,22 +3850,22 @@ fn is_plain_unscaled_slot_val(
             }
             OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
                 return match (root, path.as_slice()) {
-                    (rcgjs_object::jir::repr::Root::Cell(cell), []) => {
+                    (mires_jir_ssa::repr::Root::Cell(cell), []) => {
                         same_scalar_elem(table, cx.func.cells[*cell].ty, target_peeled)
                     }
                     (
-                        rcgjs_object::jir::repr::Root::Cell(cell),
-                        [rcgjs_object::jir::repr::Proj::Index(_)
-                        | rcgjs_object::jir::repr::Proj::ConstantIndex { .. }],
+                        mires_jir_ssa::repr::Root::Cell(cell),
+                        [mires_jir_ssa::repr::Proj::Index(_)
+                        | mires_jir_ssa::repr::Proj::ConstantIndex { .. }],
                     ) => matches!(
                         value::kind(table, table.peeled(cx.func.cells[*cell].ty)),
                         Some(TypeKind::Array { element: el, .. } | TypeKind::Slice(el))
                             if same_scalar_elem(table, *el, target_peeled)
                     ),
                     (
-                        rcgjs_object::jir::repr::Root::Value(base),
-                        [rcgjs_object::jir::repr::Proj::Deref, rcgjs_object::jir::repr::Proj::Index(_)
-                        | rcgjs_object::jir::repr::Proj::ConstantIndex { .. }],
+                        mires_jir_ssa::repr::Root::Value(base),
+                        [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Index(_)
+                        | mires_jir_ssa::repr::Proj::ConstantIndex { .. }],
                     ) => {
                         if cx.byte_view(*base).is_some() {
                             return false;
@@ -4708,672 +4745,6 @@ fn is_uninit_invalid_at(cx: &JsCx<'_>, ty: TypeId, depth: usize) -> bool {
     }
 }
 
-fn dv_get_f64(dv: &Expr) -> Expr {
-    jsast::method_call(
-        dv.clone(),
-        "getFloat64",
-        vec![jsast::num(0), jsast::boolean(false)],
-    )
-}
-
-fn dv_set_f64(dv: &Expr, value: Expr) -> Stmt {
-    jsast::expr_stmt(jsast::method_call(
-        dv.clone(),
-        "setFloat64",
-        vec![jsast::num(0), value, jsast::boolean(false)],
-    ))
-}
-
-fn dv_get_u32(dv: &Expr, offset: f64) -> Expr {
-    jsast::method_call(
-        dv.clone(),
-        "getUint32",
-        vec![jsast::num(offset), jsast::boolean(false)],
-    )
-}
-
-fn dv_set_u32(dv: &Expr, offset: f64, value: Expr) -> Stmt {
-    jsast::expr_stmt(jsast::method_call(
-        dv.clone(),
-        "setUint32",
-        vec![jsast::num(offset), value, jsast::boolean(false)],
-    ))
-}
-
-fn js_is_finite(expr: Expr) -> Expr {
-    jsast::method_call(jsast::id("Number"), "isFinite", vec![expr])
-}
-
-/// Bit-exact IEEE-754 `fmaf32(a, b, c)` via exact `f64` product, Knuth `TwoSum`, and
-/// Boldo-Melquiond round-to-odd before `Math.fround`.
-fn fma_f32_expr(a: Expr, b: Expr, c: Expr) -> Expr {
-    let va = jsast::id("$a");
-    let vb = jsast::id("$b");
-    let vc = jsast::id("$c");
-    let xy = jsast::id("$xy");
-    let s = jsast::id("$s");
-    let av = jsast::id("$av");
-    let bv = jsast::id("$bv");
-    let err = jsast::id("$e");
-    let dv = jsast::id("$dv");
-    let lo = jsast::id("$lo");
-    let same_sign = jsast::binary(
-        BinOp::StrictEq,
-        jsast::binary(BinOp::Gt, s.clone(), jsast::num(0)),
-        jsast::binary(BinOp::Gt, err.clone(), jsast::num(0)),
-    );
-    let dec_branch = jsast::if_else(
-        jsast::binary(BinOp::StrictEq, lo.clone(), jsast::num(0)),
-        vec![
-            dv_set_u32(
-                &dv,
-                0.0,
-                jsast::u32_wrap(jsast::binary(
-                    BinOp::Sub,
-                    dv_get_u32(&dv, 0.0),
-                    jsast::num(1),
-                )),
-            ),
-            dv_set_u32(&dv, 4.0, jsast::num(u32::MAX)),
-        ],
-        vec![dv_set_u32(
-            &dv,
-            4.0,
-            jsast::u32_wrap(jsast::binary(BinOp::Sub, lo.clone(), jsast::num(1))),
-        )],
-    );
-    let body = vec![
-        jsast::const_("$xy", jsast::binary(BinOp::Mul, va, vb)),
-        jsast::const_("$s", jsast::binary(BinOp::Add, xy.clone(), vc.clone())),
-        jsast::if_(
-            jsast::binary(
-                BinOp::Or,
-                jsast::not(js_is_finite(s.clone())),
-                jsast::binary(BinOp::StrictEq, s.clone(), jsast::num(0)),
-            ),
-            vec![jsast::ret(jsast::fround(s.clone()))],
-        ),
-        jsast::const_("$av", jsast::binary(BinOp::Sub, s.clone(), vc.clone())),
-        jsast::const_("$bv", jsast::binary(BinOp::Sub, s.clone(), av.clone())),
-        jsast::const_(
-            "$e",
-            jsast::binary(
-                BinOp::Add,
-                jsast::binary(BinOp::Sub, xy, av),
-                jsast::binary(BinOp::Sub, vc, bv),
-            ),
-        ),
-        jsast::if_(
-            jsast::binary(BinOp::StrictEq, err, jsast::num(0)),
-            vec![jsast::ret(jsast::fround(s.clone()))],
-        ),
-        jsast::const_(
-            "$dv",
-            jsast::new(
-                jsast::id("DataView"),
-                vec![jsast::new(jsast::id("ArrayBuffer"), vec![jsast::num(8)])],
-            ),
-        ),
-        dv_set_f64(&dv, s.clone()),
-        jsast::const_("$lo", dv_get_u32(&dv, 4.0)),
-        jsast::if_(
-            jsast::binary(
-                BinOp::StrictEq,
-                jsast::binary(BinOp::BitAnd, lo.clone(), jsast::num(1)),
-                jsast::num(0),
-            ),
-            vec![
-                jsast::if_else(
-                    same_sign,
-                    vec![dv_set_u32(
-                        &dv,
-                        4.0,
-                        jsast::u32_wrap(jsast::binary(BinOp::Add, lo, jsast::num(1))),
-                    )],
-                    vec![dec_branch],
-                ),
-                jsast::ret(jsast::fround(dv_get_f64(&dv))),
-            ],
-        ),
-        jsast::ret(jsast::fround(s)),
-    ];
-    jsast::call(
-        jsast::arrow_block(
-            vec!["$a".to_owned(), "$b".to_owned(), "$c".to_owned()],
-            body,
-        ),
-        vec![a, b, c],
-    )
-}
-
-/// Emits Knuth `TwoSum(x, y)` into `const hi = x + y; const tmp = hi - x; const lo = ...;`.
-fn js_two_sum_stmts(x: Expr, y: Expr, hi: &str, tmp: &str, lo: &str) -> Vec<Stmt> {
-    let hi_id = jsast::id(hi);
-    let tmp_id = jsast::id(tmp);
-    vec![
-        jsast::const_(hi, jsast::binary(BinOp::Add, x.clone(), y.clone())),
-        jsast::const_(tmp, jsast::binary(BinOp::Sub, hi_id.clone(), x.clone())),
-        jsast::const_(
-            lo,
-            jsast::binary(
-                BinOp::Add,
-                jsast::binary(
-                    BinOp::Sub,
-                    x,
-                    jsast::binary(BinOp::Sub, hi_id, tmp_id.clone()),
-                ),
-                jsast::binary(BinOp::Sub, y, tmp_id),
-            ),
-        ),
-    ]
-}
-
-/// Emits Dekker-Veltkamp `TwoProd(a, b)` for normalized operands `|a|, |b| in [1, 2)`.
-fn js_two_prod_stmts(a: &Expr, b: &Expr) -> Vec<Stmt> {
-    const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
-    let p = jsast::id("$p");
-    let ca = jsast::id("$ca");
-    let ah = jsast::id("$ah");
-    let al = jsast::id("$al");
-    let cb = jsast::id("$cb");
-    let bh = jsast::id("$bh");
-    let bl = jsast::id("$bl");
-    vec![
-        jsast::const_("$p", jsast::binary(BinOp::Mul, a.clone(), b.clone())),
-        jsast::const_(
-            "$ca",
-            jsast::binary(BinOp::Mul, jsast::num(SPLIT), a.clone()),
-        ),
-        jsast::const_(
-            "$ah",
-            jsast::binary(
-                BinOp::Sub,
-                ca.clone(),
-                jsast::binary(BinOp::Sub, ca, a.clone()),
-            ),
-        ),
-        jsast::const_("$al", jsast::binary(BinOp::Sub, a.clone(), ah.clone())),
-        jsast::const_(
-            "$cb",
-            jsast::binary(BinOp::Mul, jsast::num(SPLIT), b.clone()),
-        ),
-        jsast::const_(
-            "$bh",
-            jsast::binary(
-                BinOp::Sub,
-                cb.clone(),
-                jsast::binary(BinOp::Sub, cb, b.clone()),
-            ),
-        ),
-        jsast::const_("$bl", jsast::binary(BinOp::Sub, b.clone(), bh.clone())),
-        jsast::const_(
-            "$pe",
-            jsast::binary(
-                BinOp::Add,
-                jsast::binary(
-                    BinOp::Add,
-                    jsast::binary(
-                        BinOp::Add,
-                        jsast::binary(
-                            BinOp::Sub,
-                            jsast::binary(BinOp::Mul, ah.clone(), bh.clone()),
-                            p,
-                        ),
-                        jsast::binary(BinOp::Mul, ah, bl.clone()),
-                    ),
-                    jsast::binary(BinOp::Mul, al.clone(), bh),
-                ),
-                jsast::binary(BinOp::Mul, al, bl),
-            ),
-        ),
-    ]
-}
-
-/// Builds the local `$norm`, `$pow2`, and `$rto` helper declarations used by [`fma_f64_expr`].
-fn fma_f64_helpers(dv: &Expr) -> Vec<Stmt> {
-    let x = jsast::id("$x");
-    let hi = jsast::id("$hi");
-    let exp = jsast::id("$e");
-    let norm_body = vec![
-        dv_set_f64(dv, x.clone()),
-        jsast::let_("$hi", dv_get_u32(dv, 0.0)),
-        jsast::let_(
-            "$e",
-            jsast::binary(
-                BinOp::BitAnd,
-                jsast::binary(BinOp::UShr, hi.clone(), jsast::num(20)),
-                jsast::num(0x7ff),
-            ),
-        ),
-        jsast::if_(
-            jsast::binary(BinOp::StrictEq, exp.clone(), jsast::num(0)),
-            vec![
-                dv_set_f64(
-                    dv,
-                    jsast::binary(BinOp::Mul, x, jsast::num(18_014_398_509_481_984.0)),
-                ),
-                jsast::assign_stmt(hi.clone(), dv_get_u32(dv, 0.0)),
-                jsast::assign_stmt(
-                    exp.clone(),
-                    jsast::binary(
-                        BinOp::Sub,
-                        jsast::binary(
-                            BinOp::BitAnd,
-                            jsast::binary(BinOp::UShr, hi.clone(), jsast::num(20)),
-                            jsast::num(0x7ff),
-                        ),
-                        jsast::num(54),
-                    ),
-                ),
-            ],
-        ),
-        dv_set_u32(
-            dv,
-            0.0,
-            jsast::u32_wrap(jsast::binary(
-                BinOp::BitOr,
-                jsast::binary(BinOp::BitAnd, hi, jsast::num(0x800f_ffffu32)),
-                jsast::num(0x3ff0_0000u32),
-            )),
-        ),
-        jsast::ret(jsast::array(vec![
-            dv_get_f64(dv),
-            jsast::binary(BinOp::Sub, exp, jsast::num(1023)),
-        ])),
-    ];
-    let pe = jsast::id("$e");
-    let pow2_body = vec![
-        dv_set_u32(
-            dv,
-            0.0,
-            jsast::u32_wrap(jsast::binary(
-                BinOp::Shl,
-                jsast::binary(BinOp::Add, pe, jsast::num(1023)),
-                jsast::num(20),
-            )),
-        ),
-        dv_set_u32(dv, 4.0, jsast::num(0)),
-        jsast::ret(dv_get_f64(dv)),
-    ];
-    let rx = jsast::id("$x");
-    let rerr = jsast::id("$er");
-    let rlo = jsast::id("$rl");
-    let rto_dec = jsast::if_else(
-        jsast::binary(BinOp::StrictEq, rlo.clone(), jsast::num(0)),
-        vec![
-            dv_set_u32(
-                dv,
-                0.0,
-                jsast::u32_wrap(jsast::binary(
-                    BinOp::Sub,
-                    dv_get_u32(dv, 0.0),
-                    jsast::num(1),
-                )),
-            ),
-            dv_set_u32(dv, 4.0, jsast::num(u32::MAX)),
-        ],
-        vec![dv_set_u32(
-            dv,
-            4.0,
-            jsast::u32_wrap(jsast::binary(BinOp::Sub, rlo.clone(), jsast::num(1))),
-        )],
-    );
-    let rto_body = vec![
-        jsast::if_(
-            jsast::binary(BinOp::StrictEq, rerr.clone(), jsast::num(0)),
-            vec![jsast::ret(rx.clone())],
-        ),
-        dv_set_f64(dv, rx.clone()),
-        jsast::const_("$rl", dv_get_u32(dv, 4.0)),
-        jsast::if_(
-            jsast::binary(
-                BinOp::StrictNe,
-                jsast::binary(BinOp::BitAnd, rlo.clone(), jsast::num(1)),
-                jsast::num(0),
-            ),
-            vec![jsast::ret(rx.clone())],
-        ),
-        jsast::if_else(
-            jsast::binary(
-                BinOp::StrictEq,
-                jsast::binary(BinOp::Gt, rx, jsast::num(0)),
-                jsast::binary(BinOp::Gt, rerr, jsast::num(0)),
-            ),
-            vec![dv_set_u32(
-                dv,
-                4.0,
-                jsast::u32_wrap(jsast::binary(BinOp::Add, rlo, jsast::num(1))),
-            )],
-            vec![rto_dec],
-        ),
-        jsast::ret(dv_get_f64(dv)),
-    ];
-    vec![
-        jsast::const_(
-            "$norm",
-            jsast::arrow_block(vec!["$x".to_owned()], norm_body),
-        ),
-        jsast::const_(
-            "$pow2",
-            jsast::arrow_block(vec!["$e".to_owned()], pow2_body),
-        ),
-        jsast::const_(
-            "$rto",
-            jsast::arrow_block(vec!["$x".to_owned(), "$er".to_owned()], rto_body),
-        ),
-    ]
-}
-
-/// Emits the final exponent-rescaling and single-rounded subnormal tail for [`fma_f64_expr`].
-fn fma_f64_rescale_stmts(dv: &Expr, pow2: &Expr, rto: &Expr, eab: &Expr) -> Vec<Stmt> {
-    let hi = jsast::id("$hi");
-    let lo = jsast::id("$lo");
-    let hiu = jsast::id("$hiu");
-    let eres = jsast::id("$eres");
-    let hl = jsast::id("$hl");
-    let res = jsast::id("$res");
-    let s1 = jsast::id("$s1");
-    let min_pos = jsast::num(f64::MIN_POSITIVE);
-
-    let subnormal_52 = {
-        let inc_cond = jsast::cond(
-            jsast::binary(BinOp::StrictNe, lo.clone(), jsast::num(0)),
-            jsast::binary(
-                BinOp::StrictEq,
-                jsast::binary(BinOp::Gt, hi.clone(), jsast::num(0)),
-                jsast::binary(BinOp::Gt, lo.clone(), jsast::num(0)),
-            ),
-            jsast::binary(
-                BinOp::StrictNe,
-                jsast::binary(BinOp::BitAnd, hl.clone(), jsast::num(2)),
-                jsast::num(0),
-            ),
-        );
-        let inc_stmt = jsast::if_else(
-            jsast::binary(BinOp::StrictEq, hl.clone(), jsast::num(u32::MAX)),
-            vec![
-                dv_set_u32(
-                    dv,
-                    0.0,
-                    jsast::u32_wrap(jsast::binary(BinOp::Add, hiu.clone(), jsast::num(1))),
-                ),
-                dv_set_u32(dv, 4.0, jsast::num(0)),
-            ],
-            vec![dv_set_u32(
-                dv,
-                4.0,
-                jsast::u32_wrap(jsast::binary(BinOp::Add, hl.clone(), jsast::num(1))),
-            )],
-        );
-        let dec_stmt = dv_set_u32(
-            dv,
-            4.0,
-            jsast::u32_wrap(jsast::binary(BinOp::Sub, hl.clone(), jsast::num(1))),
-        );
-        jsast::if_(
-            jsast::binary(BinOp::StrictEq, eres.clone(), jsast::num(-1023)),
-            vec![
-                jsast::const_("$hl", dv_get_u32(dv, 4.0)),
-                jsast::let_("$res", hi.clone()),
-                jsast::if_(
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::binary(BinOp::BitAnd, hl, jsast::num(1)),
-                        jsast::num(0),
-                    ),
-                    vec![
-                        jsast::if_else(inc_cond, vec![inc_stmt], vec![dec_stmt]),
-                        jsast::assign_stmt(res.clone(), dv_get_f64(dv)),
-                    ],
-                ),
-                jsast::ret(jsast::binary(
-                    BinOp::Mul,
-                    jsast::binary(
-                        BinOp::Mul,
-                        res,
-                        jsast::call(
-                            pow2.clone(),
-                            vec![jsast::binary(BinOp::Add, eab.clone(), jsast::num(1022))],
-                        ),
-                    ),
-                    min_pos.clone(),
-                )),
-            ],
-        )
-    };
-
-    vec![
-        jsast::if_(
-            jsast::binary(BinOp::StrictEq, hi.clone(), jsast::num(0)),
-            vec![jsast::ret(jsast::num(0))],
-        ),
-        dv_set_f64(dv, hi.clone()),
-        jsast::const_("$hiu", dv_get_u32(dv, 0.0)),
-        jsast::const_(
-            "$eres",
-            jsast::binary(
-                BinOp::Add,
-                jsast::binary(
-                    BinOp::Sub,
-                    jsast::binary(
-                        BinOp::BitAnd,
-                        jsast::binary(BinOp::UShr, hiu, jsast::num(20)),
-                        jsast::num(0x7ff),
-                    ),
-                    jsast::num(1023),
-                ),
-                eab.clone(),
-            ),
-        ),
-        jsast::if_(
-            jsast::binary(BinOp::Gt, eres.clone(), jsast::num(1023)),
-            vec![jsast::ret(jsast::cond(
-                jsast::binary(BinOp::Gt, hi.clone(), jsast::num(0)),
-                jsast::num(f64::INFINITY),
-                jsast::num(f64::NEG_INFINITY),
-            ))],
-        ),
-        jsast::if_(
-            jsast::binary(BinOp::Ge, eres.clone(), jsast::num(-1022)),
-            vec![
-                jsast::const_("$s1", jsast::binary(BinOp::Shr, eab.clone(), jsast::num(1))),
-                jsast::ret(jsast::binary(
-                    BinOp::Mul,
-                    jsast::binary(
-                        BinOp::Mul,
-                        hi.clone(),
-                        jsast::call(pow2.clone(), vec![s1.clone()]),
-                    ),
-                    jsast::call(
-                        pow2.clone(),
-                        vec![jsast::binary(BinOp::Sub, eab.clone(), s1)],
-                    ),
-                )),
-            ],
-        ),
-        jsast::if_(
-            jsast::binary(BinOp::Lt, eres, jsast::num(-1075)),
-            vec![jsast::ret(jsast::cond(
-                jsast::binary(BinOp::Lt, hi.clone(), jsast::num(0)),
-                jsast::num(-0.0),
-                jsast::num(0),
-            ))],
-        ),
-        subnormal_52,
-        jsast::ret(jsast::binary(
-            BinOp::Mul,
-            jsast::binary(
-                BinOp::Mul,
-                jsast::call(rto.clone(), vec![hi, lo]),
-                jsast::call(
-                    pow2.clone(),
-                    vec![jsast::binary(BinOp::Add, eab.clone(), jsast::num(1022))],
-                ),
-            ),
-            min_pos,
-        )),
-    ]
-}
-
-/// Bit-exact IEEE-754 `fmaf64(a, b, c)` via exponent normalization, Dekker-Veltkamp exact
-/// product, Boldo-Melquiond round-to-odd summation, and single-rounded subnormal rescaling.
-fn fma_f64_expr(a: Expr, b: Expr, c: Expr) -> Expr {
-    let va = jsast::id("$a");
-    let vb = jsast::id("$b");
-    let vc = jsast::id("$c");
-    let dv = jsast::id("$dv");
-    let norm = jsast::id("$norm");
-    let pow2 = jsast::id("$pow2");
-    let rto = jsast::id("$rto");
-    let as_id = jsast::id("$as");
-    let bs_id = jsast::id("$bs");
-    let cn_id = jsast::id("$cn");
-    let eab = jsast::id("$eab");
-    let d = jsast::id("$d");
-
-    let c_is_inf = jsast::binary(
-        BinOp::Or,
-        jsast::binary(BinOp::StrictEq, vc.clone(), jsast::num(f64::INFINITY)),
-        jsast::binary(BinOp::StrictEq, vc.clone(), jsast::num(f64::NEG_INFINITY)),
-    );
-    let non_finite_guard = jsast::if_(
-        jsast::binary(
-            BinOp::Or,
-            jsast::binary(
-                BinOp::Or,
-                jsast::not(js_is_finite(va.clone())),
-                jsast::not(js_is_finite(vb.clone())),
-            ),
-            jsast::not(js_is_finite(vc.clone())),
-        ),
-        vec![
-            jsast::if_(
-                jsast::binary(
-                    BinOp::And,
-                    jsast::binary(
-                        BinOp::And,
-                        js_is_finite(va.clone()),
-                        js_is_finite(vb.clone()),
-                    ),
-                    c_is_inf,
-                ),
-                vec![jsast::ret(vc.clone())],
-            ),
-            jsast::ret(jsast::binary(
-                BinOp::Add,
-                jsast::binary(BinOp::Mul, va.clone(), vb.clone()),
-                vc.clone(),
-            )),
-        ],
-    );
-
-    let mut body = vec![
-        non_finite_guard,
-        jsast::if_(
-            jsast::binary(
-                BinOp::Or,
-                jsast::binary(BinOp::StrictEq, va.clone(), jsast::num(0)),
-                jsast::binary(BinOp::StrictEq, vb.clone(), jsast::num(0)),
-            ),
-            vec![jsast::ret(jsast::binary(
-                BinOp::Add,
-                jsast::binary(BinOp::Mul, va.clone(), vb.clone()),
-                vc.clone(),
-            ))],
-        ),
-        jsast::if_(
-            jsast::binary(BinOp::StrictEq, vc.clone(), jsast::num(0)),
-            vec![jsast::ret(jsast::binary(
-                BinOp::Mul,
-                va.clone(),
-                vb.clone(),
-            ))],
-        ),
-        jsast::const_(
-            "$dv",
-            jsast::new(
-                jsast::id("DataView"),
-                vec![jsast::new(jsast::id("ArrayBuffer"), vec![jsast::num(8)])],
-            ),
-        ),
-    ];
-    body.extend(fma_f64_helpers(&dv));
-    body.extend([
-        jsast::const_("$na", jsast::call(norm.clone(), vec![va])),
-        jsast::const_("$nb", jsast::call(norm.clone(), vec![vb])),
-        jsast::const_("$nc", jsast::call(norm, vec![vc.clone()])),
-        jsast::const_("$as", jsast::index(jsast::id("$na"), jsast::num(0))),
-        jsast::const_("$bs", jsast::index(jsast::id("$nb"), jsast::num(0))),
-        jsast::const_("$cn", jsast::index(jsast::id("$nc"), jsast::num(0))),
-        jsast::const_(
-            "$eab",
-            jsast::binary(
-                BinOp::Add,
-                jsast::index(jsast::id("$na"), jsast::num(1)),
-                jsast::index(jsast::id("$nb"), jsast::num(1)),
-            ),
-        ),
-        jsast::const_(
-            "$d",
-            jsast::binary(
-                BinOp::Sub,
-                jsast::index(jsast::id("$nc"), jsast::num(1)),
-                eab.clone(),
-            ),
-        ),
-        jsast::if_(
-            jsast::binary(BinOp::Ge, d.clone(), jsast::num(58)),
-            vec![jsast::ret(vc)],
-        ),
-        jsast::const_(
-            "$cs",
-            jsast::cond(
-                jsast::binary(BinOp::Le, d.clone(), jsast::num(-110)),
-                jsast::cond(
-                    jsast::binary(BinOp::Gt, cn_id.clone(), jsast::num(0)),
-                    jsast::call(pow2.clone(), vec![jsast::num(-110)]),
-                    jsast::neg(jsast::call(pow2.clone(), vec![jsast::num(-110)])),
-                ),
-                jsast::binary(BinOp::Mul, cn_id, jsast::call(pow2.clone(), vec![d])),
-            ),
-        ),
-    ]);
-    body.extend(js_two_prod_stmts(&as_id, &bs_id));
-    body.extend(js_two_sum_stmts(
-        jsast::id("$p"),
-        jsast::id("$cs"),
-        "$a1",
-        "$ab",
-        "$a2",
-    ));
-    body.extend(js_two_sum_stmts(
-        jsast::id("$pe"),
-        jsast::id("$a2"),
-        "$b1",
-        "$bb",
-        "$b2",
-    ));
-    body.push(jsast::const_(
-        "$br",
-        jsast::call(rto.clone(), vec![jsast::id("$b1"), jsast::id("$b2")]),
-    ));
-    body.extend(js_two_sum_stmts(
-        jsast::id("$a1"),
-        jsast::id("$br"),
-        "$hi",
-        "$hb",
-        "$lo",
-    ));
-    body.extend(fma_f64_rescale_stmts(&dv, &pow2, &rto, &eab));
-    jsast::call(
-        jsast::arrow_block(
-            vec!["$a".to_owned(), "$b".to_owned(), "$c".to_owned()],
-            body,
-        ),
-        vec![a, b, c],
-    )
-}
-
 /// An integer type, reduced to what the arms above need to know about it.
 #[derive(Clone, Copy)]
 struct Int {
@@ -5449,12 +4820,13 @@ impl Int {
 
 #[cfg(test)]
 mod tests {
+    use mires_jir_ssa::repr::{
+        Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId,
+    };
+    use mires_jsast::jsast;
     use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::OriginId;
-    use rcgjs_object::jir::repr::{
-        Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId,
-    };
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, BodyKind, BodySemantic, ConstTree, DefinitionId, ItemId, Signature,
     };
@@ -5463,7 +4835,6 @@ mod tests {
         TypeMeta,
     };
     use rcgjs_object::jir::ItemClass;
-    use rcgjs_object::jsast;
     use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
 
     use crate::analysis::byte_views::ByteViewPlan;
@@ -5975,8 +5346,8 @@ mod tests {
         reason = "self-contained MIR fixture covering load, partial store, guarded fallback, and Node execution"
     )]
     fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_node() {
+        use mires_jir_ssa::repr::{CellDef, CellId, Root};
         use rcgjs_object::index_vec::IndexVec;
-        use rcgjs_object::jir::repr::{CellDef, CellId, Root};
         use rcgjs_object::jir::semantic::CastKind;
 
         let mut interns = Interns::new();
@@ -6707,6 +6078,12 @@ mod tests {
         let js_fmuladd64 =
             lower_float_intrinsic_js(&mut interns, "t_fmuladd64", "fmuladdf64", f64_ty, 3);
         let js_fma32 = lower_float_intrinsic_js(&mut interns, "t_fma32", "fmaf32", f32_ty, 3);
+        assert!(
+            js_fma64.contains("__rt.fmaf64(")
+                && js_fmuladd64.contains("__rt.fmaf64(")
+                && js_fma32.contains("__rt.fmaf32("),
+            "expected __rt.fmaf32 / __rt.fmaf64 calls:\n{js_fma64}\n{js_fmuladd64}\n{js_fma32}"
+        );
 
         let fma64_cases: Vec<(f64, f64, f64)> = vec![
             (f64::MAX, 2.0, -f64::MAX),
@@ -6818,21 +6195,37 @@ mod tests {
             (-1e-38_f32, 1e-38_f32, 0.0),
             (-0.0_f32, 0.0_f32, -0.0_f32),
             (0.0_f32, 0.0_f32, -0.0_f32),
+            (0.0_f32, f32::INFINITY, 1.0_f32),
+            (f32::INFINITY, 1.0_f32, f32::NEG_INFINITY),
+            (f32::NAN, 1.0_f32, 2.0_f32),
         ];
         let mut fma32_checks = String::new();
         for (i, (a, b, c)) in fma32_cases.iter().enumerate() {
             let expected = a.mul_add(*b, *c);
-            fma32_checks.push_str(&format!(
-                "eq32(t_fma32(u32({:#x}), u32({:#x}), u32({:#x})), {:#x}, 'fma32 #{i}');\n",
-                a.to_bits(),
-                b.to_bits(),
-                c.to_bits(),
-                expected.to_bits(),
-            ));
+            if expected.is_nan() {
+                fma32_checks.push_str(&format!(
+                    "if (!Number.isNaN(t_fma32(u32({:#x}), u32({:#x}), u32({:#x})))) throw new Error('fma32 nan {i}');\n",
+                    a.to_bits(),
+                    b.to_bits(),
+                    c.to_bits(),
+                ));
+            } else {
+                fma32_checks.push_str(&format!(
+                    "eq32(t_fma32(u32({:#x}), u32({:#x}), u32({:#x})), {:#x}, 'fma32 #{i}');\n",
+                    a.to_bits(),
+                    b.to_bits(),
+                    c.to_bits(),
+                    expected.to_bits(),
+                ));
+            }
         }
 
+        let rt_helpers = crate::runtime_shim::helper_program(&std::collections::BTreeSet::from([
+            "fmaf32".to_owned(),
+            "fmaf64".to_owned(),
+        ]));
         let script = format!(
-            "{js_fma64}\n{js_fmuladd64}\n{js_fma32}\n\
+            "globalThis.__rt = {{}};\n{rt_helpers}\n{js_fma64}\n{js_fmuladd64}\n{js_fma32}\n\
              const _dv8 = new DataView(new ArrayBuffer(8));\n\
              const _dv4 = new DataView(new ArrayBuffer(4));\n\
              function u64(hi, lo) {{ _dv8.setUint32(0, hi, false); _dv8.setUint32(4, lo, false); return _dv8.getFloat64(0, false); }}\n\
@@ -7105,8 +6498,8 @@ mod tests {
         reason = "self-contained MIR fixture covering direct ref, cell RawView, tuple, and fail-closed raw pointer typed_swap"
     )]
     fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
+        use mires_jir_ssa::repr::{CellDef, CellId, Root};
         use rcgjs_object::index_vec::IndexVec;
-        use rcgjs_object::jir::repr::{CellDef, CellId, Root};
         use rcgjs_object::jir::semantic::CastKind;
         use rcgjs_object::jir::types::{FieldDescriptor, FieldKey, NominalForm, VariantDescriptor};
 
@@ -7671,5 +7064,44 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn sysroot_math_runtime_calls_lower_directly_to_es6_math() {
+        let unary = [
+            ("__mires_math_tan", "Math.tan(x)"),
+            ("__mires_math_atan", "Math.atan(x)"),
+            ("__mires_math_asin", "Math.asin(x)"),
+            ("__mires_math_acos", "Math.acos(x)"),
+            ("__mires_math_sinh", "Math.sinh(x)"),
+            ("__mires_math_cosh", "Math.cosh(x)"),
+            ("__mires_math_tanh", "Math.tanh(x)"),
+            ("__mires_math_asinh", "Math.asinh(x)"),
+            ("__mires_math_acosh", "Math.acosh(x)"),
+            ("__mires_math_atanh", "Math.atanh(x)"),
+            ("__mires_math_cbrt", "Math.cbrt(x)"),
+            ("__mires_math_expm1", "Math.expm1(x)"),
+            ("__mires_math_log1p", "Math.log1p(x)"),
+        ];
+        for (sym, expected) in unary {
+            let expr = super::try_lower_math_runtime_call(sym, &[jsast::id("x")])
+                .unwrap_or_else(|| panic!("expected lowering for {sym}"));
+            assert_eq!(jsast::expr_to_string(&expr), expected);
+            assert!(super::try_lower_math_runtime_call(sym, &[]).is_none());
+            assert!(
+                super::try_lower_math_runtime_call(sym, &[jsast::id("x"), jsast::id("y")])
+                    .is_none()
+            );
+        }
+        for (sym, expected) in [
+            ("__mires_math_atan2", "Math.atan2(y, x)"),
+            ("__mires_math_hypot", "Math.hypot(y, x)"),
+        ] {
+            let expr = super::try_lower_math_runtime_call(sym, &[jsast::id("y"), jsast::id("x")])
+                .unwrap_or_else(|| panic!("expected lowering for {sym}"));
+            assert_eq!(jsast::expr_to_string(&expr), expected);
+            assert!(super::try_lower_math_runtime_call(sym, &[jsast::id("y")]).is_none());
+        }
+        assert!(super::try_lower_math_runtime_call("js_now_ms", &[]).is_none());
     }
 }

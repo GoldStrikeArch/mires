@@ -371,10 +371,11 @@ impl<T> From<HostBox<T>> for JsValue {
     }
 }
 
-/// Packs a Rust props value `P` directly into a plain JavaScript object `{ __p: props }`
-/// (or `{}` when `P` is zero-sized) without allocating a [`HostBox`] cell.
+/// Moves an arbitrary Rust value `T` into an opaque [`JsValue`] without allocating a [`HostBox`]
+/// cell or applying JS boundary conversions (returning `undefined` for zero-sized types).
 ///
-/// Intended to be paired with [`raw_unpack_props`] across component props boundaries.
+/// The value's Rust destructor is not run automatically; pair with [`raw_from_js`] to borrow or
+/// recover the underlying Rust representation.
 ///
 /// # Panics
 ///
@@ -387,58 +388,49 @@ impl<T> From<HostBox<T>> for JsValue {
         reason = "host box marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.rawpack"))]
+#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.rawtojs"))]
 #[cfg_attr(mires, inline(never))]
-pub fn raw_pack_props<P: 'static>(props: P) -> crate::JsObject {
+pub fn raw_into_js<T: 'static>(value: T) -> JsValue {
     #[cfg(mires)]
     {
-        core::mem::forget(props);
-        unreachable!("mires-js raw_pack_props marker is only meaningful to rustc_codegen_js")
+        core::mem::forget(value);
+        unreachable!("mires-js raw_into_js marker is only meaningful to rustc_codegen_js")
     }
     #[cfg(not(mires))]
     {
-        let _ = props;
-        panic!("mires::raw_pack_props is only available on the mires JS target")
+        let _ = value;
+        panic!("mires::raw_into_js is only available on the mires JS target")
     }
 }
 
-#[cfg(mires)]
-#[repr(transparent)]
-struct RawProps<P>(JsValue, PhantomData<P>);
-
-/// Unpacks a Rust props value `P` previously packed by [`raw_pack_props`] from `raw` (`raw.__p`)
-/// and invokes `f(&props)` directly without [`HostBox`] borrow-tracking overhead.
+/// Recovers a Rust value `T` previously moved into an opaque [`JsValue`] by [`raw_into_js`],
+/// wrapped in [`core::mem::ManuallyDrop`] so callers can borrow `&T` safely across repeated reads
+/// or unwinds without implicitly running `Drop`.
 ///
 /// # Panics
 ///
 /// Always panics on native (`cfg(not(mires))`) targets.
-#[inline(always)]
-pub fn raw_unpack_props<P: 'static, R>(raw: JsValue, f: impl FnMut(&P) -> R) -> R {
+#[must_use]
+#[cfg_attr(
+    mires,
+    allow(
+        unsafe_code,
+        reason = "host box marker link_section lowered by rustc_codegen_js"
+    )
+)]
+#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.rawfromjs"))]
+#[cfg_attr(mires, inline(never))]
+pub fn raw_from_js<T: 'static>(raw: JsValue) -> core::mem::ManuallyDrop<T> {
     #[cfg(mires)]
     {
-        host_raw_unpack(RawProps(raw, PhantomData::<P>), f)
+        let _ = raw;
+        unreachable!("mires-js raw_from_js marker is only meaningful to rustc_codegen_js")
     }
     #[cfg(not(mires))]
     {
-        let _ = (raw, f);
-        panic!("mires::raw_unpack_props is only available on the mires JS target")
+        let _ = raw;
+        panic!("mires::raw_from_js is only available on the mires JS target")
     }
-}
-
-#[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "host box marker link_section lowered by rustc_codegen_js"
-)]
-#[unsafe(link_section = "rcgjs.host.rawunpack")]
-#[inline(never)]
-fn host_raw_unpack<P, R, F>(raw: RawProps<P>, mut f: F) -> R
-where
-    F: FnMut(&P) -> R,
-{
-    let _ = raw;
-    let witness = ();
-    f(dummy_ref(&witness))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -802,13 +794,13 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "only available on the mires JS target")]
-    fn raw_pack_props_panics_on_native_host() {
-        let _ = super::raw_pack_props(42_i32);
+    fn raw_into_js_panics_on_native_host() {
+        let _ = super::raw_into_js(42_i32);
     }
 
     #[test]
     #[should_panic(expected = "only available on the mires JS target")]
-    fn raw_unpack_props_panics_on_native_host() {
-        let _ = super::raw_unpack_props::<i32, i32>(crate::JsValue::from_raw(0), |v| *v);
+    fn raw_from_js_panics_on_native_host() {
+        let _ = super::raw_from_js::<i32>(crate::JsValue::from_raw(0));
     }
 }

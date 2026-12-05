@@ -49,7 +49,7 @@ pub struct MapLowerConfig {
 
 /// Upper bound on 32-bit `HashMap` / `HashSet` item counts whose table capacity (`items * 4 / 3 + 1`
 /// rounded up to a power of two) fits within `isize::MAX`.
-pub(super) const HASH_MAX_ITEMS_32: f64 = 0x2fff_ffffu32 as f64;
+const HASH_MAX_ITEMS_32: f64 = 0x2fff_ffffu32 as f64;
 
 /// Which standard or host collection family a native JS `Map`/`Set` lowering targets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,12 +62,6 @@ pub(crate) enum NativeCollectionKind {
     StdHashSet,
     /// `mires_js::collections::HashMap<K, V>` -> JS `Map` (without `MapEntry<V>` boxing).
     HostHashMap,
-    /// `hashlink::linked_hash_map::LinkedHashMap<K, V, DefaultHashBuilder>` -> JS `Map` storing `[orig_k, v]`.
-    LinkedHashMap,
-    /// `indexmap::map::IndexMap<K, V, RandomState>` -> `{ m: new Map(), a: [] }` storing `[orig_k, v]`.
-    IndexMap,
-    /// `indexmap::set::IndexSet<T, RandomState>` -> `{ m: new Map(), a: [] }` storing `orig_k`.
-    IndexSet,
 }
 
 /// Canonical collection operations lowered to JS `Map` / `Set`.
@@ -118,8 +112,8 @@ fn receiver_access(cx: &LowerCx<'_>) -> Result<(Expr, bool), SemanticDecline> {
     if crate::lower::js::value::is_slot(cx.table, arg0_ty) {
         Ok((
             jsast::index(
-                jsast::member(jsast::id("$native0"), rcgjs_object::ptr::BUF),
-                jsast::member(jsast::id("$native0"), rcgjs_object::ptr::OFF),
+                jsast::member(jsast::id("$native0"), mires_jsast::ptr::BUF),
+                jsast::member(jsast::id("$native0"), mires_jsast::ptr::OFF),
             ),
             false,
         ))
@@ -143,12 +137,6 @@ pub(crate) fn collection_kind_of(
     let desc = table.get(peeled)?;
     if desc.meta.candidate == RepresentationCandidate::BTreeMap {
         Some((NativeCollectionKind::BTreeMap, peeled))
-    } else if desc.meta.candidate == RepresentationCandidate::LinkedHashMap {
-        Some((NativeCollectionKind::LinkedHashMap, peeled))
-    } else if desc.meta.candidate == RepresentationCandidate::IndexMap {
-        Some((NativeCollectionKind::IndexMap, peeled))
-    } else if desc.meta.candidate == RepresentationCandidate::IndexSet {
-        Some((NativeCollectionKind::IndexSet, peeled))
     } else if desc.meta.boundary_kind == BoundaryKind::StdHashMap {
         Some((NativeCollectionKind::StdHashMap, peeled))
     } else if desc.meta.boundary_kind == BoundaryKind::StdHashSet {
@@ -264,143 +252,6 @@ pub(crate) fn value_is_provably_non_undefined(
     }
 }
 
-/// True when dropping `raw_ty` has no user-defined `Drop` side effects under the global allocator.
-/// Extends `drop::element_drop_is_trivially_nonthrowing` to recognize standard `HashMap`/`HashSet`
-/// (with default `RandomState`) and `mires_js::HashMap`/`HashSet`, and checks unpeeled transparent
-/// wrappers so a `#[repr(transparent)]` newtype with `impl Drop` is never misclassified.
-pub(crate) fn value_drop_is_trivially_nonthrowing(
-    table: &TypeTable,
-    interns: &Interns,
-    raw_ty: TypeId,
-) -> bool {
-    let mut visited = BTreeSet::new();
-    value_drop_is_trivially_nonthrowing_inner(table, interns, raw_ty, &mut visited)
-}
-
-fn value_drop_is_trivially_nonthrowing_inner(
-    table: &TypeTable,
-    interns: &Interns,
-    ty: TypeId,
-    visited: &mut BTreeSet<TypeId>,
-) -> bool {
-    if !visited.insert(ty) {
-        return true;
-    }
-    let Some(desc) = table.get(ty) else {
-        return false;
-    };
-    if !desc.layout.needs_drop {
-        return true;
-    }
-    if desc.meta.allocator == AllocatorIdentity::Global {
-        match (&desc.kind, desc.meta.candidate) {
-            (
-                TypeKind::Adt { args, .. },
-                RepresentationCandidate::LinkedHashMap | RepresentationCandidate::IndexMap,
-            ) => {
-                return args.first().is_some_and(|k| {
-                    value_drop_is_trivially_nonthrowing_inner(table, interns, *k, visited)
-                }) && args.get(1).is_some_and(|v| {
-                    value_drop_is_trivially_nonthrowing_inner(table, interns, *v, visited)
-                });
-            }
-            (TypeKind::Adt { args, .. }, RepresentationCandidate::IndexSet) => {
-                return args.first().is_some_and(|t| {
-                    value_drop_is_trivially_nonthrowing_inner(table, interns, *t, visited)
-                });
-            }
-            _ => {}
-        }
-    }
-    if desc.layout.has_own_drop {
-        match &desc.kind {
-            TypeKind::Adt { def, args, .. } => {
-                if desc.meta.allocator == AllocatorIdentity::Global {
-                    match desc.meta.candidate {
-                        RepresentationCandidate::String => return true,
-                        RepresentationCandidate::Vec | RepresentationCandidate::Box => {
-                            return args.first().is_some_and(|inner| {
-                                value_drop_is_trivially_nonthrowing_inner(
-                                    table, interns, *inner, visited,
-                                )
-                            });
-                        }
-                        RepresentationCandidate::BTreeMap => {
-                            return args.first().is_some_and(|k| {
-                                value_drop_is_trivially_nonthrowing_inner(
-                                    table, interns, *k, visited,
-                                )
-                            }) && args.get(1).is_some_and(|v| {
-                                value_drop_is_trivially_nonthrowing_inner(
-                                    table, interns, *v, visited,
-                                )
-                            });
-                        }
-                        RepresentationCandidate::None
-                        | RepresentationCandidate::LinkedHashMap
-                        | RepresentationCandidate::IndexMap
-                        | RepresentationCandidate::IndexSet
-                        | RepresentationCandidate::MapIter
-                        | RepresentationCandidate::StructuralEqEnum => {}
-                    }
-                }
-                match desc.meta.boundary_kind {
-                    BoundaryKind::StdHashMap if args.len() == 3 => {
-                        return is_default_random_state(table, interns, def.crate_id, args[2])
-                            && value_drop_is_trivially_nonthrowing_inner(
-                                table, interns, args[0], visited,
-                            )
-                            && value_drop_is_trivially_nonthrowing_inner(
-                                table, interns, args[1], visited,
-                            );
-                    }
-                    BoundaryKind::StdHashSet if args.len() == 2 => {
-                        return is_default_random_state(table, interns, def.crate_id, args[1])
-                            && value_drop_is_trivially_nonthrowing_inner(
-                                table, interns, args[0], visited,
-                            );
-                    }
-                    BoundaryKind::HostHashMap if args.len() == 2 => {
-                        return value_drop_is_trivially_nonthrowing_inner(
-                            table, interns, args[0], visited,
-                        ) && value_drop_is_trivially_nonthrowing_inner(
-                            table, interns, args[1], visited,
-                        );
-                    }
-                    BoundaryKind::HostHashSet if args.len() == 1 => {
-                        return value_drop_is_trivially_nonthrowing_inner(
-                            table, interns, args[0], visited,
-                        );
-                    }
-                    _ => return false,
-                }
-            }
-            _ => return false,
-        }
-    }
-    if let Some(inner) = desc.js.transparent {
-        return value_drop_is_trivially_nonthrowing_inner(table, interns, inner.ty, visited);
-    }
-    match &desc.kind {
-        TypeKind::Tuple(fields) => fields.iter().all(|field| {
-            value_drop_is_trivially_nonthrowing_inner(table, interns, *field, visited)
-        }),
-        TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
-            value_drop_is_trivially_nonthrowing_inner(table, interns, *element, visited)
-        }
-        TypeKind::Adt {
-            form: NominalForm::Struct | NominalForm::Enum,
-            variants,
-            ..
-        } => variants.iter().all(|variant| {
-            variant.fields.iter().all(|field| {
-                value_drop_is_trivially_nonthrowing_inner(table, interns, field.ty, visited)
-            })
-        }),
-        _ => false,
-    }
-}
-
 /// Returns the raw (unpeeled) value `TypeId` of a map collection, or `None` for a set or invalid
 /// descriptor.
 pub(crate) fn collection_value_ty(
@@ -408,10 +259,7 @@ pub(crate) fn collection_value_ty(
     kind: NativeCollectionKind,
     map_ty: TypeId,
 ) -> Option<TypeId> {
-    if matches!(
-        kind,
-        NativeCollectionKind::StdHashSet | NativeCollectionKind::IndexSet
-    ) {
+    if kind == NativeCollectionKind::StdHashSet {
         return None;
     }
     let desc = table.get(map_ty)?;
@@ -419,26 +267,6 @@ pub(crate) fn collection_value_ty(
         return None;
     };
     args.get(1).copied()
-}
-
-/// Returns the raw (unpeeled) key `TypeId` of a collection, or `None` for an invalid descriptor.
-pub(crate) fn collection_key_ty(table: &TypeTable, map_ty: TypeId) -> Option<TypeId> {
-    let desc = table.get(map_ty)?;
-    let TypeKind::Adt { args, .. } = &desc.kind else {
-        return None;
-    };
-    args.first().copied()
-}
-
-/// Returns `Ok(Some(k_ty))` when dropping keys requires invoking `DropGlue(K)`, or `Ok(None)` when
-/// dropping `K` is trivially nonthrowing.
-pub(crate) fn required_key_drop_ty(
-    table: &TypeTable,
-    interns: &Interns,
-    map_ty: TypeId,
-) -> Option<TypeId> {
-    let raw_k_ty = collection_key_ty(table, map_ty)?;
-    (!value_drop_is_trivially_nonthrowing(table, interns, raw_k_ty)).then_some(raw_k_ty)
 }
 
 /// Returns `Ok(Some(v_ty))` when dropping/clearing this collection requires executing `DropGlue`
@@ -454,30 +282,27 @@ pub(crate) fn required_value_drop_ty(
     let Some(raw_v_ty) = collection_value_ty(table, kind, map_ty) else {
         return Ok(None);
     };
-    if value_drop_is_trivially_nonthrowing(table, interns, raw_v_ty) {
+    if super::drop::element_drop_is_trivially_nonthrowing(table, interns, raw_v_ty) {
         return Ok(None);
     }
     match kind {
         // `BTreeMap` drops entries in sorted key order; custom `Drop` impls can observe that order.
         NativeCollectionKind::BTreeMap => Err(SemanticDecline::ElementHasOwnDrop),
-        // `StdHashMap<K, V, RandomState>` has unspecified drop order; `HostHashMap`,
-        // `LinkedHashMap`, and `IndexMap` preserve exact entry order matching Rust.
-        NativeCollectionKind::StdHashMap
-        | NativeCollectionKind::HostHashMap
-        | NativeCollectionKind::LinkedHashMap
-        | NativeCollectionKind::IndexMap => Ok(Some(raw_v_ty)),
-        NativeCollectionKind::StdHashSet | NativeCollectionKind::IndexSet => Ok(None),
+        // `StdHashMap<K, V, RandomState>` has unspecified drop order; `HostHashMap` preserves
+        // exact entry order matching Rust.
+        NativeCollectionKind::StdHashMap | NativeCollectionKind::HostHashMap => Ok(Some(raw_v_ty)),
+        NativeCollectionKind::StdHashSet => Ok(None),
     }
 }
 
 /// Recorded member paths from a baseline `String` value to its `{ buf, off }` pointer and length.
-pub(super) struct BaselineStringLayout {
-    pub(super) ptr: Vec<String>,
-    pub(super) len: Vec<String>,
+struct BaselineStringLayout {
+    ptr: Vec<String>,
+    len: Vec<String>,
 }
 
 impl BaselineStringLayout {
-    pub(super) fn of(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<Self> {
+    fn of(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<Self> {
         let desc = table.get(ty)?;
         if desc.meta.candidate != RepresentationCandidate::String
             || desc.meta.allocator != AllocatorIdentity::Global
@@ -514,7 +339,7 @@ impl BaselineStringLayout {
         })
     }
 
-    pub(super) fn member(&self, base: Expr, path: &[String]) -> Expr {
+    fn member(&self, base: Expr, path: &[String]) -> Expr {
         path.iter()
             .fold(base, |expr, key| jsast::member(expr, key.clone()))
     }
@@ -630,11 +455,7 @@ enum KeyLowering {
     BaselineString(BaselineStringLayout),
 }
 
-pub(super) fn native_vec_string_field(
-    table: &TypeTable,
-    interns: &Interns,
-    ty: TypeId,
-) -> Option<String> {
+fn native_vec_string_field(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<String> {
     let desc = table.get(ty)?;
     if desc.meta.candidate != RepresentationCandidate::String
         || desc.meta.allocator != AllocatorIdentity::Global
@@ -737,11 +558,6 @@ fn validate_collection_desc<'a>(
                 return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
             }
         }
-        NativeCollectionKind::LinkedHashMap
-        | NativeCollectionKind::IndexMap
-        | NativeCollectionKind::IndexSet => {
-            return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
-        }
     }
     let Some(&k_ty) = args.first() else {
         return Err(SemanticDecline::UnknownElementLayout);
@@ -827,7 +643,7 @@ fn validate_kv<'a>(
     if v_desc.layout.size.is_none() || v_desc.layout.align.is_none() {
         return Err(SemanticDecline::UnknownElementLayout);
     }
-    if !value_drop_is_trivially_nonthrowing(cx.table, cx.interns, raw_v_ty) {
+    if !super::drop::element_drop_is_trivially_nonthrowing(cx.table, cx.interns, raw_v_ty) {
         return Err(SemanticDecline::ElementHasOwnDrop);
     }
     Ok((k_desc, k_kind, raw_v_ty, v_desc))
@@ -1118,8 +934,8 @@ fn emit_key(lowering: &KeyLowering, helpers: &mut BTreeSet<&'static str>) -> (Op
         KeyLowering::SlotDeref => (
             None,
             jsast::index(
-                jsast::member(arg.clone(), rcgjs_object::ptr::BUF),
-                jsast::member(arg, rcgjs_object::ptr::OFF),
+                jsast::member(arg.clone(), mires_jsast::ptr::BUF),
+                jsast::member(arg, mires_jsast::ptr::OFF),
             ),
         ),
         KeyLowering::FatStrRef => {
@@ -1129,9 +945,9 @@ fn emit_key(lowering: &KeyLowering, helpers: &mut BTreeSet<&'static str>) -> (Op
                 jsast::rt_call(
                     "bytes_str",
                     vec![
-                        jsast::member(arg.clone(), rcgjs_object::ptr::BUF),
-                        jsast::member(arg.clone(), rcgjs_object::ptr::OFF),
-                        jsast::member(arg, rcgjs_object::ptr::LEN),
+                        jsast::member(arg.clone(), mires_jsast::ptr::BUF),
+                        jsast::member(arg.clone(), mires_jsast::ptr::OFF),
+                        jsast::member(arg, mires_jsast::ptr::LEN),
                     ],
                 ),
             )
@@ -1141,17 +957,17 @@ fn emit_key(lowering: &KeyLowering, helpers: &mut BTreeSet<&'static str>) -> (Op
             let setup = jsast::const_(
                 "$nms",
                 jsast::index(
-                    jsast::member(arg.clone(), rcgjs_object::ptr::BUF),
-                    jsast::member(arg, rcgjs_object::ptr::OFF),
+                    jsast::member(arg.clone(), mires_jsast::ptr::BUF),
+                    jsast::member(arg, mires_jsast::ptr::OFF),
                 ),
             );
             let s = jsast::id("$nms");
             let expr = jsast::rt_call(
                 "bytes_str",
                 vec![
-                    jsast::member(s.clone(), rcgjs_object::ptr::BUF),
-                    jsast::member(s.clone(), rcgjs_object::ptr::OFF),
-                    jsast::member(s, rcgjs_object::ptr::LEN),
+                    jsast::member(s.clone(), mires_jsast::ptr::BUF),
+                    jsast::member(s.clone(), mires_jsast::ptr::OFF),
+                    jsast::member(s, mires_jsast::ptr::LEN),
                 ],
             );
             (Some(setup), expr)
@@ -1181,8 +997,8 @@ fn emit_key(lowering: &KeyLowering, helpers: &mut BTreeSet<&'static str>) -> (Op
                 jsast::rt_call(
                     "bytes_str",
                     vec![
-                        jsast::member(ptr_expr.clone(), rcgjs_object::ptr::BUF),
-                        jsast::member(ptr_expr, rcgjs_object::ptr::OFF),
+                        jsast::member(ptr_expr.clone(), mires_jsast::ptr::BUF),
+                        jsast::member(ptr_expr, mires_jsast::ptr::OFF),
                         len_expr,
                     ],
                 ),
@@ -1191,50 +1007,14 @@ fn emit_key(lowering: &KeyLowering, helpers: &mut BTreeSet<&'static str>) -> (Op
     }
 }
 
-pub(super) enum ExpectedOptionPayload {
+enum ExpectedOptionPayload {
     Value(TypeId),
-    Ref {
-        pointee: TypeId,
-        mutable: bool,
-    },
-    RefPair {
-        first: TypeId,
-        second: TypeId,
-    },
-    RefMutPair {
-        first: TypeId,
-        second: TypeId,
-    },
-    ValuePair {
-        first: TypeId,
-        second: TypeId,
-    },
-    IndexRefPair {
-        index: TypeId,
-        first: TypeId,
-        second: TypeId,
-    },
-    IndexRefMutPair {
-        index: TypeId,
-        first: TypeId,
-        second: TypeId,
-    },
-    IndexValuePair {
-        index: TypeId,
-        first: TypeId,
-        second: TypeId,
-    },
-    IndexRef {
-        index: TypeId,
-        elem: TypeId,
-    },
-    IndexValue {
-        index: TypeId,
-        elem: TypeId,
-    },
+    Ref { pointee: TypeId, mutable: bool },
+    RefPair { first: TypeId, second: TypeId },
+    ValuePair { first: TypeId, second: TypeId },
 }
 
-pub(super) fn is_shared_ref_to(table: &TypeTable, ty: TypeId, pointee: TypeId) -> bool {
+fn is_shared_ref_to(table: &TypeTable, ty: TypeId, pointee: TypeId) -> bool {
     type_get(table, table.peeled(ty)).is_ok_and(|d| {
         matches!(
             d.kind,
@@ -1246,19 +1026,7 @@ pub(super) fn is_shared_ref_to(table: &TypeTable, ty: TypeId, pointee: TypeId) -
     })
 }
 
-pub(super) fn is_mut_ref_to(table: &TypeTable, ty: TypeId, pointee: TypeId) -> bool {
-    type_get(table, table.peeled(ty)).is_ok_and(|d| {
-        matches!(
-            d.kind,
-            TypeKind::Reference {
-                pointee: p,
-                mutable: true,
-            } if table.peeled(p) == pointee
-        )
-    })
-}
-
-pub(super) fn option_layout_for(
+fn option_layout_for(
     cx: &LowerCx<'_>,
     opt_ty: TypeId,
     expected: ExpectedOptionPayload,
@@ -1314,15 +1082,6 @@ pub(super) fn option_layout_for(
                             _ => false,
                         })
                     }
-                    ExpectedOptionPayload::RefMutPair { first, second } => {
-                        type_get(cx.table, field_ty).is_ok_and(|d| match &d.kind {
-                            TypeKind::Tuple(elems) if elems.len() == 2 => {
-                                is_shared_ref_to(cx.table, elems[0], first)
-                                    && is_mut_ref_to(cx.table, elems[1], second)
-                            }
-                            _ => false,
-                        })
-                    }
                     ExpectedOptionPayload::ValuePair { first, second } => {
                         type_get(cx.table, field_ty).is_ok_and(|d| match &d.kind {
                             TypeKind::Tuple(elems) if elems.len() == 2 => {
@@ -1332,61 +1091,6 @@ pub(super) fn option_layout_for(
                             _ => false,
                         })
                     }
-                    ExpectedOptionPayload::IndexRefPair {
-                        index: idx_ty,
-                        first,
-                        second,
-                    } => type_get(cx.table, field_ty).is_ok_and(|d| match &d.kind {
-                        TypeKind::Tuple(elems) if elems.len() == 3 => {
-                            cx.table.peeled(elems[0]) == idx_ty
-                                && is_shared_ref_to(cx.table, elems[1], first)
-                                && is_shared_ref_to(cx.table, elems[2], second)
-                        }
-                        _ => false,
-                    }),
-                    ExpectedOptionPayload::IndexRefMutPair {
-                        index: idx_ty,
-                        first,
-                        second,
-                    } => type_get(cx.table, field_ty).is_ok_and(|d| match &d.kind {
-                        TypeKind::Tuple(elems) if elems.len() == 3 => {
-                            cx.table.peeled(elems[0]) == idx_ty
-                                && is_shared_ref_to(cx.table, elems[1], first)
-                                && is_mut_ref_to(cx.table, elems[2], second)
-                        }
-                        _ => false,
-                    }),
-                    ExpectedOptionPayload::IndexValuePair {
-                        index: idx_ty,
-                        first,
-                        second,
-                    } => type_get(cx.table, field_ty).is_ok_and(|d| match &d.kind {
-                        TypeKind::Tuple(elems) if elems.len() == 3 => {
-                            cx.table.peeled(elems[0]) == idx_ty
-                                && cx.table.peeled(elems[1]) == first
-                                && cx.table.peeled(elems[2]) == second
-                        }
-                        _ => false,
-                    }),
-                    ExpectedOptionPayload::IndexRef {
-                        index: idx_ty,
-                        elem,
-                    } => type_get(cx.table, field_ty).is_ok_and(|d| match &d.kind {
-                        TypeKind::Tuple(elems) if elems.len() == 2 => {
-                            cx.table.peeled(elems[0]) == idx_ty
-                                && is_shared_ref_to(cx.table, elems[1], elem)
-                        }
-                        _ => false,
-                    }),
-                    ExpectedOptionPayload::IndexValue {
-                        index: idx_ty,
-                        elem,
-                    } => type_get(cx.table, field_ty).is_ok_and(|d| match &d.kind {
-                        TypeKind::Tuple(elems) if elems.len() == 2 => {
-                            cx.table.peeled(elems[0]) == idx_ty && cx.table.peeled(elems[1]) == elem
-                        }
-                        _ => false,
-                    }),
                 };
                 if !matches {
                     return Err(SemanticDecline::WrongReturnType);
@@ -1411,23 +1115,19 @@ pub(super) fn option_layout_for(
     Ok((none_idx, some_idx, some_field))
 }
 
-pub(super) fn option_layout(
+fn option_layout(
     cx: &LowerCx<'_>,
     expected: ExpectedOptionPayload,
 ) -> Result<(u32, u32, String), SemanticDecline> {
     option_layout_for(cx, cx.sig.result, expected)
 }
 
-pub(super) fn none_expr_for(
-    cx: &LowerCx<'_>,
-    opt_ty: TypeId,
-    none_idx: u32,
-) -> Result<Expr, SemanticDecline> {
+fn none_expr_for(cx: &LowerCx<'_>, opt_ty: TypeId, none_idx: u32) -> Result<Expr, SemanticDecline> {
     crate::lower::js::value::enum_value(cx.table, cx.interns, opt_ty, none_idx, vec![])
         .ok_or(SemanticDecline::WrongReturnType)
 }
 
-pub(super) fn some_expr_for(
+fn some_expr_for(
     cx: &LowerCx<'_>,
     opt_ty: TypeId,
     some_idx: u32,
@@ -1444,11 +1144,11 @@ pub(super) fn some_expr_for(
     .ok_or(SemanticDecline::WrongReturnType)
 }
 
-pub(super) fn none_expr(cx: &LowerCx<'_>, none_idx: u32) -> Result<Expr, SemanticDecline> {
+fn none_expr(cx: &LowerCx<'_>, none_idx: u32) -> Result<Expr, SemanticDecline> {
     none_expr_for(cx, cx.sig.result, none_idx)
 }
 
-pub(super) fn some_expr(
+fn some_expr(
     cx: &LowerCx<'_>,
     some_idx: u32,
     some_field: String,
@@ -1457,11 +1157,11 @@ pub(super) fn some_expr(
     some_expr_for(cx, cx.sig.result, some_idx, some_field, payload)
 }
 
-pub(super) fn check_usize_return(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
+fn check_usize_return(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
     check_usize_ty(cx.table, cx.sig.result)
 }
 
-pub(super) fn size_hint_layout(cx: &LowerCx<'_>) -> Result<(TypeId, u32, String), SemanticDecline> {
+fn size_hint_layout(cx: &LowerCx<'_>) -> Result<(TypeId, u32, String), SemanticDecline> {
     let ret = type_get(cx.table, cx.table.peeled(cx.sig.result))?;
     let TypeKind::Tuple(elems) = &ret.kind else {
         return Err(SemanticDecline::WrongReturnType);
@@ -1563,7 +1263,7 @@ fn expected_iter_item_payload(
     }
 }
 
-pub(super) fn check_usize_ty(table: &TypeTable, ty: TypeId) -> Result<(), SemanticDecline> {
+fn check_usize_ty(table: &TypeTable, ty: TypeId) -> Result<(), SemanticDecline> {
     let desc = type_get(table, table.peeled(ty))?;
     let bits = unsigned_bits(desc)?;
     if bits == 0 || bits > 32 {
@@ -1682,12 +1382,10 @@ fn expected_param_count(kind: NativeCollectionKind, op: MapOp) -> u16 {
         | MapOp::Reserve
         | MapOp::ShrinkTo => 2,
         MapOp::Insert => match kind {
-            NativeCollectionKind::StdHashSet | NativeCollectionKind::IndexSet => 2,
+            NativeCollectionKind::StdHashSet => 2,
             NativeCollectionKind::BTreeMap
             | NativeCollectionKind::StdHashMap
-            | NativeCollectionKind::HostHashMap
-            | NativeCollectionKind::LinkedHashMap
-            | NativeCollectionKind::IndexMap => 3,
+            | NativeCollectionKind::HostHashMap => 3,
         },
     }
 }
@@ -2638,7 +2336,7 @@ pub(super) fn btree_map_remove(
     )
 }
 
-pub(super) fn clone_native_str_expr(expr: Expr) -> Expr {
+fn clone_native_str_expr(expr: Expr) -> Expr {
     let s = jsast::member(expr, "s");
     jsast::object_of(vec![("s", s.clone()), ("cap", jsast::member(s, "length"))])
 }

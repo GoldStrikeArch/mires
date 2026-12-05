@@ -238,12 +238,6 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         mires_marker_abi::export::EXPORT_FROM_JS_SECTION => {
                             return Ok(BodySemantic::JsMarshalFromJs);
                         }
-                        mires_marker_abi::export::CODEC_TO_JS_SECTION => {
-                            return Ok(BodySemantic::JsCodecToJs);
-                        }
-                        mires_marker_abi::export::CODEC_FROM_JS_SECTION => {
-                            return Ok(BodySemantic::JsCodecFromJs);
-                        }
                         _ => {}
                     }
                 }

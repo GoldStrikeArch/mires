@@ -187,13 +187,8 @@ fn ensure_from_installed_bundle(
     let (target_arg, target_name, is_json_target) = resolve_target(&spec_path, req.panic)?;
 
     // Fast path: reuse a prebuilt sysroot from `manifest.json` instantaneously (no `rust-src` needed!).
-    let explicit_key = format!(
-        "{}:{}:{}",
-        req.profile.as_str(),
-        req.panic.as_str(),
-        req.panic_fmt.as_str()
-    );
-    let profile_key = format!("{}:{}", req.profile.as_str(), req.panic.as_str());
+    let explicit_key = mires_config::prebuilt_sysroot_key(req.profile, req.panic, req.panic_fmt);
+    let profile_key = mires_config::legacy_prebuilt_sysroot_key(req.profile, req.panic);
     let lookup_entry = if !req.clean {
         manifest
             .prebuilt_sysroots

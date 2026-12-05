@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rcgjs_object::artifact::{
+use mires_jsast::artifact::{
     Artifact, ArtifactKind, ArtifactManifest, Entry, RuntimeRequirement, ARTIFACT_SCHEMA,
 };
 
@@ -117,7 +117,7 @@ pub(super) fn finalize_deployment_manifest(
             }
         }
     }
-    let manifest_path = rcgjs_object::artifact::manifest_path(path);
+    let manifest_path = mires_jsast::artifact::manifest_path(path);
     if let Err(error) = deployment.write(&manifest_path) {
         dcx.err(format!(
             "error writing `{}`: {error}",
@@ -836,13 +836,13 @@ fn artifact_records(
         }
         if item.linkage.exported {
             let export_name = export_name_of(item);
-            if let Some((raw_class_name, _)) = rcgjs_object::dts::parse_class_export(export_name) {
-                if rcgjs_object::dts::parse_default_export(raw_class_name).is_some() {
+            if let Some((raw_class_name, _)) = mires_jsast::dts::parse_class_export(export_name) {
+                if mires_jsast::dts::parse_default_export(raw_class_name).is_some() {
                     program.exports.insert("default".to_owned());
                 } else {
                     program.exports.insert(raw_class_name.to_owned());
                 }
-            } else if rcgjs_object::dts::parse_default_export(export_name).is_some() {
+            } else if mires_jsast::dts::parse_default_export(export_name).is_some() {
                 program.exports.insert("default".to_owned());
             } else {
                 program.exports.insert(
@@ -1089,8 +1089,8 @@ fn export_clause(
             continue;
         }
         let raw_export = export_name_of(item);
-        if let Some((raw_class_name, _)) = rcgjs_object::dts::parse_class_export(raw_export) {
-            if let Some(class_name) = rcgjs_object::dts::parse_default_export(raw_class_name) {
+        if let Some((raw_class_name, _)) = mires_jsast::dts::parse_class_export(raw_export) {
+            if let Some(class_name) = mires_jsast::dts::parse_default_export(raw_class_name) {
                 record_default_export(
                     dcx,
                     &unit.label,
@@ -1101,7 +1101,7 @@ fn export_clause(
             } else {
                 names.insert(raw_class_name);
             }
-        } else if let Some(local_name) = rcgjs_object::dts::parse_default_export(raw_export) {
+        } else if let Some(local_name) = mires_jsast::dts::parse_default_export(raw_export) {
             let exported = item.name.as_str();
             let local_ident = renames.get(exported).map_or(exported, String::as_str);
             record_default_export(
@@ -1427,7 +1427,7 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rcgjs_object::dts::{encode_class_export, encode_default_export, ClassExportOp};
+    use mires_jsast::dts::{encode_class_export, encode_default_export, ClassExportOp};
 
     fn make_exported_fn(name: String, js: String) -> LinkItem {
         LinkItem {

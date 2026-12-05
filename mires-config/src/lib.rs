@@ -1,8 +1,25 @@
-//! Shared configuration enums and toolchain helpers for Mires crates.
+//! Shared configuration enums, validated paths, IPC wire schemas, and toolchain helpers for Mires crates.
 //!
 //! Kept free of heavy default dependencies so `rcgjs-object`, `cargo-mires`, and `mires-build`
-//! share a single source of truth for compiler profiles, module formats, emit-affecting options,
-//! `cfg` validation, environment scrubbing, and (under `feature = "sysroot"`) sysroot digests.
+//! share a single source of truth for compiler profiles, module formats, minification modes,
+//! panic formatting, emit-affecting options, `cfg` validation, safe relative paths, environment
+//! scrubbing, (under `feature = "serde"`) JSON IPC schemas, and (under `feature = "sysroot"`)
+//! sysroot digests and cache keys.
+
+#[cfg(feature = "serde")]
+mod ipc;
+mod path;
+#[cfg(feature = "sysroot")]
+mod sysroot;
+
+#[cfg(feature = "serde")]
+pub use ipc::{BuildJsonOutput, CompileJsonOutput, JsonChunkInfo, IPC_JSON_SCHEMA};
+pub use path::{SafeRelPath, SafeRelPathError};
+#[cfg(feature = "sysroot")]
+pub use sysroot::{
+    collect_rs_files, collect_sorted_patches, compute_sysroot_key, format_sysroot_key_material,
+    mires_crate_digest, patches_digest, sha256_bytes, sha256_file, SysrootKeyInput,
+};
 
 use std::collections::BTreeMap;
 use std::env;
@@ -330,6 +347,129 @@ impl fmt::Display for PanicMode {
     }
 }
 
+/// Panic message formatting mode (`--panic-fmt minimal|full`).
+///
+/// Release profiles default to [`PanicFmt::Minimal`] to eliminate `core::fmt::Formatter`
+/// from stdlib panic paths, while `dev` builds default to [`PanicFmt::Full`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PanicFmt {
+    /// Strip `core::fmt::Formatter` from stdlib panic paths (`--cfg mires_panic_fmt_minimal`).
+    Minimal,
+    /// Preserve full formatted panic messages (e.g. `panic!("{x}")` and `Result::unwrap` payloads).
+    Full,
+}
+
+impl PanicFmt {
+    /// Canonical CLI spelling (`"minimal"` or `"full"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parse a panic formatting mode from its CLI spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "minimal" => Some(Self::Minimal),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Profile default: [`PanicFmt::Full`] in `dev`, [`PanicFmt::Minimal`] in release profiles.
+    #[must_use]
+    pub const fn default_for_profile(profile: Profile) -> Self {
+        match profile {
+            Profile::Dev => Self::Full,
+            Profile::ReleaseSpeed | Profile::ReleaseSize => Self::Minimal,
+        }
+    }
+}
+
+impl fmt::Display for PanicFmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How aggressively emitted JavaScript is minified (`js-minify` / `--minify`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum MinifyMode {
+    /// Readable output with original local and item names.
+    #[default]
+    Off,
+    /// Compact printing and shortened local names; top-level item names are preserved so a
+    /// profile or grep still names Rust items.
+    Locals,
+    /// Compact printing, shortened local names, and link-time item renaming.
+    All,
+}
+
+impl MinifyMode {
+    /// Canonical CLI and backend spelling (`"off"`, `"locals"`, or `"on"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Locals => "locals",
+            Self::All => "on",
+        }
+    }
+
+    /// Parse a minification mode from its CLI or backend spelling (`"off"`, `"locals"`, or `"on"`).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "locals" => Some(Self::Locals),
+            "on" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// Whether compact printing and local minification are active.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether link-time item renaming is also active.
+    #[must_use]
+    pub const fn renames_items(self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
+impl fmt::Display for MinifyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Canonical prebuilt sysroot manifest key including explicit panic formatting
+/// (`"<profile>:<panic>:<panic_fmt>"`).
+#[must_use]
+pub fn prebuilt_sysroot_key(profile: Profile, panic: PanicMode, panic_fmt: PanicFmt) -> String {
+    format!(
+        "{}:{}:{}",
+        profile.as_str(),
+        panic.as_str(),
+        panic_fmt.as_str()
+    )
+}
+
+/// Legacy prebuilt sysroot manifest key omitting the profile-default panic formatting
+/// (`"<profile>:<panic>"`).
+#[must_use]
+pub fn legacy_prebuilt_sysroot_key(profile: Profile, panic: PanicMode) -> String {
+    format!("{}:{}", profile.as_str(), panic.as_str())
+}
+
 /// Backend `-Cllvm-args` option keys that can change what an emitted object file contains.
 ///
 /// Must stay in lockstep with `scripts/sysroot-cache.sh`'s `jsc_normalize_emit_args`.
@@ -491,168 +631,6 @@ pub fn parse_toolchain_channel(toml: &str) -> Option<String> {
     None
 }
 
-#[cfg(feature = "sysroot")]
-mod sysroot {
-    use std::fmt::Write as _;
-    use std::fs::{self, File};
-    use std::io;
-    use std::path::{Path, PathBuf};
-
-    use sha2::{Digest, Sha256};
-
-    /// Compute the lowercase hexadecimal SHA-256 digest of `bytes`.
-    #[must_use]
-    pub fn sha256_bytes(bytes: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        format!("{:x}", hasher.finalize())
-    }
-
-    /// Compute the lowercase hexadecimal SHA-256 digest of a file on disk.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error description if the file cannot be opened or read.
-    pub fn sha256_file(path: &Path) -> Result<String, String> {
-        let mut file = File::open(path)
-            .map_err(|err| format!("failed to open `{}` for hashing: {err}", path.display()))?;
-        let mut hasher = Sha256::new();
-        io::copy(&mut file, &mut hasher)
-            .map_err(|err| format!("failed to read `{}` for hashing: {err}", path.display()))?;
-        Ok(format!("{:x}", hasher.finalize()))
-    }
-
-    /// Recursively collect every `.rs` regular file under `dir` as `(relative_path, full_path)`
-    /// pairs prefixed with `prefix` using `/` separators.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error description if `dir` (or a subdirectory) cannot be read.
-    pub fn collect_rs_files(
-        prefix: &str,
-        dir: &Path,
-        out: &mut Vec<(String, PathBuf)>,
-    ) -> Result<(), String> {
-        let entries = fs::read_dir(dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let rel = format!("{prefix}/{name}");
-            if file_type.is_dir() {
-                collect_rs_files(&rel, &path, out)?;
-            } else if file_type.is_file() && name.ends_with(".rs") {
-                out.push((rel, path));
-            }
-        }
-        Ok(())
-    }
-
-    /// Collect every non-hidden `*.patch` regular file directly inside `dir`, sorted
-    /// lexicographically by filename.
-    ///
-    /// Returns an empty list if `dir` is not an existing directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error description if `dir` exists as a directory but cannot be read.
-    pub fn collect_sorted_patches(dir: &Path) -> Result<Vec<PathBuf>, String> {
-        if !dir.is_dir() {
-            return Ok(Vec::new());
-        }
-        let mut patches: Vec<(String, PathBuf)> = Vec::new();
-        let entries = fs::read_dir(dir).map_err(|err| {
-            format!(
-                "failed to read patches directory `{}`: {err}",
-                dir.display()
-            )
-        })?;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !name.ends_with(".patch") {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_file() {
-                patches.push((name, path));
-            }
-        }
-        patches.sort_by(|(a, _), (b, _)| a.cmp(b));
-        Ok(patches.into_iter().map(|(_, p)| p).collect())
-    }
-
-    /// Compute the SHA-256 digest of every non-hidden `*.patch` regular file directly inside
-    /// `dir`, matching `scripts/sysroot-cache.sh`'s `jsc_patches_digest`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error description if `dir` cannot be read, a patch filename is non-UTF-8, or a
-    /// patch file cannot be read for hashing.
-    pub fn patches_digest(dir: &Path) -> Result<String, String> {
-        let patches = collect_sorted_patches(dir)?;
-        if patches.is_empty() {
-            return Ok(sha256_bytes(b"none\n"));
-        }
-        let mut material = String::new();
-        for path in patches {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| format!("non-UTF-8 patch filename `{}`", path.display()))?;
-            let digest = sha256_file(&path)?;
-            let _ = writeln!(material, "{name} {digest}");
-        }
-        Ok(sha256_bytes(material.as_bytes()))
-    }
-
-    /// Compute the SHA-256 digest of `<sources_root>/<dir_name>/Cargo.toml` and every `.rs` file
-    /// under `<sources_root>/<dir_name>/src/`, matching `scripts/sysroot-cache.sh`'s
-    /// `jsc_mires_std_digest` / `jsc_mires_test_digest`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error description if any manifest, source directory, or `.rs` file cannot be
-    /// read.
-    pub fn mires_crate_digest(sources_root: &Path, dir_name: &str) -> Result<String, String> {
-        let dir = sources_root.join(dir_name);
-        let mut material = String::new();
-        let mut found = false;
-
-        let manifest = dir.join("Cargo.toml");
-        if manifest.is_file() {
-            found = true;
-            let digest = sha256_file(&manifest)?;
-            let _ = writeln!(material, "Cargo.toml {digest}");
-        }
-
-        let src_dir = dir.join("src");
-        if src_dir.is_dir() {
-            let mut sources = Vec::new();
-            collect_rs_files("src", &src_dir, &mut sources)?;
-            sources.sort_by(|(a, _), (b, _)| a.cmp(b));
-            for (rel, path) in sources {
-                found = true;
-                let digest = sha256_file(&path)?;
-                let _ = writeln!(material, "{rel} {digest}");
-            }
-        }
-
-        if !found {
-            material.push_str("none\n");
-        }
-        Ok(sha256_bytes(material.as_bytes()))
-    }
-}
-
-#[cfg(feature = "sysroot")]
-pub use sysroot::{
-    collect_rs_files, collect_sorted_patches, mires_crate_digest, patches_digest, sha256_bytes,
-    sha256_file,
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,6 +738,46 @@ mod tests {
         );
         assert_eq!(PanicMode::parse_env(Some("abort")), Some(PanicMode::Abort));
         assert_eq!(PanicMode::parse_env(Some("Unwind")), None);
+
+        assert_eq!(PanicFmt::Minimal.as_str(), "minimal");
+        assert_eq!(PanicFmt::Minimal.to_string(), "minimal");
+        assert_eq!(PanicFmt::Full.as_str(), "full");
+        assert_eq!(PanicFmt::Full.to_string(), "full");
+        assert_eq!(PanicFmt::parse("minimal"), Some(PanicFmt::Minimal));
+        assert_eq!(PanicFmt::parse("full"), Some(PanicFmt::Full));
+        assert_eq!(PanicFmt::parse("other"), None);
+        assert_eq!(PanicFmt::default_for_profile(Profile::Dev), PanicFmt::Full);
+        assert_eq!(
+            PanicFmt::default_for_profile(Profile::ReleaseSpeed),
+            PanicFmt::Minimal
+        );
+        assert_eq!(
+            PanicFmt::default_for_profile(Profile::ReleaseSize),
+            PanicFmt::Minimal
+        );
+
+        assert_eq!(MinifyMode::default(), MinifyMode::Off);
+        for (mode, name, enabled, renames) in [
+            (MinifyMode::Off, "off", false, false),
+            (MinifyMode::Locals, "locals", true, false),
+            (MinifyMode::All, "on", true, true),
+        ] {
+            assert_eq!(mode.as_str(), name);
+            assert_eq!(mode.to_string(), name);
+            assert_eq!(mode.is_enabled(), enabled);
+            assert_eq!(mode.renames_items(), renames);
+            assert_eq!(MinifyMode::parse(name), Some(mode));
+        }
+        assert_eq!(MinifyMode::parse("ultra"), None);
+
+        assert_eq!(
+            prebuilt_sysroot_key(Profile::ReleaseSpeed, PanicMode::Abort, PanicFmt::Minimal),
+            "release-speed:abort:minimal"
+        );
+        assert_eq!(
+            legacy_prebuilt_sysroot_key(Profile::Dev, PanicMode::Unwind),
+            "dev:unwind"
+        );
     }
 
     #[test]
@@ -963,9 +981,89 @@ profile = \"minimal\"
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(feature = "sysroot")]
+    #[test]
+    fn sysroot_key_material_encodes_unwind_and_minimal_panic_fmt() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "mires-config-key-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("targets")).unwrap();
+        let dylib = root.join("libbackend.dylib");
+        let spec = root.join("targets/mires32-unwind.json");
+        fs::write(&dylib, b"backend-bytes").unwrap();
+        fs::write(&spec, b"{\"arch\":\"wasm32\"}").unwrap();
+
+        let abort_full = format_sysroot_key_material(
+            &SysrootKeyInput {
+                sources_root: &root,
+                dylib_path: &dylib,
+                channel: "nightly-2026-07-27",
+                panic: PanicMode::Abort,
+                panic_fmt: PanicFmt::Full,
+                target_spec: None,
+                emit_args_raw: "js-profile=dev",
+                rust_opt_level: None,
+            },
+            "rustc 1.90.0-nightly",
+        )
+        .unwrap();
+        assert!(abort_full.contains("cache-format=1\n"));
+        assert!(abort_full.contains("target=wasm32-unknown-unknown\n"));
+        assert!(abort_full.contains("rust-opt=default\n"));
+        assert!(!abort_full.contains("panic=unwind"));
+        assert!(!abort_full.contains("panic-fmt=minimal"));
+
+        let unwind_minimal = format_sysroot_key_material(
+            &SysrootKeyInput {
+                sources_root: &root,
+                dylib_path: &dylib,
+                channel: "nightly-2026-07-27",
+                panic: PanicMode::Unwind,
+                panic_fmt: PanicFmt::Minimal,
+                target_spec: Some(&spec),
+                emit_args_raw: "js-profile=release-speed",
+                rust_opt_level: Some("3"),
+            },
+            "rustc 1.90.0-nightly",
+        )
+        .unwrap();
+        assert!(unwind_minimal.contains("target=mires32-unwind\n"));
+        assert!(unwind_minimal.contains("rust-opt=3\n"));
+        assert!(unwind_minimal.contains("panic=unwind\n"));
+        assert!(unwind_minimal.contains("target-spec="));
+        assert!(unwind_minimal.contains("unwind-patches="));
+        assert!(unwind_minimal.contains("panic-fmt=minimal\n"));
+
+        let k1 = compute_sysroot_key(
+            &SysrootKeyInput {
+                sources_root: &root,
+                dylib_path: &dylib,
+                channel: "nightly-2026-07-27",
+                panic: PanicMode::Abort,
+                panic_fmt: PanicFmt::Full,
+                target_spec: None,
+                emit_args_raw: "",
+                rust_opt_level: None,
+            },
+            "rustc 1.90.0-nightly",
+        )
+        .unwrap();
+        assert_eq!(k1.len(), 64);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(feature = "serde")]
     #[test]
-    fn config_enums_implement_serde_traits() {
+    fn config_enums_and_ipc_structs_implement_serde_traits() {
         fn assert_serde<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
 
         assert_serde::<Profile>();
@@ -974,5 +1072,12 @@ profile = \"minimal\"
         assert_serde::<DiscoverChunks>();
         assert_serde::<ChunkExt>();
         assert_serde::<PanicMode>();
+        assert_serde::<PanicFmt>();
+        assert_serde::<MinifyMode>();
+        assert_serde::<SafeRelPath>();
+        assert_serde::<JsonChunkInfo>();
+        assert_serde::<BuildJsonOutput>();
+        assert_serde::<CompileJsonOutput>();
+        assert_eq!(IPC_JSON_SCHEMA, 1);
     }
 }

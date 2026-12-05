@@ -1,0 +1,1455 @@
+//! Pure-Rust package entry resolution (`package.json`, `node_modules/`, `@types/`) and
+//! multi-file TypeScript `.d.ts` dependency graph loader with scope-aware merging.
+//!
+//! Zero external dependencies, `#![forbid(unsafe_code)]`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
+
+use crate::ast::{
+    DtsFile, DtsItem, TsClass, TsExportDirective, TsImport, TsNamespace, TsType, TsTypeAlias,
+    TsTypeParam, TsTypeRef,
+};
+use crate::emit::collect_item_type_refs;
+use crate::{infer_module_specifier, lexer, parser, BindgenError};
+
+/// Resolved `.d.ts` entry point and inferred ES module specifier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedEntry {
+    /// Path on disk to the resolved `.d.ts` / `.d.mts` / `.d.cts` file.
+    pub dts_path: PathBuf,
+    /// Inferred ES module specifier (e.g. `"marked"`, `"@scope/pkg"`, `"minisearch/SearchableMap"`).
+    pub inferred_module: Option<String>,
+}
+
+/// Resolves a CLI/API input — a `.d.ts` file path, a package directory, or a bare npm package
+/// specifier (`marked`, `@scope/pkg`, `pkg/subpath`) — relative to the current working directory.
+pub fn resolve_entry_point(input: &str) -> Result<ResolvedEntry, BindgenError> {
+    let cwd = std::env::current_dir().map_err(|source| BindgenError::Io {
+        path: PathBuf::from("."),
+        source,
+    })?;
+    resolve_entry_point_from(input, &cwd)
+}
+
+/// Resolves an input (file path, package directory, or bare npm package specifier) using `cwd` as
+/// the starting directory for relative paths and upward `node_modules/` lookup.
+pub fn resolve_entry_point_from(input: &str, cwd: &Path) -> Result<ResolvedEntry, BindgenError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(BindgenError::Resolve {
+            message: "empty bindgen input specifier".to_owned(),
+        });
+    }
+
+    let raw_path = Path::new(trimmed);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        cwd.join(raw_path)
+    };
+
+    if candidate.is_file() {
+        let inferred_module = infer_module_specifier(&candidate);
+        return Ok(ResolvedEntry {
+            dts_path: candidate,
+            inferred_module,
+        });
+    }
+
+    if candidate.is_dir() {
+        if let Some(dts_path) = resolve_package_dir_entry(&candidate, None) {
+            let inferred_module =
+                infer_module_specifier(&candidate).or_else(|| infer_module_specifier(&dts_path));
+            return Ok(ResolvedEntry {
+                dts_path,
+                inferred_module,
+            });
+        }
+        return Err(BindgenError::Resolve {
+            message: format!(
+                "no TypeScript declaration entry found in directory `{}`",
+                candidate.display()
+            ),
+        });
+    }
+
+    // Explicit filesystem path or `.d.*ts` filename that does not exist on disk -> IO error.
+    if looks_like_file_path(trimmed) {
+        let err = std::fs::metadata(&candidate)
+            .err()
+            .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        return Err(BindgenError::Io {
+            path: raw_path.to_path_buf(),
+            source: err,
+        });
+    }
+
+    // Bare npm package specifier (`marked`, `@scope/pkg`, `pkg/subpath`, `@scope/pkg/subpath`).
+    let Some((pkg_name, subpath)) = parse_bare_package_specifier(trimmed) else {
+        return Err(BindgenError::Resolve {
+            message: format!("invalid package specifier `{trimmed}`"),
+        });
+    };
+    let dt_name = to_definitely_typed_dir(&pkg_name);
+
+    for ancestor in cwd.ancestors() {
+        let nm = ancestor.join("node_modules");
+        if !nm.is_dir() {
+            continue;
+        }
+        let pkg_dir = nm.join(&pkg_name);
+        if pkg_dir.is_dir() {
+            if let Some(dts_path) = resolve_package_dir_entry(&pkg_dir, subpath.as_deref()) {
+                return Ok(ResolvedEntry {
+                    dts_path,
+                    inferred_module: Some(trimmed.to_owned()),
+                });
+            }
+        }
+        let dt_dir = nm.join("@types").join(&dt_name);
+        if dt_dir.is_dir() {
+            if let Some(dts_path) = resolve_package_dir_entry(&dt_dir, subpath.as_deref()) {
+                return Ok(ResolvedEntry {
+                    dts_path,
+                    inferred_module: Some(trimmed.to_owned()),
+                });
+            }
+        }
+    }
+
+    Err(BindgenError::Resolve {
+        message: format!(
+            "could not resolve package `{trimmed}` from `{}` (checked `node_modules/{pkg_name}` \
+             and `node_modules/@types/{dt_name}`)",
+            cwd.display()
+        ),
+    })
+}
+
+fn looks_like_file_path(s: &str) -> bool {
+    s.starts_with('.')
+        || s.starts_with('/')
+        || s.starts_with('\\')
+        || s.ends_with(".d.ts")
+        || s.ends_with(".d.mts")
+        || s.ends_with(".d.cts")
+        || (s.len() >= 2 && s.as_bytes()[1] == b':')
+}
+
+fn parse_bare_package_specifier(spec: &str) -> Option<(String, Option<String>)> {
+    let spec = spec.trim_end_matches('/');
+    if spec.is_empty() {
+        return None;
+    }
+    if spec.starts_with('@') {
+        let mut parts = spec.splitn(3, '/');
+        let scope = parts.next()?;
+        let pkg = parts.next()?;
+        if scope.len() <= 1 || pkg.is_empty() {
+            return None;
+        }
+        let name = format!("{scope}/{pkg}");
+        let sub = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        Some((name, sub))
+    } else {
+        let mut parts = spec.splitn(2, '/');
+        let pkg = parts.next()?;
+        if pkg.is_empty() {
+            return None;
+        }
+        let sub = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        Some((pkg.to_owned(), sub))
+    }
+}
+
+fn to_definitely_typed_dir(pkg_name: &str) -> String {
+    if let Some(rest) = pkg_name.strip_prefix('@') {
+        if let Some((scope, pkg)) = rest.split_once('/') {
+            return format!("{scope}__{pkg}");
+        }
+    }
+    pkg_name.to_owned()
+}
+
+/// Discovers the TypeScript declaration entry inside a package directory using `package.json`
+/// (`"exports"` -> `"types"` -> `"typings"` -> `"module"` -> `"main"` -> `index.d.*ts`).
+pub(crate) fn resolve_package_dir_entry(pkg_dir: &Path, subpath: Option<&str>) -> Option<PathBuf> {
+    let pkg_json_path = pkg_dir.join("package.json");
+    if let Ok(contents) = std::fs::read_to_string(&pkg_json_path) {
+        if let Some(JsonValue::Object(root)) = parse_json(&contents) {
+            if let Some(exports_val) = json_obj_get(&root, "exports") {
+                if let Some(found) = resolve_from_exports(pkg_dir, exports_val, subpath) {
+                    return Some(found);
+                }
+            }
+
+            if let Some(sub) = subpath {
+                if let Some(found) = resolve_relative_dts_in_dir(pkg_dir, sub) {
+                    return Some(found);
+                }
+                return None;
+            }
+
+            for key in ["types", "typings"] {
+                if let Some(JsonValue::String(rel)) = json_obj_get(&root, key) {
+                    if let Some(found) = resolve_dts_or_dir(pkg_dir, rel) {
+                        return Some(found);
+                    }
+                }
+            }
+
+            for key in ["module", "main"] {
+                if let Some(JsonValue::String(rel)) = json_obj_get(&root, key) {
+                    if let Some(found) = resolve_target_to_dts(pkg_dir, rel) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(sub) = subpath {
+        return resolve_relative_dts_in_dir(pkg_dir, sub);
+    }
+
+    for index_name in ["index.d.ts", "index.d.mts", "index.d.cts"] {
+        let candidate = pkg_dir.join(index_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_from_exports(
+    pkg_dir: &Path,
+    exports_val: &JsonValue,
+    subpath: Option<&str>,
+) -> Option<PathBuf> {
+    match exports_val {
+        JsonValue::String(rel) => {
+            if subpath.is_none() {
+                resolve_target_to_dts(pkg_dir, rel)
+            } else {
+                None
+            }
+        }
+        JsonValue::Array(_) => {
+            if subpath.is_none() {
+                resolve_exports_condition(pkg_dir, exports_val, None)
+            } else {
+                None
+            }
+        }
+        JsonValue::Object(entries) => {
+            let is_subpath_map = entries.iter().any(|(k, _)| k.starts_with('.'));
+            if !is_subpath_map {
+                return if subpath.is_none() {
+                    resolve_exports_condition(pkg_dir, exports_val, None)
+                } else {
+                    None
+                };
+            }
+
+            let export_key = match subpath {
+                None => ".".to_owned(),
+                Some(sub) => format!("./{}", sub.trim_start_matches("./")),
+            };
+
+            if let Some(val) = json_obj_get(entries, &export_key) {
+                if let Some(found) = resolve_exports_condition(pkg_dir, val, None) {
+                    return Some(found);
+                }
+            }
+
+            // Simple wildcard export keys such as `"./*"` or `"./dist/*"`.
+            for (pattern, val) in entries {
+                if let Some(matched) = match_export_wildcard(pattern, &export_key) {
+                    if let Some(found) = resolve_exports_condition(pkg_dir, val, Some(matched)) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn match_export_wildcard<'a>(pattern: &str, key: &'a str) -> Option<&'a str> {
+    let (prefix, suffix) = pattern.split_once('*')?;
+    let rest = key.strip_prefix(prefix)?;
+    let middle = rest.strip_suffix(suffix)?;
+    if middle.is_empty() {
+        None
+    } else {
+        Some(middle)
+    }
+}
+
+fn resolve_exports_condition(
+    pkg_dir: &Path,
+    val: &JsonValue,
+    wildcard_sub: Option<&str>,
+) -> Option<PathBuf> {
+    match val {
+        JsonValue::String(rel) => {
+            let expanded = match wildcard_sub {
+                Some(sub) => rel.replace('*', sub),
+                None => rel.clone(),
+            };
+            resolve_target_to_dts(pkg_dir, &expanded)
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                if let Some(found) = resolve_exports_condition(pkg_dir, item, wildcard_sub) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        JsonValue::Object(conds) => {
+            const PRIORITY: &[&str] = &["types", "import", "default", "node", "browser", "require"];
+            for key in PRIORITY {
+                if let Some(inner) = json_obj_get(conds, key) {
+                    if let Some(found) = resolve_exports_condition(pkg_dir, inner, wildcard_sub) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn resolve_dts_or_dir(base_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let cleaned = rel.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let joined = base_dir.join(cleaned);
+    if joined.is_file() && is_dts_path(&joined) {
+        return Some(joined);
+    }
+    resolve_relative_dts_in_dir(base_dir, cleaned)
+}
+
+fn resolve_target_to_dts(base_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let cleaned = rel.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    resolve_relative_dts_in_dir(base_dir, cleaned)
+}
+
+fn is_dts_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts")
+}
+
+/// Resolves a relative specifier (`./foo.js`, `./foo`, `../types`, `extra.d.ts`) from `base_dir`
+/// to an existing `.d.ts` / `.d.mts` / `.d.cts` file on disk.
+pub(crate) fn resolve_relative_dts_in_dir(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
+    let trimmed = specifier.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = base_dir.join(trimmed);
+
+    // 1. Direct `.d.ts` / `.d.mts` / `.d.cts` hit.
+    if is_dts_path(&raw) && raw.is_file() {
+        return Some(raw);
+    }
+
+    // 2. TypeScript ESM extension swapping (`.mjs` -> `.d.mts`, `.cjs` -> `.d.cts`, `.js` -> `.d.ts`, etc.).
+    let swap_candidates: &[(&str, &[&str])] = &[
+        (".mjs", &[".d.mts", ".d.ts"]),
+        (".mts", &[".d.mts", ".d.ts"]),
+        (".cjs", &[".d.cts", ".d.ts"]),
+        (".cts", &[".d.cts", ".d.ts"]),
+        (".js", &[".d.ts", ".d.mts", ".d.cts"]),
+        (".jsx", &[".d.ts", ".d.mts", ".d.cts"]),
+        (".ts", &[".d.ts", ".d.mts", ".d.cts"]),
+        (".tsx", &[".d.ts", ".d.mts", ".d.cts"]),
+    ];
+    for (src_ext, dts_exts) in swap_candidates {
+        if let Some(stem) = trimmed.strip_suffix(src_ext) {
+            for dts_ext in *dts_exts {
+                let candidate = base_dir.join(format!("{stem}{dts_ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            return None;
+        }
+    }
+
+    // 3. Extensionless specifier: try `<spec>.d.ts`, `<spec>.d.mts`, `<spec>.d.cts`.
+    for ext in [".d.ts", ".d.mts", ".d.cts"] {
+        let candidate = base_dir.join(format!("{trimmed}{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    // 4. Directory index: `<spec>/index.d.ts`, `<spec>/index.d.mts`, `<spec>/index.d.cts`.
+    if raw.is_dir() {
+        for index_name in ["index.d.ts", "index.d.mts", "index.d.cts"] {
+            let candidate = raw.join(index_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_relative_specifier(spec: &str) -> bool {
+    spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".."
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+// ============================================================================
+// Multi-file `.d.ts` graph loading & scope-aware merging
+// ============================================================================
+
+/// Loads `entry_path`, optionally follows relative imports/re-exports/triple-slash references,
+/// and returns one scope-merged [`DtsFile`] ready for code generation.
+pub(crate) fn load_and_merge_file(
+    entry_path: &Path,
+    follow_imports: bool,
+) -> Result<DtsFile, BindgenError> {
+    if !follow_imports {
+        let mut parsed = read_and_parse_dts(entry_path)?;
+        apply_single_file_export_directives(&mut parsed);
+        return Ok(parsed);
+    }
+
+    let mut loader = GraphLoader::default();
+    let entry_canon = canonicalize_or_normalize(entry_path);
+    loader.load_recursive(entry_path, &entry_canon)?;
+
+    // Single-file fast path when no relative sub-files were pulled in.
+    if loader.files.len() <= 1 {
+        let mut entry = loader
+            .files
+            .remove(&entry_canon)
+            .expect("entry file was loaded");
+        entry.warnings.extend(loader.warnings);
+        apply_single_file_export_directives(&mut entry);
+        return Ok(entry);
+    }
+
+    let merger = GraphMerger {
+        files: &loader.files,
+    };
+    let mut merged = merger.merge(&entry_canon);
+    merged.warnings.extend(loader.warnings);
+    Ok(merged)
+}
+
+fn read_and_parse_dts(path: &Path) -> Result<DtsFile, BindgenError> {
+    let source = std::fs::read_to_string(path).map_err(|source| BindgenError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let (tokens, references) = lexer::lex_with_directives(&source)?;
+    Ok(parser::parse_with_directives(tokens, references)?)
+}
+
+/// Applies local export directives (`export default Foo`, `export = Foo`, `export { Foo as default }`,
+/// `export { foo as bar }`) to a single parsed [`DtsFile`].
+pub(crate) fn apply_single_file_export_directives(file: &mut DtsFile) {
+    let mut default_targets: HashSet<String> = HashSet::new();
+    let mut renamed_exports: Vec<(String, String)> = Vec::new();
+
+    for exp in &file.exports {
+        match exp {
+            TsExportDirective::DefaultIdent(name) | TsExportDirective::ExportEquals(name) => {
+                default_targets.insert(name.clone());
+            }
+            TsExportDirective::LocalNamed { bindings, .. } => {
+                for b in bindings {
+                    if b.alias == "default" {
+                        default_targets.insert(b.source_name.clone());
+                    } else if b.alias != b.source_name {
+                        renamed_exports.push((b.source_name.clone(), b.alias.clone()));
+                    }
+                }
+            }
+            TsExportDirective::StarFrom { .. }
+            | TsExportDirective::NamespaceFrom { .. }
+            | TsExportDirective::NamedFrom { .. }
+            | TsExportDirective::AsNamespace(_) => {}
+        }
+    }
+
+    if !default_targets.is_empty() {
+        for item in &mut file.items {
+            if let Some(name) = item.name().map(str::to_owned) {
+                if default_targets.contains(&name) {
+                    set_item_default_export(item);
+                }
+            }
+        }
+    }
+
+    if !renamed_exports.is_empty() {
+        let mut extras = Vec::new();
+        for (src, alias) in renamed_exports {
+            for item in &file.items {
+                if item.name() == Some(src.as_str()) {
+                    if let Some(renamed) = clone_item_with_export_alias(item, &alias) {
+                        extras.push(renamed);
+                    }
+                }
+            }
+        }
+        file.items.extend(extras);
+    }
+}
+
+#[derive(Default)]
+struct GraphLoader {
+    files: HashMap<PathBuf, DtsFile>,
+    visited: HashSet<PathBuf>,
+    warnings: Vec<String>,
+}
+
+impl GraphLoader {
+    fn load_recursive(&mut self, orig_path: &Path, canon_path: &Path) -> Result<(), BindgenError> {
+        if !self.visited.insert(canon_path.to_path_buf()) {
+            return Ok(());
+        }
+
+        let parsed = read_and_parse_dts(orig_path)?;
+        let base_dir = orig_path.parent().unwrap_or_else(|| Path::new("."));
+
+        // Collect all relative targets before inserting `parsed` into `self.files`.
+        let mut next_targets: Vec<(String, bool)> = Vec::new();
+        for ref_path in &parsed.references {
+            if !Path::new(ref_path).is_absolute() {
+                next_targets.push((ref_path.clone(), true));
+            }
+        }
+        for imp in &parsed.imports {
+            let spec = match imp {
+                TsImport::SideEffect { specifier }
+                | TsImport::Clause { specifier, .. }
+                | TsImport::EqualsRequire { specifier, .. } => specifier,
+            };
+            if is_relative_specifier(spec) {
+                next_targets.push((spec.clone(), false));
+            }
+        }
+        for exp in &parsed.exports {
+            let spec = match exp {
+                TsExportDirective::StarFrom { specifier, .. }
+                | TsExportDirective::NamespaceFrom { specifier, .. }
+                | TsExportDirective::NamedFrom { specifier, .. } => Some(specifier),
+                TsExportDirective::LocalNamed { .. }
+                | TsExportDirective::DefaultIdent(_)
+                | TsExportDirective::ExportEquals(_)
+                | TsExportDirective::AsNamespace(_) => None,
+            };
+            if let Some(spec) = spec {
+                if is_relative_specifier(spec) {
+                    next_targets.push((spec.clone(), false));
+                }
+            }
+        }
+
+        self.files.insert(canon_path.to_path_buf(), parsed);
+
+        for (spec, is_ref) in next_targets {
+            if let Some(target_path) = resolve_relative_dts_in_dir(base_dir, &spec) {
+                let target_canon = canonicalize_or_normalize(&target_path);
+                self.load_recursive(&target_path, &target_canon)?;
+            } else if !spec.ends_with(".json")
+                && !spec.ends_with(".css")
+                && !spec.ends_with(".wasm")
+            {
+                let kind = if is_ref {
+                    "/// <reference path>"
+                } else {
+                    "relative import/export"
+                };
+                self.warnings.push(format!(
+                    "could not resolve {kind} `{spec}` from `{}`",
+                    orig_path.display()
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+struct GraphMerger<'a> {
+    files: &'a HashMap<PathBuf, DtsFile>,
+}
+
+impl<'a> GraphMerger<'a> {
+    fn merge(&self, entry_canon: &Path) -> DtsFile {
+        let mut active_stack = HashSet::new();
+        let public_items = self.collect_module_exports(entry_canon, &mut active_stack);
+
+        // Gather all warnings across loaded files in deterministic order.
+        let mut warnings = Vec::new();
+        if let Some(entry_file) = self.files.get(entry_canon) {
+            warnings.extend(entry_file.warnings.iter().cloned());
+        }
+        for (path, file) in self.files {
+            if path != entry_canon {
+                warnings.extend(file.warnings.iter().cloned());
+            }
+        }
+
+        // Build supporting type pool (never functions or constants from non-re-exported files!).
+        let supporting_pool = self.build_supporting_type_pool(entry_canon);
+
+        // Track type names already emitted in `public_items`.
+        let mut defined_public_types: HashSet<String> = HashSet::new();
+        for item in &public_items {
+            if is_type_declaration(item) {
+                if let Some(name) = item.name() {
+                    defined_public_types.insert(name.to_owned());
+                }
+            }
+        }
+
+        // Transitive dependency closure over referenced types starting from `public_items`.
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut visited_names: HashSet<String> = HashSet::new();
+        for item in &public_items {
+            let mut refs = Vec::new();
+            collect_item_type_refs(item, &mut refs);
+            for r in refs {
+                if visited_names.insert(r.clone()) {
+                    queue.push_back(r);
+                }
+            }
+        }
+
+        let mut needed_supporting: Vec<DtsItem> = Vec::new();
+        let mut emitted_supporting_names: HashSet<String> = HashSet::new();
+        while let Some(name) = queue.pop_front() {
+            if defined_public_types.contains(&name)
+                || !emitted_supporting_names.insert(name.clone())
+            {
+                continue;
+            }
+            if let Some(items) = supporting_pool.get(&name) {
+                for item in items {
+                    let mut refs = Vec::new();
+                    collect_item_type_refs(item, &mut refs);
+                    for dep in refs {
+                        if visited_names.insert(dep.clone()) {
+                            queue.push_back(dep);
+                        }
+                    }
+                    needed_supporting.push(item.clone());
+                }
+            }
+        }
+
+        let mut merged_items = public_items;
+        merged_items.extend(needed_supporting);
+
+        DtsFile {
+            items: merged_items,
+            imports: Vec::new(),
+            exports: Vec::new(),
+            references: Vec::new(),
+            warnings,
+        }
+    }
+
+    fn resolve_target(&self, from_file: &Path, specifier: &str) -> Option<PathBuf> {
+        let base_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
+        let found = resolve_relative_dts_in_dir(base_dir, specifier)?;
+        let canon = canonicalize_or_normalize(&found);
+        self.files.contains_key(&canon).then_some(canon)
+    }
+
+    fn collect_module_exports(
+        &self,
+        file_canon: &Path,
+        active_stack: &mut HashSet<PathBuf>,
+    ) -> Vec<DtsItem> {
+        if !active_stack.insert(file_canon.to_path_buf()) {
+            return Vec::new();
+        }
+        let Some(file) = self.files.get(file_canon) else {
+            active_stack.remove(file_canon);
+            return Vec::new();
+        };
+
+        let is_module = !file.imports.is_empty()
+            || !file.exports.is_empty()
+            || file.items.iter().any(DtsItem::is_exported);
+
+        let mut local_by_name: HashMap<String, Vec<DtsItem>> = HashMap::new();
+        for item in &file.items {
+            if let Some(name) = item.name() {
+                local_by_name
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(item.clone());
+            }
+        }
+
+        let mut out: Vec<DtsItem> = Vec::new();
+        let mut directly_exported: HashSet<String> = HashSet::new();
+
+        // 1. Direct exports (or all items if ambient script file).
+        for item in &file.items {
+            if !is_module || item.is_exported() {
+                if let Some(name) = item.name() {
+                    directly_exported.insert(name.to_owned());
+                }
+                out.push(item.clone());
+            }
+        }
+
+        // 2. Non-declaration export directives.
+        for exp in &file.exports {
+            self.apply_export_directive(
+                file_canon,
+                file,
+                exp,
+                &local_by_name,
+                &mut directly_exported,
+                &mut out,
+                active_stack,
+            );
+        }
+
+        // 3. Triple-slash `/// <reference path="..." />` ambient includes.
+        for ref_path in &file.references {
+            if let Some(target_canon) = self.resolve_target(file_canon, ref_path) {
+                let ref_items = self.collect_module_exports(&target_canon, active_stack);
+                for item in ref_items {
+                    let dominated = item.name().is_some_and(|n| directly_exported.contains(n))
+                        && !matches!(item, DtsItem::Function(_) | DtsItem::Interface(_));
+                    if !dominated {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+
+        active_stack.remove(file_canon);
+        out
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "export directive resolution needs module graph, local table, and cycle stack"
+    )]
+    fn apply_export_directive(
+        &self,
+        file_canon: &Path,
+        file: &DtsFile,
+        exp: &TsExportDirective,
+        local_by_name: &HashMap<String, Vec<DtsItem>>,
+        directly_exported: &mut HashSet<String>,
+        out: &mut Vec<DtsItem>,
+        active_stack: &mut HashSet<PathBuf>,
+    ) {
+        match exp {
+            TsExportDirective::LocalNamed { bindings, .. } => {
+                for b in bindings {
+                    let resolved = self.resolve_local_or_imported(
+                        file_canon,
+                        file,
+                        &b.source_name,
+                        local_by_name,
+                        active_stack,
+                    );
+                    for mut item in resolved {
+                        if b.alias == "default" {
+                            set_item_default_export(&mut item);
+                            out.push(item);
+                        } else if b.alias != b.source_name {
+                            if let Some(renamed) = clone_item_with_export_alias(&item, &b.alias) {
+                                directly_exported.insert(b.alias.clone());
+                                out.push(renamed);
+                            }
+                        } else if directly_exported.insert(b.source_name.clone()) {
+                            mark_item_exported(&mut item);
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+            TsExportDirective::DefaultIdent(name) | TsExportDirective::ExportEquals(name) => {
+                let resolved = self.resolve_local_or_imported(
+                    file_canon,
+                    file,
+                    name,
+                    local_by_name,
+                    active_stack,
+                );
+                // If already emitted directly into `out`, update it in place; otherwise push it.
+                let mut updated_existing = false;
+                for item in out.iter_mut() {
+                    if item.name() == Some(name.as_str()) {
+                        set_item_default_export(item);
+                        updated_existing = true;
+                    }
+                }
+                if !updated_existing {
+                    for mut item in resolved {
+                        set_item_default_export(&mut item);
+                        directly_exported.insert(name.clone());
+                        out.push(item);
+                    }
+                }
+            }
+            TsExportDirective::StarFrom { specifier, .. } => {
+                if let Some(target_canon) = self.resolve_target(file_canon, specifier) {
+                    let sub_exports = self.collect_module_exports(&target_canon, active_stack);
+                    for item in sub_exports {
+                        if item.is_default_export() {
+                            continue;
+                        }
+                        let dominated = item.name().is_some_and(|n| directly_exported.contains(n))
+                            && !matches!(item, DtsItem::Function(_) | DtsItem::Interface(_));
+                        if !dominated {
+                            if let Some(name) = item.name() {
+                                directly_exported.insert(name.to_owned());
+                            }
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+            TsExportDirective::NamespaceFrom {
+                alias, specifier, ..
+            } => {
+                if let Some(target_canon) = self.resolve_target(file_canon, specifier) {
+                    let sub_exports = self.collect_module_exports(&target_canon, active_stack);
+                    if !sub_exports.is_empty() {
+                        directly_exported.insert(alias.clone());
+                        out.push(DtsItem::Namespace(TsNamespace {
+                            doc: None,
+                            name: alias.clone(),
+                            exported: true,
+                            js_name: None,
+                            items: sub_exports,
+                        }));
+                    }
+                }
+            }
+            TsExportDirective::NamedFrom {
+                specifier,
+                bindings,
+                ..
+            } => {
+                if let Some(target_canon) = self.resolve_target(file_canon, specifier) {
+                    let sub_exports = self.collect_module_exports(&target_canon, active_stack);
+                    for b in bindings {
+                        for item in &sub_exports {
+                            let matched = if b.source_name == "default" {
+                                item.is_default_export()
+                            } else {
+                                item.name() == Some(b.source_name.as_str())
+                            };
+                            if !matched {
+                                continue;
+                            }
+                            if b.alias == "default" {
+                                let mut cloned = item.clone();
+                                set_item_default_export(&mut cloned);
+                                out.push(cloned);
+                            } else if b.source_name == "default" || b.alias != b.source_name {
+                                if let Some(renamed) = clone_item_with_export_alias(item, &b.alias)
+                                {
+                                    directly_exported.insert(b.alias.clone());
+                                    out.push(renamed);
+                                }
+                            } else {
+                                let mut cloned = item.clone();
+                                mark_item_exported(&mut cloned);
+                                directly_exported.insert(b.alias.clone());
+                                out.push(cloned);
+                            }
+                        }
+                    }
+                }
+            }
+            TsExportDirective::AsNamespace(_) => {}
+        }
+    }
+
+    fn resolve_local_or_imported(
+        &self,
+        file_canon: &Path,
+        file: &DtsFile,
+        local_name: &str,
+        local_by_name: &HashMap<String, Vec<DtsItem>>,
+        active_stack: &mut HashSet<PathBuf>,
+    ) -> Vec<DtsItem> {
+        if let Some(items) = local_by_name.get(local_name) {
+            return items.clone();
+        }
+        // Check imports in `file` for re-export of an imported binding (`import { A } from "./x"; export { A };`).
+        for imp in &file.imports {
+            match imp {
+                TsImport::Clause {
+                    specifier,
+                    default_binding,
+                    namespace_binding,
+                    named,
+                    ..
+                } => {
+                    let Some(target_canon) = self.resolve_target(file_canon, specifier) else {
+                        continue;
+                    };
+                    if default_binding.as_deref() == Some(local_name) {
+                        let sub = self.collect_module_exports(&target_canon, active_stack);
+                        let matched: Vec<DtsItem> =
+                            sub.into_iter().filter(DtsItem::is_default_export).collect();
+                        if !matched.is_empty() {
+                            return matched;
+                        }
+                    }
+                    if namespace_binding.as_deref() == Some(local_name) {
+                        let sub = self.collect_module_exports(&target_canon, active_stack);
+                        return vec![DtsItem::Namespace(TsNamespace {
+                            doc: None,
+                            name: local_name.to_owned(),
+                            exported: true,
+                            js_name: None,
+                            items: sub,
+                        })];
+                    }
+                    for b in named {
+                        if b.alias == local_name {
+                            let sub = self.collect_module_exports(&target_canon, active_stack);
+                            let matched: Vec<DtsItem> = sub
+                                .into_iter()
+                                .filter(|it| it.name() == Some(b.source_name.as_str()))
+                                .collect();
+                            if !matched.is_empty() {
+                                return matched;
+                            }
+                        }
+                    }
+                }
+                TsImport::EqualsRequire { alias, specifier } if alias == local_name => {
+                    if let Some(target_canon) = self.resolve_target(file_canon, specifier) {
+                        return self.collect_module_exports(&target_canon, active_stack);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Vec::new()
+    }
+
+    fn build_supporting_type_pool(&self, entry_canon: &Path) -> HashMap<String, Vec<DtsItem>> {
+        let mut pool: HashMap<String, Vec<DtsItem>> = HashMap::new();
+
+        // Process entry file first so entry-local helper types take priority over sub-files.
+        let mut ordered_paths: Vec<&PathBuf> = self.files.keys().collect();
+        ordered_paths.sort();
+        ordered_paths.sort_by_key(|p| i32::from(p.as_path() != entry_canon));
+
+        for file_path in &ordered_paths {
+            let Some(file) = self.files.get(*file_path) else {
+                continue;
+            };
+            for item in &file.items {
+                if let Some(supporting) = to_supporting_type_item(item) {
+                    if let Some(name) = supporting.name() {
+                        let entry = pool.entry(name.to_owned()).or_default();
+                        // Merge multiple interface declarations for the same name; otherwise keep first.
+                        if entry.is_empty() || matches!(supporting, DtsItem::Interface(_)) {
+                            entry.push(supporting);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Register local import aliases (`import { A as B } from "./sub"` and `import * as Ns from "./sub"`).
+        for file_path in &ordered_paths {
+            let Some(file) = self.files.get(*file_path) else {
+                continue;
+            };
+            for imp in &file.imports {
+                let TsImport::Clause {
+                    specifier,
+                    default_binding,
+                    namespace_binding,
+                    named,
+                    ..
+                } = imp
+                else {
+                    continue;
+                };
+                let Some(target_canon) = self.resolve_target(file_path, specifier) else {
+                    continue;
+                };
+                let Some(target_file) = self.files.get(&target_canon) else {
+                    continue;
+                };
+
+                if let Some(ns_alias) = namespace_binding {
+                    if !pool.contains_key(ns_alias) {
+                        let type_items: Vec<DtsItem> = target_file
+                            .items
+                            .iter()
+                            .filter_map(to_supporting_type_item)
+                            .collect();
+                        if !type_items.is_empty() {
+                            pool.insert(
+                                ns_alias.clone(),
+                                vec![DtsItem::Namespace(TsNamespace {
+                                    doc: None,
+                                    name: ns_alias.clone(),
+                                    exported: false,
+                                    js_name: None,
+                                    items: type_items,
+                                })],
+                            );
+                        }
+                    }
+                }
+
+                if let Some(def_alias) = default_binding {
+                    if !pool.contains_key(def_alias) {
+                        if let Some(def_item) = target_file
+                            .items
+                            .iter()
+                            .find(|it| it.is_default_export())
+                            .and_then(to_supporting_type_item)
+                        {
+                            if let Some(src_name) = def_item.name() {
+                                if src_name != def_alias {
+                                    pool.insert(
+                                        def_alias.clone(),
+                                        vec![make_type_alias_redirect(
+                                            def_alias,
+                                            src_name,
+                                            item_type_params(&def_item),
+                                        )],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for b in named {
+                    if b.alias != b.source_name && !pool.contains_key(&b.alias) {
+                        let type_params = target_file
+                            .items
+                            .iter()
+                            .find(|it| it.name() == Some(b.source_name.as_str()))
+                            .map(item_type_params)
+                            .unwrap_or_default();
+                        pool.insert(
+                            b.alias.clone(),
+                            vec![make_type_alias_redirect(
+                                &b.alias,
+                                &b.source_name,
+                                type_params,
+                            )],
+                        );
+                    }
+                }
+            }
+        }
+
+        pool
+    }
+}
+
+fn is_type_declaration(item: &DtsItem) -> bool {
+    matches!(
+        item,
+        DtsItem::Interface(_)
+            | DtsItem::TypeAlias(_)
+            | DtsItem::Enum(_)
+            | DtsItem::Class(_)
+            | DtsItem::Namespace(_)
+    )
+}
+
+fn to_supporting_type_item(item: &DtsItem) -> Option<DtsItem> {
+    match item {
+        DtsItem::Interface(_) | DtsItem::TypeAlias(_) | DtsItem::Enum(_) => Some(item.clone()),
+        DtsItem::Class(cls) => {
+            let mut copy: TsClass = cls.clone();
+            copy.internal_only = true;
+            Some(DtsItem::Class(copy))
+        }
+        DtsItem::Namespace(ns) => {
+            let inner: Vec<DtsItem> = ns
+                .items
+                .iter()
+                .filter_map(to_supporting_type_item)
+                .collect();
+            if inner.is_empty() {
+                None
+            } else {
+                Some(DtsItem::Namespace(TsNamespace {
+                    doc: ns.doc.clone(),
+                    name: ns.name.clone(),
+                    exported: false,
+                    js_name: ns.js_name.clone(),
+                    items: inner,
+                }))
+            }
+        }
+        DtsItem::Function(_) | DtsItem::Const(_) | DtsItem::Module(_) | DtsItem::Global(_) => None,
+    }
+}
+
+fn item_type_params(item: &DtsItem) -> Vec<TsTypeParam> {
+    match item {
+        DtsItem::Class(c) => c.type_params.clone(),
+        DtsItem::Interface(i) => i.type_params.clone(),
+        DtsItem::TypeAlias(t) => t.type_params.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn make_type_alias_redirect(
+    alias: &str,
+    target_name: &str,
+    type_params: Vec<TsTypeParam>,
+) -> DtsItem {
+    let type_args: Vec<TsType> = type_params
+        .iter()
+        .map(|tp| {
+            TsType::Reference(TsTypeRef {
+                path: vec![tp.name.clone()],
+                type_args: Vec::new(),
+            })
+        })
+        .collect();
+    DtsItem::TypeAlias(TsTypeAlias {
+        doc: None,
+        name: alias.to_owned(),
+        exported: false,
+        type_params,
+        ty: TsType::Reference(TsTypeRef {
+            path: vec![target_name.to_owned()],
+            type_args,
+        }),
+    })
+}
+
+fn mark_item_exported(item: &mut DtsItem) {
+    match item {
+        DtsItem::Function(f) => f.exported = true,
+        DtsItem::Const(c) => c.exported = true,
+        DtsItem::Class(c) => {
+            c.exported = true;
+            c.internal_only = false;
+        }
+        DtsItem::Interface(i) => i.exported = true,
+        DtsItem::TypeAlias(t) => t.exported = true,
+        DtsItem::Enum(e) => e.exported = true,
+        DtsItem::Namespace(n) => n.exported = true,
+        DtsItem::Module(_) | DtsItem::Global(_) => {}
+    }
+}
+
+fn set_item_default_export(item: &mut DtsItem) {
+    mark_item_exported(item);
+    match item {
+        DtsItem::Function(f) => f.js_name = Some("default".to_owned()),
+        DtsItem::Const(c) => c.js_name = Some("default".to_owned()),
+        DtsItem::Class(c) => c.js_name = Some("default".to_owned()),
+        DtsItem::Namespace(n) => n.js_name = Some("default".to_owned()),
+        DtsItem::Interface(_)
+        | DtsItem::TypeAlias(_)
+        | DtsItem::Enum(_)
+        | DtsItem::Module(_)
+        | DtsItem::Global(_) => {}
+    }
+}
+
+fn clone_item_with_export_alias(item: &DtsItem, alias: &str) -> Option<DtsItem> {
+    match item {
+        DtsItem::Function(f) => {
+            let mut c = f.clone();
+            c.name = alias.to_owned();
+            c.exported = true;
+            c.js_name = Some(alias.to_owned());
+            Some(DtsItem::Function(c))
+        }
+        DtsItem::Const(k) => {
+            let mut c = k.clone();
+            c.name = alias.to_owned();
+            c.exported = true;
+            c.js_name = Some(alias.to_owned());
+            Some(DtsItem::Const(c))
+        }
+        DtsItem::Class(cls) => {
+            let mut c = cls.clone();
+            c.name = alias.to_owned();
+            c.exported = true;
+            c.internal_only = false;
+            c.js_name = Some(alias.to_owned());
+            Some(DtsItem::Class(c))
+        }
+        DtsItem::Interface(iface) => {
+            let mut c = iface.clone();
+            c.name = alias.to_owned();
+            c.exported = true;
+            Some(DtsItem::Interface(c))
+        }
+        DtsItem::TypeAlias(ta) => {
+            let mut c = ta.clone();
+            c.name = alias.to_owned();
+            c.exported = true;
+            Some(DtsItem::TypeAlias(c))
+        }
+        DtsItem::Enum(e) => {
+            let mut c = e.clone();
+            c.name = alias.to_owned();
+            c.exported = true;
+            Some(DtsItem::Enum(c))
+        }
+        DtsItem::Namespace(ns) => {
+            let mut c = ns.clone();
+            c.name = alias.to_owned();
+            c.exported = true;
+            c.js_name = Some(alias.to_owned());
+            Some(DtsItem::Namespace(c))
+        }
+        DtsItem::Module(_) | DtsItem::Global(_) => None,
+    }
+}
+
+// ============================================================================
+// Pure-Rust minimal JSON parser for `package.json` (zero dependencies)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum JsonValue {
+    Null,
+    Bool(bool),
+    Number,
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+pub(crate) fn json_obj_get<'a>(
+    entries: &'a [(String, JsonValue)],
+    key: &str,
+) -> Option<&'a JsonValue> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+pub(crate) fn parse_json(src: &str) -> Option<JsonValue> {
+    let mut parser = JsonParser {
+        src,
+        bytes: src.as_bytes(),
+        pos: 0,
+    };
+    let val = parser.parse_value()?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(val)
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Option<JsonValue> {
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b't' => self.eat_literal("true").then_some(JsonValue::Bool(true)),
+            b'f' => self.eat_literal("false").then_some(JsonValue::Bool(false)),
+            b'n' => self.eat_literal("null").then_some(JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => None,
+        }
+    }
+
+    fn eat_literal(&mut self, lit: &str) -> bool {
+        if self.src[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_object(&mut self) -> Option<JsonValue> {
+        self.pos += 1; // `{`
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Some(JsonValue::Object(entries));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Some(JsonValue::Object(entries));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Option<JsonValue> {
+        self.pos += 1; // `[`
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(JsonValue::Array(items));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Some(JsonValue::Array(items));
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Some(JsonValue::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let ch = self.src[self.pos..].chars().next()?;
+            self.pos += ch.len_utf8();
+            match ch {
+                '"' => return Some(out),
+                '\\' => {
+                    let esc = self.src[self.pos..].chars().next()?;
+                    self.pos += esc.len_utf8();
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let hex = self.src.get(self.pos..self.pos + 4)?;
+                            self.pos += 4;
+                            if let Ok(code) = u32::from_str_radix(hex, 16) {
+                                if let Some(decoded) = char::from_u32(code) {
+                                    out.push(decoded);
+                                }
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<JsonValue> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        Some(JsonValue::Number)
+    }
+}

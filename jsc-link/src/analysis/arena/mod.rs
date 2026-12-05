@@ -35,9 +35,9 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use mires_jir_ssa::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, Root, ValueId};
 use rcgjs_object::jir::decline::{Decline, EncodeDecline};
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, Root, ValueId};
 use rcgjs_object::jir::semantic::{
     BodyKind, BodySemantic, CallSemantic, Callee, ConstTree, DefinitionId, DropGlue,
     GlobalReference, ItemId, StandardOperation,

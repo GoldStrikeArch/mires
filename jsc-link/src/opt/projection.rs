@@ -226,7 +226,7 @@ fn expand_copies(
                         source_block.term,
                         crate::jir::repr::RTerm::Goto(target, _) if target == block.id
                     )
-                    && cfg.preds[block_id.0 as usize].as_slice() == [*call_block]
+                    && cfg.preds[block_id].as_slice() == [*call_block]
                     && prefix_is_safe(&block.plain_ops[..op_index])
             };
             if safe {

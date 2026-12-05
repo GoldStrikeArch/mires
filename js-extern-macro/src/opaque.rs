@@ -7,10 +7,20 @@ use syn::{
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
     spanned::Spanned,
-    Attribute, Fields, Ident, Item, LitStr, Path, PathArguments, Token, Type, TypePath,
+    Fields, Ident, Item, Path, PathArguments, Token, Type, TypePath,
 };
 
-use crate::export::{rt_support_path, unwrap_type_group};
+use crate::attr_common::{
+    check_existing_repr, emit_extends_impls, parse_extends_arg, parse_ts_attr, push_extends_bases,
+    rt_support_path, set_once, try_parse_crate_attr, unwrap_type_group, validate_and_set_ts,
+    ExtendsAttrSyntax, ExtendsFromStyle, TsEmptyPolicy,
+};
+
+const OPAQUE_EXTENDS_SYNTAX: ExtendsAttrSyntax = ExtendsAttrSyntax {
+    attr_name: "js_opaque",
+    example_single: "Element",
+    example_multi: "Element, Node",
+};
 
 /// Arguments parsed from `#[js_opaque(..)]`.
 struct OpaqueAttr {
@@ -26,96 +36,20 @@ enum OpaqueEntry {
     Crate(Span, Path),
 }
 
-/// Parses a single base type path inside `extends = <TypePath>` or `extends(<TypePath>, ..)`.
-fn parse_extends_base(input: ParseStream<'_>, fallback_span: Span) -> syn::Result<TypePath> {
-    if input.is_empty() || input.peek(Token![,]) {
-        return Err(syn::Error::new(
-            fallback_span,
-            "expected a Rust type path in `extends`, e.g. `#[js_opaque(extends = Element)]`",
-        ));
-    }
-    if input.peek(LitStr) {
-        let lit: LitStr = input.parse()?;
-        return Err(syn::Error::new(
-            lit.span(),
-            "`extends` expects a Rust type path, not a string literal, \
-             e.g. `#[js_opaque(extends = Element)]`",
-        ));
-    }
-    let base: TypePath = input.parse()?;
-    Ok(base)
-}
-
 impl Parse for OpaqueEntry {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(Token![crate]) {
-            let kw = input.parse::<Token![crate]>()?;
-            if !input.peek(Token![=]) {
-                return Err(syn::Error::new(
-                    kw.span(),
-                    "`crate` in `#[js_opaque(..)]` requires a crate path, \
-                     e.g. `#[js_opaque(crate = mires_js)]`",
-                ));
-            }
-            input.parse::<Token![=]>()?;
-            let path: Path = input.parse()?;
-            return Ok(Self::Crate(kw.span(), path));
+        if let Some((span, path)) = try_parse_crate_attr(input, "js_opaque")? {
+            return Ok(Self::Crate(span, path));
         }
 
         let key: Ident = input.parse()?;
         match key.to_string().as_str() {
             "ts" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`ts` in `#[js_opaque(..)]` requires a TypeScript type string, \
-                         e.g. `#[js_opaque(ts = \"JSX.Element\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
-                Ok(Self::Ts(lit.span(), lit.value()))
+                let (span, value) = parse_ts_attr(key.span(), input, "js_opaque", "JSX.Element")?;
+                Ok(Self::Ts(span, value))
             }
             "extends" => {
-                if input.peek(Token![=]) {
-                    let eq = input.parse::<Token![=]>()?;
-                    if input.peek(syn::token::Paren) {
-                        let content;
-                        let paren = syn::parenthesized!(content in input);
-                        return Err(syn::Error::new(
-                            paren.span.join(),
-                            "use `extends(Base1, Base2)` without `=` for multiple base types",
-                        ));
-                    }
-                    let base = parse_extends_base(input, eq.span())?;
-                    Ok(Self::Extends(vec![base]))
-                } else if input.peek(syn::token::Paren) {
-                    let content;
-                    let paren = syn::parenthesized!(content in input);
-                    let mut bases = Vec::new();
-                    while !content.is_empty() {
-                        bases.push(parse_extends_base(&content, paren.span.join())?);
-                        if content.is_empty() {
-                            break;
-                        }
-                        content.parse::<Token![,]>()?;
-                    }
-                    if bases.is_empty() {
-                        return Err(syn::Error::new(
-                            paren.span.join(),
-                            "`extends(..)` in `#[js_opaque(..)]` requires at least one base type, \
-                             e.g. `#[js_opaque(extends(Element, Node))]`",
-                        ));
-                    }
-                    Ok(Self::Extends(bases))
-                } else {
-                    Err(syn::Error::new(
-                        key.span(),
-                        "`extends` in `#[js_opaque(..)]` requires a base type or parenthesized \
-                         list, e.g. `#[js_opaque(extends = Element)]` or \
-                         `#[js_opaque(extends(Element, Node))]`",
-                    ))
-                }
+                parse_extends_arg(key.span(), input, OPAQUE_EXTENDS_SYNTAX).map(Self::Extends)
             }
             other => Err(syn::Error::new(
                 key.span(),
@@ -137,43 +71,20 @@ impl Parse for OpaqueAttr {
 
         for entry in Punctuated::<OpaqueEntry, Token![,]>::parse_terminated(input)? {
             match entry {
-                OpaqueEntry::Ts(span, value) => {
-                    if ts.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `ts` in `#[js_opaque(..)]`",
-                        ));
-                    }
-                    if value.trim().is_empty() {
-                        return Err(syn::Error::new(
-                            span,
-                            "`ts` in `#[js_opaque(ts = \"..\")]` must not be empty; omit `ts` \
-                             for a distinct branded opaque type",
-                        ));
-                    }
-                    ts = Some(value);
-                }
+                OpaqueEntry::Ts(span, value) => validate_and_set_ts(
+                    &mut ts,
+                    span,
+                    value,
+                    "js_opaque",
+                    TsEmptyPolicy::RejectEmpty {
+                        omit_hint: "omit `ts` for a distinct branded opaque type",
+                    },
+                )?,
                 OpaqueEntry::Extends(bases) => {
-                    for base in bases {
-                        let key = quote!(#base).to_string();
-                        if seen_extends.contains(&key) {
-                            return Err(syn::Error::new(
-                                base.span(),
-                                "duplicate base type in `extends` of `#[js_opaque(..)]`",
-                            ));
-                        }
-                        seen_extends.push(key);
-                        extends.push(base);
-                    }
+                    push_extends_bases(&mut extends, &mut seen_extends, bases, "js_opaque")?;
                 }
                 OpaqueEntry::Crate(span, path) => {
-                    if crate_path.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `crate` in `#[js_opaque(..)]`",
-                        ));
-                    }
-                    crate_path = Some(path);
+                    set_once(&mut crate_path, span, path, "crate", "js_opaque")?;
                 }
             }
         }
@@ -214,67 +125,6 @@ fn is_phantom_data_type(ty: &Type) -> bool {
         .is_some_and(|seg| seg.ident == "PhantomData")
 }
 
-/// Inspects existing `#[repr(..)]` attributes on the struct, rejecting conflicting reprs and
-/// returning whether `#[repr(transparent)]` is already present.
-fn check_existing_repr(attrs: &[Attribute]) -> syn::Result<bool> {
-    let mut has_transparent = false;
-    for attr in attrs {
-        if !attr.path().is_ident("repr") {
-            continue;
-        }
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("transparent") {
-                has_transparent = true;
-                Ok(())
-            } else {
-                Err(syn::Error::new(
-                    meta.path.span(),
-                    "`#[js_opaque]` requires `#[repr(transparent)]` and conflicts with existing \
-                     `#[repr(..)]`",
-                ))
-            }
-        })?;
-    }
-    Ok(has_transparent)
-}
-
-/// Emits zero-cost safe `From<Self> for Base` upcast impls for each `extends` base type.
-fn emit_extends_impls(
-    ident: &Ident,
-    generics: &syn::Generics,
-    extends: &[TypePath],
-) -> syn::Result<Vec<TokenStream>> {
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    let mut impls = Vec::with_capacity(extends.len());
-    for base in extends {
-        if base.qself.is_none() && base.path.is_ident(ident) {
-            return Err(syn::Error::new(
-                base.span(),
-                format!("`#[js_opaque]` type `{ident}` cannot extend itself"),
-            ));
-        }
-        let needs_angle_brackets = base.qself.is_some()
-            || base
-                .path
-                .segments
-                .iter()
-                .any(|seg| !matches!(seg.arguments, PathArguments::None));
-        let from_call = if needs_angle_brackets {
-            quote! { <#base>::from_value_unchecked(value.as_value()) }
-        } else {
-            quote! { #base::from_value_unchecked(value.as_value()) }
-        };
-        impls.push(quote! {
-            impl #impl_generics ::core::convert::From<#ident #ty_generics> for #base #where_clause {
-                fn from(value: #ident #ty_generics) -> Self {
-                    #from_call
-                }
-            }
-        });
-    }
-    Ok(impls)
-}
-
 /// Entry point for `#[js_opaque]`.
 pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let args: OpaqueAttr = syn::parse2(attr)?;
@@ -307,7 +157,7 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
         ));
     }
 
-    let has_transparent = check_existing_repr(&item_struct.attrs)?;
+    let has_transparent = check_existing_repr(&item_struct.attrs, "#[js_opaque]")?;
     let repr_attr = if has_transparent {
         quote! {}
     } else {
@@ -358,7 +208,13 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
         (quote! {}, quote! {})
     };
 
-    let extends_impls = emit_extends_impls(ident, &item_struct.generics, &args.extends)?;
+    let extends_impls = emit_extends_impls(
+        ident,
+        &item_struct.generics,
+        &args.extends,
+        "#[js_opaque]",
+        ExtendsFromStyle::Plain,
+    )?;
 
     Ok(quote! {
         #repr_attr

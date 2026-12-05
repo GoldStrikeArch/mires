@@ -285,14 +285,14 @@ mod tests {
         let opts = Options::default();
 
         // Small continuation: no edge added, caller can keep existing Dom.
-        let small = loop_cfg(";");
-        let mut order = Order::build(&small).unwrap();
+        let mut small = loop_cfg(";");
+        let mut order = Order::build(&mut small).unwrap();
         let dom = Dom::build(&order).unwrap();
         assert!(!shrink_loops(&small, &mut order, &dom, &opts).unwrap());
 
         // Large continuation: edge added, caller must rebuild Dom.
-        let big = loop_cfg(";;;;;;;;;;;;;;;;;;;;;");
-        let mut order = Order::build(&big).unwrap();
+        let mut big = loop_cfg(";;;;;;;;;;;;;;;;;;;;;");
+        let mut order = Order::build(&mut big).unwrap();
         let dom = Dom::build(&order).unwrap();
         assert!(shrink_loops(&big, &mut order, &dom, &opts).unwrap());
     }

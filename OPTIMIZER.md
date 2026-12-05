@@ -40,7 +40,7 @@ Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-lin
 
 `js-opt`, `js-opt-passes`, `js-ecma-target`, and `js-minify` are emit-affecting and key the sysroot cache (`scripts/sysroot-cache.sh`), so the application crate, dependencies, and sysroot must match. Link-only flags such as `js-jir-flat-abi`, `js-str`, and `js-opt-report` reuse an existing sysroot.
 
-`mires-build` exposes these through `BuildConfig` (`profile`, `optimizer`, `optimizer_passes`, `optimization_warnings`, `optimization_report`, `workspace_root`, `rust_opt_level`).
+`mires-build` exposes profile and emit controls through `Crate` and `SingleFile` (`profile`, `release`, `release_size`, `debug_names`, `profile_from_cargo`, `panic_mode`, `source_map`).
 
 For debugging and bisecting, `RCGJS_JIR_PASSES` takes a comma-separated subset of `constprop,inline,devirt,pea,host-args,slice-iter,range,dce` at link time, `JSC_STR_PROVENANCE=auto|fat|off` overrides selective fat-slice `&str` provenance lowering, and `RCGJS_WITNESS_CHECK=1` enables full witness verification in release builds.
 
@@ -48,7 +48,7 @@ For debugging and bisecting, `RCGJS_JIR_PASSES` takes a comma-separated subset o
 
 `jsc-link/src/link/lane/driver.rs` runs whole-program optimization in three phases:
 
-1. **Phase A (SSA & whole-program analysis):** Builds JIR-R `Func`s (`lower/ssa.rs`) for reachable items, computes call graphs, effect/throw summaries (`analysis/effects.rs`), wide-byte-view reachability and lazy-proxy elision (`analysis/byte_views.rs`), typed-heap eligibility (`analysis/heap.rs`), selective `&str` pointer/offset provenance demand (`analysis/str_provenance.rs`), monotone arena proofs (`analysis/arena/`), and known-ASCII tracking (`analysis/ascii.rs`).
+1. **Phase A (SSA & whole-program analysis):** Builds JIR-R `Func`s (`lower/ssa.rs`) for reachable items, computes call graphs, effect/throw summaries (`analysis/effects.rs`), wide-byte-view reachability and lazy-proxy elision (`analysis/byte_views.rs`), typed-heap eligibility (`analysis/heap/`), selective `&str` pointer/offset provenance demand (`analysis/str_provenance.rs`), monotone arena proofs (`analysis/arena/`), and known-ASCII tracking (`analysis/ascii.rs`).
 2. **Phase B (interprocedural optimization & planning):**
    - **Pre-repr group:** Inlining (`opt/inline.rs`), devirtualization (`opt/devirtualize.rs`), invoke/landing-pad pruning (`opt/prune_invoke.rs`, preserving unwinding panic landing pads for `std::panic::catch_unwind` and `Terminator::Assert`), drop pruning (`opt/prune_drops.rs`), and dead-code cleanup (`opt/dce.rs`).
    - **Phase B1 (`plan/native_types.rs`):** Whole-type native container lowering — `Box<T, Global>` drop-glue elision and order-unobserved `BTreeMap<K, V, Global>` lowered to JS `Map`, followed by post-repr inlining and universal `NativeString` format-kernel lowering (`lower/semantic_ops/fmt_kernel.rs`).

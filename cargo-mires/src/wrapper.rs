@@ -36,13 +36,63 @@ const CONFLICTING_CODEGEN_KEYS: [&str; 6] = [
     "lto",
 ];
 
-/// Wrapper operating mode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Codegen and linking configuration active only in [`WrapperMode::Build`] and [`WrapperMode::Test`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CodegenConfig {
+    pub backend: PathBuf,
+    pub producer: String,
+    #[serde(default)]
+    pub overflow_checks: bool,
+    #[serde(default)]
+    pub debug_assertions: bool,
+    #[serde(default)]
+    pub emit_args: Vec<String>,
+    #[serde(default)]
+    pub link_args: Vec<String>,
+    pub jsc_link: PathBuf,
+    #[serde(default)]
+    pub record_file: Option<PathBuf>,
+}
+
+/// Wrapper operating mode: `Check` runs typechecking without backend codegen, while `Build` and
+/// `Test` carry the required [`CodegenConfig`] by construction.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WrapperMode {
-    Build,
     Check,
-    Test,
+    Build(CodegenConfig),
+    Test(CodegenConfig),
+}
+
+impl WrapperMode {
+    /// Borrow the codegen/linking config for `Build` and `Test` modes (`None` for `Check`).
+    pub const fn codegen(&self) -> Option<&CodegenConfig> {
+        match self {
+            Self::Check => None,
+            Self::Build(cg) | Self::Test(cg) => Some(cg),
+        }
+    }
+
+    #[cfg(test)]
+    fn codegen_mut(&mut self) -> Option<&mut CodegenConfig> {
+        match self {
+            Self::Check => None,
+            Self::Build(cg) | Self::Test(cg) => Some(cg),
+        }
+    }
+
+    /// Whether this mode compiles Cargo test harnesses (`--test`).
+    pub const fn is_test(&self) -> bool {
+        matches!(self, Self::Test(_))
+    }
+
+    const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Build(_) => "build",
+            Self::Test(_) => "test",
+        }
+    }
 }
 
 /// Configuration passed from `cargo-mires` parent process to the wrapper via `MIRES_WRAPPER_CONFIG` JSON.
@@ -53,25 +103,9 @@ pub struct WrapperConfig {
     pub target_name: String,
     pub is_json_target: bool,
     pub sysroot: PathBuf,
-    #[serde(default)]
-    pub backend: PathBuf,
-    #[serde(default)]
-    pub producer: String,
     pub panic: PanicMode,
     #[serde(default)]
-    pub overflow_checks: bool,
-    #[serde(default)]
-    pub debug_assertions: bool,
-    #[serde(default)]
-    pub emit_args: Vec<String>,
-    #[serde(default)]
-    pub link_args: Vec<String>,
-    #[serde(default)]
     pub cfgs: Vec<String>,
-    #[serde(default)]
-    pub jsc_link: PathBuf,
-    #[serde(default)]
-    pub record_file: Option<PathBuf>,
     #[serde(default)]
     pub verbose: bool,
 }
@@ -139,24 +173,26 @@ pub fn run() -> ExitCode {
     cmd.env_remove(ENV_WRAPPER_ACTIVE)
         .env_remove(ENV_WRAPPER_CONFIG);
     if rewritten.set_jsc_link {
-        let use_test_link_wrapper = cfg.mode == WrapperMode::Test && has_test_flag(&args);
-        if use_test_link_wrapper {
-            match env::current_exe() {
-                Ok(self_exe) => {
-                    cmd.env("JSC_LINK_BIN", &self_exe)
-                        .env(ENV_LINK_WRAPPER, "1")
-                        .env(ENV_REAL_JSC_LINK, &cfg.jsc_link);
-                    if let Some(crate_name) = extract_crate_name(&args) {
-                        cmd.env(ENV_TEST_CRATE_NAME, crate_name);
+        if let Some(codegen) = cfg.mode.codegen() {
+            let use_test_link_wrapper = cfg.mode.is_test() && has_test_flag(&args);
+            if use_test_link_wrapper {
+                match env::current_exe() {
+                    Ok(self_exe) => {
+                        cmd.env("JSC_LINK_BIN", &self_exe)
+                            .env(ENV_LINK_WRAPPER, "1")
+                            .env(ENV_REAL_JSC_LINK, &codegen.jsc_link);
+                        if let Some(crate_name) = extract_crate_name(&args) {
+                            cmd.env(ENV_TEST_CRATE_NAME, crate_name);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("cargo-mires (wrapper): failed to locate self exe: {err}");
+                        return ExitCode::FAILURE;
                     }
                 }
-                Err(err) => {
-                    eprintln!("cargo-mires (wrapper): failed to locate self exe: {err}");
-                    return ExitCode::FAILURE;
-                }
+            } else {
+                cmd.env("JSC_LINK_BIN", &codegen.jsc_link);
             }
-        } else {
-            cmd.env("JSC_LINK_BIN", &cfg.jsc_link);
         }
     }
 
@@ -172,9 +208,9 @@ pub fn run() -> ExitCode {
     };
 
     if status.success() {
-        if let Some(paths) = &rewritten.program_output {
+        if let (Some(paths), Some(codegen)) = (&rewritten.program_output, cfg.mode.codegen()) {
             let actual_raw = bridge_program_output(paths);
-            if let (Some(record_file), Some(raw_path)) = (&cfg.record_file, actual_raw) {
+            if let (Some(record_file), Some(raw_path)) = (&codegen.record_file, actual_raw) {
                 let _ = fs::write(record_file, raw_path.to_string_lossy().as_bytes());
             }
         }
@@ -205,15 +241,16 @@ impl WrapperConfig {
                 "`{ENV_WRAPPER_CONFIG}` requires non-empty `target`, `target_name`, and `sysroot`"
             )));
         }
-        if matches!(cfg.mode, WrapperMode::Build | WrapperMode::Test)
-            && (cfg.backend.as_os_str().is_empty()
-                || cfg.producer.is_empty()
-                || cfg.jsc_link.as_os_str().is_empty())
-        {
-            return Err(MiresError::Config(format!(
-                "`{ENV_WRAPPER_CONFIG}` requires non-empty `backend`, `producer`, and `jsc_link` for `{:?}` mode",
-                cfg.mode
-            )));
+        if let Some(codegen) = cfg.mode.codegen() {
+            if codegen.backend.as_os_str().is_empty()
+                || codegen.producer.is_empty()
+                || codegen.jsc_link.as_os_str().is_empty()
+            {
+                return Err(MiresError::Config(format!(
+                    "`{ENV_WRAPPER_CONFIG}` requires non-empty `backend`, `producer`, and `jsc_link` for `{}` mode",
+                    cfg.mode.kind_name()
+                )));
+            }
         }
         Ok(cfg)
     }
@@ -289,10 +326,13 @@ pub fn rewrite_args(args: &[String], cfg: &WrapperConfig) -> RewrittenInvocation
                 program_output: None,
             }
         }
-        InvocationKind::Target { is_program } => match cfg.mode {
+        InvocationKind::Target { is_program } => match &cfg.mode {
             WrapperMode::Check => rewrite_check_target(args, cfg, kind),
-            WrapperMode::Build | WrapperMode::Test => {
-                rewrite_build_target(args, cfg, kind, is_program)
+            WrapperMode::Build(codegen) => {
+                rewrite_build_target(args, cfg, codegen, kind, is_program, false)
+            }
+            WrapperMode::Test(codegen) => {
+                rewrite_build_target(args, cfg, codegen, kind, is_program, true)
             }
         },
     }
@@ -322,8 +362,10 @@ fn rewrite_check_target(
 fn rewrite_build_target(
     args: &[String],
     cfg: &WrapperConfig,
+    codegen: &CodegenConfig,
     kind: InvocationKind,
     is_program: bool,
+    is_test_mode: bool,
 ) -> RewrittenInvocation {
     let program_output = if is_program {
         predict_program_output(args)
@@ -335,32 +377,36 @@ fn rewrite_build_target(
     if cfg.is_json_target && !has_unstable_options(&out) {
         out.push("-Zunstable-options".to_owned());
     }
-    out.push(format!("-Zcodegen-backend={}", cfg.backend.display()));
+    out.push(format!("-Zcodegen-backend={}", codegen.backend.display()));
     out.push(format!("--sysroot={}", cfg.sysroot.display()));
     out.push("-Ccodegen-units=1".to_owned());
     out.push(format!("-Cpanic={}", cfg.panic.as_str()));
     out.push(format!(
         "-Coverflow-checks={}",
-        if cfg.overflow_checks { "on" } else { "off" }
+        if codegen.overflow_checks { "on" } else { "off" }
     ));
     out.push(format!(
         "-Cdebug-assertions={}",
-        if cfg.debug_assertions { "on" } else { "off" }
+        if codegen.debug_assertions {
+            "on"
+        } else {
+            "off"
+        }
     ));
     out.push("-Cdebuginfo=0".to_owned());
 
     inject_cfgs(&mut out, &cfg.cfgs);
     sanitize_getrandom_wasm_js_feature(&mut out);
 
-    out.push(format!("-Cllvm-args=js-producer={}", cfg.producer));
-    for emit_arg in &cfg.emit_args {
+    out.push(format!("-Cllvm-args=js-producer={}", codegen.producer));
+    for emit_arg in &codegen.emit_args {
         out.push(format!("-Cllvm-args={emit_arg}"));
     }
     if is_program {
-        for link_arg in &cfg.link_args {
+        for link_arg in &codegen.link_args {
             out.push(format!("-Cllvm-args={link_arg}"));
         }
-        if cfg.mode == WrapperMode::Test && has_test_flag(args) {
+        if is_test_mode && has_test_flag(args) {
             out.push(format!("-Cllvm-args=js-root={TEST_MAIN_ROOT_SENTINEL}"));
         }
     }
@@ -753,16 +799,10 @@ fn predict_program_output(args: &[String]) -> Option<ProgramOutputPaths> {
 mod tests {
     use super::*;
 
-    fn sample_config(mode: WrapperMode) -> WrapperConfig {
-        WrapperConfig {
-            mode,
-            target: "/mires/targets/mires32-unwind.json".to_owned(),
-            target_name: "mires32-unwind".to_owned(),
-            is_json_target: true,
-            sysroot: PathBuf::from("/mires/build/sysroots/abc123"),
+    fn sample_codegen() -> CodegenConfig {
+        CodegenConfig {
             backend: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
             producer: "0123456789abcdef".repeat(4),
-            panic: PanicMode::Unwind,
             overflow_checks: false,
             debug_assertions: false,
             emit_args: vec![
@@ -775,11 +815,30 @@ mod tests {
                 "js-dts=on".to_owned(),
                 "js-source-map=on".to_owned(),
             ],
-            cfgs: Vec::new(),
             jsc_link: PathBuf::from("/mires/target/release/jsc-link"),
             record_file: None,
+        }
+    }
+
+    fn sample_config(mode: WrapperMode) -> WrapperConfig {
+        WrapperConfig {
+            mode,
+            target: "/mires/targets/mires32-unwind.json".to_owned(),
+            target_name: "mires32-unwind".to_owned(),
+            is_json_target: true,
+            sysroot: PathBuf::from("/mires/build/sysroots/abc123"),
+            panic: PanicMode::Unwind,
+            cfgs: Vec::new(),
             verbose: false,
         }
+    }
+
+    fn sample_build_config() -> WrapperConfig {
+        sample_config(WrapperMode::Build(sample_codegen()))
+    }
+
+    fn sample_test_config() -> WrapperConfig {
+        sample_config(WrapperMode::Test(sample_codegen()))
     }
 
     fn strs(items: &[&str]) -> Vec<String> {
@@ -788,7 +847,7 @@ mod tests {
 
     #[test]
     fn host_probe_v_version_passes_through_without_backend() {
-        let cfg = sample_config(WrapperMode::Build);
+        let cfg = sample_build_config();
         let args = strs(&["-vV"]);
         let res = rewrite_args(&args, &cfg);
         assert_eq!(
@@ -804,7 +863,7 @@ mod tests {
 
     #[test]
     fn target_probe_adds_cfg_mires_and_unstable_options_but_no_backend() {
-        let cfg = sample_config(WrapperMode::Build);
+        let cfg = sample_build_config();
         let args = strs(&[
             "-",
             "--crate-name",
@@ -832,7 +891,7 @@ mod tests {
 
     #[test]
     fn host_crate_and_proc_macro_compile_completely_unmodified() {
-        let cfg = sample_config(WrapperMode::Build);
+        let cfg = sample_build_config();
         let args = strs(&[
             "--crate-name",
             "serde_derive",
@@ -852,7 +911,7 @@ mod tests {
 
     #[test]
     fn target_rlib_filters_conflicting_codegen_flags_and_omits_link_only_args() {
-        let cfg = sample_config(WrapperMode::Build);
+        let cfg = sample_build_config();
         let args = strs(&[
             "--crate-name",
             "my_dep",
@@ -923,9 +982,10 @@ mod tests {
 
     #[test]
     fn dev_mode_enables_overflow_checks_and_debug_assertions_while_release_disables_them() {
-        let mut dev_cfg = sample_config(WrapperMode::Build);
-        dev_cfg.overflow_checks = true;
-        dev_cfg.debug_assertions = true;
+        let mut dev_cfg = sample_build_config();
+        let dev_cg = dev_cfg.mode.codegen_mut().unwrap();
+        dev_cg.overflow_checks = true;
+        dev_cg.debug_assertions = true;
         let args = strs(&[
             "--crate-name",
             "my_app",
@@ -944,9 +1004,10 @@ mod tests {
         assert!(!dev_res.args.contains(&"-Coverflow-checks=off".to_owned()));
         assert!(!dev_res.args.contains(&"-Cdebug-assertions=off".to_owned()));
 
-        let mut rel_cfg = sample_config(WrapperMode::Build);
-        rel_cfg.overflow_checks = false;
-        rel_cfg.debug_assertions = false;
+        let mut rel_cfg = sample_build_config();
+        let rel_cg = rel_cfg.mode.codegen_mut().unwrap();
+        rel_cg.overflow_checks = false;
+        rel_cg.debug_assertions = false;
         let rel_res = rewrite_args(&args, &rel_cfg);
         assert!(rel_res.args.contains(&"-Coverflow-checks=off".to_owned()));
         assert!(rel_res.args.contains(&"-Cdebug-assertions=off".to_owned()));
@@ -956,7 +1017,7 @@ mod tests {
 
     #[test]
     fn target_cdylib_receives_link_args_and_predicts_output_path() {
-        let cfg = sample_config(WrapperMode::Build);
+        let cfg = sample_build_config();
         let args = strs(&[
             "--crate-name",
             "my_app",
@@ -994,7 +1055,7 @@ mod tests {
 
     #[test]
     fn test_mode_marks_dash_dash_test_as_program_and_injects_sentinel_root() {
-        let cfg = sample_config(WrapperMode::Test);
+        let cfg = sample_test_config();
         let args = strs(&[
             "--crate-name",
             "shared",
@@ -1074,7 +1135,7 @@ mod tests {
 
     #[test]
     fn custom_cfgs_forward_to_probes_check_and_build_without_duplication() {
-        let mut cfg = sample_config(WrapperMode::Build);
+        let mut cfg = sample_build_config();
         cfg.cfgs = vec!["topcoat_client".to_owned(), "mode=\"csr\"".to_owned()];
 
         let probe_args = strs(&[
@@ -1135,7 +1196,7 @@ mod tests {
 
     #[test]
     fn synthetic_link_and_build_fingerprint_cfgs_are_stripped_in_both_forms() {
-        let cfg = sample_config(WrapperMode::Build);
+        let cfg = sample_build_config();
         let args = strs(&[
             "--crate-name",
             "app",
@@ -1170,37 +1231,32 @@ mod tests {
 
     #[test]
     fn wrapper_config_json_round_trips_special_chars_and_validates_modes() {
-        let mut cfg = sample_config(WrapperMode::Build);
-        cfg.overflow_checks = true;
-        cfg.debug_assertions = true;
+        let mut cfg = sample_build_config();
+        {
+            let cg = cfg.mode.codegen_mut().unwrap();
+            cg.overflow_checks = true;
+            cg.debug_assertions = true;
+            cg.link_args
+                .push("js-workspace-root=/tmp/ws\nline2".to_owned());
+            cg.record_file = Some(PathBuf::from("/tmp/rec file.txt"));
+        }
         cfg.sysroot = PathBuf::from("/tmp/path with spaces\nand newline/sysroot");
         cfg.cfgs = vec!["client".to_owned(), "mode=\"csr\"".to_owned()];
-        cfg.link_args
-            .push("js-workspace-root=/tmp/ws\nline2".to_owned());
-        cfg.record_file = Some(PathBuf::from("/tmp/rec file.txt"));
         cfg.verbose = true;
 
         let json = cfg.to_env_json().unwrap();
         let parsed = WrapperConfig::from_env_json(&json).unwrap();
         assert_eq!(parsed, cfg);
 
-        // Check mode allows omitted backend/producer/jsc_link.
+        // Check mode carries no backend/producer/jsc_link fields at all.
         let check_cfg = WrapperConfig {
             mode: WrapperMode::Check,
             target: "wasm32-unknown-unknown".to_owned(),
             target_name: "wasm32-unknown-unknown".to_owned(),
             is_json_target: false,
             sysroot: PathBuf::from("/mires/sysroot"),
-            backend: PathBuf::new(),
-            producer: String::new(),
             panic: PanicMode::Abort,
-            overflow_checks: false,
-            debug_assertions: false,
-            emit_args: Vec::new(),
-            link_args: Vec::new(),
             cfgs: vec!["foo".to_owned()],
-            jsc_link: PathBuf::new(),
-            record_file: None,
             verbose: false,
         };
         let check_json = check_cfg.to_env_json().unwrap();
@@ -1209,9 +1265,20 @@ mod tests {
             check_cfg
         );
 
-        // Build mode rejects missing backend/producer/jsc_link.
-        let mut invalid_build = check_cfg;
-        invalid_build.mode = WrapperMode::Build;
+        // Build mode rejects empty backend/producer/jsc_link.
+        let invalid_build = WrapperConfig {
+            mode: WrapperMode::Build(CodegenConfig {
+                backend: PathBuf::new(),
+                producer: String::new(),
+                overflow_checks: false,
+                debug_assertions: false,
+                emit_args: Vec::new(),
+                link_args: Vec::new(),
+                jsc_link: PathBuf::new(),
+                record_file: None,
+            }),
+            ..check_cfg
+        };
         let bad_json = invalid_build.to_env_json().unwrap();
         assert!(WrapperConfig::from_env_json(&bad_json).is_err());
 
@@ -1221,7 +1288,7 @@ mod tests {
 
     #[test]
     fn getrandom_wasm_js_feature_stripped_only_under_custom_backend() {
-        let mut custom_cfg = sample_config(WrapperMode::Build);
+        let mut custom_cfg = sample_build_config();
         custom_cfg.cfgs = vec![crate::build::DEFAULT_GETRANDOM_BACKEND_CFG.to_owned()];
 
         let gr_args = strs(&[
@@ -1249,7 +1316,7 @@ mod tests {
         ));
 
         // Explicit user opt-in to getrandom_backend="wasm_js" keeps feature="wasm_js".
-        let mut wasm_js_cfg = sample_config(WrapperMode::Build);
+        let mut wasm_js_cfg = sample_build_config();
         wasm_js_cfg.cfgs = vec!["getrandom_backend=\"wasm_js\"".to_owned()];
         let res_opt_in = rewrite_args(&gr_args, &wasm_js_cfg);
         assert!(has_cfg(&res_opt_in.args, "feature=\"wasm_js\""));

@@ -2,10 +2,10 @@
 //! against pinned values, the same programs as JIR-R functions evaluated by the representation
 //! interpreter with equal outcomes, and the JIR-R verifier's accept/reject cases.
 
+use mires_jir_ssa::repr::*;
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-use rcgjs_object::jir::repr::*;
 use rcgjs_object::jir::semantic::*;
 use rcgjs_object::jir::types::*;
 
@@ -1143,7 +1143,7 @@ fn heap_write_history_survives_same_values_and_restoration() {
     assert_eq!(heap.read(&root).unwrap(), original);
     {
         let slot = heap
-            .slot(&field, Some(&[(POINT, None)]), &interns.types)
+            .slot(&field, Some((&[(POINT, None)], &interns.types)))
             .unwrap();
         assert_eq!(*slot, i32_value(1));
     }
@@ -1158,7 +1158,7 @@ fn heap_write_history_survives_same_values_and_restoration() {
 
     let uninitialized = heap.alloc(Value::Undef);
     let field = Location::root(uninitialized).child(Step::Field(0));
-    heap.slot(&field, Some(&[(POINT, None)]), &interns.types)
+    heap.slot(&field, Some((&[(POINT, None)], &interns.types)))
         .unwrap();
     assert!(heap.was_written(uninitialized));
     assert_eq!(heap.read(&field).unwrap(), Value::Undef);
@@ -1170,14 +1170,14 @@ fn heap_write_history_survives_same_values_and_restoration() {
     });
     let enum_location = Location::root(enum_id);
     {
-        let mut slot = heap.slot(&enum_location, None, &interns.types).unwrap();
+        let mut slot = heap.slot(&enum_location, None).unwrap();
         eval::set_discriminant(&mut slot, 0, OPTION, &interns.types).unwrap();
     }
     assert!(heap.was_written(enum_id));
 
     let untouched = heap.alloc(original);
     let invalid = Location::root(untouched).child(Step::Field(9));
-    assert!(heap.slot(&invalid, None, &interns.types).is_err());
+    assert!(heap.slot(&invalid, None).is_err());
     assert!(!heap.was_written(untouched));
 }
 
@@ -1726,33 +1726,18 @@ fn repr_verifier_rejects_broken_functions() {
     };
 
     expect(
-        &|f| f.values[ValueId(0)].carrier = Carrier::NativeVec,
+        &|f| f.values[ValueId(0)].carrier = Carrier::NativeBox,
         "no committed plan allows",
     );
     // The same function verifies once a plan says it committed that carrier, which is the one
     // door a non-baseline carrier comes through.
     {
         let mut func = good.clone();
-        func.values[ValueId(0)].carrier = Carrier::NativeVec;
-        func.verify_carriers(table, CarrierPolicy::BASELINE.with(Carrier::NativeVec))
+        func.values[ValueId(0)].carrier = Carrier::NativeBox;
+        func.verify_carriers(table, CarrierPolicy::BASELINE.with(Carrier::NativeBox))
             .unwrap();
     }
 
-    // A `Convert` names both ends so the emitter picks an adapter without walking back to the
-    // definition, so both ends are checked against the values they claim to describe. `v1` is the
-    // `Discriminant` the entry block computes, converted in place of the `-1` constant the
-    // default arm produces; both are `i32`, which is what a carrier conversion keeps.
-    let convert = |from, to, operand, result| {
-        move |f: &mut Func| {
-            f.values[ValueId(1)].carrier = operand;
-            f.values[ValueId(4)].carrier = result;
-            f.blocks[RBlockId(2)].plain_ops[0].kind = OpKind::Convert {
-                v: ValueId(1),
-                from,
-                to,
-            };
-        }
-    };
     let policy = CarrierPolicy::BASELINE.with(Carrier::HostString);
     let with_policy = |mutate: &dyn Fn(&mut Func), needle: &str| {
         let mut func = good.clone();
@@ -1761,70 +1746,9 @@ fn repr_verifier_rejects_broken_functions() {
         assert!(error.message.contains(needle), "{needle:?} not in {error}");
     };
     with_policy(
-        &convert(
-            Carrier::Baseline,
-            Carrier::HostString,
-            Carrier::HostString,
-            Carrier::HostString,
-        ),
-        "reads v1 as Baseline but it carries HostString",
-    );
-    with_policy(
-        &convert(
-            Carrier::Baseline,
-            Carrier::HostString,
-            Carrier::Baseline,
-            Carrier::Baseline,
-        ),
-        "writes v4 as HostString but it carries Baseline",
-    );
-    with_policy(
-        &convert(
-            Carrier::Baseline,
-            Carrier::Baseline,
-            Carrier::Baseline,
-            Carrier::Baseline,
-        ),
-        "meaningless",
-    );
-    with_policy(
-        &convert(
-            Carrier::Baseline,
-            Carrier::HostString,
-            Carrier::Baseline,
-            Carrier::HostString,
-        ),
-        "passes v4 as HostString to v2 as Baseline",
-    );
-    with_policy(
         &|f| f.values[ValueId(2)].carrier = Carrier::HostString,
         "as Baseline to v2 as HostString",
     );
-    {
-        let mut func = good.clone();
-        convert(
-            Carrier::Baseline,
-            Carrier::HostString,
-            Carrier::Baseline,
-            Carrier::HostString,
-        )(&mut func);
-        let restored = func.values.push(ValueDef {
-            ty: I32,
-            carrier: Carrier::Baseline,
-            origin: ORIGIN,
-        });
-        func.blocks[RBlockId(2)].plain_ops.push(Op {
-            result: Some(restored),
-            origin: ORIGIN,
-            kind: OpKind::Convert {
-                v: ValueId(4),
-                from: Carrier::HostString,
-                to: Carrier::Baseline,
-            },
-        });
-        func.blocks[RBlockId(2)].term = RTerm::Goto(RBlockId(3), vec![restored]);
-        func.verify_carriers(table, policy).unwrap();
-    }
     expect(&|f| f.params.clear(), "entry block parameters");
     expect(
         &|f| f.blocks[RBlockId(1)].term = RTerm::Goto(RBlockId(3), Vec::new()),
@@ -1961,9 +1885,9 @@ fn repr_round_trips_through_postcard() {
 #[test]
 fn repr_copy_and_move_preserve_carriers() {
     let interns = world();
-    let policy = CarrierPolicy::BASELINE.with(Carrier::SliceView);
+    let policy = CarrierPolicy::BASELINE.with(Carrier::NativeBox);
     for moved in [false, true] {
-        for carrier in [Carrier::Baseline, Carrier::SliceView] {
+        for carrier in [Carrier::Baseline, Carrier::NativeBox] {
             let mut builder = FuncBuilder::new(item(1), signature(vec![REF_SLICE], REF_SLICE));
             let source = builder.param(REF_SLICE, ORIGIN);
             let op = if moved {
@@ -1979,12 +1903,12 @@ fn repr_copy_and_move_preserve_carriers() {
             func.verify_carriers(&interns.types, policy).unwrap();
 
             func.values[result].carrier = if carrier == Carrier::Baseline {
-                Carrier::SliceView
+                Carrier::NativeBox
             } else {
                 Carrier::Baseline
             };
             let error = func.verify_carriers(&interns.types, policy).unwrap_err();
-            assert!(error.message.contains("use Convert"), "{error}");
+            assert!(error.message.contains("but writes v"), "{error}");
         }
     }
 }
@@ -2685,7 +2609,7 @@ fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
         s_wadd, s_sadd, s_ctlz, s_cttz, s_ctpop, s_bswap, s_bitrev, s_copy,
     );
 
-    // Build two equivalent funcs: `before` uses `black_box` + `likely` + `assume` + `Convert`,
+    // Build two equivalent funcs: `before` uses `black_box` + `likely` + `assume`,
     // `after` computes the simplified result directly, and validate with `compare_funcs`!
     let mut b1 = FuncBuilder::new(item(10), signature(vec![U32], U32));
     let x1 = b1.param(U32, ORIGIN);
@@ -2730,17 +2654,7 @@ fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
         U32,
         ORIGIN,
     );
-    let conv = b1.op(
-        FuncBuilder::ENTRY,
-        OpKind::Convert {
-            v: bb,
-            from: rcgjs_object::jir::repr::Carrier::Baseline,
-            to: rcgjs_object::jir::repr::Carrier::SliceView,
-        },
-        U32,
-        ORIGIN,
-    );
-    b1.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(conv)));
+    b1.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bb)));
     let f_before = b1.finish();
 
     let mut b2 = FuncBuilder::new(item(10), signature(vec![U32], U32));

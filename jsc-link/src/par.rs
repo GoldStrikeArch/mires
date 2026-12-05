@@ -111,6 +111,54 @@ pub(crate) fn map_owned<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sy
     reassemble(n, buckets)
 }
 
+/// Applies `f` in-place to every element of `items` in parallel using safe scoped work-stealing
+/// over disjoint mutable chunks (respecting `RCGJS_THREADS`).
+pub(crate) fn for_each_mut<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
+    let n = items.len();
+    let workers = num_threads().min(n);
+    if workers <= 1 {
+        for item in items {
+            f(item);
+        }
+        return;
+    }
+    let n_chunks = (workers * 8).clamp(1, n);
+    let chunk_size = n.div_ceil(n_chunks).max(1);
+    let slots: Vec<std::sync::Mutex<Option<&mut [T]>>> = items
+        .chunks_mut(chunk_size)
+        .map(|chunk| std::sync::Mutex::new(Some(chunk)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let total = slots.len();
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_SIZE)
+                    .spawn_scoped(scope, || loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let chunk = slots[idx]
+                            .lock()
+                            .expect("chunk slot lock poisoned")
+                            .take()
+                            .expect("each chunk is claimed at most once");
+                        for item in chunk {
+                            f(item);
+                        }
+                    })
+                    .expect("spawn jsc-link worker thread")
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+    });
+}
+
 fn reassemble<R>(n: usize, buckets: Vec<Vec<(usize, R)>>) -> Vec<R> {
     let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
     for bucket in buckets {
@@ -149,5 +197,21 @@ mod tests {
         assert_eq!(map(&[42], |&x| x + 1), vec![43]);
         assert!(map_owned::<i32, i32>(Vec::new(), |x| x).is_empty());
         assert_eq!(map_owned(vec![42], |x| x + 1), vec![43]);
+
+        let mut empty: Vec<i32> = Vec::new();
+        for_each_mut(&mut empty, |x| *x += 1);
+        assert!(empty.is_empty());
+
+        let mut single = vec![42];
+        for_each_mut(&mut single, |x| *x += 1);
+        assert_eq!(single, vec![43]);
+    }
+
+    #[test]
+    fn for_each_mut_updates_every_element_in_place() {
+        let mut values: Vec<usize> = (0..128).collect();
+        for_each_mut(&mut values, |x| *x = *x * 3 + 7);
+        let expected: Vec<usize> = (0..128).map(|x| x * 3 + 7).collect();
+        assert_eq!(values, expected);
     }
 }

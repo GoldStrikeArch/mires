@@ -20,8 +20,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{
     BinaryOp, Callee, CastKind, ConstTree, GlobalReference, UnaryOp,
 };
@@ -436,7 +436,7 @@ fn collect_local_facts(
                         root: Root::Value(src),
                         path,
                         mutable: false,
-                    } if path.as_slice() == [rcgjs_object::jir::repr::Proj::Deref] => {
+                    } if path.as_slice() == [mires_jir_ssa::repr::Proj::Deref] => {
                         if let Some(&t) = ref_tid.get(src) {
                             ref_tid.insert(result, t);
                         }
@@ -581,9 +581,7 @@ fn is_pure_summary_op(
         | OpKind::Deref(_)
         | OpKind::Binary { .. }
         | OpKind::Unary { .. }
-        | OpKind::Cast { .. }
-        | OpKind::Materialize(_)
-        | OpKind::Convert { .. } => true,
+        | OpKind::Cast { .. } => true,
         OpKind::Drop { glue, .. } => matches!(glue, rcgjs_object::jir::semantic::DropGlue::None),
         OpKind::Intrinsic { name, .. } => {
             matches!(interns.str(*name), Some("type_id" | "type_id_eq"))
@@ -921,10 +919,10 @@ pub(crate) fn fold_const_type_id_branches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mires_jir_ssa::repr::FuncBuilder;
     use rcgjs_object::item::{AllocatorProvider, ItemKind, LinkJir, Linkage, OptimizationInfo};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-    use rcgjs_object::jir::repr::FuncBuilder;
     use rcgjs_object::jir::semantic::{
         AbiSignature, CallSemantic, DefinitionId, ItemId, Signature,
     };

@@ -25,11 +25,13 @@
 //! with `&mut str` / `*const str` / `Box<str>`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::marker::PhantomData;
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
+use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{
     BinaryOp, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, ConstTree, DropGlue,
     GlobalReference, StandardOperation, UnaryOp, VtableEntry,
@@ -39,9 +41,14 @@ use rcgjs_object::jir::types::{
 };
 
 use crate::analysis::byte_views::{
-    collect_reachable_items, collect_std_crate_ids, collect_unsize_vtables_with, reachable_blocks,
+    collect_reachable_items, collect_unsize_vtables_with, reachable_blocks,
 };
+use crate::analysis::dataflow::{solve_ssa_dataflow, DataflowState, SsaFlowGraph, ValueTransfer};
+use crate::analysis::graph::Lattice;
 use crate::analysis::reach;
+use crate::analysis::std_index::{
+    visit_const_fn_names, visit_const_tree, visit_const_tree_refs, ConstTreeRef, StdCrateIndex,
+};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::plan::native_types::NativeBody;
@@ -225,7 +232,7 @@ fn analyze_plan_with_state<'a>(
         StrProvenanceMode::Auto => {}
     }
 
-    let std_crate_ids = collect_std_crate_ids(table);
+    let std_crate_ids = StdCrateIndex::discover(table).core_and_alloc;
     let reachable_items = collect_reachable_items(table, funcs, native_bodies, extra_roots);
 
     // Precompute reachable blocks and metadata for every reachable JIR function in parallel
@@ -354,7 +361,6 @@ fn build_active_funcs<'a>(
                 name,
                 func,
                 interns,
-                reached,
                 facts,
                 is_std,
             },
@@ -464,7 +470,7 @@ fn build_summary_dependents(
         let can_obs = !af.func.params.is_empty() && !is_std_alignment_helper(af.name, af.is_std);
         let mut direct_callees: Vec<usize> = Vec::new();
         let mut coerced_fns: Vec<usize> = Vec::new();
-        for &b_idx in &af.facts.reached_indices {
+        for &b_idx in af.facts.flow.reached_blocks() {
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
                     OpKind::Call {
@@ -678,7 +684,6 @@ struct ActiveFunc<'a> {
     name: &'a JsName,
     func: &'a Func,
     interns: &'a Interns,
-    reached: BTreeSet<RBlockId>,
     facts: FuncFacts,
     is_std: bool,
 }
@@ -940,13 +945,12 @@ fn is_str_raw_transmute_target(table: &TypeTable, to: TypeId) -> bool {
     }
 }
 
-/// Precomputed per-function scalar constants, null-pointer flags, cell-pointer aliases, and
+/// Precomputed per-function scalar constants, null-pointer flags, SSA/cell alias flow graph, and
 /// reverse use lists over reachable blocks.
 struct FuncFacts {
+    flow: SsaFlowGraph,
     int_consts: Vec<Option<u128>>,
     null_ptrs: Vec<bool>,
-    cell_alias: Vec<Option<CellId>>,
-    val_alias: Vec<Option<ValueId>>,
     /// For each `ValueId`, the reachable `(block_idx, op_idx)` sites reading it.
     op_uses: Vec<Vec<(RBlockId, usize)>>,
     /// Whether each `ValueId` is read by any reachable block terminator (including `Return` or
@@ -954,27 +958,20 @@ struct FuncFacts {
     term_uses: Vec<bool>,
     /// Whether each `ValueId` is returned directly (or via `Copy`/`Move`) by a reachable `Return`.
     returned_vals: Vec<bool>,
-    /// Ordered reachable block indices in `func.blocks`.
-    reached_indices: Vec<RBlockId>,
 }
 
 impl FuncFacts {
     fn build(func: &Func, reached: &BTreeSet<RBlockId>) -> Self {
+        let flow = SsaFlowGraph::build(func, reached);
         let n = func.values.len();
         let mut int_consts: Vec<Option<u128>> = vec![None; n];
         let mut null_ptrs: Vec<bool> = vec![false; n];
-        let mut cell_alias: Vec<Option<CellId>> = vec![None; n];
-        let mut val_alias: Vec<Option<ValueId>> = vec![None; n];
         let mut op_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n];
         let mut term_uses: Vec<bool> = vec![false; n];
         let mut returned_vals: Vec<bool> = vec![false; n];
-        let mut reached_indices = Vec::new();
 
-        for (b_idx, block) in func.blocks.iter_enumerated() {
-            if !reached.contains(&block.id) {
-                continue;
-            }
-            reached_indices.push(b_idx);
+        for &b_idx in flow.reached_blocks() {
+            let block = &func.blocks[b_idx];
             for (o_idx, op) in block.all_ops().enumerate() {
                 op.kind.for_each_use(|u| {
                     if let Some(list) = op_uses.get_mut(u.0 as usize) {
@@ -992,26 +989,6 @@ impl FuncFacts {
                         }
                         OpKind::Const(ConstTree::Address(0)) => {
                             null_ptrs[r] = true;
-                        }
-                        OpKind::BorrowView {
-                            root: Root::Cell(c),
-                            ..
-                        }
-                        | OpKind::RawView {
-                            root: Root::Cell(c),
-                            ..
-                        } => {
-                            cell_alias[r] = Some(*c);
-                        }
-                        OpKind::BorrowView {
-                            root: Root::Value(v),
-                            ..
-                        }
-                        | OpKind::RawView {
-                            root: Root::Value(v),
-                            ..
-                        } => {
-                            val_alias[r] = Some(*v);
                         }
                         _ => {}
                     }
@@ -1058,52 +1035,34 @@ impl FuncFacts {
             }
         }
 
-        // Propagate simple constants, null pointers, and cell aliases through copies/casts.
-        for _ in 0..4 {
+        // Propagate scalar constants and null pointers through copies/casts to exact convergence.
+        loop {
             let mut changed = false;
-            for &b_idx in &reached_indices {
+            for &b_idx in flow.reached_blocks() {
                 for op in func.blocks[b_idx].all_ops() {
                     let Some(res) = op.result else { continue };
-                    let r = res.0 as usize;
-                    match &op.kind {
-                        OpKind::Copy(v) | OpKind::Move(v) => {
-                            let vi = v.0 as usize;
-                            if int_consts[r].is_none() && int_consts[vi].is_some() {
-                                int_consts[r] = int_consts[vi];
-                                changed = true;
-                            }
-                            if !null_ptrs[r] && null_ptrs[vi] {
-                                null_ptrs[r] = true;
-                                changed = true;
-                            }
-                            if cell_alias[r].is_none() && cell_alias[vi].is_some() {
-                                cell_alias[r] = cell_alias[vi];
-                                changed = true;
-                            }
-                            if val_alias[r].is_none() && val_alias[vi].is_some() {
-                                val_alias[r] = val_alias[vi];
-                                changed = true;
-                            }
-                        }
-                        OpKind::Cast {
+                    let src = match &op.kind {
+                        OpKind::Copy(v)
+                        | OpKind::Move(v)
+                        | OpKind::Cast {
                             kind:
                                 CastKind::IntToInt
                                 | CastKind::PtrToPtr
                                 | CastKind::PointerWithExposedProvenance,
                             v,
                             ..
-                        } => {
-                            let vi = v.0 as usize;
-                            if int_consts[r].is_none() && int_consts[vi].is_some() {
-                                int_consts[r] = int_consts[vi];
-                                changed = true;
-                            }
-                            if !null_ptrs[r] && null_ptrs[vi] {
-                                null_ptrs[r] = true;
-                                changed = true;
-                            }
-                        }
-                        _ => {}
+                        } => *v,
+                        _ => continue,
+                    };
+                    let r = res.0 as usize;
+                    let vi = src.0 as usize;
+                    if int_consts[r].is_none() && int_consts[vi].is_some() {
+                        int_consts[r] = int_consts[vi];
+                        changed = true;
+                    }
+                    if !null_ptrs[r] && null_ptrs[vi] {
+                        null_ptrs[r] = true;
+                        changed = true;
                     }
                 }
             }
@@ -1113,14 +1072,12 @@ impl FuncFacts {
         }
 
         Self {
+            flow,
             int_consts,
             null_ptrs,
-            cell_alias,
-            val_alias,
             op_uses,
             term_uses,
             returned_vals,
-            reached_indices,
         }
     }
 }
@@ -1354,6 +1311,452 @@ impl ParamTaint {
     }
 }
 
+impl Lattice for ParamTaint {
+    fn bottom() -> Self {
+        Self::NONE
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        let next = ParamTaint::join(*self, *other);
+        if next != *self {
+            *self = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Product lattice tracking value taint alongside exposed integer-address taint (`addr`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TaintPair<T> {
+    val: T,
+    addr: T,
+}
+
+impl<T: Lattice> Lattice for TaintPair<T> {
+    fn bottom() -> Self {
+        Self {
+            val: T::bottom(),
+            addr: T::bottom(),
+        }
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        let c_val = self.val.join(&other.val);
+        let c_addr = self.addr.join(&other.addr);
+        c_val || c_addr
+    }
+}
+
+/// Parameterizes [`StrTaintTransfer`] across Phase 1 summary taint ([`ParamTaint`]) and Phase 2
+/// origin-sensitive demand taint ([`DemandTaint`]).
+trait StrTaintPolicy {
+    type Taint: Lattice + Copy;
+
+    fn seed(func: &Func, state: &mut DataflowState<TaintPair<Self::Taint>>);
+    fn is_tainted(t: Self::Taint) -> bool;
+    fn str_raw(base: Self::Taint, site: u32) -> Self::Taint;
+    fn str_bytes(base: Self::Taint, site: u32) -> Self::Taint;
+    fn local_str_raw(site: u32) -> Self::Taint;
+    fn aggregate_field_allowed(
+        t: Self::Taint,
+        agg_ty: TypeId,
+        ty_table: &TypeTable,
+        std_crate_ids: &BTreeSet<u64>,
+        allow_str_bytes: &mut Option<bool>,
+    ) -> bool;
+    fn call_arg_qualifies(arg_taint: Self::Taint, arg_ty: TypeId, ty_table: &TypeTable) -> bool;
+    fn normalize_result(
+        t: Self::Taint,
+        res_ty: TypeId,
+        ty_table: &TypeTable,
+        std_crate_ids: &BTreeSet<u64>,
+    ) -> Self::Taint;
+}
+
+struct SummaryTaintPolicy;
+
+impl StrTaintPolicy for SummaryTaintPolicy {
+    type Taint = ParamTaint;
+
+    fn seed(func: &Func, state: &mut DataflowState<TaintPair<ParamTaint>>) {
+        for (idx, &param) in func.params.iter().enumerate().take(64) {
+            state.join_val(
+                param,
+                &TaintPair {
+                    val: ParamTaint::param(idx as u8),
+                    addr: ParamTaint::NONE,
+                },
+            );
+        }
+    }
+
+    fn is_tainted(t: ParamTaint) -> bool {
+        !t.is_empty()
+    }
+
+    fn str_raw(base: ParamTaint, _site: u32) -> ParamTaint {
+        base.upgrade_str_raw()
+    }
+
+    fn str_bytes(base: ParamTaint, _site: u32) -> ParamTaint {
+        base.upgrade_str_bytes()
+    }
+
+    fn local_str_raw(_site: u32) -> ParamTaint {
+        ParamTaint::LOCAL_STR_RAW
+    }
+
+    fn aggregate_field_allowed(
+        ft: ParamTaint,
+        agg_ty: TypeId,
+        ty_table: &TypeTable,
+        std_crate_ids: &BTreeSet<u64>,
+        allow_str_bytes: &mut Option<bool>,
+    ) -> bool {
+        !(ft.kind == ParamKind::StrBytes
+            && !ft.local_str_raw
+            && !*allow_str_bytes
+                .get_or_insert_with(|| is_str_bytes_carrier(ty_table, agg_ty, std_crate_ids)))
+    }
+
+    fn call_arg_qualifies(_arg_taint: ParamTaint, _arg_ty: TypeId, _ty_table: &TypeTable) -> bool {
+        true
+    }
+
+    fn normalize_result(
+        next: ParamTaint,
+        res_ty: TypeId,
+        ty_table: &TypeTable,
+        std_crate_ids: &BTreeSet<u64>,
+    ) -> ParamTaint {
+        if !next.is_empty() {
+            if is_const_str_ref(ty_table, res_ty) {
+                return ParamTaint {
+                    params: next.params,
+                    kind: ParamKind::Direct,
+                    local_str_raw: false,
+                };
+            } else if is_owned_string(ty_table, res_ty)
+                || (next.kind == ParamKind::StrBytes
+                    && !next.local_str_raw
+                    && !is_str_bytes_carrier(ty_table, res_ty, std_crate_ids))
+            {
+                return ParamTaint::NONE;
+            }
+        }
+        next
+    }
+}
+
+struct DemandTaintPolicy;
+
+impl StrTaintPolicy for DemandTaintPolicy {
+    type Taint = DemandTaint;
+
+    fn seed(_func: &Func, _state: &mut DataflowState<TaintPair<DemandTaint>>) {}
+
+    fn is_tainted(t: DemandTaint) -> bool {
+        t.is_tainted()
+    }
+
+    fn str_raw(_base: DemandTaint, site: u32) -> DemandTaint {
+        DemandTaint::One(StrOrigin::StrRaw(site))
+    }
+
+    fn str_bytes(_base: DemandTaint, site: u32) -> DemandTaint {
+        DemandTaint::One(StrOrigin::StrBytes(site))
+    }
+
+    fn local_str_raw(site: u32) -> DemandTaint {
+        DemandTaint::One(StrOrigin::StrRaw(site))
+    }
+
+    fn aggregate_field_allowed(
+        ft: DemandTaint,
+        agg_ty: TypeId,
+        ty_table: &TypeTable,
+        std_crate_ids: &BTreeSet<u64>,
+        allow_str_bytes: &mut Option<bool>,
+    ) -> bool {
+        ft.is_str_raw_or_multi()
+            || *allow_str_bytes.get_or_insert_with(|| {
+                is_std_adt(ty_table, agg_ty, std_crate_ids)
+                    || matches!(
+                        value::kind(ty_table, ty_table.peeled(agg_ty)),
+                        Some(TypeKind::Tuple(_) | TypeKind::Array { .. })
+                    )
+            })
+    }
+
+    fn call_arg_qualifies(at: DemandTaint, a_ty: TypeId, ty_table: &TypeTable) -> bool {
+        is_const_str_ref(ty_table, a_ty)
+            || is_string_or_ref_string(ty_table, a_ty)
+            || at.is_tainted()
+    }
+
+    fn normalize_result(
+        next: DemandTaint,
+        res_ty: TypeId,
+        ty_table: &TypeTable,
+        std_crate_ids: &BTreeSet<u64>,
+    ) -> DemandTaint {
+        if next.is_tainted()
+            && (is_const_str_ref(ty_table, res_ty)
+                || is_owned_string(ty_table, res_ty)
+                || (matches!(next, DemandTaint::One(StrOrigin::StrBytes(_)))
+                    && !is_str_bytes_carrier(ty_table, res_ty, std_crate_ids)))
+        {
+            return DemandTaint::None;
+        }
+        next
+    }
+}
+
+struct StrTaintTransfer<'a, P: StrTaintPolicy> {
+    interns: &'a Interns,
+    std_crate_ids: &'a BTreeSet<u64>,
+    summaries: Option<&'a SummaryTable<'a>>,
+    _policy: PhantomData<P>,
+}
+
+impl<P: StrTaintPolicy> ValueTransfer<TaintPair<P::Taint>> for StrTaintTransfer<'_, P> {
+    fn seed(&mut self, func: &Func, state: &mut DataflowState<TaintPair<P::Taint>>) {
+        P::seed(func, state);
+    }
+
+    fn store_value(&self, value: &TaintPair<P::Taint>) -> TaintPair<P::Taint> {
+        TaintPair {
+            val: value.val,
+            addr: P::Taint::bottom(),
+        }
+    }
+
+    fn propagate_set_field(&self, func: &Func, base: ValueId, field: u32, _v: ValueId) -> bool {
+        !is_fmt_arguments_template_field(
+            &self.interns.types,
+            self.interns,
+            func.values[base].ty,
+            field as usize,
+            self.std_crate_ids,
+        )
+    }
+
+    fn transfer_op(
+        &mut self,
+        func: &Func,
+        block_idx: RBlockId,
+        op_idx: usize,
+        op: &Op,
+        res: ValueId,
+        state: &DataflowState<TaintPair<P::Taint>>,
+    ) -> TaintPair<P::Taint> {
+        let ty_table = &self.interns.types;
+        let res_ty = func.values[res].ty;
+        let site = site_id(block_idx, op_idx);
+        let mut val = P::Taint::bottom();
+        let mut addr = P::Taint::bottom();
+
+        match &op.kind {
+            OpKind::Copy(v) | OpKind::Move(v) => {
+                let s = *state.val(*v);
+                val = s.val;
+                addr = s.addr;
+            }
+            OpKind::CellLoad(c) => {
+                val = state.cell(*c).val;
+            }
+            OpKind::Deref(ptr) | OpKind::Field { base: ptr, .. } => {
+                val = state.val(*ptr).val;
+            }
+            OpKind::BorrowView { root, .. } => {
+                val = state.root(*root).val;
+            }
+            OpKind::RawView { root, path, .. } => {
+                let base_taint = state.root(*root).val;
+                let base_ty = match root {
+                    Root::Cell(c) => func.cells[*c].ty,
+                    Root::Value(v) => func.values[*v].ty,
+                };
+                if is_const_str_ref(ty_table, base_ty) && matches!(path.first(), Some(Proj::Deref))
+                {
+                    val = P::str_raw(base_taint, site);
+                } else {
+                    val = base_taint;
+                }
+            }
+            OpKind::SliceView { ptr, .. } => {
+                val = state.val(*ptr).val;
+            }
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                ..
+            } => {
+                val = state.val(*l).val;
+            }
+            OpKind::Aggregate { ty, fields, .. } => {
+                let mut allow_str_bytes: Option<bool> = None;
+                for (idx, f) in fields.iter().enumerate() {
+                    let ft = state.val(*f).val;
+                    if !P::is_tainted(ft) {
+                        continue;
+                    }
+                    if is_fmt_arguments_template_field(
+                        ty_table,
+                        self.interns,
+                        *ty,
+                        idx,
+                        self.std_crate_ids,
+                    ) {
+                        continue;
+                    }
+                    if P::aggregate_field_allowed(
+                        ft,
+                        *ty,
+                        ty_table,
+                        self.std_crate_ids,
+                        &mut allow_str_bytes,
+                    ) {
+                        val.join(&ft);
+                    }
+                }
+            }
+            OpKind::Cast {
+                kind, v, from, to, ..
+            } => {
+                let vt = state.val(*v).val;
+                match kind {
+                    CastKind::PointerExposeProvenance => {
+                        addr = vt;
+                    }
+                    CastKind::IntToInt => {
+                        addr = state.val(*v).addr;
+                    }
+                    CastKind::Transmute => {
+                        val = transfer_str_cast::<P>(ty_table, *from, *to, vt, site, true);
+                    }
+                    _ => {
+                        val = transfer_str_cast::<P>(ty_table, *from, *to, vt, site, false);
+                    }
+                }
+            }
+            OpKind::Intrinsic {
+                name: iname, args, ..
+            } => match self.interns.str(*iname) {
+                Some("offset" | "arith_offset" | "slice_get_unchecked") => {
+                    if let Some(a0) = args.first() {
+                        val = state.val(*a0).val;
+                    }
+                }
+                Some("transmute") => {
+                    if let Some(a0) = args.first() {
+                        let from = func.values[*a0].ty;
+                        let vt = state.val(*a0).val;
+                        val = transfer_str_cast::<P>(ty_table, from, res_ty, vt, site, true);
+                    }
+                }
+                _ => {}
+            },
+            OpKind::Call {
+                callee: Callee::Direct { link_name, .. },
+                args,
+                ..
+            } => {
+                if let Some(csum) = self
+                    .summaries
+                    .and_then(|s| self.interns.str(*link_name).and_then(|n| s.get(n)))
+                {
+                    if csum.has_return_flow() {
+                        if csum.returns_str_raw {
+                            val.join(&P::local_str_raw(site));
+                        }
+                        if (csum.param_ret_str_raw
+                            | csum.param_ret_str_bytes
+                            | csum.param_ret_passthrough
+                            | csum.param_ret_addr)
+                            != 0
+                        {
+                            for (i, a) in args.iter().enumerate().take(64) {
+                                let bit = 1u64 << i;
+                                let at = state.val(*a).val;
+                                let a_ty = func.values[*a].ty;
+                                if csum.param_ret_str_raw & bit != 0
+                                    && P::call_arg_qualifies(at, a_ty, ty_table)
+                                {
+                                    val.join(&P::str_raw(at, site));
+                                }
+                                if csum.param_ret_str_bytes & bit != 0
+                                    && P::call_arg_qualifies(at, a_ty, ty_table)
+                                {
+                                    val.join(&P::str_bytes(at, site));
+                                }
+                                if csum.param_ret_passthrough & bit != 0 {
+                                    val.join(&at);
+                                }
+                                if csum.param_ret_addr & bit != 0 {
+                                    addr.join(&at);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        val = P::normalize_result(val, res_ty, ty_table, self.std_crate_ids);
+        TaintPair { val, addr }
+    }
+}
+
+fn transfer_str_cast<P: StrTaintPolicy>(
+    ty_table: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+    vt: P::Taint,
+    site: u32,
+    is_transmute: bool,
+) -> P::Taint {
+    if is_const_str_ref(ty_table, from) {
+        if is_byte_slice_ref(ty_table, to) {
+            return P::str_bytes(vt, site);
+        }
+        let to_raw = if is_transmute {
+            is_str_raw_transmute_target(ty_table, to)
+        } else {
+            is_raw_ptr(ty_table, to)
+        };
+        if to_raw {
+            return P::str_raw(vt, site);
+        }
+    }
+    vt
+}
+
+fn propagate_taint<P: StrTaintPolicy>(
+    af: &ActiveFunc<'_>,
+    facts: &FuncFacts,
+    std_crate_ids: &BTreeSet<u64>,
+    summaries: Option<&SummaryTable<'_>>,
+) -> (Vec<P::Taint>, Vec<P::Taint>) {
+    let mut transfer = StrTaintTransfer::<P> {
+        interns: af.interns,
+        std_crate_ids,
+        summaries,
+        _policy: PhantomData,
+    };
+    let pairs = solve_ssa_dataflow(af.func, &facts.flow, &mut transfer).into_values();
+    let mut val_taint = Vec::with_capacity(pairs.len());
+    let mut addr_taint = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        val_taint.push(pair.val);
+        addr_taint.push(pair.addr);
+    }
+    (val_taint, addr_taint)
+}
+
 fn for_each_bit(mut mask: u64, mut f: impl FnMut(u8)) {
     while mask != 0 {
         let bit = mask.trailing_zeros() as u8;
@@ -1362,353 +1765,364 @@ fn for_each_bit(mut mask: u64, mut f: impl FnMut(u8)) {
     }
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "single intra-function parameter taint propagation loop over all JIR OpKind variants"
-)]
 fn propagate_summary_taint(
     af: &ActiveFunc<'_>,
     facts: &FuncFacts,
     std_crate_ids: &BTreeSet<u64>,
     summaries: Option<&SummaryTable<'_>>,
 ) -> (Vec<ParamTaint>, Vec<ParamTaint>) {
-    let func = af.func;
-    let interns = af.interns;
-    let reached = &af.reached;
-    let ty_table = &interns.types;
-
-    let mut val_taint: Vec<ParamTaint> = vec![ParamTaint::NONE; func.values.len()];
-    // Tracks the pointer taint of exposed integer addresses so `(a as usize) - (b as usize)` can
-    // resolve partner origins cleanly.
-    let mut addr_taint: Vec<ParamTaint> = vec![ParamTaint::NONE; func.values.len()];
-    let mut cell_taint: Vec<ParamTaint> = vec![ParamTaint::NONE; func.cells.len()];
-
-    for (idx, param) in func.params.iter().enumerate() {
-        if idx < 64 {
-            val_taint[param.0 as usize] = ParamTaint::param(idx as u8);
-        }
-    }
-
-    // Intra-function fixed point over SSA values, cells, and block params.
-    for _ in 0..8 {
-        let mut changed = false;
-        for &b_idx in &facts.reached_indices {
-            let block = &func.blocks[b_idx];
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::CellStore { cell, v } => {
-                        let next = cell_taint[cell.0 as usize].join(val_taint[v.0 as usize]);
-                        if next != cell_taint[cell.0 as usize] {
-                            cell_taint[cell.0 as usize] = next;
-                            changed = true;
-                        }
-                    }
-                    OpKind::StoreThrough { ptr, v } => {
-                        if let Some(cell) = facts.cell_alias[ptr.0 as usize] {
-                            let next = cell_taint[cell.0 as usize].join(val_taint[v.0 as usize]);
-                            if next != cell_taint[cell.0 as usize] {
-                                cell_taint[cell.0 as usize] = next;
-                                changed = true;
-                            }
-                        }
-                        if let Some(base) = facts.val_alias[ptr.0 as usize] {
-                            let next = val_taint[base.0 as usize].join(val_taint[v.0 as usize]);
-                            if next != val_taint[base.0 as usize] {
-                                val_taint[base.0 as usize] = next;
-                                changed = true;
-                            }
-                        }
-                    }
-                    OpKind::SetField { base, field, v, .. } => {
-                        let vt = val_taint[v.0 as usize];
-                        if !vt.is_empty() {
-                            let base_ty = func.values[*base].ty;
-                            if !is_fmt_arguments_template_field(
-                                ty_table,
-                                interns,
-                                base_ty,
-                                *field as usize,
-                                std_crate_ids,
-                            ) {
-                                let next = val_taint[base.0 as usize].join(vt);
-                                if next != val_taint[base.0 as usize] {
-                                    val_taint[base.0 as usize] = next;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-
-                let Some(res) = op.result else { continue };
-                let r = res.0 as usize;
-                let res_ty = func.values[res].ty;
-                let mut next = val_taint[r];
-                let mut next_addr = addr_taint[r];
-
-                match &op.kind {
-                    OpKind::Copy(v) | OpKind::Move(v) | OpKind::Materialize(v) => {
-                        next = next.join(val_taint[v.0 as usize]);
-                        next_addr = next_addr.join(addr_taint[v.0 as usize]);
-                    }
-                    OpKind::CellLoad(c) => {
-                        next = next.join(cell_taint[c.0 as usize]);
-                    }
-                    OpKind::Deref(ptr) | OpKind::Field { base: ptr, .. } => {
-                        next = next.join(val_taint[ptr.0 as usize]);
-                    }
-                    OpKind::BorrowView { root, .. } => {
-                        let base = match root {
-                            Root::Cell(c) => cell_taint[c.0 as usize],
-                            Root::Value(v) => val_taint[v.0 as usize],
-                        };
-                        next = next.join(base);
-                    }
-                    OpKind::RawView { root, path, .. } => {
-                        let (base_taint, base_ty) = match root {
-                            Root::Cell(c) => (cell_taint[c.0 as usize], func.cells[*c].ty),
-                            Root::Value(v) => (val_taint[v.0 as usize], func.values[*v].ty),
-                        };
-                        if is_const_str_ref(ty_table, base_ty)
-                            && matches!(path.first(), Some(Proj::Deref))
-                        {
-                            next = next.join(base_taint.upgrade_str_raw());
-                        } else {
-                            next = next.join(base_taint);
-                        }
-                    }
-                    OpKind::SliceView { ptr, .. } => {
-                        next = next.join(val_taint[ptr.0 as usize]);
-                    }
-                    OpKind::Binary {
-                        op: BinaryOp::Offset,
-                        l,
-                        ..
-                    } => {
-                        next = next.join(val_taint[l.0 as usize]);
-                    }
-                    OpKind::Aggregate { ty, fields, .. } => {
-                        // Propagate parameter taints across fields; do not carry `StrBytes` into
-                        // user-defined ADTs (e.g. `SliceRead`) or `core::fmt::Arguments.template`.
-                        let mut allow_str_bytes: Option<bool> = None;
-                        let mut acc = ParamTaint::NONE;
-                        for (idx, f) in fields.iter().enumerate() {
-                            let ft = val_taint[f.0 as usize];
-                            if ft.is_empty() {
-                                continue;
-                            }
-                            if is_fmt_arguments_template_field(
-                                ty_table,
-                                interns,
-                                *ty,
-                                idx,
-                                std_crate_ids,
-                            ) {
-                                continue;
-                            }
-                            if ft.kind == ParamKind::StrBytes
-                                && !ft.local_str_raw
-                                && !*allow_str_bytes.get_or_insert_with(|| {
-                                    is_str_bytes_carrier(ty_table, *ty, std_crate_ids)
-                                })
-                            {
-                                continue;
-                            }
-                            acc = acc.join(ft);
-                        }
-                        if !acc.is_empty() {
-                            next = next.join(acc);
-                        }
-                    }
-                    OpKind::Cast {
-                        kind, v, from, to, ..
-                    } => {
-                        let vt = val_taint[v.0 as usize];
-                        match kind {
-                            CastKind::PointerExposeProvenance => {
-                                next_addr = next_addr.join(vt);
-                            }
-                            CastKind::IntToInt => {
-                                next_addr = next_addr.join(addr_taint[v.0 as usize]);
-                            }
-                            CastKind::Transmute => {
-                                if is_const_str_ref(ty_table, *from) {
-                                    if is_byte_slice_ref(ty_table, *to) {
-                                        next = next.join(vt.upgrade_str_bytes());
-                                    } else if is_str_raw_transmute_target(ty_table, *to) {
-                                        next = next.join(vt.upgrade_str_raw());
-                                    } else {
-                                        next = next.join(vt);
-                                    }
-                                } else {
-                                    next = next.join(vt);
-                                }
-                            }
-                            _ => {
-                                if is_const_str_ref(ty_table, *from) {
-                                    if is_raw_ptr(ty_table, *to) {
-                                        next = next.join(vt.upgrade_str_raw());
-                                    } else if is_byte_slice_ref(ty_table, *to) {
-                                        next = next.join(vt.upgrade_str_bytes());
-                                    } else {
-                                        next = next.join(vt);
-                                    }
-                                } else {
-                                    next = next.join(vt);
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Intrinsic {
-                        name: iname, args, ..
-                    } => match interns.str(*iname) {
-                        Some("offset" | "arith_offset" | "slice_get_unchecked") => {
-                            if let Some(a0) = args.first() {
-                                next = next.join(val_taint[a0.0 as usize]);
-                            }
-                        }
-                        Some("transmute") => {
-                            if let Some(a0) = args.first() {
-                                let from = func.values[*a0].ty;
-                                let vt = val_taint[a0.0 as usize];
-                                if is_const_str_ref(ty_table, from) {
-                                    if is_byte_slice_ref(ty_table, res_ty) {
-                                        next = next.join(vt.upgrade_str_bytes());
-                                    } else if is_str_raw_transmute_target(ty_table, res_ty) {
-                                        next = next.join(vt.upgrade_str_raw());
-                                    } else {
-                                        next = next.join(vt);
-                                    }
-                                } else {
-                                    next = next.join(vt);
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
-                    OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
-                        args,
-                        ..
-                    } => {
-                        if let Some(csum) =
-                            summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
-                        {
-                            if csum.has_return_flow() {
-                                if csum.returns_str_raw {
-                                    next = next.join(ParamTaint::LOCAL_STR_RAW);
-                                }
-                                if (csum.param_ret_str_raw
-                                    | csum.param_ret_str_bytes
-                                    | csum.param_ret_passthrough
-                                    | csum.param_ret_addr)
-                                    != 0
-                                {
-                                    for (i, a) in args.iter().enumerate() {
-                                        if i >= 64 {
-                                            break;
-                                        }
-                                        let bit = 1u64 << i;
-                                        let at = val_taint[a.0 as usize];
-                                        if csum.param_ret_str_raw & bit != 0 {
-                                            next = next.join(at.upgrade_str_raw());
-                                        }
-                                        if csum.param_ret_str_bytes & bit != 0 {
-                                            next = next.join(at.upgrade_str_bytes());
-                                        }
-                                        if csum.param_ret_passthrough & bit != 0 {
-                                            next = next.join(at);
-                                        }
-                                        if csum.param_ret_addr & bit != 0 {
-                                            next_addr = next_addr.join(at);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-
-                // A safe `&str` or freshly-owned `String` is never an escaped raw pointer or
-                // raw byte-slice view: downgrade `StrRaw`/`StrBytes` back to `Direct` on `&str`,
-                // and clear provenance taint on owned `String`. Also do not carry `StrBytes` into
-                // non-stdlib user ADTs (such as `serde_json::SliceRead`).
-                if !next.is_empty() {
-                    if is_const_str_ref(ty_table, res_ty) {
-                        next = ParamTaint {
-                            params: next.params,
-                            kind: ParamKind::Direct,
-                            local_str_raw: false,
-                        };
-                    } else if is_owned_string(ty_table, res_ty)
-                        || (next.kind == ParamKind::StrBytes
-                            && !next.local_str_raw
-                            && !is_str_bytes_carrier(ty_table, res_ty, std_crate_ids))
-                    {
-                        next = ParamTaint::NONE;
-                    }
-                }
-
-                if next != val_taint[r] {
-                    val_taint[r] = next;
-                    changed = true;
-                }
-                if next_addr != addr_taint[r] {
-                    addr_taint[r] = next_addr;
-                    changed = true;
-                }
-            }
-
-            // Propagate across CFG edges to block parameters.
-            let mut propagate_edge = |target: RBlockId, edge_args: &[ValueId]| {
-                if edge_args.is_empty() || !reached.contains(&target) {
-                    return;
-                }
-                let Some(tblock) = func.blocks.get(target) else {
-                    return;
-                };
-                for (param, arg) in tblock.params.iter().zip(edge_args.iter()) {
-                    let next = val_taint[param.0 as usize].join(val_taint[arg.0 as usize]);
-                    if next != val_taint[param.0 as usize] {
-                        val_taint[param.0 as usize] = next;
-                        changed = true;
-                    }
-                    let next_a = addr_taint[param.0 as usize].join(addr_taint[arg.0 as usize]);
-                    if next_a != addr_taint[param.0 as usize] {
-                        addr_taint[param.0 as usize] = next_a;
-                        changed = true;
-                    }
-                }
-            };
-            match &block.term {
-                RTerm::Goto(t, args) => propagate_edge(*t, args),
-                RTerm::Switch { cases, default, .. } => {
-                    for (_, t, args) in cases {
-                        propagate_edge(*t, args);
-                    }
-                    propagate_edge(default.0, &default.1);
-                }
-                RTerm::Invoke { normal, unwind, .. } => {
-                    propagate_edge(normal.0, &normal.1);
-                    propagate_edge(unwind.0, &unwind.1);
-                }
-                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    (val_taint, addr_taint)
+    propagate_taint::<SummaryTaintPolicy>(af, facts, std_crate_ids, summaries)
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "single-pass observation collector pairs each JIR op kind with summary return recording"
-)]
+/// Shared op-level provenance sink visitor unifying Phase 1 summary observation
+/// ([`collect_summary_obs`]) and Phase 2 demand detection ([`check_demand_op`]).
+trait ProvenanceOpSink {
+    type Break;
+
+    fn wants_observations(&self) -> bool {
+        true
+    }
+
+    fn on_exposed_addr(
+        &mut self,
+        ptr_val: ValueId,
+        exposed_res: ValueId,
+    ) -> ControlFlow<Self::Break>;
+
+    fn on_pair(
+        &mut self,
+        a: ValueId,
+        b: ValueId,
+        check_null: bool,
+        force_str_obs: bool,
+        label: &str,
+    ) -> ControlFlow<Self::Break>;
+
+    fn on_unsummarized_direct_call(
+        &mut self,
+        _callee_name: &str,
+        _args: &[ValueId],
+    ) -> ControlFlow<Self::Break> {
+        ControlFlow::Continue(())
+    }
+
+    fn on_call_solo_arg(
+        &mut self,
+        callee_name: &str,
+        arg_idx: usize,
+        arg: ValueId,
+    ) -> ControlFlow<Self::Break>;
+
+    fn on_call_pair(
+        &mut self,
+        callee_name: &str,
+        i: u8,
+        ai: ValueId,
+        j: u8,
+        aj: ValueId,
+    ) -> ControlFlow<Self::Break>;
+
+    fn on_call_ret_addr(
+        &mut self,
+        callee_name: &str,
+        ret_addr_mask: u64,
+        args: &[ValueId],
+        res: ValueId,
+    ) -> ControlFlow<Self::Break>;
+
+    fn on_other_op(&mut self, _op: &Op) -> ControlFlow<Self::Break> {
+        ControlFlow::Continue(())
+    }
+}
+
+fn dispatch_op_sinks<S: ProvenanceOpSink>(
+    interns: &Interns,
+    ty_table: &TypeTable,
+    summaries: Option<&SummaryTable<'_>>,
+    op: &Op,
+    sink: &mut S,
+) -> ControlFlow<S::Break> {
+    match &op.kind {
+        OpKind::Cast {
+            kind: CastKind::PointerExposeProvenance,
+            v,
+            ..
+        } => {
+            if let Some(res) = op.result {
+                sink.on_exposed_addr(*v, res)?;
+            }
+        }
+        OpKind::Binary {
+            op: bop, l, r, ty, ..
+        } if sink.wants_observations() && is_ptr_cmp_op(*bop) && is_raw_ptr(ty_table, *ty) => {
+            sink.on_pair(*l, *r, true, true, "raw pointer comparison")?;
+        }
+        OpKind::Intrinsic {
+            name: iname, args, ..
+        } if sink.wants_observations() => {
+            if let Some(s) = interns.str(*iname) {
+                if is_offset_from_intrinsic(s) && args.len() >= 2 {
+                    sink.on_pair(args[0], args[1], false, false, s)?;
+                }
+            }
+        }
+        OpKind::Call {
+            callee: Callee::Direct { link_name, .. },
+            args,
+            ..
+        } => {
+            let callee_opt = interns.str(*link_name);
+            let callee_name = callee_opt.unwrap_or("<direct>");
+            let Some(csum) = summaries.and_then(|s| callee_opt.and_then(|n| s.get(n))) else {
+                return sink.on_unsummarized_direct_call(callee_name, args);
+            };
+            if sink.wants_observations() {
+                if csum.param_solo_obs != 0 {
+                    for (i, &a) in args.iter().enumerate().take(64) {
+                        if csum.param_solo_obs & (1u64 << i) != 0 {
+                            sink.on_call_solo_arg(callee_name, i, a)?;
+                        }
+                    }
+                }
+                for &(i, j) in &csum.param_pair_obs {
+                    if let (Some(&ai), Some(&aj)) = (args.get(i as usize), args.get(j as usize)) {
+                        sink.on_call_pair(callee_name, i, ai, j, aj)?;
+                    }
+                }
+            }
+            if csum.param_ret_addr != 0 {
+                if let Some(res) = op.result {
+                    sink.on_call_ret_addr(callee_name, csum.param_ret_addr, args, res)?;
+                }
+            }
+        }
+        _ => sink.on_other_op(op)?,
+    }
+    ControlFlow::Continue(())
+}
+
+struct SummarySink<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    ty_table: &'a TypeTable,
+    facts: &'a FuncFacts,
+    val_taint: &'a [ParamTaint],
+    addr_taint: &'a [ParamTaint],
+    summaries: Option<&'a SummaryTable<'a>>,
+    collect_obs: bool,
+    ignore_obs: bool,
+    verbose: bool,
+    out: FuncSummary,
+    solo_reason: Option<String>,
+}
+
+impl SummarySink<'_> {
+    fn record_pair(
+        &mut self,
+        a: ParamTaint,
+        b: ParamTaint,
+        a_is_null: bool,
+        b_is_null: bool,
+        why: &str,
+    ) {
+        if !self.collect_obs
+            || self.ignore_obs
+            || a_is_null
+            || b_is_null
+            || (a.is_empty() && b.is_empty())
+        {
+            return;
+        }
+        let prev_solo = self.out.param_solo_obs;
+        if a.local_str_raw || b.local_str_raw || a.params == 0 || b.params == 0 {
+            self.out.param_solo_obs |= a.params | b.params;
+        } else {
+            for_each_bit(a.params, |p1| {
+                for_each_bit(b.params, |p2| {
+                    if p1 == p2 {
+                        if a.kind == ParamKind::StrRaw || b.kind == ParamKind::StrRaw {
+                            self.out.param_solo_obs |= 1u64 << p1;
+                        }
+                        // Otherwise same-parameter subtraction/comparison cancels out!
+                    } else {
+                        self.out.param_pair_obs.insert((p1.min(p2), p1.max(p2)));
+                    }
+                });
+            });
+        }
+        if self.verbose
+            && prev_solo == 0
+            && self.out.param_solo_obs != 0
+            && self.solo_reason.is_none()
+        {
+            self.solo_reason = Some(format!("{why} ({a:?} vs {b:?})"));
+        }
+    }
+
+    fn record_exposed_use(
+        &mut self,
+        vt: ParamTaint,
+        use_out: &AddrUseOutcome,
+        pair_label: &str,
+        solo_on_non_direct_return: bool,
+    ) {
+        let can_ret_addr = vt.params != 0 && vt.kind == ParamKind::Direct && !vt.local_str_raw;
+        if use_out.purely_returned {
+            if can_ret_addr {
+                self.out.param_ret_addr |= vt.params;
+            } else if solo_on_non_direct_return && self.collect_obs && !self.ignore_obs {
+                self.out.param_solo_obs |= vt.params;
+            }
+        } else if self.collect_obs {
+            if use_out.escapes_or_solo && !self.ignore_obs {
+                self.out.param_solo_obs |= vt.params;
+            }
+            for &partner in &use_out.pair_partners {
+                self.record_pair(
+                    vt,
+                    self.addr_taint[partner.0 as usize],
+                    false,
+                    self.facts.int_consts[partner.0 as usize] == Some(0),
+                    pair_label,
+                );
+            }
+        }
+    }
+}
+
+impl ProvenanceOpSink for SummarySink<'_> {
+    type Break = ();
+
+    fn wants_observations(&self) -> bool {
+        self.collect_obs && !self.ignore_obs
+    }
+
+    fn on_exposed_addr(&mut self, ptr_val: ValueId, exposed_res: ValueId) -> ControlFlow<()> {
+        let vt = self.val_taint[ptr_val.0 as usize];
+        let can_ret_addr = vt.params != 0 && vt.kind == ParamKind::Direct && !vt.local_str_raw;
+        if self.collect_obs || can_ret_addr {
+            let use_out = classify_exposed_addr_uses(self.func, self.facts, exposed_res);
+            self.record_exposed_use(vt, &use_out, "expose_pair", true);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn on_pair(
+        &mut self,
+        a: ValueId,
+        b: ValueId,
+        check_null: bool,
+        _force_str_obs: bool,
+        label: &str,
+    ) -> ControlFlow<()> {
+        self.record_pair(
+            self.val_taint[a.0 as usize],
+            self.val_taint[b.0 as usize],
+            check_null && self.facts.null_ptrs[a.0 as usize],
+            check_null && self.facts.null_ptrs[b.0 as usize],
+            label,
+        );
+        ControlFlow::Continue(())
+    }
+
+    fn on_call_solo_arg(
+        &mut self,
+        _callee_name: &str,
+        _arg_idx: usize,
+        arg: ValueId,
+    ) -> ControlFlow<()> {
+        self.out.param_solo_obs |= self.val_taint[arg.0 as usize].params;
+        ControlFlow::Continue(())
+    }
+
+    fn on_call_pair(
+        &mut self,
+        callee_name: &str,
+        _i: u8,
+        ai: ValueId,
+        _j: u8,
+        aj: ValueId,
+    ) -> ControlFlow<()> {
+        self.record_pair(
+            self.val_taint[ai.0 as usize],
+            self.val_taint[aj.0 as usize],
+            self.facts.null_ptrs[ai.0 as usize],
+            self.facts.null_ptrs[aj.0 as usize],
+            callee_name,
+        );
+        ControlFlow::Continue(())
+    }
+
+    fn on_call_ret_addr(
+        &mut self,
+        _callee_name: &str,
+        ret_addr_mask: u64,
+        args: &[ValueId],
+        res: ValueId,
+    ) -> ControlFlow<()> {
+        let need_uses = self.collect_obs
+            || args.iter().enumerate().take(64).any(|(i, a)| {
+                (ret_addr_mask & (1u64 << i)) != 0 && {
+                    let at = self.val_taint[a.0 as usize];
+                    at.params != 0 && at.kind == ParamKind::Direct && !at.local_str_raw
+                }
+            });
+        if need_uses {
+            let use_out = classify_exposed_addr_uses(self.func, self.facts, res);
+            for (i, a) in args.iter().enumerate().take(64) {
+                if (ret_addr_mask & (1u64 << i)) == 0 {
+                    continue;
+                }
+                self.record_exposed_use(
+                    self.val_taint[a.0 as usize],
+                    &use_out,
+                    "ret_addr_pair",
+                    false,
+                );
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn on_other_op(&mut self, op: &Op) -> ControlFlow<()> {
+        if let OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            from,
+            ..
+        } = &op.kind
+        {
+            if self.wants_observations() {
+                // Format-argument constructors like `Argument::new_pointer(&p)` coerce
+                // `<*const T as Pointer>::fmt` (which has `param_solo_obs & 1 != 0`) into a
+                // function pointer while storing param 0 (`&p`). Propagate that observation
+                // onto param 0 when param 0 is a reference/pointer.
+                if let Some(TypeKind::FnDef {
+                    instance: Some(inst),
+                    ..
+                }) = value::kind(self.ty_table, self.ty_table.peeled(*from))
+                {
+                    if let Some(csum) = self
+                        .summaries
+                        .and_then(|s| self.interns.str(inst.link_name).and_then(|n| s.get(n)))
+                    {
+                        if csum.param_solo_obs & 1 != 0 && !self.func.params.is_empty() {
+                            let p0_ty = self.func.values[self.func.params[0]].ty;
+                            if matches!(
+                                value::kind(self.ty_table, self.ty_table.peeled(p0_ty)),
+                                Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                            ) && !is_const_str_ref(self.ty_table, p0_ty)
+                            {
+                                self.out.param_solo_obs |= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 fn collect_summary_obs(
     af: &ActiveFunc<'_>,
     facts: &FuncFacts,
@@ -1724,237 +2138,35 @@ fn collect_summary_obs(
     let is_std = af.is_std;
     let ty_table = &interns.types;
     let ignore_obs = is_std_alignment_helper(name, is_std);
-
-    let mut out = FuncSummary::default();
     let verbose = collect_obs && str_prov_debug_level() >= 2;
-    let mut solo_reason: Option<String> = None;
 
-    // Helper: record a pair comparison / offset_from between two parameter taints.
-    let record_pair = |out: &mut FuncSummary,
-                       solo_reason: &mut Option<String>,
-                       a: ParamTaint,
-                       b: ParamTaint,
-                       a_is_null: bool,
-                       b_is_null: bool,
-                       why: &str| {
-        if !collect_obs || ignore_obs || a_is_null || b_is_null || (a.is_empty() && b.is_empty()) {
-            return;
-        }
-        let prev_solo = out.param_solo_obs;
-        if a.local_str_raw || b.local_str_raw || a.params == 0 || b.params == 0 {
-            out.param_solo_obs |= a.params | b.params;
-        } else {
-            for_each_bit(a.params, |p1| {
-                for_each_bit(b.params, |p2| {
-                    if p1 == p2 {
-                        if a.kind == ParamKind::StrRaw || b.kind == ParamKind::StrRaw {
-                            out.param_solo_obs |= 1u64 << p1;
-                        }
-                        // Otherwise same-parameter subtraction/comparison cancels out!
-                    } else {
-                        out.param_pair_obs.insert((p1.min(p2), p1.max(p2)));
-                    }
-                });
-            });
-        }
-        if verbose && prev_solo == 0 && out.param_solo_obs != 0 && solo_reason.is_none() {
-            *solo_reason = Some(format!("{why} ({a:?} vs {b:?})"));
-        }
+    let mut sink = SummarySink {
+        func,
+        interns,
+        ty_table,
+        facts,
+        val_taint,
+        addr_taint,
+        summaries,
+        collect_obs,
+        ignore_obs,
+        verbose,
+        out: FuncSummary::default(),
+        solo_reason: None,
     };
 
     // Collect observations and return summaries across reachable blocks.
-    for &b_idx in &facts.reached_indices {
+    for &b_idx in facts.flow.reached_blocks() {
         let block = &func.blocks[b_idx];
         for (o_idx, op) in block.all_ops().enumerate() {
-            let prev_solo = out.param_solo_obs;
-            match &op.kind {
-                OpKind::Cast {
-                    kind: CastKind::PointerExposeProvenance,
-                    v,
-                    ..
-                } => {
-                    if let Some(res) = op.result {
-                        let vt = val_taint[v.0 as usize];
-                        let can_ret_addr =
-                            vt.params != 0 && vt.kind == ParamKind::Direct && !vt.local_str_raw;
-                        if collect_obs || can_ret_addr {
-                            let use_out = classify_exposed_addr_uses(func, facts, res);
-                            if use_out.purely_returned {
-                                if can_ret_addr {
-                                    out.param_ret_addr |= vt.params;
-                                } else if collect_obs && !ignore_obs {
-                                    out.param_solo_obs |= vt.params;
-                                }
-                            } else if collect_obs {
-                                if use_out.escapes_or_solo && !ignore_obs {
-                                    out.param_solo_obs |= vt.params;
-                                }
-                                for partner in use_out.pair_partners {
-                                    record_pair(
-                                        &mut out,
-                                        &mut solo_reason,
-                                        vt,
-                                        addr_taint[partner.0 as usize],
-                                        false,
-                                        facts.int_consts[partner.0 as usize] == Some(0),
-                                        "expose_pair",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                OpKind::Cast {
-                    kind: CastKind::PointerCoercion,
-                    from,
-                    ..
-                } if collect_obs && !ignore_obs => {
-                    // Format-argument constructors like `Argument::new_pointer(&p)` coerce
-                    // `<*const T as Pointer>::fmt` (which has `param_solo_obs & 1 != 0`) into a
-                    // function pointer while storing param 0 (`&p`). Propagate that observation
-                    // onto param 0 when param 0 is a reference/pointer.
-                    if let Some(TypeKind::FnDef {
-                        instance: Some(inst),
-                        ..
-                    }) = value::kind(ty_table, ty_table.peeled(*from))
-                    {
-                        if let Some(csum) = summaries
-                            .and_then(|s| interns.str(inst.link_name).and_then(|n| s.get(n)))
-                        {
-                            if csum.param_solo_obs & 1 != 0 && !func.params.is_empty() {
-                                let p0_ty = func.values[func.params[0]].ty;
-                                if matches!(
-                                    value::kind(ty_table, ty_table.peeled(p0_ty)),
-                                    Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
-                                ) && !is_const_str_ref(ty_table, p0_ty)
-                                {
-                                    out.param_solo_obs |= 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                OpKind::Binary {
-                    op: bop, l, r, ty, ..
-                } if collect_obs
-                    && !ignore_obs
-                    && is_ptr_cmp_op(*bop)
-                    && is_raw_ptr(ty_table, *ty) =>
-                {
-                    record_pair(
-                        &mut out,
-                        &mut solo_reason,
-                        val_taint[l.0 as usize],
-                        val_taint[r.0 as usize],
-                        facts.null_ptrs[l.0 as usize],
-                        facts.null_ptrs[r.0 as usize],
-                        "ptr_cmp",
-                    );
-                }
-                OpKind::Intrinsic {
-                    name: iname, args, ..
-                } if collect_obs && !ignore_obs => {
-                    if interns.str(*iname).is_some_and(is_offset_from_intrinsic) && args.len() >= 2
-                    {
-                        record_pair(
-                            &mut out,
-                            &mut solo_reason,
-                            val_taint[args[0].0 as usize],
-                            val_taint[args[1].0 as usize],
-                            false,
-                            false,
-                            "offset_from",
-                        );
-                    }
-                }
-                OpKind::Call {
-                    callee: Callee::Direct { link_name, .. },
-                    args,
-                    ..
-                } => {
-                    if let Some(csum) =
-                        summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
-                    {
-                        if collect_obs && !ignore_obs && csum.param_solo_obs != 0 {
-                            for (i, a) in args.iter().enumerate() {
-                                if i >= 64 {
-                                    break;
-                                }
-                                if csum.param_solo_obs & (1u64 << i) != 0 {
-                                    out.param_solo_obs |= val_taint[a.0 as usize].params;
-                                }
-                            }
-                        }
-                        if collect_obs && !ignore_obs {
-                            for &(i, j) in &csum.param_pair_obs {
-                                if let (Some(&ai), Some(&aj)) =
-                                    (args.get(i as usize), args.get(j as usize))
-                                {
-                                    record_pair(
-                                        &mut out,
-                                        &mut solo_reason,
-                                        val_taint[ai.0 as usize],
-                                        val_taint[aj.0 as usize],
-                                        facts.null_ptrs[ai.0 as usize],
-                                        facts.null_ptrs[aj.0 as usize],
-                                        interns.str(*link_name).unwrap_or("call_pair"),
-                                    );
-                                }
-                            }
-                        }
-                        // If callee returned an exposed address via `param_ret_addr`, inspect
-                        // how this function consumes that returned address.
-                        if let Some(res) = op.result {
-                            if csum.param_ret_addr != 0 {
-                                let need_uses = collect_obs
-                                    || args.iter().enumerate().any(|(i, a)| {
-                                        i < 64 && (csum.param_ret_addr & (1u64 << i)) != 0 && {
-                                            let at = val_taint[a.0 as usize];
-                                            at.params != 0
-                                                && at.kind == ParamKind::Direct
-                                                && !at.local_str_raw
-                                        }
-                                    });
-                                if need_uses {
-                                    let use_out = classify_exposed_addr_uses(func, facts, res);
-                                    for (i, a) in args.iter().enumerate() {
-                                        if i >= 64 || (csum.param_ret_addr & (1u64 << i)) == 0 {
-                                            continue;
-                                        }
-                                        let at = val_taint[a.0 as usize];
-                                        if use_out.purely_returned {
-                                            if at.params != 0
-                                                && at.kind == ParamKind::Direct
-                                                && !at.local_str_raw
-                                            {
-                                                out.param_ret_addr |= at.params;
-                                            }
-                                        } else if collect_obs {
-                                            if use_out.escapes_or_solo && !ignore_obs {
-                                                out.param_solo_obs |= at.params;
-                                            }
-                                            for partner in &use_out.pair_partners {
-                                                record_pair(
-                                                    &mut out,
-                                                    &mut solo_reason,
-                                                    at,
-                                                    addr_taint[partner.0 as usize],
-                                                    false,
-                                                    facts.int_consts[partner.0 as usize] == Some(0),
-                                                    "ret_addr_pair",
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if verbose && prev_solo == 0 && out.param_solo_obs != 0 && solo_reason.is_none() {
-                solo_reason = Some(format!("bb{}#op{o_idx}: {:?}", b_idx.0, op.kind));
+            let prev_solo = sink.out.param_solo_obs;
+            let _ = dispatch_op_sinks(interns, ty_table, summaries, op, &mut sink);
+            if verbose
+                && prev_solo == 0
+                && sink.out.param_solo_obs != 0
+                && sink.solo_reason.is_none()
+            {
+                sink.solo_reason = Some(format!("bb{}#op{o_idx}: {:?}", b_idx.0, op.kind));
             }
         }
 
@@ -1964,40 +2176,41 @@ fn collect_summary_obs(
                 let rt = val_taint[ret_v.0 as usize];
                 if rt.params != 0 {
                     if is_const_str_ref(ty_table, ret_ty) {
-                        out.param_ret_passthrough |= rt.params;
+                        sink.out.param_ret_passthrough |= rt.params;
                     } else if is_owned_string(ty_table, ret_ty) {
                         // Fresh heap allocation; does not alias parameter provenance.
                     } else {
                         match rt.kind {
                             ParamKind::StrRaw => {
                                 if is_std && is_byte_slice_ref(ty_table, ret_ty) {
-                                    out.param_ret_str_bytes |= rt.params;
+                                    sink.out.param_ret_str_bytes |= rt.params;
                                 } else {
-                                    out.param_ret_str_raw |= rt.params;
+                                    sink.out.param_ret_str_raw |= rt.params;
                                 }
                             }
                             ParamKind::StrBytes => {
                                 if is_str_bytes_carrier(ty_table, ret_ty, std_crate_ids) {
-                                    out.param_ret_str_bytes |= rt.params;
+                                    sink.out.param_ret_str_bytes |= rt.params;
                                 }
                             }
                             ParamKind::Direct => {
                                 for_each_bit(rt.params, |param| {
                                     let bit = 1u64 << param;
-                                    // Special case: `String::as_bytes(&self) -> &[u8]` / `String::as_ptr(&self) -> *const u8`
-                                    // access `self.vec` directly inside `alloc` without going through `&str`.
+                                    // Special case: `String::as_bytes(&self) -> &[u8]` /
+                                    // `String::as_ptr(&self) -> *const u8` access `self.vec`
+                                    // directly inside `alloc` without going through `&str`.
                                     let p_ty =
                                         func.params.get(param as usize).map(|v| func.values[*v].ty);
                                     if p_ty.is_some_and(|t| is_string_or_ref_string(ty_table, t)) {
                                         if is_raw_ptr(ty_table, ret_ty) {
-                                            out.param_ret_str_raw |= bit;
+                                            sink.out.param_ret_str_raw |= bit;
                                         } else if is_byte_slice_ref(ty_table, ret_ty) {
-                                            out.param_ret_str_bytes |= bit;
+                                            sink.out.param_ret_str_bytes |= bit;
                                         } else {
-                                            out.param_ret_passthrough |= bit;
+                                            sink.out.param_ret_passthrough |= bit;
                                         }
                                     } else {
-                                        out.param_ret_passthrough |= bit;
+                                        sink.out.param_ret_passthrough |= bit;
                                     }
                                 });
                             }
@@ -2008,12 +2221,13 @@ fn collect_summary_obs(
                     && !is_const_str_ref(ty_table, ret_ty)
                     && !is_owned_string(ty_table, ret_ty)
                 {
-                    out.returns_str_raw = true;
+                    sink.out.returns_str_raw = true;
                 }
             }
         }
     }
 
+    let mut out = sink.out;
     // Never let internal `core`/`alloc` single-`&str` helpers (like `str::is_ascii`, `count_chars`,
     // `str::len`, `fmt::Display`) claim `param_solo_obs` on a `&str` parameter. Provenance-observing
     // stdlib helpers either take raw pointers (`ptr::eq`, `offset_from`, `Pointer::fmt`) or compare
@@ -2033,7 +2247,7 @@ fn collect_summary_obs(
             out.param_solo_obs,
             out.param_pair_obs,
             out.param_ret_passthrough,
-            solo_reason.as_deref().unwrap_or("<none>"),
+            sink.solo_reason.as_deref().unwrap_or("<none>"),
         ))
     } else {
         None
@@ -2076,6 +2290,22 @@ impl DemandTaint {
             (Self::None, x) | (x, Self::None) => x,
             (Self::One(a), Self::One(b)) if a == b => Self::One(a),
             _ => Self::Multi,
+        }
+    }
+}
+
+impl Lattice for DemandTaint {
+    fn bottom() -> Self {
+        Self::None
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        let next = DemandTaint::join(*self, *other);
+        if next != *self {
+            *self = next;
+            true
+        } else {
+            false
         }
     }
 }
@@ -2145,7 +2375,7 @@ fn detect_func_demands<'a>(
 
     let mut hits = Vec::new();
     // Check demand sinks across all reachable blocks of this non-stdlib function.
-    for &b_idx in &facts.reached_indices {
+    for &b_idx in facts.flow.reached_blocks() {
         let block = &func.blocks[b_idx];
         for (o_idx, op) in block.all_ops().enumerate() {
             if let Some(hit) = check_demand_op(
@@ -2173,171 +2403,157 @@ fn detect_func_demands<'a>(
     (hits, from_string)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BoolOriginMode {
+    FromString,
+    ConstOrStaticStr,
+}
+
+struct BoolOriginTransfer<'a> {
+    interns: &'a Interns,
+    summaries: &'a SummaryTable<'a>,
+    mode: BoolOriginMode,
+}
+
+impl ValueTransfer<bool> for BoolOriginTransfer<'_> {
+    fn seed(&mut self, func: &Func, state: &mut DataflowState<bool>) {
+        if self.mode != BoolOriginMode::FromString {
+            return;
+        }
+        let ty_table = &self.interns.types;
+        for (idx, val) in func.values.iter().enumerate() {
+            if is_string_or_ref_string(ty_table, val.ty) {
+                state.values[idx] = true;
+            }
+        }
+        for (idx, cell) in func.cells.iter().enumerate() {
+            if is_string_or_ref_string(ty_table, cell.ty) {
+                state.cells[idx] = true;
+            }
+        }
+    }
+
+    fn transfer_op(
+        &mut self,
+        _func: &Func,
+        _block_idx: RBlockId,
+        _op_idx: usize,
+        op: &Op,
+        _res: ValueId,
+        state: &DataflowState<bool>,
+    ) -> bool {
+        match &op.kind {
+            OpKind::Const(tree) if self.mode == BoolOriginMode::ConstOrStaticStr => {
+                tree_has_const_or_static_str(tree)
+            }
+            OpKind::Copy(v)
+            | OpKind::Move(v)
+            | OpKind::Deref(v)
+            | OpKind::Field { base: v, .. }
+            | OpKind::SliceView { ptr: v, .. }
+            | OpKind::Cast { v, .. } => *state.val(*v),
+            OpKind::CellLoad(c) => *state.cell(*c),
+            OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } => *state.root(*root),
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                ..
+            } => *state.val(*l),
+            OpKind::Aggregate { fields, .. } => fields.iter().any(|f| *state.val(*f)),
+            OpKind::Intrinsic { name, args, .. } => {
+                let name_ok = self.mode == BoolOriginMode::ConstOrStaticStr
+                    || matches!(
+                        self.interns.str(*name),
+                        Some("offset" | "arith_offset" | "slice_get_unchecked" | "transmute")
+                    );
+                name_ok && args.first().is_some_and(|a| *state.val(*a))
+            }
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => {
+                if self.mode == BoolOriginMode::FromString
+                    && matches!(
+                        semantic,
+                        CallSemantic::Standard(
+                            StandardOperation::StringAsStr | StandardOperation::NativeStrAsStr
+                        )
+                    )
+                {
+                    return true;
+                }
+                let Callee::Direct { link_name, .. } = callee else {
+                    return false;
+                };
+                self.interns
+                    .str(*link_name)
+                    .and_then(|s| self.summaries.get(s))
+                    .is_some_and(|csum| {
+                        let mask = csum.param_ret_passthrough
+                            | csum.param_ret_str_raw
+                            | csum.param_ret_str_bytes
+                            | csum.param_ret_addr;
+                        mask != 0
+                            && args
+                                .iter()
+                                .enumerate()
+                                .take(64)
+                                .any(|(i, a)| (mask & (1u64 << i)) != 0 && *state.val(*a))
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+fn propagate_bool_origin(
+    af: &ActiveFunc<'_>,
+    facts: &FuncFacts,
+    summaries: &SummaryTable<'_>,
+    mode: BoolOriginMode,
+) -> Vec<bool> {
+    let mut transfer = BoolOriginTransfer {
+        interns: af.interns,
+        summaries,
+        mode,
+    };
+    solve_ssa_dataflow(af.func, &facts.flow, &mut transfer).into_values()
+}
+
 fn propagate_from_string(
     af: &ActiveFunc<'_>,
     facts: &FuncFacts,
     summaries: &SummaryTable<'_>,
 ) -> Vec<bool> {
-    let func = af.func;
-    let interns = af.interns;
-    let reached = &af.reached;
-    let ty_table = &interns.types;
+    propagate_bool_origin(af, facts, summaries, BoolOriginMode::FromString)
+}
 
-    let mut val_fs = vec![false; func.values.len()];
-    let mut cell_fs = vec![false; func.cells.len()];
-
-    for (idx, val) in func.values.iter().enumerate() {
-        if is_string_or_ref_string(ty_table, val.ty) {
-            val_fs[idx] = true;
+fn tree_has_const_or_static_str(tree: &ConstTree) -> bool {
+    visit_const_tree(tree, &mut |node| {
+        if matches!(
+            node,
+            ConstTree::Str(_)
+                | ConstTree::Global {
+                    target: GlobalReference::Static { .. },
+                    ..
+                }
+                | ConstTree::StaticField {
+                    target: GlobalReference::Static { .. },
+                    ..
+                }
+                | ConstTree::StaticSlice {
+                    target: GlobalReference::Static { .. },
+                    ..
+                }
+        ) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-    }
-    for (idx, cell) in func.cells.iter().enumerate() {
-        if is_string_or_ref_string(ty_table, cell.ty) {
-            cell_fs[idx] = true;
-        }
-    }
-
-    for _ in 0..8 {
-        let mut changed = false;
-        for &b_idx in &facts.reached_indices {
-            let block = &func.blocks[b_idx];
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::CellStore { cell, v } => {
-                        if val_fs[v.0 as usize] && !cell_fs[cell.0 as usize] {
-                            cell_fs[cell.0 as usize] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::StoreThrough { ptr, v } => {
-                        if val_fs[v.0 as usize] {
-                            if let Some(cell) = facts.cell_alias[ptr.0 as usize] {
-                                if !cell_fs[cell.0 as usize] {
-                                    cell_fs[cell.0 as usize] = true;
-                                    changed = true;
-                                }
-                            }
-                            if let Some(base) = facts.val_alias[ptr.0 as usize] {
-                                if !val_fs[base.0 as usize] {
-                                    val_fs[base.0 as usize] = true;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    OpKind::SetField { base, v, .. }
-                        if val_fs[v.0 as usize] && !val_fs[base.0 as usize] =>
-                    {
-                        val_fs[base.0 as usize] = true;
-                        changed = true;
-                    }
-                    _ => {}
-                }
-
-                let Some(res) = op.result else { continue };
-                let r = res.0 as usize;
-                if val_fs[r] {
-                    continue;
-                }
-                let next = match &op.kind {
-                    OpKind::Copy(v)
-                    | OpKind::Move(v)
-                    | OpKind::Materialize(v)
-                    | OpKind::Deref(v)
-                    | OpKind::Field { base: v, .. }
-                    | OpKind::SliceView { ptr: v, .. }
-                    | OpKind::Cast { v, .. } => val_fs[v.0 as usize],
-                    OpKind::CellLoad(c) => cell_fs[c.0 as usize],
-                    OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } => match root {
-                        Root::Cell(c) => cell_fs[c.0 as usize],
-                        Root::Value(v) => val_fs[v.0 as usize],
-                    },
-                    OpKind::Binary {
-                        op: BinaryOp::Offset,
-                        l,
-                        ..
-                    } => val_fs[l.0 as usize],
-                    OpKind::Aggregate { fields, .. } => fields.iter().any(|f| val_fs[f.0 as usize]),
-                    OpKind::Intrinsic { name, args, .. } => {
-                        matches!(
-                            interns.str(*name),
-                            Some("offset" | "arith_offset" | "slice_get_unchecked" | "transmute")
-                        ) && args.first().is_some_and(|a| val_fs[a.0 as usize])
-                    }
-                    OpKind::Call {
-                        callee,
-                        args,
-                        semantic,
-                        ..
-                    } => {
-                        if matches!(
-                            semantic,
-                            CallSemantic::Standard(
-                                StandardOperation::StringAsStr | StandardOperation::NativeStrAsStr
-                            )
-                        ) {
-                            true
-                        } else if let Callee::Direct { link_name, .. } = callee {
-                            if let Some(csum) =
-                                interns.str(*link_name).and_then(|s| summaries.get(s))
-                            {
-                                let flow_mask = csum.param_ret_passthrough
-                                    | csum.param_ret_str_raw
-                                    | csum.param_ret_str_bytes
-                                    | csum.param_ret_addr;
-                                args.iter().enumerate().any(|(i, a)| {
-                                    i < 64 && (flow_mask & (1u64 << i)) != 0 && val_fs[a.0 as usize]
-                                })
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
-                };
-                if next {
-                    val_fs[r] = true;
-                    changed = true;
-                }
-            }
-
-            let mut propagate_edge = |target: RBlockId, edge_args: &[ValueId]| {
-                if edge_args.is_empty() || !reached.contains(&target) {
-                    return;
-                }
-                let Some(tblock) = func.blocks.get(target) else {
-                    return;
-                };
-                for (param, arg) in tblock.params.iter().zip(edge_args.iter()) {
-                    if val_fs[arg.0 as usize] && !val_fs[param.0 as usize] {
-                        val_fs[param.0 as usize] = true;
-                        changed = true;
-                    }
-                }
-            };
-            match &block.term {
-                RTerm::Goto(t, args) => propagate_edge(*t, args),
-                RTerm::Switch { cases, default, .. } => {
-                    for (_, t, args) in cases {
-                        propagate_edge(*t, args);
-                    }
-                    propagate_edge(default.0, &default.1);
-                }
-                RTerm::Invoke { normal, unwind, .. } => {
-                    propagate_edge(normal.0, &normal.1);
-                    propagate_edge(unwind.0, &unwind.1);
-                }
-                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    val_fs
+    })
+    .is_break()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2474,46 +2690,6 @@ fn func_param_str_leaves(af: &ActiveFunc<'_>) -> StrLeafCount {
         })
 }
 
-fn visit_const_fn_refs<'a, F: FnMut(&'a str)>(tree: &ConstTree, interns: &'a Interns, f: &mut F) {
-    match tree {
-        ConstTree::Global {
-            target: GlobalReference::Function { link_name, .. },
-            ..
-        } => {
-            if let Some(name) = interns.str(*link_name) {
-                f(name);
-            }
-        }
-        ConstTree::Aggregate(items) | ConstTree::Slice(items) => {
-            for item in items {
-                visit_const_fn_refs(item, interns, f);
-            }
-        }
-        ConstTree::Variant { fields, .. } => {
-            for field in fields {
-                visit_const_fn_refs(field, interns, f);
-            }
-        }
-        ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
-            visit_const_fn_refs(inner, interns, f);
-        }
-        ConstTree::Unit
-        | ConstTree::Scalar { .. }
-        | ConstTree::Str(_)
-        | ConstTree::Global { .. }
-        | ConstTree::Address(_)
-        | ConstTree::SliceAddress { .. }
-        | ConstTree::StaticField { .. }
-        | ConstTree::StaticSlice { .. } => {}
-    }
-}
-
-fn collect_const_fn_refs<'a>(tree: &ConstTree, interns: &'a Interns, out: &mut BTreeSet<&'a str>) {
-    visit_const_fn_refs(tree, interns, &mut |name| {
-        out.insert(name);
-    });
-}
-
 fn collect_table_address_taken_funcs(table: &BTreeMap<JsName, LinkItem>) -> HashSet<&str> {
     let mut taken = HashSet::new();
     for item in table.values() {
@@ -2534,7 +2710,7 @@ fn collect_table_address_taken_funcs(table: &BTreeMap<JsName, LinkItem>) -> Hash
                 }
             }
             BodyKind::Static { init, .. } => {
-                visit_const_fn_refs(init, interns, &mut |name| {
+                visit_const_fn_names(init, interns, &mut |name| {
                     taken.insert(name);
                 });
             }
@@ -2564,7 +2740,7 @@ fn check_multi_leaf_string_provenance<'a>(
         let ty_table = &af.interns.types;
         let mut direct_callees: Vec<&'a str> = Vec::new();
         let mut fn_ptrs: Vec<&'a str> = Vec::new();
-        for &b_idx in &af.facts.reached_indices {
+        for &b_idx in af.facts.flow.reached_blocks() {
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
                     OpKind::Call {
@@ -2576,7 +2752,7 @@ fn check_multi_leaf_string_provenance<'a>(
                         }
                     }
                     OpKind::Const(tree) => {
-                        visit_const_fn_refs(tree, af.interns, &mut |name| {
+                        visit_const_fn_names(tree, af.interns, &mut |name| {
                             fn_ptrs.push(name);
                         });
                     }
@@ -2644,7 +2820,7 @@ fn check_multi_leaf_string_provenance<'a>(
                         .as_slice()
                 };
                 // Check if `caller` passes a `from_string` value into `callee_name`.
-                for &b_idx in &caller.facts.reached_indices {
+                for &b_idx in caller.facts.flow.reached_blocks() {
                     for op in caller.func.blocks[b_idx].all_ops() {
                         if let OpKind::Call {
                             callee: Callee::Direct { link_name, .. },
@@ -2762,57 +2938,35 @@ fn region_disabled_by_env() -> bool {
     })
 }
 
-fn collect_const_vtable_and_static_refs<'a>(
+fn collect_const_region_refs<'a>(
     tree: &ConstTree,
     interns: &'a Interns,
     vtables: &mut BTreeSet<&'a str>,
     statics: &mut BTreeSet<&'a str>,
+    fn_ptrs: &mut BTreeSet<&'a str>,
 ) {
-    match tree {
-        ConstTree::Dyn { data, vtable, .. } => {
-            if let Some(name) = interns.str(*vtable) {
-                vtables.insert(name);
+    let _ = visit_const_tree_refs(tree, &mut |r| {
+        match r {
+            ConstTreeRef::Vtable(vtable) => {
+                if let Some(name) = interns.str(vtable) {
+                    vtables.insert(name);
+                }
             }
-            collect_const_vtable_and_static_refs(data, interns, vtables, statics);
-        }
-        ConstTree::Global {
-            target: GlobalReference::Static { link_name, .. },
-            ..
-        }
-        | ConstTree::StaticField {
-            target: GlobalReference::Static { link_name, .. },
-            ..
-        }
-        | ConstTree::StaticSlice {
-            target: GlobalReference::Static { link_name, .. },
-            ..
-        } => {
-            if let Some(name) = interns.str(*link_name) {
-                statics.insert(name);
+            ConstTreeRef::Global(GlobalReference::Function { link_name, .. }) => {
+                if let Some(name) = interns.str(*link_name) {
+                    fn_ptrs.insert(name);
+                }
             }
-        }
-        ConstTree::Aggregate(items) | ConstTree::Slice(items) => {
-            for item in items {
-                collect_const_vtable_and_static_refs(item, interns, vtables, statics);
+            ConstTreeRef::Global(GlobalReference::Static { link_name, .. })
+            | ConstTreeRef::StaticAccess(GlobalReference::Static { link_name, .. }) => {
+                if let Some(name) = interns.str(*link_name) {
+                    statics.insert(name);
+                }
             }
+            _ => {}
         }
-        ConstTree::Variant { fields, .. } => {
-            for field in fields {
-                collect_const_vtable_and_static_refs(field, interns, vtables, statics);
-            }
-        }
-        ConstTree::Reference(inner) => {
-            collect_const_vtable_and_static_refs(inner, interns, vtables, statics);
-        }
-        ConstTree::Unit
-        | ConstTree::Scalar { .. }
-        | ConstTree::Str(_)
-        | ConstTree::Global { .. }
-        | ConstTree::Address(_)
-        | ConstTree::SliceAddress { .. }
-        | ConstTree::StaticField { .. }
-        | ConstTree::StaticSlice { .. } => {}
-    }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 fn collect_unsize_vtables<'a>(
@@ -2896,172 +3050,16 @@ fn any_const_or_static_str_in_demands(
     std_crate_ids: &BTreeSet<u64>,
     summaries: &SummaryTable<'_>,
 ) -> bool {
-    fn tree_has_const_or_static_str(tree: &ConstTree) -> bool {
-        match tree {
-            ConstTree::Str(_)
-            | ConstTree::Global {
-                target: GlobalReference::Static { .. },
-                ..
-            }
-            | ConstTree::StaticField {
-                target: GlobalReference::Static { .. },
-                ..
-            }
-            | ConstTree::StaticSlice {
-                target: GlobalReference::Static { .. },
-                ..
-            } => true,
-            ConstTree::Aggregate(items) | ConstTree::Slice(items) => {
-                items.iter().any(tree_has_const_or_static_str)
-            }
-            ConstTree::Variant { fields, .. } => fields.iter().any(tree_has_const_or_static_str),
-            ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
-                tree_has_const_or_static_str(inner)
-            }
-            _ => false,
-        }
-    }
-
     for af in active_funcs {
         if !trigger_funcs.contains(af.name) {
             continue;
         }
         let func = af.func;
         let facts = &af.facts;
-        let reached = &af.reached;
-        let mut val_cs = vec![false; func.values.len()];
-        let mut cell_cs = vec![false; func.cells.len()];
-
-        for _ in 0..8 {
-            let mut changed = false;
-            for &b_idx in &facts.reached_indices {
-                let block = &func.blocks[b_idx];
-                for op in block.all_ops() {
-                    match &op.kind {
-                        OpKind::CellStore { cell, v } => {
-                            if val_cs[v.0 as usize] && !cell_cs[cell.0 as usize] {
-                                cell_cs[cell.0 as usize] = true;
-                                changed = true;
-                            }
-                        }
-                        OpKind::StoreThrough { ptr, v } => {
-                            if val_cs[v.0 as usize] {
-                                if let Some(c) = facts.cell_alias[ptr.0 as usize] {
-                                    if !cell_cs[c.0 as usize] {
-                                        cell_cs[c.0 as usize] = true;
-                                        changed = true;
-                                    }
-                                }
-                                if let Some(b) = facts.val_alias[ptr.0 as usize] {
-                                    if !val_cs[b.0 as usize] {
-                                        val_cs[b.0 as usize] = true;
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                        OpKind::SetField { base, v, .. }
-                            if val_cs[v.0 as usize] && !val_cs[base.0 as usize] =>
-                        {
-                            val_cs[base.0 as usize] = true;
-                            changed = true;
-                        }
-                        _ => {}
-                    }
-                    let Some(res) = op.result else { continue };
-                    let r = res.0 as usize;
-                    if val_cs[r] {
-                        continue;
-                    }
-                    let tainted = match &op.kind {
-                        OpKind::Const(tree) => tree_has_const_or_static_str(tree),
-                        OpKind::Copy(v)
-                        | OpKind::Move(v)
-                        | OpKind::Materialize(v)
-                        | OpKind::Deref(v)
-                        | OpKind::Field { base: v, .. }
-                        | OpKind::SliceView { ptr: v, .. }
-                        | OpKind::Cast { v, .. } => val_cs[v.0 as usize],
-                        OpKind::CellLoad(c) => cell_cs[c.0 as usize],
-                        OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } => {
-                            match root {
-                                Root::Cell(c) => cell_cs[c.0 as usize],
-                                Root::Value(v) => val_cs[v.0 as usize],
-                            }
-                        }
-                        OpKind::Binary {
-                            op: BinaryOp::Offset,
-                            l,
-                            ..
-                        } => val_cs[l.0 as usize],
-                        OpKind::Aggregate { fields, .. } => {
-                            fields.iter().any(|f| val_cs[f.0 as usize])
-                        }
-                        OpKind::Intrinsic { args, .. } => {
-                            args.first().is_some_and(|a| val_cs[a.0 as usize])
-                        }
-                        OpKind::Call {
-                            callee: Callee::Direct { link_name, .. },
-                            args,
-                            ..
-                        } => af
-                            .interns
-                            .str(*link_name)
-                            .and_then(|s| summaries.get(s))
-                            .is_some_and(|csum| {
-                                let mask = csum.param_ret_passthrough
-                                    | csum.param_ret_str_bytes
-                                    | csum.param_ret_str_raw
-                                    | csum.param_ret_addr;
-                                mask != 0
-                                    && args.iter().enumerate().any(|(i, a)| {
-                                        i < 64 && (mask & (1u64 << i)) != 0 && val_cs[a.0 as usize]
-                                    })
-                            }),
-                        _ => false,
-                    };
-                    if tainted {
-                        val_cs[r] = true;
-                        changed = true;
-                    }
-                }
-                let mut prop_edge = |target: RBlockId, edge_args: &[ValueId]| {
-                    if edge_args.is_empty() || !reached.contains(&target) {
-                        return;
-                    }
-                    let Some(tb) = func.blocks.get(target) else {
-                        return;
-                    };
-                    for (param, arg) in tb.params.iter().zip(edge_args.iter()) {
-                        if val_cs[arg.0 as usize] && !val_cs[param.0 as usize] {
-                            val_cs[param.0 as usize] = true;
-                            changed = true;
-                        }
-                    }
-                };
-                match &block.term {
-                    RTerm::Goto(t, args) => prop_edge(*t, args),
-                    RTerm::Switch { cases, default, .. } => {
-                        for (_, t, args) in cases {
-                            prop_edge(*t, args);
-                        }
-                        prop_edge(default.0, &default.1);
-                    }
-                    RTerm::Invoke { normal, unwind, .. } => {
-                        prop_edge(normal.0, &normal.1);
-                        prop_edge(unwind.0, &unwind.1);
-                    }
-                    RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
+        let val_cs = propagate_bool_origin(af, facts, summaries, BoolOriginMode::ConstOrStaticStr);
         let (val_taint, addr_taint) = propagate_demand_taint(af, facts, std_crate_ids, summaries);
         let mut flags = LazyFlags::Fixed(&val_cs);
-        for &b_idx in &facts.reached_indices {
+        for &b_idx in facts.flow.reached_blocks() {
             for (o_idx, op) in func.blocks[b_idx].all_ops().enumerate() {
                 if let Some(hit) = check_demand_op(
                     func,
@@ -3142,7 +3140,7 @@ fn collect_func_region_refs<'a, 'n>(
         let mut vtables: BTreeSet<&'a str> = BTreeSet::new();
         let mut statics: BTreeSet<&'a str> = BTreeSet::new();
         let mut fn_ptrs: BTreeSet<&'a str> = BTreeSet::new();
-        for &b_idx in &af.facts.reached_indices {
+        for &b_idx in af.facts.flow.reached_blocks() {
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
                     OpKind::Call {
@@ -3164,13 +3162,13 @@ fn collect_func_region_refs<'a, 'n>(
                         }
                     }
                     OpKind::Const(tree) => {
-                        collect_const_vtable_and_static_refs(
+                        collect_const_region_refs(
                             tree,
                             af.interns,
                             &mut vtables,
                             &mut statics,
+                            &mut fn_ptrs,
                         );
-                        collect_const_fn_refs(tree, af.interns, &mut fn_ptrs);
                     }
                     OpKind::Cast {
                         kind: CastKind::PointerCoercion,
@@ -3282,7 +3280,7 @@ pub fn compute_fat_region_with_mode(
             BodyKind::Static { init, .. } => {
                 all_static_names.insert(name.as_str());
                 if let Some(interns) = item.jir.interns() {
-                    visit_const_fn_refs(init, interns, &mut |fname| {
+                    visit_const_fn_names(init, interns, &mut |fname| {
                         address_taken.insert(fname);
                     });
                 }
@@ -3792,8 +3790,13 @@ pub fn compute_fat_region_with_mode(
                 let mut init_vts = BTreeSet::new();
                 let mut init_sts = BTreeSet::new();
                 let mut init_fps = BTreeSet::new();
-                collect_const_vtable_and_static_refs(init, interns, &mut init_vts, &mut init_sts);
-                collect_const_fn_refs(init, interns, &mut init_fps);
+                collect_const_region_refs(
+                    init,
+                    interns,
+                    &mut init_vts,
+                    &mut init_sts,
+                    &mut init_fps,
+                );
                 for vt in init_vts {
                     if let Some(&k) = all_vtable_names.get(vt) {
                         if bstr_vtables.insert(k) {
@@ -3860,8 +3863,7 @@ pub fn compute_fat_region_with_mode(
             let mut init_vts = BTreeSet::new();
             let mut init_sts = BTreeSet::new();
             let mut init_fps = BTreeSet::new();
-            collect_const_vtable_and_static_refs(init, interns, &mut init_vts, &mut init_sts);
-            collect_const_fn_refs(init, interns, &mut init_fps);
+            collect_const_region_refs(init, interns, &mut init_vts, &mut init_sts, &mut init_fps);
             for vt in init_vts {
                 let (carries, _, _, _) = vtable_info(vt);
                 if carries && !fat_vtables_all.contains(vt) {
@@ -4109,345 +4111,260 @@ pub fn compute_fat_region_with_mode(
     }
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "single intra-function demand taint propagation loop over all JIR OpKind variants"
-)]
 fn propagate_demand_taint(
     af: &ActiveFunc<'_>,
     facts: &FuncFacts,
     std_crate_ids: &BTreeSet<u64>,
     summaries: &SummaryTable<'_>,
 ) -> (Vec<DemandTaint>, Vec<DemandTaint>) {
-    let func = af.func;
-    let interns = af.interns;
-    let reached = &af.reached;
-    let ty_table = &interns.types;
+    propagate_taint::<DemandTaintPolicy>(af, facts, std_crate_ids, Some(summaries))
+}
 
-    let mut val_taint: Vec<DemandTaint> = vec![DemandTaint::None; func.values.len()];
-    let mut addr_taint: Vec<DemandTaint> = vec![DemandTaint::None; func.values.len()];
-    let mut cell_taint: Vec<DemandTaint> = vec![DemandTaint::None; func.cells.len()];
+struct DemandSink<'a, 'b, 'c> {
+    func: &'a Func,
+    ty_table: &'a TypeTable,
+    facts: &'a FuncFacts,
+    val_taint: &'a [DemandTaint],
+    addr_taint: &'a [DemandTaint],
+    flags: &'a mut LazyFlags<'b, 'c>,
+    b_num: u32,
+    o_idx: usize,
+}
 
-    for _ in 0..8 {
-        let mut changed = false;
-        for &b_idx in &facts.reached_indices {
-            let block = &func.blocks[b_idx];
-            for (o_idx, op) in block.all_ops().enumerate() {
-                match &op.kind {
-                    OpKind::CellStore { cell, v } => {
-                        let next = cell_taint[cell.0 as usize].join(val_taint[v.0 as usize]);
-                        if next != cell_taint[cell.0 as usize] {
-                            cell_taint[cell.0 as usize] = next;
-                            changed = true;
-                        }
-                    }
-                    OpKind::StoreThrough { ptr, v } => {
-                        if let Some(cell) = facts.cell_alias[ptr.0 as usize] {
-                            let next = cell_taint[cell.0 as usize].join(val_taint[v.0 as usize]);
-                            if next != cell_taint[cell.0 as usize] {
-                                cell_taint[cell.0 as usize] = next;
-                                changed = true;
-                            }
-                        }
-                        if let Some(base) = facts.val_alias[ptr.0 as usize] {
-                            let next = val_taint[base.0 as usize].join(val_taint[v.0 as usize]);
-                            if next != val_taint[base.0 as usize] {
-                                val_taint[base.0 as usize] = next;
-                                changed = true;
-                            }
-                        }
-                    }
-                    OpKind::SetField { base, field, v, .. } => {
-                        let vt = val_taint[v.0 as usize];
-                        if vt.is_tainted() {
-                            let base_ty = func.values[*base].ty;
-                            if !is_fmt_arguments_template_field(
-                                ty_table,
-                                interns,
-                                base_ty,
-                                *field as usize,
-                                std_crate_ids,
-                            ) {
-                                let next = val_taint[base.0 as usize].join(vt);
-                                if next != val_taint[base.0 as usize] {
-                                    val_taint[base.0 as usize] = next;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-
-                let Some(res) = op.result else { continue };
-                let r = res.0 as usize;
-                let res_ty = func.values[res].ty;
-                let site = site_id(b_idx, o_idx);
-                let mut next = val_taint[r];
-                let mut next_addr = addr_taint[r];
-
-                match &op.kind {
-                    OpKind::Copy(v) | OpKind::Move(v) | OpKind::Materialize(v) => {
-                        next = next.join(val_taint[v.0 as usize]);
-                        next_addr = next_addr.join(addr_taint[v.0 as usize]);
-                    }
-                    OpKind::CellLoad(c) => {
-                        next = next.join(cell_taint[c.0 as usize]);
-                    }
-                    OpKind::Deref(ptr) | OpKind::Field { base: ptr, .. } => {
-                        next = next.join(val_taint[ptr.0 as usize]);
-                    }
-                    OpKind::BorrowView { root, .. } => {
-                        let base = match root {
-                            Root::Cell(c) => cell_taint[c.0 as usize],
-                            Root::Value(v) => val_taint[v.0 as usize],
-                        };
-                        next = next.join(base);
-                    }
-                    OpKind::RawView { root, path, .. } => {
-                        let (base_taint, base_ty) = match root {
-                            Root::Cell(c) => (cell_taint[c.0 as usize], func.cells[*c].ty),
-                            Root::Value(v) => (val_taint[v.0 as usize], func.values[*v].ty),
-                        };
-                        if is_const_str_ref(ty_table, base_ty)
-                            && matches!(path.first(), Some(Proj::Deref))
-                        {
-                            next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
-                        } else {
-                            next = next.join(base_taint);
-                        }
-                    }
-                    OpKind::SliceView { ptr, .. } => {
-                        next = next.join(val_taint[ptr.0 as usize]);
-                    }
-                    OpKind::Binary {
-                        op: BinaryOp::Offset,
-                        l,
-                        ..
-                    } => {
-                        next = next.join(val_taint[l.0 as usize]);
-                    }
-                    OpKind::Aggregate { ty, fields, .. } => {
-                        // Propagate `StrRaw` through any aggregate (tuples, NonNull, Option, user
-                        // structs) except `core::fmt::Arguments.template`. Propagate `StrBytes`
-                        // ONLY through stdlib ADTs (`NonNull`, `slice::Iter`, `Chars`, `Option`,
-                        // `Result`) and tuples/slices — NOT user structs (such as
-                        // `serde_json::SliceRead`), where a single `s.as_bytes()` view is stored
-                        // once and parsed internally.
-                        let mut allow_str_bytes: Option<bool> = None;
-                        let mut acc = DemandTaint::None;
-                        for (idx, f) in fields.iter().enumerate() {
-                            let ft = val_taint[f.0 as usize];
-                            if !ft.is_tainted() {
-                                continue;
-                            }
-                            if is_fmt_arguments_template_field(
-                                ty_table,
-                                interns,
-                                *ty,
-                                idx,
-                                std_crate_ids,
-                            ) {
-                                continue;
-                            }
-                            if ft.is_str_raw_or_multi()
-                                || *allow_str_bytes.get_or_insert_with(|| {
-                                    is_std_adt(ty_table, *ty, std_crate_ids)
-                                        || matches!(
-                                            value::kind(ty_table, ty_table.peeled(*ty)),
-                                            Some(TypeKind::Tuple(_) | TypeKind::Array { .. })
-                                        )
-                                })
-                            {
-                                acc = acc.join(ft);
-                            }
-                        }
-                        next = next.join(acc);
-                    }
-                    OpKind::Cast {
-                        kind, v, from, to, ..
-                    } => {
-                        let vt = val_taint[v.0 as usize];
-                        match kind {
-                            CastKind::PointerExposeProvenance => {
-                                next_addr = next_addr.join(vt);
-                            }
-                            CastKind::IntToInt => {
-                                next_addr = next_addr.join(addr_taint[v.0 as usize]);
-                            }
-                            CastKind::Transmute => {
-                                if is_const_str_ref(ty_table, *from) {
-                                    if is_byte_slice_ref(ty_table, *to) {
-                                        next =
-                                            next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
-                                    } else if is_str_raw_transmute_target(ty_table, *to) {
-                                        next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
-                                    } else {
-                                        next = next.join(vt);
-                                    }
-                                } else {
-                                    next = next.join(vt);
-                                }
-                            }
-                            _ => {
-                                if is_const_str_ref(ty_table, *from) {
-                                    if is_raw_ptr(ty_table, *to) {
-                                        next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
-                                    } else if is_byte_slice_ref(ty_table, *to) {
-                                        next =
-                                            next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
-                                    } else {
-                                        next = next.join(vt);
-                                    }
-                                } else {
-                                    next = next.join(vt);
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Intrinsic {
-                        name: iname, args, ..
-                    } => match interns.str(*iname) {
-                        Some("offset" | "arith_offset" | "slice_get_unchecked") => {
-                            if let Some(a0) = args.first() {
-                                next = next.join(val_taint[a0.0 as usize]);
-                            }
-                        }
-                        Some("transmute") => {
-                            if let Some(a0) = args.first() {
-                                let from = func.values[*a0].ty;
-                                let vt = val_taint[a0.0 as usize];
-                                if is_const_str_ref(ty_table, from) {
-                                    if is_byte_slice_ref(ty_table, res_ty) {
-                                        next =
-                                            next.join(DemandTaint::One(StrOrigin::StrBytes(site)));
-                                    } else if is_str_raw_transmute_target(ty_table, res_ty) {
-                                        next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
-                                    } else {
-                                        next = next.join(vt);
-                                    }
-                                } else {
-                                    next = next.join(vt);
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
-                    OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
-                        args,
-                        ..
-                    } => {
-                        if let Some(csum) = interns.str(*link_name).and_then(|s| summaries.get(s)) {
-                            if csum.has_return_flow() {
-                                if csum.returns_str_raw {
-                                    next = next.join(DemandTaint::One(StrOrigin::StrRaw(site)));
-                                }
-                                if (csum.param_ret_str_raw
-                                    | csum.param_ret_str_bytes
-                                    | csum.param_ret_passthrough
-                                    | csum.param_ret_addr)
-                                    != 0
-                                {
-                                    for (i, a) in args.iter().enumerate() {
-                                        if i >= 64 {
-                                            break;
-                                        }
-                                        let bit = 1u64 << i;
-                                        let at = val_taint[a.0 as usize];
-                                        let a_ty = func.values[*a].ty;
-                                        if csum.param_ret_str_raw & bit != 0
-                                            && (is_const_str_ref(ty_table, a_ty)
-                                                || is_string_or_ref_string(ty_table, a_ty)
-                                                || at.is_tainted())
-                                        {
-                                            next = next
-                                                .join(DemandTaint::One(StrOrigin::StrRaw(site)));
-                                        }
-                                        if csum.param_ret_str_bytes & bit != 0
-                                            && (is_const_str_ref(ty_table, a_ty)
-                                                || is_string_or_ref_string(ty_table, a_ty)
-                                                || at.is_tainted())
-                                        {
-                                            next = next
-                                                .join(DemandTaint::One(StrOrigin::StrBytes(site)));
-                                        }
-                                        if csum.param_ret_passthrough & bit != 0 {
-                                            next = next.join(at);
-                                        }
-                                        if csum.param_ret_addr & bit != 0 {
-                                            next_addr = next_addr.join(at);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-
-                // A safe `&str` or owned `String` is never an escaped raw pointer or byte-slice
-                // view; any subsequent `.as_ptr()` / `.as_bytes()` creates its own origin site.
-                if next.is_tainted()
-                    && (is_const_str_ref(ty_table, res_ty)
-                        || is_owned_string(ty_table, res_ty)
-                        || (matches!(next, DemandTaint::One(StrOrigin::StrBytes(_)))
-                            && !is_str_bytes_carrier(ty_table, res_ty, std_crate_ids)))
-                {
-                    next = DemandTaint::None;
-                }
-
-                if next != val_taint[r] {
-                    val_taint[r] = next;
-                    changed = true;
-                }
-                if next_addr != addr_taint[r] {
-                    addr_taint[r] = next_addr;
-                    changed = true;
-                }
-            }
-
-            let mut propagate_edge = |target: RBlockId, edge_args: &[ValueId]| {
-                if edge_args.is_empty() || !reached.contains(&target) {
-                    return;
-                }
-                let Some(tblock) = func.blocks.get(target) else {
-                    return;
-                };
-                for (param, arg) in tblock.params.iter().zip(edge_args.iter()) {
-                    let next = val_taint[param.0 as usize].join(val_taint[arg.0 as usize]);
-                    if next != val_taint[param.0 as usize] {
-                        val_taint[param.0 as usize] = next;
-                        changed = true;
-                    }
-                    let next_a = addr_taint[param.0 as usize].join(addr_taint[arg.0 as usize]);
-                    if next_a != addr_taint[param.0 as usize] {
-                        addr_taint[param.0 as usize] = next_a;
-                        changed = true;
-                    }
-                }
-            };
-            match &block.term {
-                RTerm::Goto(t, args) => propagate_edge(*t, args),
-                RTerm::Switch { cases, default, .. } => {
-                    for (_, t, args) in cases {
-                        propagate_edge(*t, args);
-                    }
-                    propagate_edge(default.0, &default.1);
-                }
-                RTerm::Invoke { normal, unwind, .. } => {
-                    propagate_edge(normal.0, &normal.1);
-                    propagate_edge(unwind.0, &unwind.1);
-                }
-                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
-            }
+impl DemandSink<'_, '_, '_> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "checks one demand pair with optional null-pointer guards and label"
+    )]
+    fn check_pair(
+        &mut self,
+        a: DemandTaint,
+        b: DemandTaint,
+        a_val: ValueId,
+        b_val: ValueId,
+        a_is_null: bool,
+        b_is_null: bool,
+        force_str_obs: bool,
+        label: &str,
+    ) -> ControlFlow<DemandHit> {
+        if a_is_null || b_is_null {
+            return ControlFlow::Continue(());
         }
-        if !changed {
-            break;
+        if (a.is_tainted() || b.is_tainted()) && !same_single_str_bytes(a, b) {
+            let may_observe_string = force_str_obs
+                || a.is_str_raw_or_multi()
+                || b.is_str_raw_or_multi()
+                || self.flags.get(a_val)
+                || self.flags.get(b_val);
+            return ControlFlow::Break(DemandHit {
+                reason: format!(
+                    "bb{}#op{}: {label} ({a:?} vs {b:?})",
+                    self.b_num, self.o_idx
+                ),
+                may_observe_string,
+            });
         }
+        ControlFlow::Continue(())
     }
 
-    (val_taint, addr_taint)
+    fn check_exposed_use(
+        &mut self,
+        vt: DemandTaint,
+        ptr_val: ValueId,
+        use_out: &AddrUseOutcome,
+        solo_prefix: &str,
+        pair_label: &str,
+    ) -> ControlFlow<DemandHit> {
+        if use_out.escapes_or_solo || use_out.purely_returned {
+            return ControlFlow::Break(DemandHit {
+                reason: format!("bb{}#op{}: {solo_prefix} on {vt:?}", self.b_num, self.o_idx),
+                may_observe_string: true,
+            });
+        }
+        for &partner in &use_out.pair_partners {
+            self.check_pair(
+                vt,
+                self.addr_taint[partner.0 as usize],
+                ptr_val,
+                partner,
+                false,
+                self.facts.int_consts[partner.0 as usize] == Some(0),
+                false,
+                pair_label,
+            )?;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
+    type Break = DemandHit;
+
+    fn on_exposed_addr(
+        &mut self,
+        ptr_val: ValueId,
+        exposed_res: ValueId,
+    ) -> ControlFlow<DemandHit> {
+        let vt = self.val_taint[ptr_val.0 as usize];
+        if !vt.is_tainted() {
+            return ControlFlow::Continue(());
+        }
+        let use_out = classify_exposed_addr_uses(self.func, self.facts, exposed_res);
+        self.check_exposed_use(
+            vt,
+            ptr_val,
+            &use_out,
+            "PointerExposeProvenance",
+            "exposed-address arithmetic/comparison",
+        )
+    }
+
+    fn on_pair(
+        &mut self,
+        a: ValueId,
+        b: ValueId,
+        check_null: bool,
+        force_str_obs: bool,
+        label: &str,
+    ) -> ControlFlow<DemandHit> {
+        self.check_pair(
+            self.val_taint[a.0 as usize],
+            self.val_taint[b.0 as usize],
+            a,
+            b,
+            check_null && self.facts.null_ptrs[a.0 as usize],
+            check_null && self.facts.null_ptrs[b.0 as usize],
+            force_str_obs,
+            label,
+        )
+    }
+
+    fn on_unsummarized_direct_call(
+        &mut self,
+        callee_name: &str,
+        args: &[ValueId],
+    ) -> ControlFlow<DemandHit> {
+        // External/missing body: trigger if a direct `StrRaw` pointer escapes.
+        if args
+            .iter()
+            .any(|a| self.val_taint[a.0 as usize].is_str_raw_or_multi())
+        {
+            return ControlFlow::Break(DemandHit {
+                reason: format!(
+                    "bb{}#op{}: StrRaw passed to unsummarized `{callee_name}`",
+                    self.b_num, self.o_idx
+                ),
+                may_observe_string: true,
+            });
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn on_call_solo_arg(
+        &mut self,
+        callee_name: &str,
+        arg_idx: usize,
+        arg: ValueId,
+    ) -> ControlFlow<DemandHit> {
+        let at = self.val_taint[arg.0 as usize];
+        if at.is_tainted() {
+            return ControlFlow::Break(DemandHit {
+                reason: format!(
+                    "bb{}#op{}: call `{callee_name}` solo-observes arg{arg_idx} ({at:?})",
+                    self.b_num, self.o_idx
+                ),
+                may_observe_string: true,
+            });
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn on_call_pair(
+        &mut self,
+        callee_name: &str,
+        i: u8,
+        ai: ValueId,
+        j: u8,
+        aj: ValueId,
+    ) -> ControlFlow<DemandHit> {
+        self.check_pair(
+            self.val_taint[ai.0 as usize],
+            self.val_taint[aj.0 as usize],
+            ai,
+            aj,
+            self.facts.null_ptrs[ai.0 as usize],
+            self.facts.null_ptrs[aj.0 as usize],
+            false,
+            &format!("call `{callee_name}` pair({i},{j})"),
+        )?;
+        // Also catch direct `(&str, &str)` provenance helpers like `str::substr_range`.
+        if is_const_str_ref(self.ty_table, self.func.values[ai].ty)
+            || is_const_str_ref(self.ty_table, self.func.values[aj].ty)
+        {
+            return ControlFlow::Break(DemandHit {
+                reason: format!(
+                    "bb{}#op{}: call `{callee_name}` compares `&str` provenance pair({i},{j})",
+                    self.b_num, self.o_idx
+                ),
+                may_observe_string: self.flags.get(ai) || self.flags.get(aj),
+            });
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn on_call_ret_addr(
+        &mut self,
+        callee_name: &str,
+        ret_addr_mask: u64,
+        args: &[ValueId],
+        res: ValueId,
+    ) -> ControlFlow<DemandHit> {
+        let any_tainted = args.iter().enumerate().take(64).any(|(i, a)| {
+            (ret_addr_mask & (1u64 << i)) != 0 && self.val_taint[a.0 as usize].is_tainted()
+        });
+        if !any_tainted {
+            return ControlFlow::Continue(());
+        }
+        let use_out = classify_exposed_addr_uses(self.func, self.facts, res);
+        let solo_prefix = format!("exposed address from `{callee_name}`");
+        let pair_label = format!("exposed address from `{callee_name}` pair");
+        for (i, &a) in args.iter().enumerate().take(64) {
+            if (ret_addr_mask & (1u64 << i)) == 0 {
+                continue;
+            }
+            let at = self.val_taint[a.0 as usize];
+            if at.is_tainted() {
+                self.check_exposed_use(at, a, &use_out, &solo_prefix, &pair_label)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn on_other_op(&mut self, op: &Op) -> ControlFlow<DemandHit> {
+        if let OpKind::Call {
+            callee: Callee::Indirect { .. } | Callee::Virtual { .. } | Callee::Foreign { .. },
+            args,
+            ..
+        } = &op.kind
+        {
+            // Only `StrRaw` (an explicit raw pointer extracted from `&str`) escaping to an
+            // indirect/foreign call triggers; `StrBytes` (`s.as_bytes()`) passed to `dyn
+            // io::Write` / `Hasher::write` is ordinary byte I/O and must NOT trigger.
+            if args
+                .iter()
+                .any(|a| self.val_taint[a.0 as usize].is_str_raw_or_multi())
+            {
+                return ControlFlow::Break(DemandHit {
+                    reason: format!(
+                        "bb{}#op{}: StrRaw passed to indirect/foreign callee",
+                        self.b_num, self.o_idx
+                    ),
+                    may_observe_string: true,
+                });
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 #[allow(
@@ -4467,241 +4384,32 @@ fn check_demand_op(
     o_idx: usize,
     op: &Op,
 ) -> Option<DemandHit> {
-    let b_num = b_idx.0;
-    let check_pair = |flags: &mut LazyFlags<'_, '_>,
-                      a: DemandTaint,
-                      b: DemandTaint,
-                      a_val: ValueId,
-                      b_val: ValueId,
-                      a_is_null: bool,
-                      b_is_null: bool,
-                      force_str_obs: bool,
-                      label: &str|
-     -> Option<DemandHit> {
-        if a_is_null || b_is_null {
-            return None;
-        }
-        if (a.is_tainted() || b.is_tainted()) && !same_single_str_bytes(a, b) {
-            let may_observe_string = force_str_obs
-                || a.is_str_raw_or_multi()
-                || b.is_str_raw_or_multi()
-                || flags.get(a_val)
-                || flags.get(b_val);
-            return Some(DemandHit {
-                reason: format!("bb{b_num}#op{o_idx}: {label} ({a:?} vs {b:?})"),
-                may_observe_string,
-            });
-        }
-        None
+    let mut sink = DemandSink {
+        func,
+        ty_table,
+        facts,
+        val_taint,
+        addr_taint,
+        flags,
+        b_num: b_idx.0,
+        o_idx,
     };
-
-    match &op.kind {
-        OpKind::Cast {
-            kind: CastKind::PointerExposeProvenance,
-            v,
-            ..
-        } => {
-            let vt = val_taint[v.0 as usize];
-            if !vt.is_tainted() {
-                return None;
-            }
-            let res = op.result?;
-            let use_out = classify_exposed_addr_uses(func, facts, res);
-            if use_out.escapes_or_solo || use_out.purely_returned {
-                return Some(DemandHit {
-                    reason: format!("bb{b_num}#op{o_idx}: PointerExposeProvenance on {vt:?}"),
-                    may_observe_string: true,
-                });
-            }
-            for partner in use_out.pair_partners {
-                if let Some(hit) = check_pair(
-                    flags,
-                    vt,
-                    addr_taint[partner.0 as usize],
-                    *v,
-                    partner,
-                    false,
-                    facts.int_consts[partner.0 as usize] == Some(0),
-                    false,
-                    "exposed-address arithmetic/comparison",
-                ) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
-        OpKind::Binary {
-            op: bop, l, r, ty, ..
-        } if is_ptr_cmp_op(*bop) && is_raw_ptr(ty_table, *ty) => check_pair(
-            flags,
-            val_taint[l.0 as usize],
-            val_taint[r.0 as usize],
-            *l,
-            *r,
-            facts.null_ptrs[l.0 as usize],
-            facts.null_ptrs[r.0 as usize],
-            true,
-            "raw pointer comparison",
-        ),
-        OpKind::Intrinsic {
-            name: iname, args, ..
-        } => {
-            if let Some(s) = interns.str(*iname) {
-                if is_offset_from_intrinsic(s) && args.len() >= 2 {
-                    return check_pair(
-                        flags,
-                        val_taint[args[0].0 as usize],
-                        val_taint[args[1].0 as usize],
-                        args[0],
-                        args[1],
-                        false,
-                        false,
-                        false,
-                        s,
-                    );
-                }
-            }
-            None
-        }
-        OpKind::Call { callee, args, .. } => match callee {
-            Callee::Direct { link_name, .. } => {
-                let callee_name = interns.str(*link_name).unwrap_or("<direct>");
-                let Some(csum) = summaries.get(callee_name) else {
-                    // External/missing body: trigger if a direct `StrRaw` pointer escapes.
-                    if args
-                        .iter()
-                        .any(|a| val_taint[a.0 as usize].is_str_raw_or_multi())
-                    {
-                        return Some(DemandHit {
-                            reason: format!(
-                                "bb{b_num}#op{o_idx}: StrRaw passed to unsummarized `{callee_name}`"
-                            ),
-                            may_observe_string: true,
-                        });
-                    }
-                    return None;
-                };
-                if csum.param_solo_obs != 0 {
-                    for (i, a) in args.iter().enumerate() {
-                        if i >= 64 {
-                            break;
-                        }
-                        if csum.param_solo_obs & (1u64 << i) != 0 {
-                            let at = val_taint[a.0 as usize];
-                            if at.is_tainted() {
-                                return Some(DemandHit {
-                                    reason: format!(
-                                        "bb{b_num}#op{o_idx}: call `{callee_name}` solo-observes arg{i} ({at:?})"
-                                    ),
-                                    may_observe_string: true,
-                                });
-                            }
-                        }
-                    }
-                }
-                for &(i, j) in &csum.param_pair_obs {
-                    if let (Some(&ai), Some(&aj)) = (args.get(i as usize), args.get(j as usize)) {
-                        let ti = val_taint[ai.0 as usize];
-                        let tj = val_taint[aj.0 as usize];
-                        if let Some(hit) = check_pair(
-                            flags,
-                            ti,
-                            tj,
-                            ai,
-                            aj,
-                            facts.null_ptrs[ai.0 as usize],
-                            facts.null_ptrs[aj.0 as usize],
-                            false,
-                            &format!("call `{callee_name}` pair({i},{j})"),
-                        ) {
-                            return Some(hit);
-                        }
-                        // Also catch direct `(&str, &str)` provenance helpers like `str::substr_range`.
-                        let ai_str = is_const_str_ref(ty_table, func.values[ai].ty);
-                        let aj_str = is_const_str_ref(ty_table, func.values[aj].ty);
-                        if ai_str || aj_str {
-                            return Some(DemandHit {
-                                reason: format!(
-                                    "bb{b_num}#op{o_idx}: call `{callee_name}` compares `&str` provenance pair({i},{j})"
-                                ),
-                                may_observe_string: flags.get(ai) || flags.get(aj),
-                            });
-                        }
-                    }
-                }
-                // If callee returned an exposed address via `param_ret_addr`, inspect its uses.
-                if let Some(res) = op.result {
-                    if csum.param_ret_addr != 0 {
-                        let use_out = classify_exposed_addr_uses(func, facts, res);
-                        for (i, a) in args.iter().enumerate() {
-                            if i >= 64 || (csum.param_ret_addr & (1u64 << i)) == 0 {
-                                continue;
-                            }
-                            let at = val_taint[a.0 as usize];
-                            if !at.is_tainted() {
-                                continue;
-                            }
-                            if use_out.escapes_or_solo || use_out.purely_returned {
-                                return Some(DemandHit {
-                                    reason: format!(
-                                        "bb{b_num}#op{o_idx}: exposed address from `{callee_name}` on {at:?}"
-                                    ),
-                                    may_observe_string: true,
-                                });
-                            }
-                            for partner in &use_out.pair_partners {
-                                if let Some(hit) = check_pair(
-                                    flags,
-                                    at,
-                                    addr_taint[partner.0 as usize],
-                                    *a,
-                                    *partner,
-                                    false,
-                                    facts.int_consts[partner.0 as usize] == Some(0),
-                                    false,
-                                    &format!("exposed address from `{callee_name}` pair"),
-                                ) {
-                                    return Some(hit);
-                                }
-                            }
-                        }
-                    }
-                }
-                None
-            }
-            Callee::Indirect { .. } | Callee::Virtual { .. } | Callee::Foreign { .. } => {
-                // Only `StrRaw` (an explicit raw pointer extracted from `&str`) escaping to an
-                // indirect/foreign call triggers; `StrBytes` (`s.as_bytes()`) passed to `dyn
-                // io::Write` / `Hasher::write` is ordinary byte I/O and must NOT trigger.
-                if args
-                    .iter()
-                    .any(|a| val_taint[a.0 as usize].is_str_raw_or_multi())
-                {
-                    return Some(DemandHit {
-                        reason: format!(
-                            "bb{b_num}#op{o_idx}: StrRaw passed to indirect/foreign callee"
-                        ),
-                        may_observe_string: true,
-                    });
-                }
-                None
-            }
-            Callee::Intrinsic { .. } | Callee::Runtime { .. } | Callee::Nop => None,
-        },
-        _ => None,
+    match dispatch_op_sinks(interns, ty_table, Some(summaries), op, &mut sink) {
+        ControlFlow::Break(hit) => Some(hit),
+        ControlFlow::Continue(()) => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mires_jir_ssa::repr::{Carrier, RBlock, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{
         AllocatorProvider, ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo,
     };
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-    use rcgjs_object::jir::repr::{Carrier, RBlock, ValueDef};
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, DefinitionId, ItemId, Signature,
     };

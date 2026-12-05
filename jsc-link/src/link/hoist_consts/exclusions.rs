@@ -147,22 +147,16 @@ pub(super) fn decode_js_escape(text: &str, i: &mut usize, out: &mut String) {
     }
 }
 
-/// Decodes a single- or double-quoted JS string literal starting at `text[*i]`, advancing `*i`
-/// past the closing quote (or to `text.len()` if unterminated).
-/// Returns `Some((decoded, closed))` when `text[*i]` is `"` or `'`.
-pub(super) fn decode_js_quoted_string(text: &str, i: &mut usize) -> Option<(String, bool)> {
+/// Decodes a JS string/template body starting at `text[*i]` until `delim` (consuming `delim` if
+/// present), returning `(decoded, closed)`.
+fn decode_js_delimited(text: &str, i: &mut usize, delim: u8) -> (String, bool) {
     let bytes = text.as_bytes();
-    let quote = *bytes.get(*i)?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    *i += 1;
     let mut decoded = String::new();
     while *i < bytes.len() {
         let b = bytes[*i];
-        if b == quote {
+        if b == delim {
             *i += 1;
-            return Some((decoded, true));
+            return (decoded, true);
         } else if b == b'\\' {
             *i += 1;
             decode_js_escape(text, i, &mut decoded);
@@ -176,31 +170,24 @@ pub(super) fn decode_js_quoted_string(text: &str, i: &mut usize) -> Option<(Stri
             *i += 1;
         }
     }
-    Some((decoded, false))
+    (decoded, false)
+}
+
+/// Decodes a single- or double-quoted JS string literal starting at `text[*i]`, advancing `*i`
+/// past the closing quote (or to `text.len()` if unterminated).
+/// Returns `Some((decoded, closed))` when `text[*i]` is `"` or `'`.
+pub(super) fn decode_js_quoted_string(text: &str, i: &mut usize) -> Option<(String, bool)> {
+    let quote = *text.as_bytes().get(*i)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    *i += 1;
+    Some(decode_js_delimited(text, i, quote))
 }
 
 fn decode_js_template_no_sub(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut i = usize::from(bytes.first() == Some(&b'`'));
-    let mut decoded = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'`' {
-            break;
-        } else if b == b'\\' {
-            i += 1;
-            decode_js_escape(raw, &mut i, &mut decoded);
-        } else if b < 0x80 {
-            decoded.push(b as char);
-            i += 1;
-        } else if let Some(ch) = raw[i..].chars().next() {
-            decoded.push(ch);
-            i += ch.len_utf8();
-        } else {
-            i += 1;
-        }
-    }
-    decoded
+    let mut i = usize::from(raw.as_bytes().first() == Some(&b'`'));
+    decode_js_delimited(raw, &mut i, b'`').0
 }
 
 pub(super) fn collect_js_text_tokens_and_strings(

@@ -7,10 +7,9 @@ use std::collections::BTreeSet;
 pub(crate) use mires_marker_abi::export::JS_RESERVED_WORDS;
 use mires_marker_abi::export::{
     encode_class_export, encode_default_export, encode_export_schema, encode_export_section,
-    is_js_reserved_word, is_valid_chunk_name, try_encode_export_fields, ChunkRole, ClassExportOp,
-    ExportFieldFlags, ExportFieldWire, ExportSchemaWire, ExportVariantWire, RenameRule,
-    EXPORT_FIELDS_CONST_NAME, EXPORT_MARSHAL_SECTION, EXPORT_OUT_SECTION, EXPORT_SCHEMA_CONST_NAME,
-    EXPORT_TAG_CONST_NAME,
+    is_js_reserved_word, is_valid_chunk_name, ChunkRole, ClassExportOp, ExportFieldFlags,
+    ExportFieldWire, ExportSchemaWire, ExportVariantWire, RenameRule, EXPORT_MARSHAL_SECTION,
+    EXPORT_OUT_SECTION, EXPORT_SCHEMA_CONST_NAME,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -19,10 +18,16 @@ use syn::{
     punctuated::Punctuated,
     spanned::Spanned,
     Attribute, Fields, FnArg, GenericArgument, GenericParam, Generics, Ident, ImplItem, ImplItemFn,
-    Item, ItemEnum, ItemFn, ItemImpl, ItemStruct, LitStr, Pat, Path, PathArguments, ReturnType,
-    Token, Type, Visibility,
+    Item, ItemEnum, ItemFn, ItemImpl, ItemStruct, Pat, Path, PathArguments, ReturnType, Token,
+    Type, Visibility,
 };
 
+use crate::attr_common::{
+    emit_schema_const, for_each_derive_ident, parse_one_js_field_attr, parse_one_js_variant_attr,
+    parse_rename_rule, parse_required_str, reject_flag_value, rt_support_path, set_once,
+    strip_raw_ident, take_js_container_opts, try_parse_crate_attr, unwrap_type_group, JsFieldOpts,
+    JsVariantOpts, UnknownJsEntry,
+};
 use crate::is_js_ident;
 
 /// Arguments parsed from top-level `#[js_export(..)]`.
@@ -68,146 +73,93 @@ enum ExportEntry {
 
 impl Parse for ExportEntry {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(Token![crate]) {
-            let kw = input.parse::<Token![crate]>()?;
-            if !input.peek(Token![=]) {
-                return Err(syn::Error::new(
-                    kw.span(),
-                    "`crate` in `#[js_export(..)]` requires a crate path, \
-                     e.g. `#[js_export(crate = mires_js)]`",
-                ));
-            }
-            input.parse::<Token![=]>()?;
-            let path: Path = input.parse()?;
-            return Ok(Self::Crate(kw.span(), path));
+        if let Some((span, path)) = try_parse_crate_attr(input, "js_export")? {
+            return Ok(Self::Crate(span, path));
         }
 
         let key: Ident = input.parse()?;
         match key.to_string().as_str() {
             "name" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`name` in `#[js_export(..)]` requires a JavaScript identifier string, \
-                         e.g. `#[js_export(name = \"myFunc\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
+                let lit = parse_required_str(
+                    key.span(),
+                    input,
+                    "`name` in `#[js_export(..)]` requires a JavaScript identifier string, \
+                     e.g. `#[js_export(name = \"myFunc\")]`",
+                )?;
                 Ok(Self::Name(lit.span(), lit.value()))
             }
             "default" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`default` in `#[js_export(..)]` takes no value",
-                    ));
-                }
+                reject_flag_value(key.span(), input, "default", Some("js_export"))?;
                 Ok(Self::Default(key.span()))
             }
             "raw" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`raw` in `#[js_export(..)]` takes no value",
-                    ));
-                }
+                reject_flag_value(key.span(), input, "raw", Some("js_export"))?;
                 Ok(Self::Raw(key.span()))
             }
             "chunk" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`chunk` in `#[js_export(..)]` requires a chunk name string, \
-                         e.g. `#[js_export(chunk = \"counter\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
+                let lit = parse_required_str(
+                    key.span(),
+                    input,
+                    "`chunk` in `#[js_export(..)]` requires a chunk name string, \
+                     e.g. `#[js_export(chunk = \"counter\")]`",
+                )?;
                 Ok(Self::Chunk(lit.span(), lit.value()))
             }
             "role" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`role` in `#[js_export(..)]` requires a role string, \
-                         e.g. `#[js_export(chunk = \"counter\", role = \"island\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
+                let lit = parse_required_str(
+                    key.span(),
+                    input,
+                    "`role` in `#[js_export(..)]` requires a role string, \
+                     e.g. `#[js_export(chunk = \"counter\", role = \"island\")]`",
+                )?;
                 Ok(Self::Role(lit.span(), lit.value()))
             }
             "rename_all" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`rename_all` in `#[js_export(..)]` requires a convention string, \
-                         e.g. `#[js_export(rename_all = \"camelCase\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
+                let lit = parse_required_str(
+                    key.span(),
+                    input,
+                    "`rename_all` in `#[js_export(..)]` requires a convention string, \
+                     e.g. `#[js_export(rename_all = \"camelCase\")]`",
+                )?;
                 Ok(Self::RenameAll(lit.span(), lit.value()))
             }
             "rename" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`rename` in `#[js_export(..)]` requires a JavaScript property name string, \
-                         e.g. `#[js_export(rename = \"onClick\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
+                let lit = parse_required_str(
+                    key.span(),
+                    input,
+                    "`rename` in `#[js_export(..)]` requires a JavaScript property name string, \
+                     e.g. `#[js_export(rename = \"onClick\")]`",
+                )?;
                 Ok(Self::Rename(lit.span(), lit.value()))
             }
             "tag" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`tag` in `#[js_export(..)]` requires a JavaScript property name string, \
-                         e.g. `#[js_export(tag = \"kind\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
+                let lit = parse_required_str(
+                    key.span(),
+                    input,
+                    "`tag` in `#[js_export(..)]` requires a JavaScript property name string, \
+                     e.g. `#[js_export(tag = \"kind\")]`",
+                )?;
                 Ok(Self::Tag(lit.span(), lit.value()))
             }
             "getter" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`getter` in `#[js_export(..)]` takes no value",
-                    ));
-                }
+                reject_flag_value(key.span(), input, "getter", Some("js_export"))?;
                 Ok(Self::Getter(key.span()))
             }
             "setter" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`setter` in `#[js_export(..)]` takes no value",
-                    ));
-                }
+                reject_flag_value(key.span(), input, "setter", Some("js_export"))?;
                 Ok(Self::Setter(key.span()))
             }
             "skip" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`skip` in `#[js_export(..)]` takes no value",
-                    ));
-                }
+                reject_flag_value(key.span(), input, "skip", Some("js_export"))?;
                 Ok(Self::Skip(key.span()))
             }
             "skip_serializing_if_none" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`skip_serializing_if_none` in `#[js_export(..)]` takes no value",
-                    ));
-                }
+                reject_flag_value(
+                    key.span(),
+                    input,
+                    "skip_serializing_if_none",
+                    Some("js_export"),
+                )?;
                 Ok(Self::SkipSerializingIfNone(key.span()))
             }
             other => Err(syn::Error::new(
@@ -247,31 +199,13 @@ impl Parse for ExportAttr {
                     name = Some(value);
                 }
                 ExportEntry::Default(span) => {
-                    if default.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `default` in `#[js_export(..)]`",
-                        ));
-                    }
-                    default = Some(span);
+                    set_once(&mut default, span, span, "default", "js_export")?;
                 }
                 ExportEntry::Raw(span) => {
-                    if raw.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `raw` in `#[js_export(..)]`",
-                        ));
-                    }
-                    raw = Some(span);
+                    set_once(&mut raw, span, span, "raw", "js_export")?;
                 }
                 ExportEntry::Crate(span, path) => {
-                    if crate_path.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `crate` in `#[js_export(..)]`",
-                        ));
-                    }
-                    crate_path = Some(path);
+                    set_once(&mut crate_path, span, path, "crate", "js_export")?;
                 }
                 ExportEntry::Chunk(span, value) => {
                     if chunk.is_some() {
@@ -316,17 +250,7 @@ impl Parse for ExportAttr {
                             "duplicate `rename_all` in `#[js_export(..)]`",
                         ));
                     }
-                    let parsed = RenameRule::parse(&value).ok_or_else(|| {
-                        syn::Error::new(
-                            span,
-                            format!(
-                                "unknown `rename_all` convention `{value}`; expected \
-                                 `\"camelCase\"`, `\"snake_case\"`, `\"PascalCase\"`, \
-                                 `\"kebab-case\"`, or `\"SCREAMING_SNAKE_CASE\"`"
-                            ),
-                        )
-                    })?;
-                    rename_all = Some((span, parsed));
+                    rename_all = Some((span, parse_rename_rule(&value, span)?));
                 }
                 ExportEntry::Tag(span, value) => {
                     if tag.is_some() {
@@ -544,169 +468,124 @@ impl Parse for MethodExportAttr {
     }
 }
 
-/// Field-level `#[js_export(..)]` inside a `#[js_export]` struct or enum.
-#[derive(Default)]
-struct FieldExportAttr {
-    rename: Option<(Span, String)>,
-    skip: Option<Span>,
-    default: Option<Span>,
-    skip_if_none: Option<Span>,
-}
-
-impl FieldExportAttr {
-    fn is_empty(&self) -> bool {
-        self.rename.is_none()
-            && self.skip.is_none()
-            && self.default.is_none()
-            && self.skip_if_none.is_none()
-    }
-}
-
-impl Parse for FieldExportAttr {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let mut out = Self::default();
-        for entry in Punctuated::<ExportEntry, Token![,]>::parse_terminated(input)? {
-            match entry {
-                ExportEntry::Rename(span, value) => {
-                    if out.rename.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `rename` in field `#[js_export(..)]`",
-                        ));
-                    }
-                    validate_js_field_ident(&value, span)?;
-                    out.rename = Some((span, value));
-                }
-                ExportEntry::Skip(span) => {
-                    if out.skip.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `skip` in field `#[js_export(..)]`",
-                        ));
-                    }
-                    out.skip = Some(span);
-                }
-                ExportEntry::Default(span) => {
-                    if out.default.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `default` in field `#[js_export(..)]`",
-                        ));
-                    }
-                    out.default = Some(span);
-                }
-                ExportEntry::SkipSerializingIfNone(span) => {
-                    if out.skip_if_none.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `skip_serializing_if_none` in field `#[js_export(..)]`",
-                        ));
-                    }
-                    out.skip_if_none = Some(span);
-                }
-                ExportEntry::Name(span, _) => {
+/// Parses a field-level `#[js_export(..)]` attribute into [`JsFieldOpts`].
+fn parse_field_export_attr(attr: &Attribute) -> syn::Result<JsFieldOpts> {
+    let entries = attr.parse_args_with(Punctuated::<ExportEntry, Token![,]>::parse_terminated)?;
+    let mut out = JsFieldOpts::default();
+    for entry in entries {
+        match entry {
+            ExportEntry::Rename(span, value) => {
+                if out.rename.is_some() {
                     return Err(syn::Error::new(
                         span,
-                        "use `#[js_export(rename = \"..\")]` on struct/enum fields",
+                        "duplicate `rename` in field `#[js_export(..)]`",
                     ));
                 }
-                ExportEntry::Raw(span)
-                | ExportEntry::Crate(span, _)
-                | ExportEntry::Chunk(span, _)
-                | ExportEntry::Role(span, _)
-                | ExportEntry::RenameAll(span, _)
-                | ExportEntry::Tag(span, _)
-                | ExportEntry::Getter(span)
-                | ExportEntry::Setter(span) => {
+                validate_js_field_ident(&value, span)?;
+                out.rename = Some((span, value));
+            }
+            ExportEntry::Skip(span) => {
+                if out.skip.is_some() {
                     return Err(syn::Error::new(
                         span,
-                        "only `rename = \"..\"`, `skip`, `default`, and `skip_serializing_if_none` \
-                         are supported on struct/enum field `#[js_export(..)]`",
+                        "duplicate `skip` in field `#[js_export(..)]`",
                     ));
                 }
+                out.skip = Some(span);
+            }
+            ExportEntry::Default(span) => {
+                if out.default.is_some() {
+                    return Err(syn::Error::new(
+                        span,
+                        "duplicate `default` in field `#[js_export(..)]`",
+                    ));
+                }
+                out.default = Some(span);
+            }
+            ExportEntry::SkipSerializingIfNone(span) => {
+                if out.skip_serializing_if_none.is_some() {
+                    return Err(syn::Error::new(
+                        span,
+                        "duplicate `skip_serializing_if_none` in field `#[js_export(..)]`",
+                    ));
+                }
+                out.skip_serializing_if_none = Some(span);
+            }
+            ExportEntry::Name(span, _) => {
+                return Err(syn::Error::new(
+                    span,
+                    "use `#[js_export(rename = \"..\")]` on struct/enum fields",
+                ));
+            }
+            ExportEntry::Raw(span)
+            | ExportEntry::Crate(span, _)
+            | ExportEntry::Chunk(span, _)
+            | ExportEntry::Role(span, _)
+            | ExportEntry::RenameAll(span, _)
+            | ExportEntry::Tag(span, _)
+            | ExportEntry::Getter(span)
+            | ExportEntry::Setter(span) => {
+                return Err(syn::Error::new(
+                    span,
+                    "only `rename = \"..\"`, `skip`, `default`, and `skip_serializing_if_none` \
+                     are supported on struct/enum field `#[js_export(..)]`",
+                ));
             }
         }
-        Ok(out)
     }
+    Ok(out)
 }
 
-/// Variant-level `#[js_export(..)]` / `#[js(..)]` inside a `#[js_export]` enum.
-#[derive(Default)]
-struct VariantExportAttr {
-    rename: Option<(Span, String)>,
-    rename_all: Option<(Span, RenameRule)>,
-}
-
-impl VariantExportAttr {
-    fn is_empty(&self) -> bool {
-        self.rename.is_none() && self.rename_all.is_none()
-    }
-}
-
-impl Parse for VariantExportAttr {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let mut out = Self::default();
-        for entry in Punctuated::<ExportEntry, Token![,]>::parse_terminated(input)? {
-            match entry {
-                ExportEntry::Rename(span, value) => {
-                    if out.rename.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `rename` in variant `#[js_export(..)]`",
-                        ));
-                    }
-                    validate_js_variant_name(&value, span)?;
-                    out.rename = Some((span, value));
-                }
-                ExportEntry::RenameAll(span, value) => {
-                    if out.rename_all.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `rename_all` in variant `#[js_export(..)]`",
-                        ));
-                    }
-                    let rule = parse_rename_rule(&value, span)?;
-                    out.rename_all = Some((span, rule));
-                }
-                ExportEntry::Name(span, _) => {
+/// Parses a variant-level `#[js_export(..)]` attribute into [`JsVariantOpts`].
+fn parse_variant_export_attr(attr: &Attribute) -> syn::Result<JsVariantOpts> {
+    let entries = attr.parse_args_with(Punctuated::<ExportEntry, Token![,]>::parse_terminated)?;
+    let mut out = JsVariantOpts::default();
+    for entry in entries {
+        match entry {
+            ExportEntry::Rename(span, value) => {
+                if out.rename.is_some() {
                     return Err(syn::Error::new(
                         span,
-                        "use `#[js_export(rename = \"..\")]` on enum variants",
+                        "duplicate `rename` in variant `#[js_export(..)]`",
                     ));
                 }
-                ExportEntry::Default(span)
-                | ExportEntry::Raw(span)
-                | ExportEntry::Crate(span, _)
-                | ExportEntry::Chunk(span, _)
-                | ExportEntry::Role(span, _)
-                | ExportEntry::Tag(span, _)
-                | ExportEntry::Getter(span)
-                | ExportEntry::Setter(span)
-                | ExportEntry::Skip(span)
-                | ExportEntry::SkipSerializingIfNone(span) => {
+                validate_js_variant_name(&value, span)?;
+                out.rename = Some((span, value));
+            }
+            ExportEntry::RenameAll(span, value) => {
+                if out.rename_all.is_some() {
                     return Err(syn::Error::new(
                         span,
-                        "only `rename = \"..\"` and `rename_all = \"..\"` are supported on enum \
-                         variant `#[js_export(..)]`",
+                        "duplicate `rename_all` in variant `#[js_export(..)]`",
                     ));
                 }
+                out.rename_all = Some((span, parse_rename_rule(&value, span)?));
+            }
+            ExportEntry::Name(span, _) => {
+                return Err(syn::Error::new(
+                    span,
+                    "use `#[js_export(rename = \"..\")]` on enum variants",
+                ));
+            }
+            ExportEntry::Default(span)
+            | ExportEntry::Raw(span)
+            | ExportEntry::Crate(span, _)
+            | ExportEntry::Chunk(span, _)
+            | ExportEntry::Role(span, _)
+            | ExportEntry::Tag(span, _)
+            | ExportEntry::Getter(span)
+            | ExportEntry::Setter(span)
+            | ExportEntry::Skip(span)
+            | ExportEntry::SkipSerializingIfNone(span) => {
+                return Err(syn::Error::new(
+                    span,
+                    "only `rename = \"..\"` and `rename_all = \"..\"` are supported on enum \
+                     variant `#[js_export(..)]`",
+                ));
             }
         }
-        Ok(out)
     }
-}
-
-fn parse_rename_rule(value: &str, span: Span) -> syn::Result<RenameRule> {
-    RenameRule::parse(value).ok_or_else(|| {
-        syn::Error::new(
-            span,
-            format!(
-                "unknown `rename_all` convention `{value}`; expected `\"camelCase\"`, \
-                 `\"snake_case\"`, `\"PascalCase\"`, `\"kebab-case\"`, or \
-                 `\"SCREAMING_SNAKE_CASE\"`"
-            ),
-        )
-    })
+    Ok(out)
 }
 
 /// Validates an enum variant JS tag string (allows arbitrary non-empty strings like `"ping-pong"`).
@@ -855,14 +734,6 @@ pub(crate) fn expand_export(attr: TokenStream, item: TokenStream) -> syn::Result
     }
 }
 
-/// Resolves the hidden `__export` runtime support module path.
-pub(crate) fn rt_support_path(crate_path: Option<&Path>) -> TokenStream {
-    match crate_path {
-        Some(path) => quote! { #path::__export },
-        None => quote! { ::mires::__export },
-    }
-}
-
 /// Rejects type and const generic parameters on wrapped exports (lifetimes are allowed).
 fn reject_non_lifetime_generics(generics: &Generics, context: &str) -> syn::Result<()> {
     for param in &generics.params {
@@ -896,14 +767,6 @@ enum ParamMode {
     Raw,
     Sync,
     Async,
-}
-
-/// Unwraps any invisible proc-macro `Type::Group` delimiters around `ty`.
-pub(crate) fn unwrap_type_group(mut ty: &Type) -> &Type {
-    while let Type::Group(group) = ty {
-        ty = &group.elem;
-    }
-    ty
 }
 
 /// Matches top-level `HashMap<K, V>` or `BTreeMap<K, V>` by last path segment and 2 type args.
@@ -1253,11 +1116,10 @@ fn resolve_fn_export_name(args: &ExportAttr, fn_ident: &Ident) -> syn::Result<St
     let local_name = if let Some(name) = &args.name {
         name.clone()
     } else {
-        let raw_ident = fn_ident.to_string();
-        let raw_name = raw_ident.strip_prefix("r#").unwrap_or(&raw_ident);
+        let raw_name = strip_raw_ident(fn_ident);
         let resolved = match &args.rename_all {
-            Some((_, rule)) => rule.apply(raw_name),
-            None => raw_name.to_owned(),
+            Some((_, rule)) => rule.apply(&raw_name),
+            None => raw_name,
         };
         validate_js_export_ident(&resolved, fn_ident.span())?;
         resolved
@@ -1395,184 +1257,21 @@ fn expand_export_async_fn(args: &ExportAttr, function: ItemFn) -> syn::Result<To
 /// Whether `attrs` includes a `#[derive(..)]` referencing `ToJs` or `FromJs`, in which case
 /// field-level `#[js(..)]` attributes must stay on the emitted item for the derive expansion.
 fn has_js_codec_derive(attrs: &[Attribute]) -> bool {
-    for attr in attrs {
-        if !attr.path().is_ident("derive") {
-            continue;
+    let mut found = false;
+    for_each_derive_ident(attrs, |ident| {
+        if ident == "ToJs" || ident == "FromJs" {
+            found = true;
         }
-        let Ok(paths) = attr.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
-        if paths.iter().any(|path| {
-            path.segments
-                .last()
-                .is_some_and(|seg| seg.ident == "ToJs" || seg.ident == "FromJs")
-        }) {
-            return true;
-        }
-    }
-    false
-}
-
-/// One parsed entry inside a container-level `#[js(..)]` attribute inspected by `#[js_export]`.
-enum JsContainerAttrEntry {
-    RenameAll(Span, String),
-    Tag(Span, String),
-    Crate,
-    Other,
-}
-
-impl Parse for JsContainerAttrEntry {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(Token![crate]) {
-            let _ = input.parse::<Token![crate]>()?;
-            if input.peek(Token![=]) {
-                let _ = input.parse::<Token![=]>()?;
-                let _ = input.parse::<Path>()?;
-            }
-            return Ok(Self::Crate);
-        }
-        let key: Ident = input.parse()?;
-        if input.peek(Token![=]) {
-            let _ = input.parse::<Token![=]>()?;
-            let lit: LitStr = input.parse()?;
-            return match key.to_string().as_str() {
-                "rename_all" => Ok(Self::RenameAll(lit.span(), lit.value())),
-                "tag" => Ok(Self::Tag(lit.span(), lit.value())),
-                _ => Ok(Self::Other),
-            };
-        }
-        match key.to_string().as_str() {
-            "rename_all" => Err(syn::Error::new(
-                key.span(),
-                "`rename_all` in `#[js(..)]` requires a convention string, \
-                 e.g. `#[js(rename_all = \"camelCase\")]`",
-            )),
-            "tag" => Err(syn::Error::new(
-                key.span(),
-                "`tag` in `#[js(..)]` requires a property name string, e.g. `#[js(tag = \"kind\")]`",
-            )),
-            _ => Ok(Self::Other),
-        }
-    }
-}
-
-/// Container-level options extracted from `#[js(..)]` on a `#[js_export]` struct or enum.
-#[derive(Default)]
-struct ContainerJsAttr {
-    rename_all: Option<(Span, RenameRule)>,
-    tag: Option<(Span, String)>,
-}
-
-/// Extracts `rename_all` and `tag` from container-level `#[js(..)]` attributes. Preserves all
-/// `#[js(..)]` attributes when `keep_js_attrs` is set; strips recognized-only ones otherwise.
-fn take_container_js_attr(
-    attrs: &mut Vec<Attribute>,
-    keep_js_attrs: bool,
-) -> syn::Result<ContainerJsAttr> {
-    let mut out = ContainerJsAttr::default();
-    let mut kept = Vec::with_capacity(attrs.len());
-    for attr in attrs.drain(..) {
-        if !attr.path().is_ident("js") || !matches!(attr.meta, syn::Meta::List(_)) {
-            kept.push(attr);
-            continue;
-        }
-        let entries =
-            attr.parse_args_with(Punctuated::<JsContainerAttrEntry, Token![,]>::parse_terminated)?;
-        let mut has_recognized = false;
-        let mut has_other = false;
-        for entry in entries {
-            match entry {
-                JsContainerAttrEntry::RenameAll(span, value) => {
-                    if out.rename_all.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `rename_all` in `#[js(..)]`",
-                        ));
-                    }
-                    out.rename_all = Some((span, parse_rename_rule(&value, span)?));
-                    has_recognized = true;
-                }
-                JsContainerAttrEntry::Tag(span, value) => {
-                    if out.tag.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `tag` in `#[js(..)]`"));
-                    }
-                    if value.is_empty() {
-                        return Err(syn::Error::new(
-                            span,
-                            "`tag` in `#[js(tag = \"..\")]` must not be empty",
-                        ));
-                    }
-                    if value == "__proto__" {
-                        return Err(syn::Error::new(
-                            span,
-                            "`__proto__` is reserved and cannot be used as a `#[js(tag = \"..\")]` name",
-                        ));
-                    }
-                    out.tag = Some((span, value));
-                    has_recognized = true;
-                }
-                JsContainerAttrEntry::Crate => has_recognized = true,
-                JsContainerAttrEntry::Other => has_other = true,
-            }
-        }
-        if keep_js_attrs || has_other || !has_recognized {
-            kept.push(attr);
-        }
-    }
-    *attrs = kept;
-    Ok(out)
-}
-
-/// One parsed entry inside a variant-level `#[js(..)]` attribute inspected by `#[js_export]`.
-enum JsVariantAttrEntry {
-    Rename(Span, String),
-    RenameAll(Span, String),
-    Other,
-}
-
-impl Parse for JsVariantAttrEntry {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(Token![crate]) {
-            let _ = input.parse::<Token![crate]>()?;
-            if input.peek(Token![=]) {
-                let _ = input.parse::<Token![=]>()?;
-                let _ = input.parse::<Path>()?;
-            }
-            return Ok(Self::Other);
-        }
-        let key: Ident = input.parse()?;
-        if input.peek(Token![=]) {
-            let _ = input.parse::<Token![=]>()?;
-            let lit: LitStr = input.parse()?;
-            return match key.to_string().as_str() {
-                "rename" => Ok(Self::Rename(lit.span(), lit.value())),
-                "rename_all" => Ok(Self::RenameAll(lit.span(), lit.value())),
-                _ => Ok(Self::Other),
-            };
-        }
-        match key.to_string().as_str() {
-            "rename" => Err(syn::Error::new(
-                key.span(),
-                "`rename` in `#[js(..)]` requires a variant name string, \
-                 e.g. `#[js(rename = \"ping-pong\")]`",
-            )),
-            "rename_all" => Err(syn::Error::new(
-                key.span(),
-                "`rename_all` in `#[js(..)]` requires a convention string, \
-                 e.g. `#[js(rename_all = \"camelCase\")]`",
-            )),
-            _ => Ok(Self::Other),
-        }
-    }
+    });
+    found
 }
 
 /// Extracts variant-level `rename` / `rename_all` from `#[js_export(..)]` and `#[js(..)]`.
 fn take_variant_export_attr(
     attrs: &mut Vec<Attribute>,
     keep_js_attrs: bool,
-) -> syn::Result<VariantExportAttr> {
-    let mut out = VariantExportAttr::default();
+) -> syn::Result<JsVariantOpts> {
+    let mut out = JsVariantOpts::default();
     let mut seen_export_attr = false;
     let mut kept = Vec::with_capacity(attrs.len());
     for attr in attrs.drain(..) {
@@ -1589,7 +1288,7 @@ fn take_variant_export_attr(
                 ));
             }
             seen_export_attr = true;
-            let parsed = attr.parse_args::<VariantExportAttr>()?;
+            let parsed = parse_variant_export_attr(&attr)?;
             if parsed.is_empty() {
                 return Err(syn::Error::new(
                     attr.span(),
@@ -1600,32 +1299,9 @@ fn take_variant_export_attr(
             continue;
         }
         if attr.path().is_ident("js") && matches!(attr.meta, syn::Meta::List(_)) {
-            let entries = attr
-                .parse_args_with(Punctuated::<JsVariantAttrEntry, Token![,]>::parse_terminated)?;
-            let mut here = VariantExportAttr::default();
-            let mut has_other = false;
-            for entry in entries {
-                match entry {
-                    JsVariantAttrEntry::Rename(span, value) => {
-                        if here.rename.is_some() {
-                            return Err(syn::Error::new(span, "duplicate `rename` in `#[js(..)]`"));
-                        }
-                        validate_js_variant_name(&value, span)?;
-                        here.rename = Some((span, value));
-                    }
-                    JsVariantAttrEntry::RenameAll(span, value) => {
-                        if here.rename_all.is_some() {
-                            return Err(syn::Error::new(
-                                span,
-                                "duplicate `rename_all` in `#[js(..)]`",
-                            ));
-                        }
-                        here.rename_all = Some((span, parse_rename_rule(&value, span)?));
-                    }
-                    JsVariantAttrEntry::Other => has_other = true,
-                }
-            }
-            let strip = !keep_js_attrs && !has_other && !here.is_empty();
+            let mut here = JsVariantOpts::default();
+            let outcome = parse_one_js_variant_attr(&attr, &mut here, UnknownJsEntry::Preserve)?;
+            let strip = !keep_js_attrs && !outcome.has_other && !here.is_empty();
             merge_variant_attr(&mut out, here)?;
             if !strip {
                 kept.push(attr);
@@ -1638,10 +1314,7 @@ fn take_variant_export_attr(
     Ok(out)
 }
 
-fn merge_variant_attr(
-    target: &mut VariantExportAttr,
-    incoming: VariantExportAttr,
-) -> syn::Result<()> {
+fn merge_variant_attr(target: &mut JsVariantOpts, incoming: JsVariantOpts) -> syn::Result<()> {
     if let Some((span, value)) = incoming.rename {
         if target.rename.is_some() {
             return Err(syn::Error::new(
@@ -1665,59 +1338,7 @@ fn merge_variant_attr(
     Ok(())
 }
 
-/// One parsed entry inside a field-level `#[js(..)]` attribute inspected by `#[js_export]`.
-enum JsFieldAttrEntry {
-    Rename(Span, String),
-    Skip(Span),
-    Default(Span),
-    SkipSerializingIfNone(Span),
-    Other,
-}
-
-impl Parse for JsFieldAttrEntry {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(Token![crate]) {
-            let _ = input.parse::<Token![crate]>()?;
-            if input.peek(Token![=]) {
-                let _ = input.parse::<Token![=]>()?;
-                let _ = input.parse::<Path>()?;
-            }
-            return Ok(Self::Other);
-        }
-        let key: Ident = input.parse()?;
-        let name = key.to_string();
-        if input.peek(Token![=]) {
-            if matches!(
-                name.as_str(),
-                "skip" | "default" | "skip_serializing_if_none"
-            ) {
-                return Err(syn::Error::new(
-                    key.span(),
-                    format!("`{name}` in `#[js(..)]` takes no value"),
-                ));
-            }
-            let _ = input.parse::<Token![=]>()?;
-            let lit: LitStr = input.parse()?;
-            if name == "rename" {
-                return Ok(Self::Rename(lit.span(), lit.value()));
-            }
-            return Ok(Self::Other);
-        }
-        match name.as_str() {
-            "rename" => Err(syn::Error::new(
-                key.span(),
-                "`rename` in `#[js(..)]` requires a JavaScript property name string, \
-                 e.g. `#[js(rename = \"onClick\")]`",
-            )),
-            "skip" => Ok(Self::Skip(key.span())),
-            "default" => Ok(Self::Default(key.span())),
-            "skip_serializing_if_none" => Ok(Self::SkipSerializingIfNone(key.span())),
-            _ => Ok(Self::Other),
-        }
-    }
-}
-
-fn merge_field_attr(target: &mut FieldExportAttr, incoming: FieldExportAttr) -> syn::Result<()> {
+fn merge_field_attr(target: &mut JsFieldOpts, incoming: JsFieldOpts) -> syn::Result<()> {
     if let Some((span, value)) = incoming.rename {
         if target.rename.is_some() {
             return Err(syn::Error::new(
@@ -1740,14 +1361,14 @@ fn merge_field_attr(target: &mut FieldExportAttr, incoming: FieldExportAttr) -> 
         }
         target.default = Some(span);
     }
-    if let Some(span) = incoming.skip_if_none {
-        if target.skip_if_none.is_some() {
+    if let Some(span) = incoming.skip_serializing_if_none {
+        if target.skip_serializing_if_none.is_some() {
             return Err(syn::Error::new(
                 span,
                 "duplicate `skip_serializing_if_none` on field",
             ));
         }
-        target.skip_if_none = Some(span);
+        target.skip_serializing_if_none = Some(span);
     }
     Ok(())
 }
@@ -1758,8 +1379,8 @@ fn merge_field_attr(target: &mut FieldExportAttr, incoming: FieldExportAttr) -> 
 fn take_field_export_attr(
     attrs: &mut Vec<Attribute>,
     keep_js_attrs: bool,
-) -> syn::Result<FieldExportAttr> {
-    let mut out = FieldExportAttr::default();
+) -> syn::Result<JsFieldOpts> {
+    let mut out = JsFieldOpts::default();
     let mut seen_export_attr = false;
     let mut kept = Vec::with_capacity(attrs.len());
     for attr in attrs.drain(..) {
@@ -1776,7 +1397,7 @@ fn take_field_export_attr(
                 ));
             }
             seen_export_attr = true;
-            let parsed = attr.parse_args::<FieldExportAttr>()?;
+            let parsed = parse_field_export_attr(&attr)?;
             if parsed.is_empty() {
                 return Err(syn::Error::new(
                     attr.span(),
@@ -1788,47 +1409,12 @@ fn take_field_export_attr(
             continue;
         }
         if attr.path().is_ident("js") && matches!(attr.meta, syn::Meta::List(_)) {
-            let entries =
-                attr.parse_args_with(Punctuated::<JsFieldAttrEntry, Token![,]>::parse_terminated)?;
-            let mut here = FieldExportAttr::default();
-            let mut has_other = false;
-            for entry in entries {
-                match entry {
-                    JsFieldAttrEntry::Rename(span, value) => {
-                        if here.rename.is_some() {
-                            return Err(syn::Error::new(span, "duplicate `rename` in `#[js(..)]`"));
-                        }
-                        validate_js_field_ident(&value, span)?;
-                        here.rename = Some((span, value));
-                    }
-                    JsFieldAttrEntry::Skip(span) => {
-                        if here.skip.is_some() {
-                            return Err(syn::Error::new(span, "duplicate `skip` in `#[js(..)]`"));
-                        }
-                        here.skip = Some(span);
-                    }
-                    JsFieldAttrEntry::Default(span) => {
-                        if here.default.is_some() {
-                            return Err(syn::Error::new(
-                                span,
-                                "duplicate `default` in `#[js(..)]`",
-                            ));
-                        }
-                        here.default = Some(span);
-                    }
-                    JsFieldAttrEntry::SkipSerializingIfNone(span) => {
-                        if here.skip_if_none.is_some() {
-                            return Err(syn::Error::new(
-                                span,
-                                "duplicate `skip_serializing_if_none` in `#[js(..)]`",
-                            ));
-                        }
-                        here.skip_if_none = Some(span);
-                    }
-                    JsFieldAttrEntry::Other => has_other = true,
-                }
+            let mut here = JsFieldOpts::default();
+            let outcome = parse_one_js_field_attr(&attr, &mut here, UnknownJsEntry::Preserve)?;
+            if let Some((span, value)) = &here.rename {
+                validate_js_field_ident(value, *span)?;
             }
-            let strip = !keep_js_attrs && !has_other && !here.is_empty();
+            let strip = !keep_js_attrs && !outcome.has_other && !here.is_empty();
             merge_field_attr(&mut out, here)?;
             if !strip {
                 kept.push(attr);
@@ -1870,20 +1456,15 @@ fn collect_export_fields(
                     .ident
                     .as_ref()
                     .expect("named struct/variant field has ident");
-                let raw_name = ident.to_string();
-                let rust_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
-                let flags = ExportFieldFlags {
-                    skip: fopts.skip.is_some(),
-                    default: fopts.default.is_some(),
-                    skip_if_none: fopts.skip_if_none.is_some(),
-                };
+                let rust_name = strip_raw_ident(ident);
+                let flags = fopts.flags();
                 if flags.default || flags.skip {
                     default_check_tys.push(substitute_self_type(&field.ty, cx.self_ty));
                 }
                 if flags.skip {
                     out_fields.push(ExportFieldWire {
                         variant: cx.variant_prefix.map(str::to_owned),
-                        rust_field: rust_name.to_owned(),
+                        rust_field: rust_name,
                         js_name: None,
                         flags,
                     });
@@ -1892,8 +1473,8 @@ fn collect_export_fields(
                 let (js_name, span) = match fopts.rename {
                     Some((span, custom)) => (custom, span),
                     None => match cx.rename_all {
-                        Some(rule) => (rule.apply(rust_name), ident.span()),
-                        None => (rust_name.to_owned(), ident.span()),
+                        Some(rule) => (rule.apply(&rust_name), ident.span()),
+                        None => (rust_name.clone(), ident.span()),
                     },
                 };
                 if cx.rename_all.is_some() || js_name != rust_name {
@@ -1920,7 +1501,7 @@ fn collect_export_fields(
                 if renamed.is_some() || !flags.is_empty() {
                     out_fields.push(ExportFieldWire {
                         variant: cx.variant_prefix.map(str::to_owned),
-                        rust_field: rust_name.to_owned(),
+                        rust_field: rust_name,
                         js_name: renamed,
                         flags,
                     });
@@ -1936,7 +1517,7 @@ fn collect_export_fields(
                         "`#[js_export(rename = \"..\")]` is only supported on named fields",
                     ));
                 }
-                if let Some(span) = fopts.skip_if_none {
+                if let Some(span) = fopts.skip_serializing_if_none {
                     return Err(syn::Error::new(
                         span,
                         "`skip_serializing_if_none` is only supported on named fields",
@@ -1963,9 +1544,8 @@ fn collect_export_fields(
     Ok(had_named)
 }
 
-/// Emits hidden inherent associated schema constants (`__MIRES_EXPORT_SCHEMA`, plus legacy
-/// `__MIRES_EXPORT_TAG` / `__MIRES_EXPORT_FIELDS` when applicable) when `schema` is non-empty.
-fn emit_export_schema_consts(
+/// Emits the hidden inherent associated `__MIRES_EXPORT_SCHEMA` constant when `schema` is non-empty.
+fn emit_export_schema_const(
     ident: &Ident,
     generics: &Generics,
     schema: &ExportSchemaWire,
@@ -1974,51 +1554,13 @@ fn emit_export_schema_consts(
         return TokenStream::new();
     }
     let encoded_schema = encode_export_schema(schema);
-    let schema_const = Ident::new(EXPORT_SCHEMA_CONST_NAME, Span::call_site());
-
-    let legacy_tag = schema.tag.as_deref().map(|tag| {
-        let tag_const = Ident::new(EXPORT_TAG_CONST_NAME, Span::call_site());
-        quote! { pub const #tag_const: &'static str = #tag; }
-    });
-
-    let renamed_entries: Vec<(String, &str)> = schema
-        .fields
-        .iter()
-        .filter_map(|field| {
-            if field.flags.skip {
-                return None;
-            }
-            let js_name = field.js_name.as_deref()?;
-            let key = match field.variant.as_deref() {
-                Some(variant) => format!("{variant}.{}", field.rust_field),
-                None => field.rust_field.clone(),
-            };
-            Some((key, js_name))
-        })
-        .collect();
-    let legacy_fields = if renamed_entries.is_empty() {
-        None
-    } else {
-        let pairs: Vec<(&str, &str)> = renamed_entries
-            .iter()
-            .map(|(k, v)| (k.as_str(), *v))
-            .collect();
-        try_encode_export_fields(&pairs).map(|encoded| {
-            let fields_const = Ident::new(EXPORT_FIELDS_CONST_NAME, Span::call_site());
-            quote! { pub const #fields_const: &'static str = #encoded; }
-        })
-    };
-
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    quote! {
-        #[doc(hidden)]
-        #[allow(dead_code, reason = "queried by rustc_codegen_mires for JS export schema")]
-        impl #impl_generics #ident #ty_generics #where_clause {
-            pub const #schema_const: &'static str = #encoded_schema;
-            #legacy_fields
-            #legacy_tag
-        }
-    }
+    emit_schema_const(
+        ident,
+        generics,
+        EXPORT_SCHEMA_CONST_NAME,
+        "queried by rustc_codegen_mires for JS export schema",
+        &encoded_schema,
+    )
 }
 
 /// Emits compile-time `Default` trait assertions for non-generic structs/enums that use
@@ -2073,7 +1615,7 @@ fn expand_export_struct(
         validate_js_export_ident(&item_struct.ident.to_string(), item_struct.ident.span())?;
     }
     let keep_js_attrs = has_js_codec_derive(&item_struct.attrs);
-    let js_container = take_container_js_attr(&mut item_struct.attrs, keep_js_attrs)?;
+    let js_container = take_js_container_opts(&mut item_struct.attrs, keep_js_attrs)?;
     if let Some((tag_span, _)) = js_container.tag {
         return Err(syn::Error::new(
             tag_span,
@@ -2119,7 +1661,7 @@ fn expand_export_struct(
         fields,
     };
     let schema_consts =
-        emit_export_schema_consts(&item_struct.ident, &item_struct.generics, &schema);
+        emit_export_schema_const(&item_struct.ident, &item_struct.generics, &schema);
     let default_asserts = emit_default_asserts(&item_struct.generics, &default_check_tys);
     Ok(quote! {
         #item_struct
@@ -2152,7 +1694,7 @@ fn expand_export_enum(args: &ExportAttr, mut item_enum: ItemEnum) -> syn::Result
         validate_js_export_ident(&item_enum.ident.to_string(), item_enum.ident.span())?;
     }
     let keep_js_attrs = has_js_codec_derive(&item_enum.attrs);
-    let js_container = take_container_js_attr(&mut item_enum.attrs, keep_js_attrs)?;
+    let js_container = take_js_container_opts(&mut item_enum.attrs, keep_js_attrs)?;
     let tag = match (&args.tag, js_container.tag) {
         (Some((_, a)), Some((span, b))) if a != &b => {
             return Err(syn::Error::new(
@@ -2177,13 +1719,12 @@ fn expand_export_enum(args: &ExportAttr, mut item_enum: ItemEnum) -> syn::Result
 
     for variant in &mut item_enum.variants {
         let vopts = take_variant_export_attr(&mut variant.attrs, keep_js_attrs)?;
-        let variant_name = variant.ident.to_string();
-        let variant_clean = variant_name.strip_prefix("r#").unwrap_or(&variant_name);
+        let variant_clean = strip_raw_ident(&variant.ident);
         let (js_variant, variant_span) = match vopts.rename {
             Some((span, custom)) => (custom, span),
             None => match container_variant_rename {
-                Some(rule) => (rule.apply(variant_clean), variant.ident.span()),
-                None => (variant_clean.to_owned(), variant.ident.span()),
+                Some(rule) => (rule.apply(&variant_clean), variant.ident.span()),
+                None => (variant_clean.clone(), variant.ident.span()),
             },
         };
         if !seen_variant_names.insert(js_variant.clone()) {
@@ -2194,12 +1735,12 @@ fn expand_export_enum(args: &ExportAttr, mut item_enum: ItemEnum) -> syn::Result
         }
         if js_variant != variant_clean {
             variants.push(ExportVariantWire {
-                rust_variant: variant_clean.to_owned(),
+                rust_variant: variant_clean.clone(),
                 js_name: js_variant,
             });
         }
         let cx = FieldCollectCx {
-            variant_prefix: Some(variant_clean),
+            variant_prefix: Some(&variant_clean),
             rename_all: vopts
                 .rename_all
                 .map(|(_, rule)| rule)
@@ -2233,7 +1774,7 @@ fn expand_export_enum(args: &ExportAttr, mut item_enum: ItemEnum) -> syn::Result
         variants,
         fields,
     };
-    let schema_consts = emit_export_schema_consts(&item_enum.ident, &item_enum.generics, &schema);
+    let schema_consts = emit_export_schema_const(&item_enum.ident, &item_enum.generics, &schema);
     let default_asserts = emit_default_asserts(&item_enum.generics, &default_check_tys);
     Ok(quote! {
         #item_enum
@@ -2505,14 +2046,13 @@ fn resolve_class_method_name(
     if let Some(name) = js_name_override {
         return Ok(name);
     }
-    let raw_ident = method_ident.to_string();
-    let raw_name = raw_ident.strip_prefix("r#").unwrap_or(&raw_ident);
+    let raw_name = strip_raw_ident(method_ident);
     let base_name = match accessor {
         Some(MethodAccessor::Setter) => raw_name
             .strip_prefix("set_")
             .filter(|rest| !rest.is_empty())
-            .unwrap_or(raw_name),
-        _ => raw_name,
+            .unwrap_or(&raw_name),
+        _ => raw_name.as_str(),
     };
     let name = match rename_all {
         Some(rule) if accessor.is_some() || base_name != "new" => rule.apply(base_name),
@@ -3719,7 +3259,7 @@ mod tests {
     }
 
     #[test]
-    fn struct_and_enum_rename_all_and_field_rename_emit_export_fields_const() {
+    fn struct_and_enum_rename_all_and_field_rename_emit_export_schema_const() {
         let props = expand_str(
             r#"rename_all = "camelCase""#,
             r#"
@@ -3734,11 +3274,19 @@ mod tests {
         )
         .unwrap();
         assert!(!props.contains("# [js_export"), "{props}");
-        assert!(props.contains("pub const __MIRES_EXPORT_FIELDS"), "{props}");
-        assert!(
-            props.contains("initial_count=initialCount\\nkind=type\\non_click=onClick"),
-            "{props}"
+        assert!(!props.contains("__MIRES_EXPORT_FIELDS"), "{props}");
+        assert!(!props.contains("__MIRES_EXPORT_TAG"), "{props}");
+        let props_schema = extract_schema_const(&props).expect("__MIRES_EXPORT_SCHEMA emitted");
+        assert_eq!(
+            props_schema.field_js_name(None, "initial_count"),
+            Some("initialCount")
         );
+        assert_eq!(props_schema.field_js_name(None, "kind"), Some("type"));
+        assert_eq!(
+            props_schema.field_js_name(None, "on_click"),
+            Some("onClick")
+        );
+        assert_eq!(props_schema.field_js_name(None, "plain"), None);
         assert!(props.contains("impl < T > CounterProps < T >"), "{props}");
 
         let events = expand_str(
@@ -3756,9 +3304,15 @@ mod tests {
         )
         .unwrap();
         assert!(!events.contains("# [js_export"), "{events}");
-        assert!(
-            events.contains("Click.client_x=clientX\\nClick.client_y=y"),
-            "{events}"
+        assert!(!events.contains("__MIRES_EXPORT_FIELDS"), "{events}");
+        let events_schema = extract_schema_const(&events).expect("__MIRES_EXPORT_SCHEMA emitted");
+        assert_eq!(
+            events_schema.field_js_name(Some("Click"), "client_x"),
+            Some("clientX")
+        );
+        assert_eq!(
+            events_schema.field_js_name(Some("Click"), "client_y"),
+            Some("y")
         );
 
         let chunked_cls = expand_str(
@@ -4134,37 +3688,39 @@ mod tests {
         );
 
         // Structs: all 5 rules, including kebab-case property keys.
-        for (rule, expected_table) in [
-            ("camelCase", "max_retries=maxRetries\\nfirst_name=firstName"),
-            ("snake_case", "max_retries=max_retries"),
-            (
-                "PascalCase",
-                "max_retries=MaxRetries\\nfirst_name=FirstName",
-            ),
-            (
-                "kebab-case",
-                "max_retries=max-retries\\nfirst_name=first-name",
-            ),
-            (
-                "SCREAMING_SNAKE_CASE",
-                "max_retries=MAX_RETRIES\\nfirst_name=FIRST_NAME",
-            ),
+        for (rule, expected_pair) in [
+            ("camelCase", Some(("maxRetries", "firstName"))),
+            ("snake_case", None),
+            ("PascalCase", Some(("MaxRetries", "FirstName"))),
+            ("kebab-case", Some(("max-retries", "first-name"))),
+            ("SCREAMING_SNAKE_CASE", Some(("MAX_RETRIES", "FIRST_NAME"))),
         ] {
             let expanded = expand_str(
                 &format!(r#"rename_all = "{rule}""#),
                 "pub struct Config { pub max_retries: u32, pub first_name: String }",
             )
             .unwrap();
-            if rule == "snake_case" {
-                assert!(
-                    !expanded.contains("__MIRES_EXPORT_FIELDS"),
-                    "unchanged snake_case fields omit table:\n{expanded}"
-                );
-            } else {
-                assert!(
-                    expanded.contains(expected_table),
-                    "rule `{rule}` expected `{expected_table}`:\n{expanded}"
-                );
+            match expected_pair {
+                None => {
+                    assert!(
+                        !expanded.contains("__MIRES_EXPORT_SCHEMA"),
+                        "unchanged snake_case fields omit schema:\n{expanded}"
+                    );
+                }
+                Some((expected_max, expected_first)) => {
+                    let schema = extract_schema_const(&expanded)
+                        .expect("renamed struct emits __MIRES_EXPORT_SCHEMA");
+                    assert_eq!(
+                        schema.field_js_name(None, "max_retries"),
+                        Some(expected_max),
+                        "rule `{rule}`"
+                    );
+                    assert_eq!(
+                        schema.field_js_name(None, "first_name"),
+                        Some(expected_first),
+                        "rule `{rule}`"
+                    );
+                }
             }
         }
 
@@ -4195,7 +3751,7 @@ mod tests {
     }
 
     #[test]
-    fn enum_tag_emits_export_tag_const_and_rejects_invalid_targets() {
+    fn enum_tag_emits_export_schema_const_and_rejects_invalid_targets() {
         let tagged = expand_str(
             r#"tag = "kind", rename_all = "camelCase""#,
             r#"
@@ -4206,23 +3762,27 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert!(
-            tagged.contains("pub const __MIRES_EXPORT_TAG : & 'static str = \"kind\""),
-            "{tagged}"
+        assert!(!tagged.contains("__MIRES_EXPORT_TAG"), "{tagged}");
+        assert!(!tagged.contains("__MIRES_EXPORT_FIELDS"), "{tagged}");
+        let tagged_schema = extract_schema_const(&tagged).expect("__MIRES_EXPORT_SCHEMA emitted");
+        assert_eq!(tagged_schema.tag.as_deref(), Some("kind"));
+        assert_eq!(
+            tagged_schema.field_js_name(Some("Payload"), "request_id"),
+            Some("requestId")
         );
-        assert!(tagged.contains("Payload.request_id=requestId"), "{tagged}");
         assert!(tagged.contains("impl < T > RpcEvent < T >"), "{tagged}");
 
         // Tag without rename_all works on unit/tuple enums too.
         let unit_tagged = expand_str(r#"tag = "type""#, "pub enum Mode { Light, Dark }").unwrap();
-        assert!(
-            unit_tagged.contains("pub const __MIRES_EXPORT_TAG : & 'static str = \"type\""),
-            "{unit_tagged}"
-        );
+        assert!(!unit_tagged.contains("__MIRES_EXPORT_TAG"), "{unit_tagged}");
         assert!(
             !unit_tagged.contains("__MIRES_EXPORT_FIELDS"),
             "{unit_tagged}"
         );
+        let unit_schema =
+            extract_schema_const(&unit_tagged).expect("__MIRES_EXPORT_SCHEMA emitted");
+        assert_eq!(unit_schema.tag.as_deref(), Some("type"));
+        assert!(unit_schema.fields.is_empty());
 
         for (attr, item, expected) in [
             (
@@ -4296,9 +3856,14 @@ mod tests {
         )
         .unwrap();
         assert!(!plain.contains("# [js"), "{plain}");
-        assert!(
-            plain.contains("first_name=firstName\\nlast_name=lastName"),
-            "{plain}"
+        let plain_schema = extract_schema_const(&plain).expect("__MIRES_EXPORT_SCHEMA emitted");
+        assert_eq!(
+            plain_schema.field_js_name(None, "first_name"),
+            Some("firstName")
+        );
+        assert_eq!(
+            plain_schema.field_js_name(None, "last_name"),
+            Some("lastName")
         );
 
         // With #[derive(ToJs, FromJs)]: reads `#[js(rename = "...")]` AND preserves `#[js(...)]`!
@@ -4323,9 +3888,11 @@ mod tests {
             derived.contains("# [js (skip_serializing_if_none)]"),
             "{derived}"
         );
-        assert!(
-            derived.contains("quantity=qty\\npromo_code=promoCode"),
-            "{derived}"
+        let derived_schema = extract_schema_const(&derived).expect("__MIRES_EXPORT_SCHEMA emitted");
+        assert_eq!(derived_schema.field_js_name(None, "quantity"), Some("qty"));
+        assert_eq!(
+            derived_schema.field_js_name(None, "promo_code"),
+            Some("promoCode")
         );
 
         // Rejects specifying both #[js_export(rename)] and #[js(rename)] on the same field.
@@ -4548,7 +4115,7 @@ mod tests {
         let start = expanded.find(&marker)? + marker.len();
         let rest = &expanded[start..];
         let end = rest.find(" ;")?;
-        let lit: LitStr = syn::parse_str(&rest[..end]).expect("parse schema string literal");
+        let lit: syn::LitStr = syn::parse_str(&rest[..end]).expect("parse schema string literal");
         mires_marker_abi::export::parse_export_schema(&lit.value())
     }
 

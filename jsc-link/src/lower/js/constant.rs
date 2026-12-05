@@ -4,6 +4,8 @@
 
 use std::collections::BTreeSet;
 
+use mires_jsast::jsast::{self, Expr};
+use mires_jsast::ptr;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::origin::SourceFact;
 use rcgjs_object::jir::semantic::{
@@ -13,8 +15,6 @@ use rcgjs_object::jir::types::{
     EnumRepr, FieldKey, IntRepr, NominalForm, TypeId, TypeKind, TypeTable,
 };
 use rcgjs_object::jir::Interns;
-use rcgjs_object::jsast::{self, Expr};
-use rcgjs_object::ptr;
 
 use super::value::{self, TAG};
 use super::{decline, JsCx, Res};
@@ -1325,7 +1325,7 @@ impl<'a> JsCx<'a> {
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 match &op.kind {
-                    rcgjs_object::jir::repr::OpKind::Intrinsic { name, .. }
+                    mires_jir_ssa::repr::OpKind::Intrinsic { name, .. }
                         if self.interns.str(*name) == Some("caller_location") =>
                     {
                         if let Some(res_val) = op.result {
@@ -1336,7 +1336,7 @@ impl<'a> JsCx<'a> {
                             }
                         }
                     }
-                    rcgjs_object::jir::repr::OpKind::Call {
+                    mires_jir_ssa::repr::OpKind::Call {
                         callee: Callee::Direct { item, .. },
                         semantic: CallSemantic::Standard(std_op),
                         ..

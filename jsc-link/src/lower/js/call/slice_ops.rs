@@ -1,11 +1,11 @@
 //! Phase 2C inline `core::slice::<impl [T]>::reverse`, `core::slice::reverse::revswap`,
 //! `core::ptr::swap_nonoverlapping`, and primitive `core::slice::cmp` (`Ord::cmp` / `SliceOrd::compare`).
 
-use rcgjs_object::jir::repr::{Op, ValueId};
+use mires_jir_ssa::repr::{Op, ValueId};
+use mires_jsast::jsast::{self, Expr, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::jir::semantic::{Callee, ItemId};
 use rcgjs_object::jir::types::{IntRepr, TypeId, TypeKind};
-use rcgjs_object::jsast::{self, Expr, Stmt};
-use rcgjs_object::ptr;
 
 use super::super::{value, JsCx, Res};
 use super::Lowered;
@@ -696,11 +696,11 @@ mod tests {
     use crate::lower::js::{host, unsize};
     use crate::lower::{LowerInput, NestedClone};
     use crate::opts::{Opts, Profile};
+    use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{Availability, ItemKind, ItemSummary, JsName, Linkage, SemanticKey};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::OriginId;
-    use rcgjs_object::jir::repr::{Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef};
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, Callee, DefinitionId, ItemId,
         Signature,

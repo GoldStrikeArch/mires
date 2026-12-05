@@ -21,27 +21,9 @@ pub const EXPORT_TO_JS_SECTION: &str = "rcgjs.export.tojs.v1";
 /// helpers lowered directly through `MarshalPool`.
 pub const EXPORT_FROM_JS_SECTION: &str = "rcgjs.export.fromjs.v1";
 
-/// Internal `link_section` emitted for `#[derive(ToJs)]` compiler-driven codec lowering
-/// (`WireStyle::JsonCodec`).
-pub const CODEC_TO_JS_SECTION: &str = "rcgjs.codec.tojs.v1";
-
-/// Internal `link_section` emitted for `#[derive(FromJs)]` compiler-driven codec lowering
-/// (`WireStyle::JsonCodec`).
-pub const CODEC_FROM_JS_SECTION: &str = "rcgjs.codec.fromjs.v1";
-
 /// Hidden associated constant name emitted by `#[js_opaque]` to convey a TypeScript type spelling
 /// across crate boundaries to `backend/src/dts.rs`.
 pub const OPAQUE_TS_CONST_NAME: &str = "__MIRES_TS_TYPE";
-
-/// Hidden associated constant name emitted by `#[js_export(rename_all = "..")]` / field-level
-/// `#[js_export(rename = "..")]` on structs and enums to convey JavaScript property names across
-/// crate boundaries to `backend/src/{naming,value,const_raw,dts}.rs`.
-pub const EXPORT_FIELDS_CONST_NAME: &str = "__MIRES_EXPORT_FIELDS";
-
-/// Hidden associated constant name emitted by `#[js_export(tag = "..")]` on enums to convey a
-/// custom JavaScript discriminant property name across crate boundaries to
-/// `backend/src/{naming,dts,jir/classify}.rs` and `jsc-link` boundary marshaling.
-pub const EXPORT_TAG_CONST_NAME: &str = "__MIRES_EXPORT_TAG";
 
 /// Hidden associated constant name emitted by `#[js_export]` on structs and enums carrying the
 /// unified JS marshaling schema (tag key, variant renames, field renames, and field flags).
@@ -588,76 +570,6 @@ fn parse_role_and_name(rest: &str) -> Option<ChunkSpec> {
     })
 }
 
-fn is_valid_export_field_token(token: &str) -> bool {
-    !token.is_empty() && !token.contains(['=', '\n', '\r'])
-}
-
-/// Fallibly encodes `(key, js_name)` field-rename pairs for [`EXPORT_FIELDS_CONST_NAME`].
-///
-/// Returns `None` if any key or `js_name` is empty or contains `'='`, `'\n'`, or `'\r'`, which
-/// would corrupt the line-delimited `key=value` wire table.
-#[must_use]
-pub fn try_encode_export_fields(entries: &[(&str, &str)]) -> Option<String> {
-    let mut out = String::new();
-    for (idx, (key, js_name)) in entries.iter().enumerate() {
-        if !is_valid_export_field_token(key) || !is_valid_export_field_token(js_name) {
-            return None;
-        }
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(key);
-        out.push('=');
-        out.push_str(js_name);
-    }
-    Some(out)
-}
-
-/// Encodes `(key, js_name)` field-rename pairs for [`EXPORT_FIELDS_CONST_NAME`].
-///
-/// Struct entries use `key = rust_field`; enum struct-variant entries use
-/// `key = "{VariantName}.{rust_field}"`.
-///
-/// # Panics
-///
-/// Panics if any key or `js_name` is empty or contains `'='`, `'\n'`, or `'\r'`.
-#[must_use]
-pub fn encode_export_fields(entries: &[(&str, &str)]) -> String {
-    try_encode_export_fields(entries).expect(
-        "export field rename entries must be non-empty and must not contain '=', '\\n', or '\\r'",
-    )
-}
-
-/// Looks up the JavaScript property name for `rust_field` inside an [`EXPORT_FIELDS_CONST_NAME`]
-/// table encoded by [`encode_export_fields`].
-///
-/// Pass `variant = None` for structs and `variant = Some(variant_name)` for enum struct variants.
-#[must_use]
-pub fn lookup_export_field<'a>(
-    encoded: &'a str,
-    variant: Option<&str>,
-    rust_field: &str,
-) -> Option<&'a str> {
-    for line in encoded.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.is_empty() || value.is_empty() || value.contains('=') {
-            continue;
-        }
-        let matched = match variant {
-            Some(v) => key
-                .split_once('.')
-                .is_some_and(|(lhs, rhs)| lhs == v && rhs == rust_field),
-            None => key == rust_field,
-        };
-        if matched {
-            return Some(value);
-        }
-    }
-    None
-}
-
 /// Per-field behavioral flags carried in a unified export/codec schema (`#[js(skip)]`,
 /// `#[js(default)]`, `#[js(skip_serializing_if_none)]`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -906,44 +818,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_export_fields_for_structs_and_enums() {
-        let struct_enc =
-            encode_export_fields(&[("initial_count", "initialCount"), ("on_click", "onClick")]);
-        assert_eq!(
-            lookup_export_field(&struct_enc, None, "initial_count"),
-            Some("initialCount")
-        );
-        assert_eq!(
-            lookup_export_field(&struct_enc, None, "on_click"),
-            Some("onClick")
-        );
-        assert_eq!(lookup_export_field(&struct_enc, None, "missing"), None);
-        assert_eq!(
-            lookup_export_field(&struct_enc, Some("Variant"), "initial_count"),
-            None
-        );
-
-        let enum_enc = encode_export_fields(&[
-            ("Click.client_x", "clientX"),
-            ("Click.client_y", "clientY"),
-            ("Input.new_value", "value"),
-        ]);
-        assert_eq!(
-            lookup_export_field(&enum_enc, Some("Click"), "client_x"),
-            Some("clientX")
-        );
-        assert_eq!(
-            lookup_export_field(&enum_enc, Some("Input"), "new_value"),
-            Some("value")
-        );
-        assert_eq!(
-            lookup_export_field(&enum_enc, Some("Click"), "new_value"),
-            None
-        );
-        assert_eq!(lookup_export_field(&enum_enc, None, "client_x"), None);
-    }
-
-    #[test]
     fn round_trips_all_export_section_shapes() {
         assert_eq!(encode_export_section(false, None), None);
         assert_eq!(
@@ -1114,32 +988,6 @@ mod tests {
                 "malformed class export `{bad}` must be rejected"
             );
         }
-    }
-
-    #[test]
-    fn rejects_malformed_export_field_entries() {
-        assert_eq!(try_encode_export_fields(&[("", "a")]), None);
-        assert_eq!(try_encode_export_fields(&[("a", "")]), None);
-        assert_eq!(try_encode_export_fields(&[("a=b", "c")]), None);
-        assert_eq!(try_encode_export_fields(&[("a", "b=c")]), None);
-        assert_eq!(try_encode_export_fields(&[("a\nb", "c")]), None);
-        assert_eq!(try_encode_export_fields(&[("a", "b\nc")]), None);
-        assert_eq!(try_encode_export_fields(&[("a\rb", "c")]), None);
-        assert_eq!(try_encode_export_fields(&[("a", "b\rc")]), None);
-
-        // Decoder also ignores malformed lines containing extra `=` or empty keys.
-        let corrupted = "=emptyKey\nbad=a=b\ngood_field=goodField\n";
-        assert_eq!(lookup_export_field(corrupted, None, "bad"), None);
-        assert_eq!(
-            lookup_export_field(corrupted, None, "good_field"),
-            Some("goodField")
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "export field rename entries")]
-    fn encode_export_fields_panics_on_delimiter_injection() {
-        let _ = encode_export_fields(&[("foo", "bar\nbaz=qux")]);
     }
 
     #[test]

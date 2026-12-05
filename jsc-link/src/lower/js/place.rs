@@ -7,11 +7,11 @@
 //! raw pointer built by running it backwards (`borrow_view`/`raw_view`), and the write-through
 //! rules.
 
+use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_jsast::ptr::{self, BUF, META, OFF, PTR};
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::repr::{Op, OpKind, Proj, Root, ValueId};
 use rcgjs_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
-use rcgjs_object::jsast::{self, BinOp, Expr, Stmt};
-use rcgjs_object::ptr::{self, BUF, META, OFF, PTR};
 
 use super::value::{self, field_expr, is_slot, is_slot_pointee};
 use super::{decline, JsCx, Res};
@@ -172,9 +172,7 @@ impl<'a> JsCx<'a> {
                 return false;
             };
             if let Root::Value(inner_v) = root {
-                if self.state.soa_sub_refs.contains_key(inner_v)
-                    || self.state.soa_refs.contains_key(inner_v)
-                {
+                if self.state.has_soa_elem_or_sub(*inner_v) {
                     return true;
                 }
             }
@@ -231,38 +229,25 @@ impl<'a> JsCx<'a> {
             return Ok(walk);
         }
         let (current, ty, object, start_step) = match (root, path.first()) {
-            (Root::Value(v), Some(Proj::Deref)) if self.state.soa_sub_refs.contains_key(v) => {
-                let (buf, off, elem_ty, sub_path) = self.state.soa_sub_refs[v].clone();
-                let pointee = value::pointee_of(self.table, self.ty_of(*v)?).ok_or_else(|| {
-                    decline(OpClass::Place, "SoA sub-aggregate view without pointee")
-                })?;
-                (
-                    JsPlace::SoaElem {
-                        buf,
-                        off,
-                        elem_ty,
-                        sub_path,
-                    },
-                    pointee,
-                    false,
-                    1usize,
-                )
-            }
-            (Root::Value(v), Some(Proj::Deref)) if self.state.soa_refs.contains_key(v) => {
-                let (buf, off) = self.state.soa_refs[v].clone();
+            (Root::Value(v), Some(Proj::Deref)) if self.state.has_soa_elem_or_sub(*v) => {
                 let pointee = value::pointee_of(self.table, self.ty_of(*v)?)
-                    .ok_or_else(|| decline(OpClass::Place, "SoA element view without pointee"))?;
-                (
-                    JsPlace::SoaElem {
-                        buf,
-                        off,
+                    .ok_or_else(|| decline(OpClass::Place, "SoA view without pointee"))?;
+                let place = match self.state.soa_binding(*v).cloned() {
+                    Some(super::SoaBinding::SubField(r)) => JsPlace::SoaElem {
+                        buf: r.buf,
+                        off: r.off,
+                        elem_ty: r.elem_ty,
+                        sub_path: r.sub_path,
+                    },
+                    Some(super::SoaBinding::Elem(r)) => JsPlace::SoaElem {
+                        buf: r.buf,
+                        off: r.off,
                         elem_ty: pointee,
                         sub_path: Vec::new(),
                     },
-                    pointee,
-                    false,
-                    1usize,
-                )
+                    _ => unreachable!("checked has_soa_elem_or_sub"),
+                };
+                (place, pointee, false, 1usize)
             }
             (Root::Value(v), Some(Proj::Deref)) if self.is_inline_soa_view(*v) => {
                 let Some(Op {
@@ -491,7 +476,10 @@ impl<'a> JsCx<'a> {
         if self.soa_layout(pointee).is_some() {
             let cached = (step == 0)
                 .then(|| match root {
-                    Root::Value(v) => self.state.soa_refs.get(v).cloned(),
+                    Root::Value(v) => self
+                        .state
+                        .soa_ref(*v)
+                        .map(|r| (r.buf.clone(), r.off.clone())),
                     Root::Cell(_) => None,
                 })
                 .flatten();
@@ -900,7 +888,7 @@ impl<'a> JsCx<'a> {
         &mut self,
         root: &Root,
         step: usize,
-        index: rcgjs_object::jir::repr::ValueId,
+        index: mires_jir_ssa::repr::ValueId,
         carried: DerefCarry,
         state: &mut WalkState,
     ) -> Res<()> {
@@ -1882,10 +1870,7 @@ impl<'a> JsCx<'a> {
         }
         // Bail before emitting any AST if the place lands inside an SoA container.
         if let Root::Value(v) = cur_root {
-            if self.state.soa_refs.contains_key(&v)
-                || self.state.soa_sub_refs.contains_key(&v)
-                || self.is_inline_soa_view(v)
-            {
+            if self.state.has_soa_elem_or_sub(v) || self.is_inline_soa_view(v) {
                 return Ok(None);
             }
         }
@@ -2196,7 +2181,7 @@ impl<'a> JsCx<'a> {
         };
         let is_vec_as_slice = matches!(
             &def.kind,
-            rcgjs_object::jir::repr::OpKind::Call {
+            mires_jir_ssa::repr::OpKind::Call {
                 semantic: rcgjs_object::jir::semantic::CallSemantic::Standard(
                     rcgjs_object::jir::semantic::StandardOperation::VecAsSlice
                         | rcgjs_object::jir::semantic::StandardOperation::NativeVecAsSlice

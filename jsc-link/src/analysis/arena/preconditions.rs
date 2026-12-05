@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{
+use mires_jir_ssa::repr::{
     CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
 };
+use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     CallSemantic, Callee, CastKind, ConstTree, DefinitionId, DropGlue, ItemId, StandardOperation,
 };

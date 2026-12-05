@@ -242,12 +242,10 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
     // Reuse the cached dominators and predecessor/successor adjacency lists to hold arms to
     // "only the merge" and locate each use block's nearest covering arm.
     let doms = cfg.doms(func);
-    let arm_targets: BTreeSet<u32> = doms.succs[merge_id.0 as usize]
+    let arm_targets: BTreeSet<u32> = doms.succs[merge_id]
         .iter()
         .copied()
-        .filter(|&target| {
-            target != merge_id && doms.preds[target.0 as usize].as_slice() == [merge_id]
-        })
+        .filter(|&target| target != merge_id && doms.preds[target].as_slice() == [merge_id])
         .map(|target| target.0)
         .collect();
 
@@ -258,7 +256,7 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
             if arm_targets.contains(&at) {
                 break Some(at);
             }
-            match doms.idom.get(at as usize).copied().flatten() {
+            match doms.idom.get(RBlockId(at)).copied().flatten() {
                 Some(up) if up.0 != at => at = up.0,
                 _ => break None,
             }
@@ -701,7 +699,7 @@ fn split_one_payload_merge(func: &mut Func, table: &TypeTable, cfg: &mut CfgCach
 /// Dense, index-equal block ids are a verifier rule, so the renumber is not optional. Values
 /// defined only in a deleted block keep their slot in `Func::values`: an SSA value with no
 /// definition site is only an error where it is used, and nothing uses these.
-pub(super) fn remove_unreachable_blocks(func: &mut Func, cfg: &CfgCache) -> bool {
+pub(crate) fn remove_unreachable_blocks(func: &mut Func, cfg: &CfgCache) -> bool {
     let n_blocks = func.blocks.len();
     if n_blocks == 0 {
         return false;

@@ -15,18 +15,22 @@
 //!    `__rt.scale_scalar(p, size, kind)`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{
-    BinaryOp, BodyKind, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, DropGlue,
-    GlobalReference, Terminator, UnaryOp,
+    BinaryOp, BodyKind, Callee, CastKind, ConstTree, DefinitionId, DropGlue, GlobalReference,
+    UnaryOp,
 };
 use rcgjs_object::jir::types::{NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::reach::{self, ReachPolicy};
+use crate::analysis::std_index::{
+    adt_short_name, visit_const_tree_refs, ConstTreeRef, StdCrateIndex,
+};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::plan::native_types::NativeBody;
@@ -179,113 +183,28 @@ pub fn analyze_reachable(
 
 /// Collects the unforgeable `DefinitionId::crate_id` values belonging to `core` and `alloc`.
 pub(crate) fn collect_std_crate_ids(table: &BTreeMap<JsName, LinkItem>) -> BTreeSet<u64> {
-    let mut ids = BTreeSet::new();
-    let mut seen_interns: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    for item in table.values() {
-        let Some(body) = item.jir.body.as_ref() else {
-            continue;
-        };
-        if item.crate_name == "core" || item.crate_name == "alloc" {
-            ids.insert(body.item.definition.crate_id);
-        }
-        for block in body.function_blocks() {
-            if let Terminator::Call(call) = &block.terminator {
-                if matches!(call.semantic, CallSemantic::Standard(_)) {
-                    if let Callee::Direct {
-                        item: callee_item, ..
-                    } = &call.callee
-                    {
-                        ids.insert(callee_item.definition.crate_id);
-                    }
-                }
-            }
-        }
-        let Some(interns) = item.jir.interns() else {
-            continue;
-        };
-        // Items from the same crate/CGU share a single `Arc<Interns>` / `TypeTable`.
-        // Scanning each unique `Interns` once avoids O(items * types) descriptor walks.
-        if !seen_interns.insert(std::ptr::from_ref(interns) as usize) {
-            continue;
-        }
-        // Harvest `alloc` and `core` crate_ids from rustc-tagged Vec/Box/String ADTs and their
-        // known internal stdlib wrapper fields (`RawVec`, `RawVecInner`, `Unique`, `NonNull`).
-        let mut work = Vec::new();
-        for desc in interns.types.descriptors() {
-            if matches!(
-                desc.meta.candidate,
-                RepresentationCandidate::Vec
-                    | RepresentationCandidate::Box
-                    | RepresentationCandidate::String
-            ) {
-                work.push(desc.id);
-            }
-        }
-        let mut seen = BTreeSet::new();
-        while let Some(ty_id) = work.pop() {
-            let ty_id = interns.types.peeled(ty_id);
-            if !seen.insert(ty_id) {
-                continue;
-            }
-            let Some(desc) = interns.types.get(ty_id) else {
-                continue;
-            };
-            let TypeKind::Adt { def, variants, .. } = &desc.kind else {
-                continue;
-            };
-            ids.insert(def.crate_id);
-            if variants.len() == 1 {
-                for field in &variants[0].fields {
-                    let fty = interns.types.peeled(field.ty);
-                    if matches!(
-                        adt_short_name(&interns.types, interns, fty),
-                        "RawVec" | "RawVecInner" | "Unique" | "NonNull" | "PhantomData"
-                    ) {
-                        work.push(fty);
-                    }
-                }
-            }
-        }
-    }
-    ids
+    StdCrateIndex::discover(table).core_and_alloc
 }
 
 fn collect_const_refs<'a>(c: &ConstTree, interns: &'a Interns, out: &mut BTreeSet<&'a str>) {
-    match c {
-        ConstTree::Global { target, .. }
-        | ConstTree::StaticField { target, .. }
-        | ConstTree::StaticSlice { target, .. } => match target {
-            GlobalReference::Function { link_name, .. }
-            | GlobalReference::Static { link_name, .. } => {
-                if let Some(s) = interns.str(*link_name) {
-                    out.insert(s);
-                }
-            }
-            GlobalReference::Type(_) => {}
-        },
-        ConstTree::Dyn { data, vtable, .. } => {
-            collect_const_refs(data, interns, out);
-            if let Some(s) = interns.str(*vtable) {
-                out.insert(s);
-            }
+    let _ = visit_const_tree_refs(c, &mut |r| {
+        let str_id = match r {
+            ConstTreeRef::Global(
+                GlobalReference::Function { link_name, .. }
+                | GlobalReference::Static { link_name, .. },
+            )
+            | ConstTreeRef::StaticAccess(
+                GlobalReference::Function { link_name, .. }
+                | GlobalReference::Static { link_name, .. },
+            ) => Some(*link_name),
+            ConstTreeRef::Vtable(vtable) => Some(vtable),
+            _ => None,
+        };
+        if let Some(s) = str_id.and_then(|id| interns.str(id)) {
+            out.insert(s);
         }
-        ConstTree::Reference(inner) => collect_const_refs(inner, interns, out),
-        ConstTree::Aggregate(fields) | ConstTree::Slice(fields) => {
-            for f in fields {
-                collect_const_refs(f, interns, out);
-            }
-        }
-        ConstTree::Variant { fields, .. } => {
-            for f in fields {
-                collect_const_refs(f, interns, out);
-            }
-        }
-        ConstTree::Unit
-        | ConstTree::Scalar { .. }
-        | ConstTree::Str(_)
-        | ConstTree::Address(_)
-        | ConstTree::SliceAddress { .. } => {}
-    }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// Builds `(concrete, principal) -> &JsName` for every `BodyKind::Vtable` item in `table`.
@@ -1770,18 +1689,6 @@ fn wide_vec_or_rawvec_elem_size(
     (size > 1).then_some(size)
 }
 
-fn adt_short_name<'a>(table: &'a TypeTable, interns: &'a Interns, ty: TypeId) -> &'a str {
-    let Some(desc) = table.get(ty) else {
-        return "";
-    };
-    if let TypeKind::Adt { variants, .. } = &desc.kind {
-        if variants.len() == 1 {
-            return interns.str(variants[0].name).unwrap_or("");
-        }
-    }
-    ""
-}
-
 fn is_byte_ptr_or_rawvec_inner(
     table: &TypeTable,
     interns: &Interns,
@@ -3243,9 +3150,9 @@ fn same_byte_ptr_sign(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mires_jir_ssa::repr::{Carrier, RBlock, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::origin::OriginId;
-    use rcgjs_object::jir::repr::{Carrier, RBlock, ValueDef};
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use rcgjs_object::jir::types::{
         IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm, TypeDescriptor, TypeMeta,
@@ -3954,7 +3861,7 @@ mod tests {
     )]
     fn same_origin_aligned_copy_and_unscale_cast_do_not_escape_and_local_scalar_byte_copy_detected()
     {
-        use rcgjs_object::jir::repr::CellDef;
+        use mires_jir_ssa::repr::CellDef;
 
         let mut interns = Interns::default();
         let sym_copy = interns.intern_str("copy_nonoverlapping");
@@ -4282,7 +4189,7 @@ mod tests {
         reason = "self-contained MIR fixture covering positive and fail-closed cases"
     )]
     fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_escapes() {
-        use rcgjs_object::jir::repr::CellDef;
+        use mires_jir_ssa::repr::CellDef;
         let mut interns = Interns::new();
         let sym_copy = interns.intern_str("copy_nonoverlapping");
         let t_u8 = TypeId(0);

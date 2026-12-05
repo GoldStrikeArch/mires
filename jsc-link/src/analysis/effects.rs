@@ -18,12 +18,14 @@
 //! Panics are tracked separately by `may_unwind`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
 use rcgjs_object::index_vec::IndexVec;
 
 use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::graph::Lattice;
 use crate::analysis::program_index::{FuncIdx, ProgramIndex};
+use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
 use crate::descriptor::{Descriptor, Fact};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
@@ -506,41 +508,29 @@ fn type_has_fn_ptr(ty: TypeId, types: &TypeTable) -> bool {
 }
 
 fn const_has_fn_ptr(tree: &ConstTree) -> bool {
-    match tree {
-        ConstTree::Global {
-            target: GlobalReference::Function { .. },
-            ..
-        } => true,
-        ConstTree::Aggregate(fields)
-        | ConstTree::Slice(fields)
-        | ConstTree::Variant { fields, .. } => fields.iter().any(const_has_fn_ptr),
-        ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => const_has_fn_ptr(inner),
-        _ => false,
-    }
+    visit_const_tree_refs(tree, &mut |r| {
+        if matches!(r, ConstTreeRef::Global(GlobalReference::Function { .. })) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 fn const_has_static_global(tree: &ConstTree) -> bool {
-    match tree {
-        ConstTree::Global {
-            target: GlobalReference::Static { .. },
-            ..
+    visit_const_tree_refs(tree, &mut |r| {
+        if matches!(
+            r,
+            ConstTreeRef::Global(GlobalReference::Static { .. })
+                | ConstTreeRef::StaticAccess(GlobalReference::Static { .. })
+        ) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-        | ConstTree::StaticField {
-            target: GlobalReference::Static { .. },
-            ..
-        }
-        | ConstTree::StaticSlice {
-            target: GlobalReference::Static { .. },
-            ..
-        } => true,
-        ConstTree::Aggregate(fields)
-        | ConstTree::Slice(fields)
-        | ConstTree::Variant { fields, .. } => fields.iter().any(const_has_static_global),
-        ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
-            const_has_static_global(inner)
-        }
-        _ => false,
-    }
+    })
+    .is_break()
 }
 
 fn op_const_has_fn_ptr(
@@ -614,7 +604,7 @@ impl<'a> EffectScanCx<'a> {
             let descriptor = match host {
                 Some(HostPayload::Extern(bytes)) => self
                     .interns
-                    .and_then(|interns| interns.bytes.get(bytes.0 as usize))
+                    .and_then(|interns| interns.bytes(*bytes))
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
                     .and_then(|text| Descriptor::decode(text).ok()),
                 _ => None,
@@ -678,8 +668,6 @@ fn compute_local_ptrs(func: &Func) -> Vec<bool> {
                     OpKind::Copy(v)
                     | OpKind::Move(v)
                     | OpKind::Cast { v, .. }
-                    | OpKind::Materialize(v)
-                    | OpKind::Convert { v, .. }
                     | OpKind::SliceView { ptr: v, .. } => Some(locals[v.0 as usize] == Some(true)),
                     OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
                         Some(!path.iter().any(|proj| matches!(proj, Proj::Deref)))
@@ -1040,7 +1028,7 @@ fn registry_drop_may_unwind(
 mod tests {
     use super::*;
     use crate::descriptor::{Fact as DFact, ReturnKind, RootSpec, Shape, Slot as DSlot, SlotFacts};
-    use crate::jir::interns::{BytesId, StrId};
+    use crate::jir::interns::StrId;
     use crate::jir::origin::{CallerLocation, OriginId};
     use crate::jir::repr::{FuncBuilder, OpKind, RTerm};
     use crate::jir::semantic::{
@@ -1105,11 +1093,7 @@ mod tests {
 
         /// Interns `name` so a call op can resolve it as a callee link name.
         fn intern(&mut self, name: &str) -> StrId {
-            if let Some(index) = self.interns.strings.iter().position(|s| s == name) {
-                return StrId(index as u32);
-            }
-            self.interns.strings.push(name.to_owned());
-            StrId((self.interns.strings.len() - 1) as u32)
+            self.interns.intern_str(name)
         }
 
         fn summary(summaries: &Summaries, name: &str) -> Option<Summary> {
@@ -1345,8 +1329,7 @@ mod tests {
             };
             let encoded = desc.encode();
             let body = encoded.strip_prefix(crate::descriptor::PREFIX).unwrap();
-            prog.interns.bytes.push(body.as_bytes().to_vec());
-            let bytes = BytesId((prog.interns.bytes.len() - 1) as u32);
+            let bytes = prog.interns.intern_bytes(body.as_bytes());
             let mut b = FuncBuilder::new(id(1), sig(1));
             let p = b.param(TY, O);
             b.effect(

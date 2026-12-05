@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::item::{item_map, ItemKind, JsItem, JsName, LinkItem, Linkage};
+use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::interns::Interns;
 use crate::jir::repr::Carrier;
 use crate::jir::types::{
@@ -16,6 +16,7 @@ use crate::jir::types::{
 };
 use crate::jsast::{self, Expr, Stmt};
 use crate::opts::Opts;
+use crate::sourcemap::item_map;
 
 use super::super::js::value;
 use super::{host_in_for, host_out_for, is_str_pointer, StrHostMode};
@@ -1652,30 +1653,25 @@ pub(super) fn make_link_item(name: JsName, decl: Stmt) -> LinkItem {
 }
 
 fn make_link_item_for(name: JsName, decl: Stmt, opts: &Opts) -> LinkItem {
+    let mut decl = decl;
     let mut refs = BTreeSet::new();
     jsast::visit_free_idents(&decl, &mut |ident| {
         if ident != name.as_str() {
             refs.insert(JsName::new(ident.to_owned()));
         }
     });
-    let mut js_item = JsItem {
-        name: name.clone(),
-        kind: ItemKind::Fn,
-        decl,
-        refs: refs.clone(),
-        zombies: Vec::new(),
-        linkage: Linkage::internal(),
-        debug_path: name.as_str().to_owned(),
-        order: None,
-        loc: None,
-        names: Vec::new(),
-        dts: None,
-        optimization: Default::default(),
-        allocator_provider: Default::default(),
-        jir: Default::default(),
-    };
-    crate::minify::shorten_locals(std::slice::from_mut(&mut js_item), opts.minify);
-    let (js, mappings) = js_item.to_js_mapped(opts.comments, opts);
+    let debug_path = name.as_str().to_owned();
+    let mut names = Vec::new();
+    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
+    let (js, mappings) = jsast::render_item_mapped(
+        &decl,
+        ItemKind::Fn,
+        &debug_path,
+        None,
+        &names,
+        opts.comments,
+        opts,
+    );
     LinkItem {
         name,
         kind: ItemKind::Fn,
@@ -1683,7 +1679,7 @@ fn make_link_item_for(name: JsName, decl: Stmt, opts: &Opts) -> LinkItem {
         refs,
         zombies: Vec::new(),
         linkage: Linkage::internal(),
-        debug_path: js_item.debug_path,
+        debug_path,
         crate_name: "generated".to_owned(),
         order: None,
         map: item_map(mappings),

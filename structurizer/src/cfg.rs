@@ -49,19 +49,37 @@ pub enum Term<C> {
 }
 
 impl<C> Term<C> {
+    /// Calls `f` for each block this terminator can transfer to, in no
+    /// particular order and possibly with repeats.
+    pub fn for_each_successor(&self, mut f: impl FnMut(BlockId)) {
+        match self {
+            Term::Goto(b) => f(*b),
+            Term::Cond { then_, else_, .. } => {
+                f(*then_);
+                f(*else_);
+            }
+            Term::Switch { cases, default, .. } => {
+                for &(_, b) in cases {
+                    f(b);
+                }
+                f(*default);
+            }
+            Term::Return | Term::Unreachable | Term::Throw => {}
+        }
+    }
+
     /// The blocks this terminator can transfer to, in no particular order and
     /// possibly with repeats.
     pub fn successors(&self) -> Vec<BlockId> {
-        match self {
-            Term::Goto(b) => vec![*b],
-            Term::Cond { then_, else_, .. } => vec![*then_, *else_],
-            Term::Switch { cases, default, .. } => {
-                let mut v: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
-                v.push(*default);
-                v
-            }
-            Term::Return | Term::Unreachable | Term::Throw => Vec::new(),
-        }
+        let cap = match self {
+            Term::Goto(_) => 1,
+            Term::Cond { .. } => 2,
+            Term::Switch { cases, .. } => cases.len() + 1,
+            Term::Return | Term::Unreachable | Term::Throw => 0,
+        };
+        let mut v = Vec::with_capacity(cap);
+        self.for_each_successor(|b| v.push(b));
+        v
     }
 
     /// The condition payload, for terminators that branch on a value.

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "mires-web",
+    "mires-bindgen",
+    "mires-react-macro",
+    "mires-react",
+]
+
+[workspace.dependencies]
+proc-macro2 = "1.0.106"
+quote = "1.0.45"
+syn = { version = "2.0.117", default-features = false }
+
+# Keep identical safe-Rust and Clippy invariants as the root compiler workspace.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# Every `unsafe` block must carry an explicit `// SAFETY:` justification.
+undocumented_unsafe_blocks = "deny"
+# Every lint suppression (`#[allow(...)]`) must explain why it is needed.
+allow_attributes_without_reason = "warn"
+# Keep functions focused and prefer sum types / context structs over bool bags
+# (thresholds configured in `clippy.toml`).
+too_many_lines = "warn"
+fn_params_excessive_bools = "warn"
+# Catch stray debug/placeholder code and unnecessary allocations.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+empty_drop = "warn"
+redundant_clone = "warn"

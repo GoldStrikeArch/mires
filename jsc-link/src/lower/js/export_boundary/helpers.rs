@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp};
 use rcgjs_object::jir::semantic::{DirectItemRef, Signature};
 use rcgjs_object::jir::types::{EnumRepr, FieldKey, TypeId, VariantDescriptor};
-use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp};
 
 use super::classify::{
     classify, classify_return, field_key_str, is_nominal_adt, needs_conversion, option_info,
-    ConvertMode, Dir, MarshalPlan, ReturnPlan, WireStyle,
+    ConvertMode, Dir, InputPolicy, MapEntryOptionIndex, MarshalPlan, OptionInfo, ReturnPlan,
+    WireStyle,
 };
 use super::BoundaryCx;
 use crate::lower::js::value;
@@ -246,18 +247,29 @@ pub(super) struct MarshalEmitter<'a, 'p> {
     next_id: usize,
     pub(super) convert_str_refs: bool,
     pub(super) style: WireStyle,
+    map_entry_options: Option<MapEntryOptionIndex>,
 }
 
 impl<'a, 'p> MarshalEmitter<'a, 'p> {
-    #[cfg(test)]
-    pub(super) fn new_in_place(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
+    fn new_with(
+        cx: &'a BoundaryCx<'a>,
+        pool: &'p mut MarshalPool,
+        convert_str_refs: bool,
+        style: WireStyle,
+    ) -> Self {
         Self {
             cx,
             pool,
             next_id: 0,
-            convert_str_refs: false,
-            style: WireStyle::Export,
+            convert_str_refs,
+            style,
+            map_entry_options: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_in_place(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
+        Self::new_with(cx, pool, false, WireStyle::Export)
     }
 
     pub(super) fn new_wrapper(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
@@ -269,37 +281,29 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         pool: &'p mut MarshalPool,
         boundary_checks: bool,
     ) -> Self {
-        Self {
+        Self::new_with(
             cx,
             pool,
-            next_id: 0,
-            convert_str_refs: cx.converts_str_refs(),
-            style: if boundary_checks {
+            cx.converts_str_refs(),
+            if boundary_checks {
                 WireStyle::ExportChecked
             } else {
                 WireStyle::Export
             },
-        }
+        )
     }
 
     pub(super) fn new_export_out(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
-        Self {
-            cx,
-            pool,
-            next_id: 0,
-            convert_str_refs: cx.converts_str_refs(),
-            style: WireStyle::Export,
-        }
+        Self::new_with(cx, pool, cx.converts_str_refs(), WireStyle::Export)
     }
 
     pub(super) fn new_json_codec(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
-        Self {
-            cx,
-            pool,
-            next_id: 0,
-            convert_str_refs: cx.converts_str_refs(),
-            style: WireStyle::JsonCodec,
-        }
+        Self::new_with(cx, pool, cx.converts_str_refs(), WireStyle::JsonCodec)
+    }
+
+    #[inline]
+    pub(super) fn input_policy(&self) -> InputPolicy {
+        self.style.input_policy()
     }
 
     #[inline]
@@ -310,6 +314,16 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     #[inline]
     pub(super) fn is_export_checked(&self) -> bool {
         self.style == WireStyle::ExportChecked
+    }
+
+    /// Cached lookup of `Option<val_ty>` for `mires_js::collections::map::MapEntry<V>`, indexing
+    /// `self.cx.table` at most once per emitter.
+    pub(super) fn find_map_entry_option(&mut self, val_ty: TypeId) -> Option<OptionInfo> {
+        let cx = self.cx;
+        let index = self
+            .map_entry_options
+            .get_or_insert_with(|| MapEntryOptionIndex::build(cx.table, cx.interns));
+        index.get(val_ty)
     }
 
     pub(super) fn needs_js_to_rust_value(&self, ty: TypeId) -> bool {
@@ -414,16 +428,11 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             // Register BEFORE lowering body so self- and mutually-recursive references emit
             // direct calls `$m_in_N(field)` / `$m_out_N(field)` with zero depth ceiling.
             self.pool.names.insert(key, helper_name.clone());
-            let body_expr = {
-                let mut helper_emitter = MarshalEmitter {
-                    cx: self.cx,
-                    pool: self.pool,
-                    next_id: 0,
-                    convert_str_refs: self.convert_str_refs,
-                    style: effective_style,
-                };
-                helper_emitter.convert_plan(jsast::id("v"), &plan, dir)
-            };
+            let saved_next_id = std::mem::replace(&mut self.next_id, 0);
+            let saved_style = std::mem::replace(&mut self.style, effective_style);
+            let body_expr = self.convert_plan(jsast::id("v"), &plan, dir);
+            self.next_id = saved_next_id;
+            self.style = saved_style;
             let decl = unwrap_iife_to_function(helper_name.clone(), "v", body_expr);
             self.pool.defs.push((helper_name.clone(), decl));
             return jsast::call(jsast::id(helper_name), vec![expr]);
@@ -532,6 +541,187 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         })
     }
 
+    /// Binds `expr` into a fresh local `v`, runs `build(this, v)`, and invokes the arrow IIFE.
+    pub(super) fn iife_block(
+        &mut self,
+        prefix: &str,
+        expr: Expr,
+        build: impl FnOnce(&mut Self, Expr) -> Vec<Stmt>,
+    ) -> Expr {
+        let name = self.fresh(prefix);
+        let stmts = build(self, jsast::id(name.clone()));
+        jsast::call(jsast::arrow_block(vec![name], stmts), vec![expr])
+    }
+
+    /// Emits `((v) => { if (invalid(v)) throw new TypeError(msg); return map(v); })(expr)`.
+    pub(super) fn guarded_iife(
+        &mut self,
+        prefix: &str,
+        expr: Expr,
+        invalid: impl FnOnce(Expr) -> Expr,
+        msg: impl Into<String>,
+        map: impl FnOnce(&mut Self, Expr) -> Expr,
+    ) -> Expr {
+        let msg = msg.into();
+        self.iife_block(prefix, expr, |this, v| {
+            vec![
+                guard_type_error(invalid(v.clone()), msg),
+                jsast::ret(map(this, v)),
+            ]
+        })
+    }
+
+    /// Emits `let i = start; while (i < end) { <body>; i += 1; }`.
+    pub(super) fn emit_index_loop(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        start: Expr,
+        end: Expr,
+        build_body: impl FnOnce(&mut Self, Expr) -> Vec<Stmt>,
+    ) {
+        let i_name = self.fresh("i");
+        let i_id = jsast::id(i_name.clone());
+        stmts.push(jsast::let_(i_name, start));
+        let mut body = build_body(self, i_id.clone());
+        body.push(inc_stmt(i_id.clone()));
+        stmts.push(jsast::while_(jsast::binary(BinOp::Lt, i_id, end), body));
+    }
+
+    /// Wraps `target = decode_expr;` in a `try`/`catch` prefixing thrown errors with `prefix_expr`.
+    pub(super) fn wrap_field_try_catch(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        target_name: &str,
+        prefix_expr: Expr,
+        decode_expr: Expr,
+    ) {
+        let err_name = self.fresh("e");
+        let err_id = jsast::id(err_name.clone());
+        let prefixed = jsast::binary(BinOp::Add, prefix_expr, err_message_expr(err_id));
+        stmts.push(Stmt::TryCatch {
+            body: vec![jsast::assign_stmt(jsast::id(target_name), decode_expr)],
+            binding: err_name,
+            handler: vec![throw_type_error(prefixed)],
+        });
+    }
+
+    /// Conditionally wraps `decode_expr` in a field-error-prefixing `try`/`catch` binding.
+    pub(super) fn maybe_wrap_field_err(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        var_prefix: &str,
+        prefix_expr: Expr,
+        decode_expr: Expr,
+        wrap: bool,
+    ) -> Expr {
+        if !wrap {
+            return decode_expr;
+        }
+        let name = self.fresh(var_prefix);
+        stmts.push(jsast::let_uninit(name.clone()));
+        self.wrap_field_try_catch(stmts, &name, prefix_expr, decode_expr);
+        jsast::id(name)
+    }
+
+    /// Emits the standard checked tagged-enum prelude: plain-object guard, `const tag = <tag_expr>`,
+    /// and optional `typeof tag !== "string"` guard.
+    pub(super) fn emit_tagged_object_prelude(
+        &mut self,
+        v_id: &Expr,
+        tag_expr: Expr,
+        require_string_tag: Option<&str>,
+    ) -> (Vec<Stmt>, Expr) {
+        let tag_name = self.fresh("tag");
+        let tag_id = jsast::id(tag_name.clone());
+        let mut stmts = vec![
+            guard_plain_object(v_id.clone()),
+            jsast::const_(tag_name, tag_expr),
+        ];
+        if let Some(tag_label) = require_string_tag {
+            stmts.push(guard_type_error(
+                typeof_ne(tag_id.clone(), "string"),
+                format!("{tag_label}: expected string tag `{tag_label}`"),
+            ));
+        }
+        (stmts, tag_id)
+    }
+
+    /// Wraps `rust_val` in `Some(rust_val)` matching `opt_info` (or `{ TAG: "Some", _0: rust_val }`).
+    pub(super) fn wrap_map_entry_some(&self, opt_info: Option<OptionInfo>, rust_val: Expr) -> Expr {
+        opt_info
+            .and_then(|opt| {
+                let field_key = field_key_str(self.cx.interns, opt.some_field_key)
+                    .unwrap_or_else(|| "_0".to_owned());
+                value::enum_value(
+                    self.cx.table,
+                    self.cx.interns,
+                    opt.ty,
+                    opt.some_idx,
+                    vec![(field_key, rust_val.clone())],
+                )
+            })
+            .unwrap_or_else(|| {
+                jsast::object_of(vec![(value::TAG, jsast::string("Some")), ("_0", rust_val)])
+            })
+    }
+
+    /// Dispatches over every variant of an enum `peeled` (handling single-variant, niche, and
+    /// tagged `switch` representations).
+    pub(super) fn emit_enum_rust_to_js_dispatch(
+        &mut self,
+        expr: Expr,
+        peeled: TypeId,
+        repr: Option<EnumRepr>,
+        variants: &[VariantDescriptor],
+        default_passthrough: bool,
+        mut build_variant: impl FnMut(&mut Self, u32, &VariantDescriptor, &Expr) -> Vec<Stmt>,
+    ) -> Expr {
+        if !default_passthrough && variants.len() == 1 {
+            return self.iife_block("en", expr, |this, v_id| {
+                build_variant(this, 0, &variants[0], &v_id)
+            });
+        }
+        let Some(repr) = repr else {
+            return expr;
+        };
+        if let Some((none_v, some_v, _)) = repr.niche_variants() {
+            if let Some(none_expr) = value::niche_none_expr(self.cx.table, repr) {
+                return self.iife_block("en", expr, |this, v_id| {
+                    let none_body = build_variant(this, none_v, &variants[none_v as usize], &v_id);
+                    let some_body = build_variant(this, some_v, &variants[some_v as usize], &v_id);
+                    vec![jsast::if_else(
+                        jsast::binary(BinOp::StrictEq, v_id, none_expr),
+                        none_body,
+                        some_body,
+                    )]
+                });
+            }
+            if !default_passthrough {
+                return expr;
+            }
+        }
+        let v_name = self.fresh("en");
+        let v_id = jsast::id(v_name.clone());
+        let mut cases = Vec::with_capacity(variants.len() + usize::from(default_passthrough));
+        for (idx, variant) in variants.iter().enumerate() {
+            let Some(rust_tag) =
+                value::variant_tag(self.cx.table, self.cx.interns, peeled, idx as u32)
+            else {
+                continue;
+            };
+            let body = build_variant(self, idx as u32, variant, &v_id);
+            cases.push(jsast::case(vec![rust_tag], wrap_case_body(body)));
+        }
+        if default_passthrough {
+            if cases.is_empty() {
+                return expr;
+            }
+            cases.push(jsast::default_case(vec![jsast::ret(v_id.clone())]));
+        }
+        let sw = jsast::switch(value::tag_expr(repr, v_id), cases);
+        jsast::call(jsast::arrow_block(vec![v_name], vec![sw]), vec![expr])
+    }
+
     pub(super) fn enum_tagged_convert(
         &mut self,
         expr: Expr,
@@ -583,6 +773,103 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 }
 
+/// `typeof v === ty`.
+pub(super) fn typeof_is(v: Expr, ty: &str) -> Expr {
+    jsast::binary(
+        BinOp::StrictEq,
+        jsast::unary(UnOp::TypeOf, v),
+        jsast::string(ty),
+    )
+}
+
+/// `typeof v !== ty`.
+pub(super) fn typeof_ne(v: Expr, ty: &str) -> Expr {
+    jsast::binary(
+        BinOp::StrictNe,
+        jsast::unary(UnOp::TypeOf, v),
+        jsast::string(ty),
+    )
+}
+
+/// `Array.isArray(v)`.
+pub(super) fn is_array_expr(v: Expr) -> Expr {
+    jsast::method_call(jsast::id("Array"), "isArray", vec![v])
+}
+
+/// `<ctor>.prototype.isPrototypeOf(v)`.
+pub(super) fn is_proto_of(ctor: &str, v: Expr) -> Expr {
+    jsast::method_call(
+        jsast::member(jsast::id(ctor), "prototype"),
+        "isPrototypeOf",
+        vec![v],
+    )
+}
+
+/// `v === null || v === undefined`.
+pub(super) fn is_nullish_strict(v: Expr) -> Expr {
+    jsast::binary(
+        BinOp::Or,
+        jsast::binary(BinOp::StrictEq, v.clone(), jsast::null()),
+        jsast::binary(BinOp::StrictEq, v, jsast::undefined()),
+    )
+}
+
+/// `v == null`.
+pub(super) fn is_nullish_loose(v: Expr) -> Expr {
+    jsast::binary(BinOp::Eq, v, jsast::null())
+}
+
+/// `v < min || v > max`.
+pub(super) fn out_of_range_expr(v: Expr, min: Expr, max: Expr) -> Expr {
+    jsast::binary(
+        BinOp::Or,
+        jsast::binary(BinOp::Lt, v.clone(), min),
+        jsast::binary(BinOp::Gt, v, max),
+    )
+}
+
+/// `v >= 0xD800 && v <= 0xDFFF`.
+pub(super) fn is_surrogate_expr(v: Expr) -> Expr {
+    jsast::binary(
+        BinOp::And,
+        jsast::binary(BinOp::Ge, v.clone(), jsast::num(0xD800)),
+        jsast::binary(BinOp::Le, v, jsast::num(0xDFFF)),
+    )
+}
+
+/// `!Number.isFinite(v) || Math.trunc(v) !== v`.
+pub(super) fn not_finite_int_expr(v: Expr) -> Expr {
+    jsast::binary(
+        BinOp::Or,
+        jsast::not(jsast::method_call(
+            jsast::id("Number"),
+            "isFinite",
+            vec![v.clone()],
+        )),
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::method_call(jsast::id("Math"), "trunc", vec![v.clone()]),
+            v,
+        ),
+    )
+}
+
+/// Left-associated `||` chain over non-empty `exprs`.
+pub(super) fn or_all(exprs: impl IntoIterator<Item = Expr>) -> Expr {
+    exprs
+        .into_iter()
+        .reduce(|acc, e| jsast::binary(BinOp::Or, acc, e))
+        .expect("or_all requires at least one expression")
+}
+
+/// Left-associated `&&` chain over non-empty `exprs`.
+pub(super) fn and_all(exprs: impl IntoIterator<Item = Expr>) -> Expr {
+    exprs
+        .into_iter()
+        .reduce(|acc, e| jsast::binary(BinOp::And, acc, e))
+        .expect("and_all requires at least one expression")
+}
+
 /// `Object.prototype.hasOwnProperty.call(obj, key)` (ES2018-safe own-property check).
 pub(super) fn has_own_expr(obj: Expr, key: &str) -> Expr {
     jsast::method_call(
@@ -597,28 +884,16 @@ pub(super) fn has_own_expr(obj: Expr, key: &str) -> Expr {
 
 /// `typeof v === "object" && v !== null && !Array.isArray(v)`.
 pub(super) fn is_plain_object_expr(v: Expr) -> Expr {
-    jsast::binary(
-        BinOp::And,
-        jsast::binary(
-            BinOp::And,
-            jsast::binary(
-                BinOp::StrictEq,
-                jsast::unary(UnOp::TypeOf, v.clone()),
-                jsast::string("object"),
-            ),
-            jsast::binary(BinOp::StrictNe, v.clone(), jsast::null()),
-        ),
-        jsast::not(jsast::method_call(jsast::id("Array"), "isArray", vec![v])),
-    )
+    and_all([
+        typeof_is(v.clone(), "object"),
+        jsast::binary(BinOp::StrictNe, v.clone(), jsast::null()),
+        jsast::not(is_array_expr(v)),
+    ])
 }
 
 /// `Uint8Array.prototype.isPrototypeOf(v)`.
 pub(super) fn is_uint8_array_expr(v: Expr) -> Expr {
-    jsast::method_call(
-        jsast::member(jsast::id("Uint8Array"), "prototype"),
-        "isPrototypeOf",
-        vec![v],
-    )
+    is_proto_of("Uint8Array", v)
 }
 
 /// `throw new TypeError(<msg>);`.
@@ -626,16 +901,68 @@ pub(super) fn throw_type_error(msg: Expr) -> Stmt {
     jsast::throw(jsast::new(jsast::id("TypeError"), vec![msg]))
 }
 
+/// `if (invalid) throw new TypeError(msg);`.
+pub(super) fn guard_type_error(invalid: Expr, msg: impl Into<String>) -> Stmt {
+    jsast::if_(invalid, vec![throw_type_error(jsast::string(msg.into()))])
+}
+
+/// `if (!is_plain_object(v)) throw new TypeError("expected object");`.
+pub(super) fn guard_plain_object(v: Expr) -> Stmt {
+    guard_type_error(jsast::not(is_plain_object_expr(v)), "expected object")
+}
+
+/// `if (!Array.isArray(v) || v.length !== len) throw new TypeError(msg);`.
+pub(super) fn guard_array_len(v: Expr, len: usize, msg: impl Into<String>) -> Stmt {
+    let bad = jsast::binary(
+        BinOp::Or,
+        jsast::not(is_array_expr(v.clone())),
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::member(v, "length"),
+            jsast::num(len as f64),
+        ),
+    );
+    guard_type_error(bad, msg)
+}
+
+/// `"unknown variant `" + (stringify ? String(tag) : tag) + "`"`.
+pub(super) fn unknown_variant_msg(tag: Expr, stringify: bool) -> Expr {
+    let shown = if stringify {
+        jsast::call(jsast::id("String"), vec![tag])
+    } else {
+        tag
+    };
+    jsast::binary(
+        BinOp::Add,
+        jsast::binary(BinOp::Add, jsast::string("unknown variant `"), shown),
+        jsast::string("`"),
+    )
+}
+
+/// `var += 1;`.
+pub(super) fn inc_stmt(var: Expr) -> Stmt {
+    jsast::expr_stmt(jsast::compound_assign(
+        jsast::CompoundOp::Add,
+        var,
+        jsast::num(1),
+    ))
+}
+
+/// Wraps a multi-statement `switch` case body in a lexical block to scope `const`/`let` locals.
+pub(super) fn wrap_case_body(body: Vec<Stmt>) -> Vec<Stmt> {
+    if body.len() > 1 {
+        vec![Stmt::Block(body)]
+    } else {
+        body
+    }
+}
+
 /// `($e && typeof $e.message === "string") ? $e.message : String($e)`.
 pub(super) fn err_message_expr(e: Expr) -> Expr {
     let has_msg = jsast::binary(
         BinOp::And,
         e.clone(),
-        jsast::binary(
-            BinOp::StrictEq,
-            jsast::unary(UnOp::TypeOf, jsast::member(e.clone(), "message")),
-            jsast::string("string"),
-        ),
+        typeof_is(jsast::member(e.clone(), "message"), "string"),
     );
     jsast::cond(
         has_msg,

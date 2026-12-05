@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::analysis::std_index::StdCrateIndex;
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
-use crate::jir::semantic::{BodySemantic, CallSemantic, Callee, StandardOperation, Terminator};
+use crate::jir::semantic::{BodySemantic, Callee, Terminator};
 use crate::jir::types::{TypeId, TypeKind, TypeTable};
 use crate::jir::{Body, DefinitionId, Interns};
 use crate::jsast;
@@ -71,8 +72,6 @@ pub(crate) fn collect_panic_location_context(
     table: &BTreeMap<JsName, LinkItem>,
 ) -> (BTreeSet<DefinitionId>, BTreeSet<u64>) {
     let mut global_loc_defs = BTreeSet::new();
-    let mut std_core_crates = BTreeSet::new();
-    let mut named_core_crates = BTreeSet::new();
     for item in table.values() {
         let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
             continue;
@@ -80,36 +79,9 @@ pub(crate) fn collect_panic_location_context(
         if let Some(def) = item_caller_location_def(body, interns) {
             global_loc_defs.insert(def);
         }
-        for block in body.function_blocks() {
-            let Terminator::Call(call) = &block.terminator else {
-                continue;
-            };
-            if let Callee::Direct {
-                item: callee_item, ..
-            } = &call.callee
-            {
-                if matches!(
-                    call.semantic,
-                    CallSemantic::Standard(op)
-                        if op.is_str() || matches!(op, StandardOperation::SliceSwap)
-                ) {
-                    std_core_crates.insert(callee_item.definition.crate_id);
-                }
-            }
-        }
-        if item.crate_name == "core" {
-            let (origin_crate, _) = crate::lower::semantic_ops::item_origin_info(item, interns);
-            if origin_crate == "core" {
-                named_core_crates.insert(body.item.definition.crate_id);
-            }
-        }
     }
-    let core_crate_ids = if !std_core_crates.is_empty() {
-        std_core_crates
-    } else {
-        named_core_crates
-    };
-    (global_loc_defs, core_crate_ids)
+    let std_index = StdCrateIndex::discover(table);
+    (global_loc_defs, std_index.core_crate_ids().clone())
 }
 
 fn panic_location_field_keys(

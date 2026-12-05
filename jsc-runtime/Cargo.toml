@@ -1,0 +1,16 @@
+[package]
+name = "jsc-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Bundled runtime/shim.js vocabulary, index, helper closure, and pure-Rust runtime emitter"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+mires-jsast = { path = "../mires-jsast" }
+rcgjs-object = { path = "../rcgjs-object" }
+
+[lints]
+workspace = true

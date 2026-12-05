@@ -3,10 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jir_ssa::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::jir::repr::{
-    CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
-};
 use rcgjs_object::jir::semantic::{
     BinaryOp, CallSemantic, Callee, ConstTree, DefinitionId, DropGlue, ItemId, StandardOperation,
     UnaryOp,
@@ -876,7 +874,7 @@ pub(super) fn find_counted_push_loop_details(
                 return Some((push_blk, push_oi, iv_c, bound_val));
             }
         }
-        match doms.idom[h_idx] {
+        match doms.idom[cur] {
             Some(up) if up != cur => cur = up,
             _ => return None,
         }

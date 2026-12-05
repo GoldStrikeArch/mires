@@ -106,8 +106,6 @@ impl HostHandle {
     }
 }
 
-#[doc(hidden)]
-pub mod class_handle;
 pub mod collections;
 pub mod web;
 
@@ -144,7 +142,6 @@ pub use web::*;
 pub mod __export {
     pub use alloc::string::String;
 
-    pub use crate::class_handle;
     pub use crate::codec::{FromJs, IsNoneCheck, JsDecodeError, JsObject, ToJs};
     pub use crate::host::sealed::Sealed as HostSealed;
     pub use crate::host::{HostValue, IntoJsCallback, JsFn, JsValue};

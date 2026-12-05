@@ -6,7 +6,7 @@ use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::interns::SigId;
 use crate::jir::semantic::{CallSemantic, Callee, Terminator};
 use crate::jir::types::{
-    FieldDescriptor, FieldKey, NominalAbi, NominalForm, PinnedBoundary, TypeId, TypeKind, TypeTable,
+    FieldDescriptor, FieldKey, NominalAbi, NominalForm, PinnedBoundary, TypeId, TypeKind, TypeWalk,
 };
 use crate::jir::{DefinitionId, Interns, ItemId};
 use crate::jsast::{self, BinOp, Expr, Stmt, Visit, VisitMut};
@@ -68,129 +68,98 @@ impl<'a> BoundaryWalkCtx<'a> {
         }
     }
 
-    fn walk_fields(&mut self, fields: &[FieldDescriptor], interns: &'a Interns) {
+    fn record_field_names(&mut self, fields: &[FieldDescriptor], interns: &'a Interns) {
         for f in fields {
             if let FieldKey::Name(id) = f.key {
                 if let Some(name) = interns.str(id) {
                     self.fields.insert(name.to_owned());
                 }
             }
-            self.walk_type(f.ty, interns);
         }
     }
 
-    fn walk_sig(&mut self, sig: SigId, interns: &'a Interns) {
+    fn enqueue_sig(&self, sig: SigId, interns: &'a Interns, pending: &mut Vec<TypeId>) {
         if let Some(sig_desc) = interns.sigs.get(sig) {
-            for &inp in &sig_desc.inputs {
-                self.walk_type(inp, interns);
-            }
-            self.walk_type(sig_desc.output, interns);
+            pending.extend(sig_desc.inputs.iter().copied());
+            pending.push(sig_desc.output);
         }
     }
 
-    fn walk_type(&mut self, ty: TypeId, interns: &'a Interns) {
-        let types = &interns.types;
-        if !self
-            .visited_types
-            .insert((types as *const TypeTable as usize, ty))
-        {
-            return;
-        }
-        let Some(desc) = types.get(ty) else {
-            return;
-        };
-        match &desc.kind {
-            TypeKind::Adt {
-                form,
-                variants: adt_variants,
-                args,
-                ..
-            } => {
-                for v in adt_variants {
-                    if *form == NominalForm::Enum {
-                        if let Some(name) = interns.str(v.name) {
-                            self.variants.insert(name.to_owned());
+    fn walk_type(&mut self, root_ty: TypeId, interns: &'a Interns) {
+        let table_key = std::ptr::from_ref(&interns.types) as usize;
+        let mut pending_types = vec![root_ty];
+        let mut pending_items: Vec<&'a LinkItem> = Vec::new();
+        while let Some(seed_ty) = pending_types.pop() {
+            if self.visited_types.contains(&(table_key, seed_ty)) {
+                continue;
+            }
+            interns
+                .types
+                .visit_types(seed_ty, TypeWalk::WithAdtArgs, &mut |cur| {
+                    if !self.visited_types.insert((table_key, cur)) {
+                        return;
+                    }
+                    let Some(desc) = interns.types.get(cur) else {
+                        return;
+                    };
+                    match &desc.kind {
+                        TypeKind::Adt { form, variants, .. } => {
+                            for v in variants {
+                                if *form == NominalForm::Enum {
+                                    if let Some(name) = interns.str(v.name) {
+                                        self.variants.insert(name.to_owned());
+                                    }
+                                }
+                                self.record_field_names(&v.fields, interns);
+                            }
                         }
+                        TypeKind::Coroutine { variants, .. } => {
+                            for v in variants {
+                                self.record_field_names(&v.fields, interns);
+                            }
+                        }
+                        TypeKind::FnPtr { sig } => {
+                            self.enqueue_sig(*sig, interns, &mut pending_types);
+                        }
+                        TypeKind::FnDef { sig, instance, .. } => {
+                            self.enqueue_sig(*sig, interns, &mut pending_types);
+                            if let Some(direct) = instance {
+                                if let Some(item) = self.items_by_id.get(&direct.item).copied() {
+                                    pending_items.push(item);
+                                }
+                            }
+                        }
+                        TypeKind::Closure {
+                            def,
+                            fn_pointer_shim,
+                            ..
+                        } => {
+                            if let Some(shim) = fn_pointer_shim {
+                                if let Some(item) = self.items_by_id.get(&shim.item).copied() {
+                                    pending_items.push(item);
+                                }
+                            }
+                            let exact = ItemId {
+                                definition: *def,
+                                instantiation: cur.0,
+                            };
+                            if let Some(item) = self.items_by_id.get(&exact).copied() {
+                                pending_items.push(item);
+                            } else if let Some(defs) = self.items_by_def.get(def) {
+                                pending_items.extend(defs.iter().copied());
+                            }
+                        }
+                        TypeKind::CoroutineClosure { def, .. } => {
+                            if let Some(defs) = self.items_by_def.get(def) {
+                                pending_items.extend(defs.iter().copied());
+                            }
+                        }
+                        _ => {}
                     }
-                    self.walk_fields(&v.fields, interns);
-                }
-                for &arg in args {
-                    self.walk_type(arg, interns);
-                }
-            }
-            TypeKind::Tuple(elems) => {
-                for &el in elems {
-                    self.walk_type(el, interns);
-                }
-            }
-            TypeKind::Array { element, .. }
-            | TypeKind::Slice(element)
-            | TypeKind::Reference {
-                pointee: element, ..
-            }
-            | TypeKind::RawPointer {
-                pointee: element, ..
-            }
-            | TypeKind::Pattern(element) => {
-                self.walk_type(*element, interns);
-            }
-            TypeKind::FnPtr { sig } => self.walk_sig(*sig, interns),
-            TypeKind::FnDef { sig, instance, .. } => {
-                self.walk_sig(*sig, interns);
-                if let Some(direct) = instance {
-                    self.walk_item_id(direct.item);
-                }
-            }
-            TypeKind::Closure {
-                def,
-                upvars,
-                fn_pointer_shim,
-            } => {
-                for &u in upvars {
-                    self.walk_type(u, interns);
-                }
-                if let Some(shim) = fn_pointer_shim {
-                    self.walk_item_id(shim.item);
-                }
-                let exact = ItemId {
-                    definition: *def,
-                    instantiation: ty.0,
-                };
-                if let Some(closure_item) = self.items_by_id.get(&exact).copied() {
-                    self.walk_item_signature(closure_item);
-                } else if let Some(defs) = self.items_by_def.get(def).cloned() {
-                    for closure_item in defs {
-                        self.walk_item_signature(closure_item);
-                    }
-                }
-            }
-            TypeKind::CoroutineClosure { def, upvars } => {
-                for &u in upvars {
-                    self.walk_type(u, interns);
-                }
-                if let Some(defs) = self.items_by_def.get(def).cloned() {
-                    for closure_item in defs {
-                        self.walk_item_signature(closure_item);
-                    }
-                }
-            }
-            TypeKind::Coroutine {
-                upvars,
-                saved_locals,
-                variants: co_variants,
-                ..
-            } => {
-                for &u in upvars {
-                    self.walk_type(u, interns);
-                }
-                for &(_, lt) in saved_locals {
-                    self.walk_type(lt, interns);
-                }
-                for v in co_variants {
-                    self.walk_fields(&v.fields, interns);
-                }
-            }
-            _ => {}
+                });
+        }
+        for item in pending_items {
+            self.walk_item_signature(item);
         }
     }
 }
@@ -332,19 +301,10 @@ impl Visit for TagScanner {
                 self.visit_expr(rhs);
             }
             Expr::Binary(BinOp::StrictEq | BinOp::StrictNe, l, r) => {
-                if let (Expr::Member(obj, k), Expr::Str(s)) = (l.as_ref(), r.as_ref()) {
-                    if k == "TAG" {
-                        self.candidates.insert(s.clone());
-                        self.visit_expr(obj);
-                        return;
-                    }
-                }
-                if let (Expr::Str(s), Expr::Member(obj, k)) = (l.as_ref(), r.as_ref()) {
-                    if k == "TAG" {
-                        self.candidates.insert(s.clone());
-                        self.visit_expr(obj);
-                        return;
-                    }
+                if let Some((obj, tag)) = match_tag_eq(l, r) {
+                    self.candidates.insert(tag.to_owned());
+                    self.visit_expr(obj);
+                    return;
                 }
                 self.visit_expr(l);
                 self.visit_expr(r);
@@ -416,20 +376,9 @@ impl VisitMut for TagRewriter<'_> {
                 self.visit_expr_mut(rhs);
             }
             Expr::Binary(BinOp::StrictEq | BinOp::StrictNe, l, r) => {
-                if matches!(&**l, Expr::Member(_, k) if k == "TAG") && matches!(&**r, Expr::Str(_))
-                {
-                    self.rewrite_str_if_mapped(r);
-                    if let Expr::Member(obj, _) = &mut **l {
-                        self.visit_expr_mut(obj);
-                    }
-                    return;
-                }
-                if matches!(&**r, Expr::Member(_, k) if k == "TAG") && matches!(&**l, Expr::Str(_))
-                {
-                    self.rewrite_str_if_mapped(l);
-                    if let Expr::Member(obj, _) = &mut **r {
-                        self.visit_expr_mut(obj);
-                    }
+                if let Some((obj, tag_expr)) = match_tag_eq_mut(l, r) {
+                    self.rewrite_str_if_mapped(tag_expr);
+                    self.visit_expr_mut(obj);
                     return;
                 }
                 self.visit_expr_mut(l);
@@ -438,6 +387,31 @@ impl VisitMut for TagRewriter<'_> {
             _ => jsast::walk_expr_mut(self, expr),
         }
     }
+}
+
+fn match_tag_eq<'a>(l: &'a Expr, r: &'a Expr) -> Option<(&'a Expr, &'a str)> {
+    match (l, r) {
+        (Expr::Member(obj, k), Expr::Str(s)) | (Expr::Str(s), Expr::Member(obj, k))
+            if k == "TAG" =>
+        {
+            Some((obj.as_ref(), s.as_str()))
+        }
+        _ => None,
+    }
+}
+
+fn match_tag_eq_mut<'a>(l: &'a mut Expr, r: &'a mut Expr) -> Option<(&'a mut Expr, &'a mut Expr)> {
+    if matches!(l, Expr::Member(_, k) if k == "TAG") && matches!(r, Expr::Str(_)) {
+        if let Expr::Member(obj, _) = l {
+            return Some((obj.as_mut(), r));
+        }
+    }
+    if matches!(r, Expr::Member(_, k) if k == "TAG") && matches!(l, Expr::Str(_)) {
+        if let Expr::Member(obj, _) = r {
+            return Some((obj.as_mut(), l));
+        }
+    }
+    None
 }
 
 pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &ProgramExclusions) {

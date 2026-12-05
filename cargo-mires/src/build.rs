@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use mires_config::{BuildJsonOutput, JsonChunkInfo, SafeRelPath, IPC_JSON_SCHEMA};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::cli::{
@@ -18,7 +19,11 @@ use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata::{self, PackageContext, ResolvedConfig, SelectedTarget};
 use crate::npm::{self, NpmChunkExport, NpmPackageInput};
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
-use crate::wrapper::{self, WrapperConfig, WrapperMode};
+use crate::util::{
+    append_ext, find_artifact_manifest as find_single_artifact_manifest, fingerprint,
+    print_artifact_summary, target_rustflags_env_name,
+};
+use crate::wrapper::{self, CodegenConfig, WrapperConfig, WrapperMode};
 
 #[derive(Debug, Deserialize)]
 struct CargoMessage {
@@ -47,18 +52,6 @@ struct EmittedFile {
     bytes: u64,
 }
 
-/// Structured chunk metadata emitted in `--message-format=json`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct JsonChunkInfo {
-    pub name: String,
-    pub role: String,
-    pub path: PathBuf,
-    pub source_map: Option<PathBuf>,
-    pub dts: Option<PathBuf>,
-    pub sha256: String,
-    pub bytes: u64,
-}
-
 #[derive(Clone, Debug)]
 struct PublishedArtifacts {
     emitted: Vec<EmittedFile>,
@@ -72,27 +65,6 @@ struct PublishedArtifacts {
     chunks: Vec<JsonChunkInfo>,
     external_imports: Vec<String>,
     local_assets: Vec<PathBuf>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct BuildJsonOutput {
-    schema: u32,
-    package: String,
-    profile: String,
-    format: String,
-    runtime: String,
-    out_dir: PathBuf,
-    program: PathBuf,
-    source_map: Option<PathBuf>,
-    dts: Option<PathBuf>,
-    runtime_file: Option<PathBuf>,
-    package_json: Option<PathBuf>,
-    manifest_path: Option<PathBuf>,
-    manifest: Option<serde_json::Value>,
-    chunks: Vec<JsonChunkInfo>,
-    external_imports: Vec<String>,
-    dep_files: Vec<PathBuf>,
-    elapsed_secs: f64,
 }
 
 /// Run `cargo mires build`: ensure sysroot, invoke `cargo rustc`, publish artifacts.
@@ -138,7 +110,7 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
                 &published.local_assets,
             );
             let output = BuildJsonOutput {
-                schema: 1,
+                schema: IPC_JSON_SCHEMA,
                 package: ctx.package.name,
                 profile: ctx.config.profile.as_str().to_owned(),
                 format: ctx.config.format.as_str().to_owned(),
@@ -190,23 +162,14 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
     );
     let target_rustflags = build_target_rustflags(existing_rustflags.as_deref(), None, &effective);
 
-    let dev_checks = !ctx.config.profile.is_release();
     let wrapper_config_json = WrapperConfig {
         mode: WrapperMode::Check,
         target: toolchain.target_arg.clone(),
         target_name: toolchain.target_name.clone(),
         is_json_target: toolchain.is_json_target,
         sysroot: toolchain.sysroot_dir.clone(),
-        backend: PathBuf::new(),
-        producer: String::new(),
         panic: ctx.config.panic,
-        overflow_checks: dev_checks,
-        debug_assertions: dev_checks,
-        emit_args: Vec::new(),
-        link_args: Vec::new(),
         cfgs: effective,
-        jsc_link: PathBuf::new(),
-        record_file: None,
         verbose: opts.verbose,
     }
     .to_env_json()?;
@@ -554,21 +517,22 @@ fn run_cargo_rustc(
 
     let dev_checks = !ctx.config.profile.is_release();
     let wrapper_config_json = WrapperConfig {
-        mode: WrapperMode::Build,
+        mode: WrapperMode::Build(CodegenConfig {
+            backend: toolchain.dylib_path.clone(),
+            producer: toolchain.dylib_sha256.clone(),
+            overflow_checks: dev_checks,
+            debug_assertions: dev_checks,
+            emit_args: emit_args.to_vec(),
+            link_args: link_args.to_vec(),
+            jsc_link: toolchain.jsc_link_path.clone(),
+            record_file: Some(record_file.to_path_buf()),
+        }),
         target: toolchain.target_arg.clone(),
         target_name: toolchain.target_name.clone(),
         is_json_target: toolchain.is_json_target,
         sysroot: toolchain.sysroot_dir.clone(),
-        backend: toolchain.dylib_path.clone(),
-        producer: toolchain.dylib_sha256.clone(),
         panic: ctx.config.panic,
-        overflow_checks: dev_checks,
-        debug_assertions: dev_checks,
-        emit_args: emit_args.to_vec(),
-        link_args: link_args.to_vec(),
         cfgs: effective,
-        jsc_link: toolchain.jsc_link_path.clone(),
-        record_file: Some(record_file.to_path_buf()),
         verbose: opts.verbose,
     }
     .to_env_json()?;
@@ -1053,19 +1017,7 @@ fn external_shim_relative_path(config: &ResolvedConfig) -> Option<String> {
 }
 
 pub(crate) fn external_shim_relative_path_str(shim_module: &str) -> Option<String> {
-    let rel = shim_module.strip_prefix("./")?;
-    if rel.is_empty()
-        || rel.contains('\\')
-        || rel
-            .split('/')
-            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-        || !Path::new(rel)
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-    {
-        return None;
-    }
-    Some(rel.to_owned())
+    SafeRelPath::parse_dot_slash(shim_module).map(SafeRelPath::into_string)
 }
 
 /// Locate the actual output path `rustc` / `jsc-link` wrote (usually inside `deps/`),
@@ -1174,14 +1126,7 @@ where
 }
 
 fn find_artifact_manifest(raw: &Path, uplifted: &Path) -> Option<PathBuf> {
-    [
-        append_ext(raw, ".artifacts.json"),
-        append_ext(raw, ".manifest.json"),
-        append_ext(uplifted, ".artifacts.json"),
-        append_ext(uplifted, ".manifest.json"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
+    find_single_artifact_manifest(raw).or_else(|| find_single_artifact_manifest(uplifted))
 }
 
 #[derive(Default)]
@@ -1501,12 +1446,6 @@ fn extract_published_chunks(
     chunks
 }
 
-fn append_ext(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
 /// Rewrite a trailing `//# sourceMappingURL=...` comment to point at `new_map_name`.
 pub fn rewrite_source_mapping_url(js: &str, new_map_name: &str) -> String {
     const PREFIX: &str = "//# sourceMappingURL=";
@@ -1546,27 +1485,6 @@ pub fn rewrite_source_map_file(map_json: &str, new_js_file: &str) -> Result<Stri
     })
 }
 
-fn target_rustflags_env_name(target_name: &str) -> String {
-    let upper: String = target_name
-        .chars()
-        .map(|c| match c {
-            '-' | '.' => '_',
-            other => other.to_ascii_uppercase(),
-        })
-        .collect();
-    format!("CARGO_TARGET_{upper}_RUSTFLAGS")
-}
-
-fn fingerprint(parts: &[&str]) -> String {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update(part.as_bytes());
-        hasher.update([0u8]);
-    }
-    let hex = format!("{:x}", hasher.finalize());
-    hex[..16].to_owned()
-}
-
 fn temp_record_path(package_name: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1589,28 +1507,18 @@ fn print_build_summary(
     verbose: bool,
     elapsed_secs: f64,
 ) {
-    println!(
+    let header = format!(
         "Built `{}` ({}, {} runtime, profile={}) in {elapsed_secs:.2}s:",
         ctx.package.name, ctx.config.format, ctx.config.runtime, ctx.config.profile
     );
-    let max_width = emitted
+    let rows: Vec<(&Path, u64)> = emitted
         .iter()
-        .map(|f| f.path.display().to_string().len())
-        .max()
-        .unwrap_or(0);
-    for file in emitted {
-        let display = file.path.display().to_string();
-        println!("  {display:<max_width$}  {:>9}", format_size(file.bytes));
-    }
+        .map(|f| (f.path.as_path(), f.bytes))
+        .collect();
+    print_artifact_summary(&header, &rows);
     if verbose && !external_imports.is_empty() {
         println!("External imports: {}", external_imports.join(", "));
     }
-}
-
-/// Format a byte count cleanly in KB (always readable at a glance).
-pub fn format_size(bytes: u64) -> String {
-    let kb = bytes as f64 / 1024.0;
-    format!("{kb:.2} KB")
 }
 
 #[cfg(test)]

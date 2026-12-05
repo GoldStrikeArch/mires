@@ -12,22 +12,24 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
+use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
+use mires_jsast::ptr::{self, BUF, OFF};
 use rcgjs_object::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
-use rcgjs_object::jir::repr::{Op, OpKind, Proj, Root, ValueId};
 use rcgjs_object::jir::semantic::{ConstTree, DropGlue, StandardOperation};
 use rcgjs_object::jir::types::{NominalForm, TypeId, TypeKind};
-use rcgjs_object::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
-use rcgjs_object::ptr::{self, BUF, OFF};
 
 use crate::plan::soa_vec::{SoaAggregate, SoaChildKind, SoaLayout, SoaPlan, SoaScalar};
 
 use super::ast_util::is_zero_num;
 use super::call::Lowered;
 use super::place::{self, JsPlace};
-use super::ptr::{sequenced, unwrap_offset_cond};
-use super::{decline, value, JsCx, Res};
+use super::ptr::{
+    parse_slice_literal, parse_slot_literal, peel_seq, sequenced, sequenced_vec, unwrap_offset_cond,
+};
+use super::{decline, value, JsCx, Res, SoaBinding, SoaBoolRef, SoaElemRef, SoaSubFieldRef};
 
 /// Encodes a JS `boolean` expression into a `Uint8Array` element (`0` or `1`).
 pub fn encode_bool(val: Expr) -> Expr {
@@ -41,25 +43,6 @@ pub fn encode_bool(val: Expr) -> Expr {
 /// Decodes a `Uint8Array` element (`0` or `1`) back into a JS `boolean`.
 pub fn decode_bool(raw: Expr) -> Expr {
     jsast::binary(BinOp::StrictNe, raw, jsast::num(0))
-}
-
-fn peel_seq(expr: Expr) -> (Vec<Expr>, Expr) {
-    match expr {
-        Expr::Seq(mut items) if !items.is_empty() => {
-            let tail = items.pop().expect("non-empty seq");
-            (items, tail)
-        }
-        other => (Vec::new(), other),
-    }
-}
-
-fn sequenced_vec(mut pre: Vec<Expr>, tail: Expr) -> Expr {
-    if pre.is_empty() {
-        tail
-    } else {
-        pre.push(tail);
-        jsast::seq(pre)
-    }
 }
 
 /// Recursively materializes a canonical JS object or tuple literal for `agg` from bound
@@ -291,23 +274,8 @@ impl<'a> JsCx<'a> {
     pub(super) fn soa_unpack_slot_expr_for_place(&mut self, pointer: Expr) -> (Expr, Expr) {
         let pointer = unwrap_offset_cond(pointer);
         let (pre, tail) = peel_seq(pointer);
-        if let Expr::Object(entries) = &tail {
-            let b = entries
-                .iter()
-                .find(|(k, _)| k == BUF)
-                .map(|(_, v)| v.clone());
-            let o = entries
-                .iter()
-                .find(|(k, _)| k == OFF)
-                .map(|(_, v)| v.clone());
-            let others_droppable = entries
-                .iter()
-                .all(|(k, v)| k == BUF || k == OFF || jsast::is_droppable(v));
-            if others_droppable {
-                if let (Some(b), Some(o)) = (b, o) {
-                    return (sequenced_vec(pre, b), o);
-                }
-            }
+        if let Some(slot) = parse_slot_literal(&tail).filter(|slot| slot.extras_droppable) {
+            return (sequenced_vec(pre, slot.buf.clone()), slot.off.clone());
         }
         let rebuilt = sequenced_vec(pre, tail);
         let (setup, slot) = self.reread(rebuilt, &[BUF, OFF]);
@@ -327,38 +295,16 @@ impl<'a> JsCx<'a> {
                 stmts.push(jsast::expr_stmt(e));
             }
         }
-        let (b_raw, o_raw) = if let Expr::Object(ref entries) = tail {
-            let b = entries
-                .iter()
-                .find(|(k, _)| k == BUF)
-                .map(|(_, v)| v.clone());
-            let o = entries
-                .iter()
-                .find(|(k, _)| k == OFF)
-                .map(|(_, v)| v.clone());
-            let others_droppable = entries
-                .iter()
-                .all(|(k, v)| k == BUF || k == OFF || jsast::is_droppable(v));
-            if others_droppable {
-                if let (Some(b), Some(o)) = (b, o) {
-                    (b, o)
-                } else {
-                    let (bind, s) = self.temp(tail);
-                    stmts.push(bind);
-                    (ptr::slot_buf(s.clone()), ptr::slot_off(s))
-                }
+        let (b_raw, o_raw) =
+            if let Some(slot) = parse_slot_literal(&tail).filter(|slot| slot.extras_droppable) {
+                (slot.buf.clone(), slot.off.clone())
+            } else if matches!(tail, Expr::Ident(_)) {
+                (ptr::slot_buf(tail.clone()), ptr::slot_off(tail))
             } else {
                 let (bind, s) = self.temp(tail);
                 stmts.push(bind);
                 (ptr::slot_buf(s.clone()), ptr::slot_off(s))
-            }
-        } else if matches!(tail, Expr::Ident(_)) {
-            (ptr::slot_buf(tail.clone()), ptr::slot_off(tail))
-        } else {
-            let (bind, s) = self.temp(tail);
-            stmts.push(bind);
-            (ptr::slot_buf(s.clone()), ptr::slot_off(s))
-        };
+            };
         let b = self.bind_temp_if_needed(b_raw, stmts);
         let o = if matches!(o_raw, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
             o_raw
@@ -803,42 +749,23 @@ impl<'a> JsCx<'a> {
             };
             let slice_expr = self.expr_of(*slice_v)?;
             let mut setup = Vec::new();
-            let (buf_raw, off_raw, len_raw) = match slice_expr {
-                Expr::Object(ref entries) if entries.len() == 3 => {
-                    let find = |k: &str| {
-                        entries
-                            .iter()
-                            .find(|(ek, _)| ek == k)
-                            .map(|(_, ev)| ev.clone())
-                    };
-                    if let (Some(b), Some(o), Some(l)) =
-                        (find(ptr::BUF), find(ptr::OFF), find(ptr::LEN))
-                    {
-                        (b, o, l)
-                    } else {
-                        let (bs, s) = self.temp(slice_expr);
-                        setup.push(bs);
-                        (
-                            ptr::slot_buf(s.clone()),
-                            ptr::slot_off(s.clone()),
-                            ptr::slot_len(s),
-                        )
-                    }
-                }
-                Expr::Ident(_) => (
+            let (buf_raw, off_raw, len_raw) = if let Some(slice) = parse_slice_literal(&slice_expr)
+            {
+                (slice.buf.clone(), slice.off.clone(), slice.len.clone())
+            } else if matches!(slice_expr, Expr::Ident(_)) {
+                (
                     ptr::slot_buf(slice_expr.clone()),
                     ptr::slot_off(slice_expr.clone()),
                     ptr::slot_len(slice_expr),
-                ),
-                other => {
-                    let (bs, s) = self.temp(other);
-                    setup.push(bs);
-                    (
-                        ptr::slot_buf(s.clone()),
-                        ptr::slot_off(s.clone()),
-                        ptr::slot_len(s),
-                    )
-                }
+                )
+            } else {
+                let (bs, s) = self.temp(slice_expr);
+                setup.push(bs);
+                (
+                    ptr::slot_buf(s.clone()),
+                    ptr::slot_off(s.clone()),
+                    ptr::slot_len(s),
+                )
             };
             let b = self.bind_temp_if_needed(buf_raw, &mut setup);
             let off_is_zero = is_zero_num(&off_raw);
@@ -1595,11 +1522,18 @@ impl<'a> JsCx<'a> {
                 let b = self.pin_soa_component(buf, all_same_block, &mut stmts);
                 let o = self.pin_soa_component(off, all_same_block, &mut stmts);
                 if sub_path.is_empty() {
-                    self.state.soa_refs.insert(result, (b, o));
-                } else {
                     self.state
-                        .soa_sub_refs
-                        .insert(result, (b, o, elem_ty, sub_path));
+                        .bind_soa(result, SoaBinding::Elem(SoaElemRef { buf: b, off: o }));
+                } else {
+                    self.state.bind_soa(
+                        result,
+                        SoaBinding::SubField(SoaSubFieldRef {
+                            buf: b,
+                            off: o,
+                            elem_ty,
+                            sub_path,
+                        }),
+                    );
                 }
                 Ok(Some(stmts))
             }
@@ -1607,7 +1541,14 @@ impl<'a> JsCx<'a> {
                 let mut stmts = Vec::new();
                 let b = self.pin_soa_component(buf, all_same_block, &mut stmts);
                 let o = self.pin_soa_component(off, all_same_block, &mut stmts);
-                self.state.soa_bool_refs.insert(result, (b, col, o));
+                self.state.bind_soa(
+                    result,
+                    SoaBinding::BoolElem(SoaBoolRef {
+                        buf: b,
+                        col,
+                        off: o,
+                    }),
+                );
                 Ok(Some(stmts))
             }
             _ => Ok(None),
@@ -2086,9 +2027,9 @@ fn emit_soa_copy_helper(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use mires_jsast::ptr::{BUF, OFF};
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::types::TypeId;
-    use rcgjs_object::ptr::{BUF, OFF};
 
     use super::{
         emit_soa_alloc_helpers, emit_soa_capacity_helpers, emit_soa_copy_helper, soa_packed_layout,

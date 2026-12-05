@@ -8,11 +8,11 @@ use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::Span;
 
+use rcgjs_object::ident::Loc;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::{
     Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
 };
-use rcgjs_object::jsast::Loc;
 
 use crate::jir::types::TypeCx;
 
@@ -231,7 +231,7 @@ pub(super) fn resolve_caller_location_span<'tcx>(
 }
 
 /// Where a span starts, spelled as rustc would spell it in a diagnostic.
-pub(crate) fn location_of(tcx: TyCtxt<'_>, span: Span) -> Option<Loc> {
+fn location_of(tcx: TyCtxt<'_>, span: Span) -> Option<Loc> {
     if span.is_dummy() {
         return None;
     }

@@ -16,7 +16,8 @@ use crate::jir::repr::{Carrier, Func, OpKind, Root, ValueId};
 use crate::jir::semantic::{Callee, CastKind, ConstTree, HostPayload};
 use crate::jir::types::{PinnedBoundary, TypeKind};
 use crate::jir::TypeTable;
-use rcgjs_object::host::HostOperation;
+use mires_jsast::host::HostOperation;
+use mires_marker_abi::host::HostIntrinsic;
 
 use super::cfg::DefUse;
 
@@ -116,12 +117,10 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
             else {
                 continue;
             };
-            let Some(operation @ (HostOperation::Invoke | HostOperation::Construct)) = interns
-                .str(*section)
-                .and_then(|section| section.strip_prefix("rcgjs.host."))
-                .and_then(HostOperation::from_marker)
-            else {
-                continue;
+            let operation = match interns.str(*section).and_then(HostIntrinsic::from_section) {
+                Some(HostIntrinsic::Invoke) => HostOperation::Invoke,
+                Some(HostIntrinsic::Construct) => HostOperation::Construct,
+                _ => continue,
             };
             let candidate = (|| {
                 if args.len() != operation.arity() {

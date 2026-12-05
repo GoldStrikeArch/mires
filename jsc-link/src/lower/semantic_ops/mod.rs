@@ -11,7 +11,6 @@ pub mod drop;
 pub mod fmt_kernel;
 pub mod map;
 pub mod num;
-pub mod ordered_hash_map;
 
 pub use map::MapLowerConfig;
 

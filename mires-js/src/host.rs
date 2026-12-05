@@ -1415,44 +1415,6 @@ pub fn vec_into_js_array<T: HostValue + Copy>(vec: alloc::vec::Vec<T>) -> JsValu
     arr.as_value()
 }
 
-/// Joins an owned `Vec<T>` of pre-rendered SSR HTML string handles into a single JS string via
-/// `rcgjs.host.ssrjoin` (`__rt.nv_ssr_join` in `NativeVec` speed mode, falling back to string
-/// concatenation otherwise).
-#[must_use]
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.ssrjoin"))]
-#[cfg_attr(mires, inline(never))]
-pub fn ssr_join_vec<T: HostValue + Copy>(vec: alloc::vec::Vec<T>) -> JsValue {
-    let mut out = JsValue::erase("");
-    for item in vec {
-        out = out + JsValue::erase(item);
-    }
-    out
-}
-
-/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) matching React 19 `renderToString`
-/// via `rcgjs.host.ssresc`.
-#[must_use]
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.ssresc"))]
-#[cfg_attr(mires, inline(never))]
-pub fn ssr_escape_html(text: &str) -> JsValue {
-    let _ = text;
-    panic!("mires::ssr_escape_html is only available on the mires JS target")
-}
-
 macro_rules! marker {
     ($vis:vis $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $result:ty)?, $section:literal) => {
         #[cfg_attr(

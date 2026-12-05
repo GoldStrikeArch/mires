@@ -1335,7 +1335,18 @@ fn a_pinned_switch_value_is_not_split() {
         NO_ORIGIN,
     );
     b.terminate(agg_bb, RTerm::Goto(merge, vec![some_value]));
-    let _materialized = b.op(switch_bb, OpKind::Materialize(opaque), OPTION, NO_ORIGIN);
+    b.effect(
+        switch_bb,
+        OpKind::Call {
+            callee: Callee::Nop,
+            function: None,
+            args: vec![opaque],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        NO_ORIGIN,
+    );
     let discr = b.op(switch_bb, OpKind::Discriminant(opaque), I32, NO_ORIGIN);
     b.terminate(
         switch_bb,
@@ -3980,12 +3991,8 @@ mod corpus {
             if !body.kind.is_function() {
                 continue;
             }
-            if let Some(index) = interns
-                .strings
-                .iter()
-                .position(|string| string == &item.key.link_name)
-            {
-                results.insert(StrId(index as u32), body.signature.result);
+            if let Some(id) = interns.str_id(&item.key.link_name) {
+                results.insert(id, body.signature.result);
             }
             decoded.push((item.key.link_name.clone(), body, origins));
         }

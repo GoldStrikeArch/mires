@@ -46,17 +46,18 @@ mod tests;
 
 use std::collections::BTreeSet;
 
+use mires_jsast::jsast::{self, Expr, Stmt};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::Signature;
 use rcgjs_object::jir::types::{
-    BoundaryKind, NominalForm, PinnedBoundary, PointerForm, TypeId, TypeKind, TypeTable,
+    BoundaryKind, PinnedBoundary, PointerForm, TypeId, TypeKind, TypeTable,
 };
-use rcgjs_object::jsast::{self, Expr, Stmt};
 
 use crate::analysis::heap::HeapPlan;
 
 use classify::{
-    classify_return, has_export_schema, needs_conversion, ConvertMode, Dir, ReturnPlan, WireStyle,
+    classify_return, needs_conversion, should_peel_transparent, ConvertMode, Dir, ReturnPlan,
+    WireStyle,
 };
 use helpers::MarshalEmitter;
 
@@ -444,16 +445,7 @@ fn unwrap_shared_ref_for_marshal(
             continue;
         }
         if let Some(transparent) = desc.js.transparent {
-            let preserve_struct = has_export_schema(cx, ty)
-                || (style == WireStyle::JsonCodec
-                    && matches!(
-                        desc.kind,
-                        TypeKind::Adt {
-                            form: NominalForm::Struct,
-                            ..
-                        }
-                    ));
-            if !preserve_struct {
+            if should_peel_transparent(cx, ty, desc, style) {
                 ty = transparent.ty;
                 continue;
             }
@@ -465,46 +457,35 @@ fn unwrap_shared_ref_for_marshal(
         else {
             break;
         };
-        match cx.table.pointer_form(ty) {
-            Some(PointerForm::Slot) => {
-                if cx.table.is_zst(pointee) {
-                    if style == WireStyle::JsonCodec {
-                        expr = jsast::undefined();
-                        ty = pointee;
-                        break;
-                    }
-                    return None;
-                }
-                expr = match cx.table.get(cx.table.peeled(pointee)).map(|d| &d.kind) {
-                    Some(TypeKind::Array { length, .. }) => {
-                        jsast::rt_call("read_array", vec![expr, jsast::num(*length as f64)])
-                    }
-                    _ if matches!(expr, Expr::Ident(_)) => rcgjs_object::ptr::slot_element(expr),
-                    _ => {
-                        let tmp = format!("$ms{slot_depth}");
-                        slot_depth += 1;
-                        let tmp_id = jsast::id(tmp.clone());
-                        jsast::call(
-                            jsast::arrow(vec![tmp], rcgjs_object::ptr::slot_element(tmp_id)),
-                            vec![expr],
-                        )
-                    }
-                };
+        let Some(form @ (PointerForm::Slot | PointerForm::Thin)) = cx.table.pointer_form(ty) else {
+            break;
+        };
+        if cx.table.is_zst(pointee) {
+            if style == WireStyle::JsonCodec {
+                expr = jsast::undefined();
                 ty = pointee;
+                break;
             }
-            Some(PointerForm::Thin) => {
-                if cx.table.is_zst(pointee) {
-                    if style == WireStyle::JsonCodec {
-                        expr = jsast::undefined();
-                        ty = pointee;
-                        break;
-                    }
-                    return None;
-                }
-                ty = pointee;
-            }
-            _ => break,
+            return None;
         }
+        if form == PointerForm::Slot {
+            expr = match cx.table.get(cx.table.peeled(pointee)).map(|d| &d.kind) {
+                Some(TypeKind::Array { length, .. }) => {
+                    jsast::rt_call("read_array", vec![expr, jsast::num(*length as f64)])
+                }
+                _ if matches!(expr, Expr::Ident(_)) => mires_jsast::ptr::slot_element(expr),
+                _ => {
+                    let tmp = format!("$ms{slot_depth}");
+                    slot_depth += 1;
+                    let tmp_id = jsast::id(tmp.clone());
+                    jsast::call(
+                        jsast::arrow(vec![tmp], mires_jsast::ptr::slot_element(tmp_id)),
+                        vec![expr],
+                    )
+                }
+            };
+        }
+        ty = pointee;
     }
     if style == WireStyle::Export && cx.table.is_zst(ty) {
         return None;

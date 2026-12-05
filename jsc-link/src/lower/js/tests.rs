@@ -8,13 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jir_ssa::repr::{
+    Func, FuncBuilder, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
+};
+use mires_jsast::jsast;
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::repr::{
-    Func, FuncBuilder, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
-};
 use rcgjs_object::jir::semantic::{
     AbiSignature, BinaryOp, Body, BodyKind, BodySemantic, CallSemantic, Callee, CastKind,
     ConstTree, DefinitionId, DirectItemRef, DropGlue, HostPayload, InlineHint, ItemId, Signature,
@@ -26,14 +27,11 @@ use rcgjs_object::jir::types::{
     NominalDiscriminant, NominalForm, PointerForm, TypeDescriptor, TypeId, TypeKind, TypeMeta,
     VariantDescriptor,
 };
-use rcgjs_object::jsast;
 use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
 use rcgjs_object::opts::Opts;
 use structurizer::{Region, Scrut, Test};
 
-use super::super::plan::{
-    self, BlockPayload, CopyOperand, EdgeCopy, OpRef, Plan, RScrut, NO_ORIGIN,
-};
+use super::super::plan::{self, BlockPayload, CopyOperand, EdgeCopy, Plan, RScrut, NO_ORIGIN};
 use super::super::LowerInput;
 use super::function;
 
@@ -504,15 +502,15 @@ fn body_of(kind: BodyKind, sig: Signature) -> Body {
 
 /// A builder-side helper: the whole of a block's ops as a payload.
 fn payload(func: &Func, block: u32, edge: Option<(u32, u32)>) -> BlockPayload {
-    BlockPayload {
-        block: Some(RBlockId(block)),
-        ops: (0..func.blocks[RBlockId(block)].op_count())
-            .map(|index| OpRef {
-                block: RBlockId(block),
-                index: index as u32,
-            })
-            .collect(),
-        edge: edge.map(|(a, b)| (RBlockId(a), RBlockId(b))),
+    let id = RBlockId(block);
+    let trailing_edge = edge.map(|(from, to)| {
+        assert_eq!(from, block, "block payload edge must originate at `block`");
+        RBlockId(to)
+    });
+    BlockPayload::Block {
+        id,
+        op_count: func.blocks[id].op_count() as u32,
+        trailing_edge,
     }
 }
 
@@ -934,7 +932,7 @@ impl OverflowHarness {
         let mut plan = plan_of(func, names);
         for (index, _) in func.cells.iter().enumerate() {
             plan.cell_names.insert(
-                rcgjs_object::jir::repr::CellId(index as u32),
+                mires_jir_ssa::repr::CellId(index as u32),
                 format!("c{index}"),
             );
         }
@@ -3710,10 +3708,11 @@ fn a_dyn_drop_calls_vtable_slot_zero_when_it_is_not_null() {
 fn unsupported_ops_decline_with_a_class() {
     let interns = world();
     let mut b = FuncBuilder::new(item(1), signature(vec![I32], I32));
-    let p = b.param(I32, NO_ORIGIN);
+    let _p = b.param(I32, NO_ORIGIN);
+    let cell = b.cell(I32, false, NO_ORIGIN);
     let e = FuncBuilder::ENTRY;
-    // A representation-phase op has no baseline lowering at all.
-    let v = b.op(e, OpKind::Materialize(p), I32, NO_ORIGIN);
+    // An effect op carrying a result declines cleanly under `OpClass::Statement`.
+    let v = b.op(e, OpKind::CellAlloc(cell), I32, NO_ORIGIN);
     b.terminate(e, RTerm::Return(Some(v)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "p"), (1, "v")]);
@@ -3747,7 +3746,7 @@ fn unsupported_ops_decline_with_a_class() {
         .err()
         .expect("declines");
     assert_eq!(err.category(), "lower");
-    assert!(err.to_string().contains("Phase 3"), "{err}");
+    assert!(err.to_string().contains("effect op"), "{err}");
 }
 
 /// Keeps the unused imports honest.
@@ -6182,7 +6181,7 @@ fn simplify_addr_align_mask_lowers_bitand_and_rem() {
 
 #[test]
 fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
-    use rcgjs_object::jsast::{ArrowBody, BinOp, Expr, Stmt};
+    use mires_jsast::jsast::{ArrowBody, BinOp, Expr, Stmt};
     use std::collections::HashSet;
 
     let bytes_str_call = |buf: &str| {
@@ -9858,10 +9857,8 @@ fn array_ref_and_local_subslice_build_aliasing_window_slots() {
 fn zero_value_handles_transparent_union_over_reference() {
     let mut interns = world();
     let maybe_uninit_ty = TypeId(990);
-    let val_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("value".to_owned());
-    let variant_name = StrId(interns.strings.len() as u32);
-    interns.strings.push("MaybeUninit".to_owned());
+    let val_name = interns.intern_str("value");
+    let variant_name = interns.intern_str("MaybeUninit");
 
     let mut desc = descriptor(
         maybe_uninit_ty,
@@ -11177,7 +11174,7 @@ fn pow2_unsigned_div_rem_shifts_and_masks_while_signed_keeps_div_rem() {
 
 #[test]
 fn licm_does_not_hoist_var_reassigned_before_continue_with_trailing_throw() {
-    use rcgjs_object::jsast::Stmt;
+    use mires_jsast::jsast::Stmt;
     use std::collections::HashSet;
 
     // Regression for `core$fmt$write`: a branch containing `{ w = next; continue; }` followed by
@@ -12486,6 +12483,1261 @@ fn deref_through_double_mut_ref_overwrites_pointee_in_place() {
         js.contains(".x = v.x;") && js.contains(".y = v.y;"),
         "expected inlined in-place field overwrites through rr.$b[rr.$o]:\n{js}"
     );
+}
+
+#[test]
+fn ssa_ptr_to_int_addr_diff_lowers_same_stride_and_rejects_escapes_and_effects() {
+    let mut interns = world();
+    let raw_u8 = TypeId(910);
+    let arr3_u32 = TypeId(911);
+    let raw_arr3 = TypeId(912);
+    interns.types.insert(descriptor(
+        raw_u8,
+        TypeKind::RawPointer {
+            pointee: U8,
+            mutable: false,
+        },
+        4,
+    ));
+    interns.types.insert(descriptor(
+        arr3_u32,
+        TypeKind::Array {
+            element: U32,
+            length: 3,
+        },
+        12,
+    ));
+    interns.types.insert(descriptor(
+        raw_arr3,
+        TypeKind::RawPointer {
+            pointee: arr3_u32,
+            mutable: false,
+        },
+        4,
+    ));
+    let transmute_name = interns.intern_str("transmute");
+    let wrap_sub_name = interns.intern_str("wrapping_sub");
+    let callee_link = interns.intern_str("side_effect");
+
+    // 1. Materialized (non-inline) SSA `v1 = PtrToInt(p1, 1); v2 = PtrToInt(p2, 1); Sub(v1, v2)`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(201), signature(vec![raw_u8, raw_u8], USIZE));
+        let p1 = b.param(raw_u8, NO_ORIGIN);
+        let p2 = b.param(raw_u8, NO_ORIGIN);
+        let v1 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p1,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let v2 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p2,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let diff = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: v1,
+                r: v2,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(diff)));
+        let f = b.finish();
+        // Force `v1` and `v2` to be non-inline named locals to exercise SSA lowering.
+        let mut pl = plan_of(&f, &[(0, "p1"), (1, "p2"), (2, "a1"), (3, "a2"), (4, "d")]);
+        pl.inline.clear();
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "diff_u8_mat",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.addr_diff(p1, p2)") && !js.contains("__rt.addr("),
+            "expected __rt.addr_diff(p1, p2) with zero __rt.addr:\n{js}"
+        );
+        assert!(
+            !js.contains("a1") && !js.contains("a2"),
+            "deferred PtrToInt locals must not be declared or assigned:\n{js}"
+        );
+    }
+
+    // 2. Stride == 12 with `usize -> isize` aliases -> `__rt.addr_diff(p1, p2, 12) | 0`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(202), signature(vec![raw_arr3, raw_arr3], ISIZE));
+        let p1 = b.param(raw_arr3, NO_ORIGIN);
+        let p2 = b.param(raw_arr3, NO_ORIGIN);
+        let v1 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p1,
+                from: raw_arr3,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let v1s = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: v1,
+                from: USIZE,
+                to: ISIZE,
+            },
+            ISIZE,
+            NO_ORIGIN,
+        );
+        let v2 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p2,
+                from: raw_arr3,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let v2s = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: v2,
+                from: USIZE,
+                to: ISIZE,
+            },
+            ISIZE,
+            NO_ORIGIN,
+        );
+        let diff = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: v1s,
+                r: v2s,
+                ty: ISIZE,
+            },
+            ISIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(diff)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "diff_stride_12_signed",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.addr_diff($v0, $v1, 12) | 0") && !js.contains("__rt.addr("),
+            "expected signed stride-12 __rt.addr_diff(..., 12) | 0 with zero __rt.addr:\n{js}"
+        );
+    }
+
+    // 3. `transmute` (`ptr.addr()`) + `wrapping_sub` intrinsic -> `__rt.addr_diff(p1, p2)`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(203), signature(vec![raw_u8, raw_u8], USIZE));
+        let p1 = b.param(raw_u8, NO_ORIGIN);
+        let p2 = b.param(raw_u8, NO_ORIGIN);
+        let v1 = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: transmute_name,
+                types: vec![raw_u8, USIZE],
+                args: vec![p1],
+                track_caller: CallerLocation::None,
+                fallback: None,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let v2 = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: transmute_name,
+                types: vec![raw_u8, USIZE],
+                args: vec![p2],
+                track_caller: CallerLocation::None,
+                fallback: None,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let diff = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: wrap_sub_name,
+                types: vec![USIZE],
+                args: vec![v1, v2],
+                track_caller: CallerLocation::None,
+                fallback: None,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(diff)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "diff_transmute_wrap_sub",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.addr_diff(") && !js.contains("__rt.addr("),
+            "expected transmute + wrapping_sub to lower to __rt.addr_diff:\n{js}"
+        );
+    }
+
+    // 4. Negative: `v1` has a second non-Sub use -> must keep `__rt.addr` and NOT emit `addr_diff`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(204), signature(vec![raw_u8, raw_u8], USIZE));
+        let p1 = b.param(raw_u8, NO_ORIGIN);
+        let p2 = b.param(raw_u8, NO_ORIGIN);
+        let v1 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p1,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let v2 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p2,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let diff = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: v1,
+                r: v2,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let mix = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::BitOr,
+                l: diff,
+                r: v1,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(mix)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "diff_extra_use",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.addr(") && !js.contains("__rt.addr_diff("),
+            "second non-Sub use of v1 must prevent addr_diff:\n{js}"
+        );
+    }
+
+    // 5. Negative: intervening mutating call between `v1` and `Sub` -> must keep `__rt.addr`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(205), signature(vec![raw_u8, raw_u8], USIZE));
+        let p1 = b.param(raw_u8, NO_ORIGIN);
+        let p2 = b.param(raw_u8, NO_ORIGIN);
+        let v1 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p1,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let _call = b.op(
+            e,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(999),
+                    link_name: callee_link,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            UNIT,
+            NO_ORIGIN,
+        );
+        let v2 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p2,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let diff = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: v1,
+                r: v2,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(diff)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "diff_intervening_call",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.addr(") && !js.contains("__rt.addr_diff("),
+            "intervening mutating call must prevent deferring PtrToInt into addr_diff:\n{js}"
+        );
+    }
+
+    // 6. Negative: mismatched element strides (`1` vs `4`) -> must keep `__rt.addr`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(206), signature(vec![raw_u8, RAW_I32], USIZE));
+        let p1 = b.param(raw_u8, NO_ORIGIN);
+        let p2 = b.param(RAW_I32, NO_ORIGIN);
+        let v1 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p1,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let v2 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p2,
+                from: RAW_I32,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let diff = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: v1,
+                r: v2,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(diff)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "diff_mismatched_stride",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.addr(") && !js.contains("__rt.addr_diff("),
+            "mismatched element strides must NOT emit addr_diff:\n{js}"
+        );
+    }
+}
+
+#[test]
+fn ssa_ptr_to_int_align_mask_lowers_multi_use_and_neg_and_rejects_wide_masks_or_shifts() {
+    let mut interns = world();
+    let callee_link = interns.intern_str("side_effect");
+
+    // 1. Multi-use materialized `v = PtrToInt(p_i32)` across an intervening call, masked by `& 3`
+    //    and `& 7` -> emits `ptr_align_mask(p, 4, 7)` ONCE at def(v) with zero `__rt.addr(`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(211), signature(vec![RAW_I32], USIZE));
+        let p = b.param(RAW_I32, NO_ORIGIN);
+        let v = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p,
+                from: RAW_I32,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let _call = b.op(
+            e,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(999),
+                    link_name: callee_link,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            UNIT,
+            NO_ORIGIN,
+        );
+        let m3 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let m7 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let r1 = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: v,
+                r: m3,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let r2 = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: v,
+                r: m7,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let sum = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: r1,
+                r: r2,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(sum)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "align_multi_use",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.ptr_align_mask($v0, 4, 7)")
+                && js.contains("& 3")
+                && !js.contains("& 7")
+                && !js.contains("__rt.addr("),
+            "multi-use align mask must emit ptr_align_mask($v0, 4, 7) with zero __rt.addr:\n{js}"
+        );
+    }
+
+    // 2. `align_offset(16)` pattern `(-v) & 15` -> emits `ptr_align_mask(..., 15)` with zero `__rt.addr`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(212), signature(vec![RAW_I32], USIZE));
+        let p = b.param(RAW_I32, NO_ORIGIN);
+        let v = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p,
+                from: RAW_I32,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let neg = b.op(
+            e,
+            OpKind::Unary {
+                op: UnaryOp::Neg,
+                v,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let m15 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let res = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: neg,
+                r: m15,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(res)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "align_offset_neg",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.ptr_align_mask($v0, 4, 15)") && !js.contains("__rt.addr("),
+            "(-v) & 15 must emit ptr_align_mask(..., 15) with zero __rt.addr:\n{js}"
+        );
+    }
+
+    // 3. Negative: shift `v >>> 1` (`core::fmt::Arguments` tag bit) MUST keep `__rt.addr`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(213), signature(vec![RAW_I32], USIZE));
+        let p = b.param(RAW_I32, NO_ORIGIN);
+        let v = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p,
+                from: RAW_I32,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let shifted = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Shr,
+                l: v,
+                r: one,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(shifted)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "addr_shift_kept",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.addr(") && !js.contains("__rt.ptr_align_mask("),
+            "v >>> 1 must keep __rt.addr:\n{js}"
+        );
+    }
+}
+
+#[test]
+fn ssa_ptr_to_int_zero_eq_lowers_materialized_null_and_non_16_const_and_rejects_mixed_uses() {
+    let mut interns = world();
+    let raw_u8 = TypeId(920);
+    interns.types.insert(descriptor(
+        raw_u8,
+        TypeKind::RawPointer {
+            pointee: U8,
+            mutable: false,
+        },
+        4,
+    ));
+    let callee_link = interns.intern_str("side_effect");
+
+    // 1. Materialized `v = PtrToInt(p_i32)` + `Copy` alias compared against `0` -> `__rt.ptr_is_null(p, 4)`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(221), signature(vec![RAW_I32], BOOL));
+        let p = b.param(RAW_I32, NO_ORIGIN);
+        let v = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p,
+                from: RAW_I32,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let alias = b.op(e, OpKind::Copy(v), USIZE, NO_ORIGIN);
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let eq = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: alias,
+                r: zero,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(eq)));
+        let f = b.finish();
+        let mut pl = plan_of(&f, &[(0, "p"), (1, "a"), (2, "a2"), (3, "z"), (4, "r")]);
+        pl.inline.clear();
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "zero_eq_mat",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.ptr_is_null(p, 4)") && !js.contains("__rt.addr("),
+            "materialized null check must lower to __rt.ptr_is_null(p, 4):\n{js}"
+        );
+    }
+
+    // 2. Materialized `v = PtrToInt(p_u8)` compared against `u32::MAX` -> guarded `ptr_align_mask`
+    //    without eager `a = __rt.addr(p, 1)`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(222), signature(vec![raw_u8], BOOL));
+        let p = b.param(raw_u8, NO_ORIGIN);
+        let v = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let umax = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(u32::MAX),
+                bytes: 4,
+            }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let eq = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: v,
+                r: umax,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(eq)));
+        let f = b.finish();
+        let mut pl = plan_of(&f, &[(0, "p"), (1, "a"), (2, "c"), (3, "r")]);
+        pl.inline.clear();
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "dangling_max_eq",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.ptr_align_mask(p, 1, 15) === 15") && !js.contains("a = __rt.addr("),
+            "non-16-aligned constant check must use guarded ptr_align_mask without eager addr:\n{js}"
+        );
+    }
+
+    // 3. Negative: `v` used in BOTH `Eq(v, 0)` and `Shr(v, 1)` -> must keep eager `__rt.addr`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(223), signature(vec![raw_u8], USIZE));
+        let p = b.param(raw_u8, NO_ORIGIN);
+        let v = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let is_zero = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: v,
+                r: zero,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let flag_u = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: is_zero,
+                from: BOOL,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let shifted = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Shr,
+                l: v,
+                r: one,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::BitOr,
+                l: shifted,
+                r: flag_u,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "mixed_zero_and_shift",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.addr(") && !js.contains("__rt.ptr_is_null("),
+            "mixed Eq(v, 0) + Shr(v, 1) must NOT emit ptr_is_null:\n{js}"
+        );
+    }
+
+    // 4. Negative: intervening call between `PtrToInt` and `Eq(v, 0)` -> must keep eager `__rt.addr`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(224), signature(vec![raw_u8], BOOL));
+        let p = b.param(raw_u8, NO_ORIGIN);
+        let v = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: p,
+                from: raw_u8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let _call = b.op(
+            e,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(999),
+                    link_name: callee_link,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            UNIT,
+            NO_ORIGIN,
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let eq = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: v,
+                r: zero,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(eq)));
+        let f = b.finish();
+        let pl = super::super::fuse::plan(&f, None, &interns.types, &interns, &Opts::default());
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let js = lower_with(
+            &interns,
+            "zero_eq_intervening_call",
+            &body,
+            &f,
+            &pl,
+            straight(&f),
+            super::host::EMPTY_ITEMS,
+            &super::unsize::EMPTY_VTABLES,
+        );
+        assert!(
+            js.contains("__rt.addr(") && !js.contains("__rt.ptr_is_null("),
+            "intervening mutating call must prevent deferring zero-eq into ptr_is_null:\n{js}"
+        );
+    }
+}
+
+#[test]
+fn smi_range_demotion_uses_bitor_zero_for_bounded_loops_and_keeps_ushr_for_unbounded() {
+    let mut interns = world();
+    let slice_u8 = TypeId(930);
+    let ref_slice_u8 = TypeId(931);
+    interns
+        .types
+        .insert(descriptor(slice_u8, TypeKind::Slice(U8), 0));
+    interns.types.insert(pointer(
+        ref_slice_u8,
+        slice_u8,
+        PointerForm::FatSlice,
+        false,
+    ));
+
+    let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        ..Opts::default()
+    };
+    let lower_with_opts = |name: &str, f: &Func, opts: &Opts| -> String {
+        let pl = super::super::fuse::plan(f, None, &interns.types, &interns, opts);
+        let region = super::super::structure::structure(f, &pl, &interns.types, false)
+            .expect("region")
+            .region;
+        let js_name = JsName::new(name.to_owned());
+        let sum = summary(&[]);
+        let body = body_of(fn_body_kind(), f.sig.clone());
+        let items = super::host::ItemIndex::new();
+        let vtables = super::unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &sum,
+            body: &body,
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts,
+            items: &items,
+            drop_glue: super::host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            spills: &[],
+            abi: None,
+            final_lowering: false,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            bigints: None,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            heap: None,
+            nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
+            track_panic_unwind: false,
+        };
+        jsast::stmt_to_string(&function::lower(&input, f, &pl, region).expect("lower").decl)
+    };
+
+    // 1. Counted loop bounded by slice length (`<= isize::MAX = i32::MAX`):
+    //    `i + 1` and `len - i` demote `>>> 0` -> `| 0` under optimization, and stay `>>> 0` unopt.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(231), signature(vec![ref_slice_u8], USIZE));
+        let s = b.param(ref_slice_u8, NO_ORIGIN);
+        let len = b.op(
+            e,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: s,
+                ty: ref_slice_u8,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let hdr = b.block();
+        let i_param = b.block_param(hdr, USIZE, NO_ORIGIN);
+        let acc_param = b.block_param(hdr, USIZE, NO_ORIGIN);
+        let body_blk = b.block();
+        let exit = b.block();
+
+        b.terminate(e, RTerm::Goto(hdr, vec![zero, zero]));
+        let cond = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i_param,
+                r: len,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![(0, exit, Vec::new())],
+                default: (body_blk, Vec::new()),
+            },
+        );
+        let one = b.op(
+            body_blk,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        // `rem = len - i` is proven in `[1, i32::MAX]` by dominating `i < len`.
+        let rem = b.op(
+            body_blk,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: len,
+                r: i_param,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        // `next_acc = acc + rem` is UNBOUNDED (can wrap past `2^31`) -> must keep `>>> 0`!
+        let next_acc = b.op(
+            body_blk,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc_param,
+                r: rem,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        // `next_i = i + 1` is proven in `[1, i32::MAX]` by dominating `i < len` -> emits `| 0`!
+        let next_i = b.op(
+            body_blk,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i_param,
+                r: one,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(body_blk, RTerm::Goto(hdr, vec![next_i, next_acc]));
+        b.terminate(exit, RTerm::Return(Some(acc_param)));
+        let f = b.finish();
+
+        let smi_set = crate::opt::range::nonneg_i31_u32_values(&f, &interns.types, &interns);
+        assert!(
+            smi_set.contains(&next_i),
+            "next_i must be proven [0, i32::MAX]"
+        );
+        assert!(
+            smi_set.contains(&rem),
+            "len - i under i < len must be proven [0, i32::MAX]"
+        );
+        assert!(
+            !smi_set.contains(&next_acc),
+            "unbounded loop accumulator must NOT be proven [0, i32::MAX]"
+        );
+
+        let js_opt = lower_with_opts("counted_loop_smi", &f, &speed_opts);
+        assert!(
+            js_opt.contains("+ 1 | 0"),
+            "counted loop step must demote to `| 0` under optimization:\n{js_opt}"
+        );
+        assert!(
+            js_opt.contains("- ") && js_opt.contains(" | 0"),
+            "bounded `len - i` must demote to `| 0` under optimization:\n{js_opt}"
+        );
+        assert!(
+            js_opt.contains(">>> 0"),
+            "unbounded accumulator must keep `>>> 0`:\n{js_opt}"
+        );
+
+        let js_unopt = lower_with_opts("counted_loop_unopt", &f, &Opts::default());
+        assert!(
+            js_unopt.contains("+ 1 >>> 0"),
+            "unoptimized mode must preserve `>>> 0`:\n{js_unopt}"
+        );
+    }
+
+    // 2. Right-shift `x >> 1` emits bare `x >>> 1` (no `>>> 0`, no redundant `| 0`), while
+    //    unbounded `u32` wrapping add/sub/hash/or-high-bit keep `>>> 0`.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(232), signature(vec![U32, U32], U32));
+        let x = b.param(U32, NO_ORIGIN);
+        let y = b.param(U32, NO_ORIGIN);
+        let c1 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let half = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Shr,
+                l: x,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let fnv_prime = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16_777_619,
+                bytes: 4,
+            }),
+            U32,
+            NO_ORIGIN,
+        );
+        let hash = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Mul,
+                l: y,
+                r: fnv_prime,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let diff = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: half,
+                r: hash,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(diff)));
+        let f = b.finish();
+
+        let js = lower_with_opts("shift_and_hash", &f, &speed_opts);
+        assert!(
+            js.contains("$v0 >>> 1")
+                && !js.contains("($v0 >>> 1) | 0")
+                && !js.contains("($v0 >>> 1) >>> 0"),
+            "x >> 1 must emit bare `>>> 1` with no redundant `| 0` or `>>> 0`:\n{js}"
+        );
+        assert!(
+            js.contains(">>> 0"),
+            "unbounded wrapping mul/sub must keep `>>> 0`:\n{js}"
+        );
+    }
+
+    // 3. `0x7fff_ffff + 1` overflows `i32::MAX` (`0x8000_0000`) -> MUST NOT be in Smi set.
+    {
+        let e = FuncBuilder::ENTRY;
+        let mut b = FuncBuilder::new(item(233), signature(vec![U32], U32));
+        let x = b.param(U32, NO_ORIGIN);
+        let hi_bit = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0x8000_0000,
+                bytes: 4,
+            }),
+            U32,
+            NO_ORIGIN,
+        );
+        let ored = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::BitOr,
+                l: x,
+                r: hi_bit,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(ored)));
+        let f = b.finish();
+        let smi_set = crate::opt::range::nonneg_i31_u32_values(&f, &interns.types, &interns);
+        assert!(
+            !smi_set.contains(&ored),
+            "x | 0x8000_0000 can be >= 2^31 and must NOT be in smi_set"
+        );
+        let js = lower_with_opts("or_hi_bit", &f, &speed_opts);
+        assert!(
+            js.contains(">>> 0"),
+            "x | 0x8000_0000 must keep `>>> 0`:\n{js}"
+        );
+    }
 }
 
 mod invoke;

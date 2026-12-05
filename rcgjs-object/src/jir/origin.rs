@@ -14,6 +14,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::index_vec::Idx;
+
 use super::interns::StrId;
 
 /// An index into [`OriginTable::origins`].
@@ -23,6 +25,16 @@ pub struct OriginId(pub u32);
 /// An index into [`super::interns::Interns::source_facts`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SourceFactId(pub u32);
+
+impl Idx for SourceFactId {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("SourceFactId overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// How a call, intrinsic, or assert supplies a `#[track_caller]` `Location`.
 #[derive(

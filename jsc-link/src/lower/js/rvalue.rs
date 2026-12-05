@@ -3,16 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::evaluation::OperandEvaluation;
+use mires_jir_ssa::repr::{Func, OpKind, ValueId};
+use mires_jsast::evaluation::OperandEvaluation;
+use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::repr::{Func, OpKind, ValueId};
 use rcgjs_object::jir::semantic::{BinaryOp, CastKind, UnaryOp};
 use rcgjs_object::jir::types::{
     EnumRepr, FieldKey, IntRepr, NominalForm, TypeId, TypeKind, TypeTable,
 };
-use rcgjs_object::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
-use rcgjs_object::ptr;
 
 use super::call::Lowered;
 use super::value::{self, mask, mask_ty, TAG};
@@ -257,11 +257,11 @@ pub(super) fn int32_only_values(
     // Values returned, thrown, or switched on escape to non-bit-rep-only consumers.
     for block in &func.blocks {
         match &block.term {
-            rcgjs_object::jir::repr::RTerm::Return(Some(v))
-            | rcgjs_object::jir::repr::RTerm::Throw(Some(v)) => {
+            mires_jir_ssa::repr::RTerm::Return(Some(v))
+            | mires_jir_ssa::repr::RTerm::Throw(Some(v)) => {
                 set.remove(v);
             }
-            rcgjs_object::jir::repr::RTerm::Switch { scrut, .. } => {
+            mires_jir_ssa::repr::RTerm::Switch { scrut, .. } => {
                 set.remove(scrut);
             }
             _ => {}
@@ -538,7 +538,7 @@ impl StrictI32Ctx<'_> {
         let Some((bi, oi)) = self.defs.get(v).copied().flatten() else {
             return false;
         };
-        self.func.blocks[rcgjs_object::jir::repr::RBlockId(bi)]
+        self.func.blocks[mires_jir_ssa::repr::RBlockId(bi)]
             .op(oi as usize)
             .is_some_and(|op| {
                 matches!(
@@ -624,13 +624,13 @@ fn collect_smi_field_sources(
 
     for block in &func.blocks {
         match &block.term {
-            rcgjs_object::jir::repr::RTerm::Return(Some(v))
-            | rcgjs_object::jir::repr::RTerm::Throw(Some(v)) => {
+            mires_jir_ssa::repr::RTerm::Return(Some(v))
+            | mires_jir_ssa::repr::RTerm::Throw(Some(v)) => {
                 set.remove(v);
             }
             // Allow single-target equality branches (`if z === 4294967295` -> `if z === -1`);
             // multi-target switches may fold into range tests (`Test::Lt`/`InRange`).
-            rcgjs_object::jir::repr::RTerm::Switch { scrut, cases, .. } if cases.len() != 1 => {
+            mires_jir_ssa::repr::RTerm::Switch { scrut, cases, .. } if cases.len() != 1 => {
                 set.remove(scrut);
             }
             _ => {}
@@ -680,7 +680,7 @@ fn prune_strict_i32_producers(
 /// Whether `op`'s use of `u` operates soundly on a strictly normalized signed `Int32`.
 fn strict_i32_op_consumer_ok(
     ctx: &StrictI32Ctx<'_>,
-    op: &rcgjs_object::jir::repr::Op,
+    op: &mires_jir_ssa::repr::Op,
     u: ValueId,
     set: &BTreeSet<ValueId>,
 ) -> bool {
@@ -859,26 +859,18 @@ pub struct BinaryArgs {
     pub lhs: Expr,
     pub rhs: Expr,
     pub int32_only: bool,
+    pub smi_i31: bool,
 }
 
 impl<'a> JsCx<'a> {
     /// `l op r` at operand type `ty` (`rvalue.rs::codegen_rvalue`, `BinaryOp` arm).
     pub fn binary(&mut self, args: BinaryArgs) -> Res<Expr> {
-        let BinaryArgs {
-            op,
-            ty,
-            rhs_ty,
-            result_ty,
-            lhs,
-            rhs,
-            int32_only,
-        } = args;
-        match op {
-            BinaryOp::Cmp => self.three_way(ty, result_ty, lhs, rhs),
+        match args.op {
+            BinaryOp::Cmp => self.three_way(args.ty, args.result_ty, args.lhs, args.rhs),
             BinaryOp::AddWithOverflow | BinaryOp::SubWithOverflow | BinaryOp::MulWithOverflow => {
-                self.with_overflow(op, ty, lhs, rhs)
+                self.with_overflow(args.op, args.ty, args.lhs, args.rhs)
             }
-            _ => self.binop(op, ty, rhs_ty, lhs, rhs, int32_only),
+            _ => self.binop(args),
         }
     }
 
@@ -918,7 +910,7 @@ impl<'a> JsCx<'a> {
             return Err(decline(OpClass::Rvalue, "Cmp on a non-integer operand"));
         }
         let (less, equal, greater) = self.ordering_variants(ordering_ty)?;
-        Ok(rcgjs_object::evaluation::three_way(
+        Ok(mires_jsast::evaluation::three_way(
             lhs, rhs, less, equal, greater,
         ))
     }
@@ -1214,34 +1206,22 @@ impl<'a> JsCx<'a> {
     }
 
     /// Every other binary operator (`rvalue.rs::codegen_binop`).
-    fn binop(
-        &mut self,
-        op: BinaryOp,
-        ty: TypeId,
-        rhs_ty: TypeId,
-        lhs: Expr,
-        rhs: Expr,
-        int32_only: bool,
-    ) -> Res<Expr> {
+    fn binop(&mut self, args: BinaryArgs) -> Res<Expr> {
+        let BinaryArgs {
+            op,
+            ty,
+            rhs_ty,
+            lhs,
+            rhs,
+            int32_only,
+            smi_i31,
+            ..
+        } = args;
         let table = self.table;
         let compare = |js_op: JsBinOp| jsast::binary(js_op, lhs.clone(), rhs.clone());
 
         if value::is_pointer(table, ty) {
-            let pointee = value::pointee_of(table, ty).unwrap_or(ty);
-            let ptr_op = |js_op: JsBinOp| self.ptr_cmp(ty, js_op, lhs.clone(), rhs.clone());
-            return match op {
-                BinaryOp::Offset => Ok(self.ptr_add(pointee, lhs, rhs)),
-                BinaryOp::Eq => Ok(self.ptr_eq(ty, lhs, rhs)),
-                BinaryOp::Ne => Ok(jsast::not(self.ptr_eq(ty, lhs, rhs))),
-                BinaryOp::Lt => Ok(ptr_op(JsBinOp::Lt)),
-                BinaryOp::Le => Ok(ptr_op(JsBinOp::Le)),
-                BinaryOp::Gt => Ok(ptr_op(JsBinOp::Gt)),
-                BinaryOp::Ge => Ok(ptr_op(JsBinOp::Ge)),
-                _ => Err(decline(
-                    OpClass::Rvalue,
-                    format!("`{op:?}` on a pointer operand"),
-                )),
-            };
+            return self.pointer_binop(op, ty, lhs, rhs);
         }
 
         match op {
@@ -1272,12 +1252,12 @@ impl<'a> JsCx<'a> {
 
         if value::is_bool(table, ty) {
             return match op {
-                BinaryOp::BitAnd => Ok(rcgjs_object::evaluation::eager_boolean(
+                BinaryOp::BitAnd => Ok(mires_jsast::evaluation::eager_boolean(
                     JsBinOp::BitAnd,
                     lhs,
                     rhs,
                 )),
-                BinaryOp::BitOr => Ok(rcgjs_object::evaluation::eager_boolean(
+                BinaryOp::BitOr => Ok(mires_jsast::evaluation::eager_boolean(
                     JsBinOp::BitOr,
                     lhs,
                     rhs,
@@ -1312,11 +1292,12 @@ impl<'a> JsCx<'a> {
             ));
         };
         let repr = table.int_repr(ty);
-        let mask_signed = if int32_only && repr == IntRepr::Number && !signed && bits == 32 {
-            true
-        } else {
-            signed
-        };
+        let mask_signed =
+            if (int32_only || smi_i31) && repr == IntRepr::Number && !signed && bits == 32 {
+                true
+            } else {
+                signed
+            };
         let mask = |value: Expr| mask(repr, mask_signed, bits, value);
         let strip32 = |e: Expr| {
             if repr == IntRepr::Number && bits <= 32 {
@@ -1468,8 +1449,11 @@ impl<'a> JsCx<'a> {
                 let shifted = jsast::binary(js_op, lhs, shift_amount(rhs));
                 // Every unsigned BigInt value is already normalized to `[0, 2^bits)` and the
                 // masked shift amount is non-negative, so `lhs >> k` remains in `[0, 2^bits)`
-                // without an outer `BigInt.asUintN(bits, ...)`.
-                if self.opts.is_optimized() && repr == IntRepr::BigInt && !signed {
+                // without an outer `BigInt.asUintN(bits, ...)`. Likewise, an unsigned 32-bit
+                // `lhs >>> shift` proven in `[0, i32::MAX]` needs neither `>>> 0` nor `| 0`.
+                if (repr == IntRepr::Number && !signed && bits == 32 && smi_i31)
+                    || (self.opts.is_optimized() && repr == IntRepr::BigInt && !signed)
+                {
                     shifted
                 } else {
                     mask(shifted)
@@ -1482,6 +1466,25 @@ impl<'a> JsCx<'a> {
                 ))
             }
         })
+    }
+
+    /// Binary operators on pointer operands (`Offset`, equality, relational comparisons).
+    fn pointer_binop(&mut self, op: BinaryOp, ty: TypeId, lhs: Expr, rhs: Expr) -> Res<Expr> {
+        let pointee = value::pointee_of(self.table, ty).unwrap_or(ty);
+        let ptr_op = |js_op: JsBinOp| self.ptr_cmp(ty, js_op, lhs.clone(), rhs.clone());
+        match op {
+            BinaryOp::Offset => Ok(self.ptr_add(pointee, lhs, rhs)),
+            BinaryOp::Eq => Ok(self.ptr_eq(ty, lhs, rhs)),
+            BinaryOp::Ne => Ok(jsast::not(self.ptr_eq(ty, lhs, rhs))),
+            BinaryOp::Lt => Ok(ptr_op(JsBinOp::Lt)),
+            BinaryOp::Le => Ok(ptr_op(JsBinOp::Le)),
+            BinaryOp::Gt => Ok(ptr_op(JsBinOp::Gt)),
+            BinaryOp::Ge => Ok(ptr_op(JsBinOp::Ge)),
+            _ => Err(decline(
+                OpClass::Rvalue,
+                format!("`{op:?}` on a pointer operand"),
+            )),
+        }
     }
 
     /// Resolves an exact unsigned `<= 32`-bit constant from an already-lowered RHS expression,
@@ -1596,20 +1599,21 @@ impl<'a> JsCx<'a> {
         to_ty: TypeId,
         value: Expr,
     ) -> Res<Expr> {
-        self.cast_with_int32_only(kind, from_ty, to_ty, value, false)
+        self.cast_with_flags(kind, from_ty, to_ty, value, false, false)
     }
 
-    pub fn cast_with_int32_only(
+    pub fn cast_with_flags(
         &mut self,
         kind: CastKind,
         from_ty: TypeId,
         to_ty: TypeId,
         value: Expr,
         int32_only: bool,
+        smi_i31: bool,
     ) -> Res<Expr> {
         let table = self.table;
         match kind {
-            CastKind::IntToInt => self.int_to_int(from_ty, to_ty, value, int32_only),
+            CastKind::IntToInt => self.int_to_int(from_ty, to_ty, value, int32_only, smi_i31),
             CastKind::FloatToInt => self.float_to_int(to_ty, value),
             CastKind::IntToFloat => {
                 if table.int_repr(from_ty) == IntRepr::BigInt
@@ -2292,6 +2296,7 @@ impl<'a> JsCx<'a> {
         to_ty: TypeId,
         value: Expr,
         int32_only: bool,
+        smi_i31: bool,
     ) -> Res<Expr> {
         let table = self.table;
         if value::is_char(table, to_ty) {
@@ -2326,7 +2331,7 @@ impl<'a> JsCx<'a> {
                         return Ok(value);
                     }
                 }
-                if int32_only && !signed && bits == 32 {
+                if (int32_only || smi_i31) && !signed && bits == 32 {
                     value::simplify_i32_wrap(value)
                 } else {
                     mask_ty(table, to_ty, value)
@@ -3089,7 +3094,7 @@ impl<'a> JsCx<'a> {
         if seeds.is_empty() {
             return false;
         }
-        let mut uses: Vec<Vec<Option<&rcgjs_object::jir::repr::Op>>> =
+        let mut uses: Vec<Vec<Option<&mires_jir_ssa::repr::Op>>> =
             (0..self.func.values.len()).map(|_| Vec::new()).collect();
         for block in &self.func.blocks {
             for op in block.all_ops() {
@@ -3773,8 +3778,8 @@ mod tests {
         use crate::lower::js::ItemSummary;
         use crate::lower::plan::Plan;
         use crate::opts::{Opts, Profile};
+        use mires_jir_ssa::repr::{Func, RBlock, RBlockId, RTerm};
         use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
-        use rcgjs_object::jir::repr::{Func, RBlock, RBlockId, RTerm};
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
         use rcgjs_object::jir::ItemClass;
         use rcgjs_object::object::BlobRef;
@@ -3949,7 +3954,7 @@ mod tests {
 
         // `bool as u8` under optimized mode emits ternary `cond ? 1 : 0` (no oddball `| 0`).
         let bool_cast = cx
-            .int_to_int(t_bool, t_u8, jsast::id("flag"), false)
+            .int_to_int(t_bool, t_u8, jsast::id("flag"), false, false)
             .unwrap();
         assert_eq!(jsast::expr_to_string(&bool_cast), "flag ? 1 : 0");
 
@@ -4029,9 +4034,9 @@ mod tests {
         use crate::lower::js::{host, unsize, ItemSummary};
         use crate::lower::{LowerInput, NestedClone};
         use crate::opts::{Opts, Profile};
+        use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RBlockId, RTerm, ValueDef};
         use rcgjs_object::item::{Availability, ItemKind, JsName, Linkage, SemanticKey};
         use rcgjs_object::jir::origin::OriginId;
-        use rcgjs_object::jir::repr::{Carrier, Func, Op, RBlock, RBlockId, RTerm, ValueDef};
         use rcgjs_object::jir::semantic::{
             AbiSignature, Body, BodyKind, BodySemantic, ItemId, Signature,
         };
@@ -4308,11 +4313,11 @@ mod tests {
         use crate::lower::js::{host, unsize, ItemSummary};
         use crate::lower::{LowerInput, NestedClone};
         use crate::opts::{Opts, Profile};
-        use rcgjs_object::item::{Availability, ItemKind, JsName, Linkage, SemanticKey};
-        use rcgjs_object::jir::origin::OriginId;
-        use rcgjs_object::jir::repr::{
+        use mires_jir_ssa::repr::{
             Carrier, Func, Op, Proj, RBlock, RBlockId, RTerm, Root, ValueDef,
         };
+        use rcgjs_object::item::{Availability, ItemKind, JsName, Linkage, SemanticKey};
+        use rcgjs_object::jir::origin::OriginId;
         use rcgjs_object::jir::semantic::{
             AbiSignature, Body, BodyKind, BodySemantic, ConstTree, ItemId, Signature,
         };
@@ -4718,9 +4723,9 @@ mod tests {
         use crate::lower::js::{host, unsize, ItemSummary};
         use crate::lower::{LowerInput, NestedClone};
         use crate::opts::{Opts, Profile};
+        use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RBlockId, RTerm, ValueDef};
         use rcgjs_object::item::{Availability, ItemKind, JsName, Linkage, SemanticKey};
         use rcgjs_object::jir::origin::OriginId;
-        use rcgjs_object::jir::repr::{Carrier, Func, Op, RBlock, RBlockId, RTerm, ValueDef};
         use rcgjs_object::jir::semantic::{
             AbiSignature, Body, BodyKind, BodySemantic, ConstTree, ItemId, Signature,
         };
@@ -4887,8 +4892,8 @@ mod tests {
     fn empty_slice_fatten_eliminates_fallback_and_hoists_shared_const() {
         use crate::lower::js::{host, ItemSummary, Plan, ProgramPlans};
         use crate::opts::{Opts, Profile};
+        use mires_jir_ssa::repr::{Func, RBlock, RBlockId, RTerm};
         use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
-        use rcgjs_object::jir::repr::{Func, RBlock, RBlockId, RTerm};
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
         use rcgjs_object::jir::ItemClass;
         use rcgjs_object::object::BlobRef;
@@ -5109,8 +5114,8 @@ mod tests {
     fn u128_shift_folds_const_amount_and_omits_redundant_shr_mask() {
         use crate::lower::js::{ItemSummary, Plan};
         use crate::opts::{EcmaTarget, Opts, Profile};
+        use mires_jir_ssa::repr::{Func, RBlock, RBlockId, RTerm};
         use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
-        use rcgjs_object::jir::repr::{Func, RBlock, RBlockId, RTerm};
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
         use rcgjs_object::jir::ItemClass;
         use rcgjs_object::object::BlobRef;
@@ -5202,6 +5207,7 @@ mod tests {
             lhs: jsast::id("a"),
             rhs,
             int32_only: false,
+            smi_i31: false,
         };
         let u128_shr_const = cx
             .binary(mk_shift(BinaryOp::Shr, t_u128, jsast::num(64)))

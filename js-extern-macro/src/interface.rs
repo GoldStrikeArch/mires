@@ -10,12 +10,24 @@ use syn::{
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
     spanned::Spanned,
-    Attribute, Field, Fields, GenericArgument, GenericParam, Generics, Ident, Item, LitStr, Path,
-    PathArguments, Token, Type, TypePath, Visibility, WhereClause, WherePredicate,
+    Attribute, Field, Fields, GenericArgument, GenericParam, Generics, Ident, Item, Path,
+    PathArguments, Token, Type, TypePath, Visibility,
 };
 
-use crate::export::{rt_support_path, unwrap_type_group};
+use crate::attr_common::{
+    check_existing_clone_copy, check_existing_repr, emit_extends_impls, parse_extends_arg,
+    parse_rename_rule, parse_required_str, parse_ts_attr, push_extends_bases, reject_flag_value,
+    resolve_js_name, rt_support_path, set_once, strip_raw_ident, try_parse_crate_attr,
+    unwrap_type_parens, validate_and_set_ts, where_clause_with_predicate, ExtendsAttrSyntax,
+    ExtendsFromStyle, TsEmptyPolicy,
+};
 use crate::is_js_ident;
+
+const INTERFACE_EXTENDS_SYNTAX: ExtendsAttrSyntax = ExtendsAttrSyntax {
+    attr_name: "js_interface",
+    example_single: "BaseProps",
+    example_multi: "BaseA, BaseB",
+};
 
 /// Arguments parsed from `#[js_interface(..)]`.
 struct InterfaceAttr {
@@ -35,121 +47,35 @@ enum InterfaceEntry {
     Crate(Span, Path),
 }
 
-/// Parses a single base type path inside `extends = <TypePath>` or `extends(<TypePath>, ..)`.
-fn parse_extends_base(input: ParseStream<'_>, fallback_span: Span) -> syn::Result<TypePath> {
-    if input.is_empty() || input.peek(Token![,]) {
-        return Err(syn::Error::new(
-            fallback_span,
-            "expected a Rust type path in `extends`, e.g. `#[js_interface(extends = BaseProps)]`",
-        ));
-    }
-    if input.peek(LitStr) {
-        let lit: LitStr = input.parse()?;
-        return Err(syn::Error::new(
-            lit.span(),
-            "`extends` expects a Rust type path, not a string literal, \
-             e.g. `#[js_interface(extends = BaseProps)]`",
-        ));
-    }
-    let base: TypePath = input.parse()?;
-    Ok(base)
-}
-
-/// Parses the value following `extends` in `#[js_interface(..)]`.
-fn parse_extends_arg(key_span: Span, input: ParseStream<'_>) -> syn::Result<Vec<TypePath>> {
-    if input.peek(Token![=]) {
-        let eq = input.parse::<Token![=]>()?;
-        if input.peek(syn::token::Paren) {
-            let content;
-            let paren = syn::parenthesized!(content in input);
-            return Err(syn::Error::new(
-                paren.span.join(),
-                "use `extends(Base1, Base2)` without `=` for multiple base types",
-            ));
-        }
-        let base = parse_extends_base(input, eq.span())?;
-        Ok(vec![base])
-    } else if input.peek(syn::token::Paren) {
-        let content;
-        let paren = syn::parenthesized!(content in input);
-        let mut bases = Vec::new();
-        while !content.is_empty() {
-            bases.push(parse_extends_base(&content, paren.span.join())?);
-            if content.is_empty() {
-                break;
-            }
-            content.parse::<Token![,]>()?;
-        }
-        if bases.is_empty() {
-            return Err(syn::Error::new(
-                paren.span.join(),
-                "`extends(..)` in `#[js_interface(..)]` requires at least one base type, \
-                 e.g. `#[js_interface(extends(BaseA, BaseB))]`",
-            ));
-        }
-        Ok(bases)
-    } else {
-        Err(syn::Error::new(
-            key_span,
-            "`extends` in `#[js_interface(..)]` requires a base type or parenthesized \
-             list, e.g. `#[js_interface(extends = BaseProps)]` or \
-             `#[js_interface(extends(BaseA, BaseB))]`",
-        ))
-    }
-}
-
 impl Parse for InterfaceEntry {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(Token![crate]) {
-            let kw = input.parse::<Token![crate]>()?;
-            if !input.peek(Token![=]) {
-                return Err(syn::Error::new(
-                    kw.span(),
-                    "`crate` in `#[js_interface(..)]` requires a crate path, \
-                     e.g. `#[js_interface(crate = mires_js)]`",
-                ));
-            }
-            input.parse::<Token![=]>()?;
-            let path: Path = input.parse()?;
-            return Ok(Self::Crate(kw.span(), path));
+        if let Some((span, path)) = try_parse_crate_attr(input, "js_interface")? {
+            return Ok(Self::Crate(span, path));
         }
 
         let key: Ident = input.parse()?;
         match key.to_string().as_str() {
             "ts" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`ts` in `#[js_interface(..)]` requires a TypeScript type string, \
-                         e.g. `#[js_interface(ts = \"CounterProps\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
-                Ok(Self::Ts(lit.span(), lit.value()))
+                let (span, value) =
+                    parse_ts_attr(key.span(), input, "js_interface", "CounterProps")?;
+                Ok(Self::Ts(span, value))
             }
             "rename_all" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`rename_all` in `#[js_interface(..)]` requires a convention string, \
-                         e.g. `#[js_interface(rename_all = \"camelCase\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
+                let lit = parse_required_str(
+                    key.span(),
+                    input,
+                    "`rename_all` in `#[js_interface(..)]` requires a convention string, \
+                     e.g. `#[js_interface(rename_all = \"camelCase\")]`",
+                )?;
                 Ok(Self::RenameAll(lit.span(), lit.value()))
             }
             "mutable" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`mutable` in `#[js_interface(..)]` takes no value",
-                    ));
-                }
+                reject_flag_value(key.span(), input, "mutable", Some("js_interface"))?;
                 Ok(Self::Mutable(key.span()))
             }
-            "extends" => parse_extends_arg(key.span(), input).map(Self::Extends),
+            "extends" => {
+                parse_extends_arg(key.span(), input, INTERFACE_EXTENDS_SYNTAX).map(Self::Extends)
+            }
             other => Err(syn::Error::new(
                 key.span(),
                 format!(
@@ -166,29 +92,22 @@ impl Parse for InterfaceAttr {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut ts = None;
         let mut rename_all = None;
-        let mut mutable = false;
+        let mut mutable = None;
         let mut extends = Vec::new();
         let mut seen_extends = Vec::<String>::new();
         let mut crate_path = None;
 
         for entry in Punctuated::<InterfaceEntry, Token![,]>::parse_terminated(input)? {
             match entry {
-                InterfaceEntry::Ts(span, value) => {
-                    if ts.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `ts` in `#[js_interface(..)]`",
-                        ));
-                    }
-                    if value.trim().is_empty() {
-                        return Err(syn::Error::new(
-                            span,
-                            "`ts` in `#[js_interface(ts = \"..\")]` must not be empty; omit `ts` \
-                             to synthesize an inline TypeScript interface",
-                        ));
-                    }
-                    ts = Some(value);
-                }
+                InterfaceEntry::Ts(span, value) => validate_and_set_ts(
+                    &mut ts,
+                    span,
+                    value,
+                    "js_interface",
+                    TsEmptyPolicy::RejectEmpty {
+                        omit_hint: "omit `ts` to synthesize an inline TypeScript interface",
+                    },
+                )?,
                 InterfaceEntry::RenameAll(span, value) => {
                     if rename_all.is_some() {
                         return Err(syn::Error::new(
@@ -196,48 +115,16 @@ impl Parse for InterfaceAttr {
                             "duplicate `rename_all` in `#[js_interface(..)]`",
                         ));
                     }
-                    let parsed = RenameRule::parse(&value).ok_or_else(|| {
-                        syn::Error::new(
-                            span,
-                            format!(
-                                "unknown `rename_all` convention `{value}`; expected \
-                                 `\"camelCase\"`, `\"snake_case\"`, `\"PascalCase\"`, \
-                                 `\"kebab-case\"`, or `\"SCREAMING_SNAKE_CASE\"`"
-                            ),
-                        )
-                    })?;
-                    rename_all = Some(parsed);
+                    rename_all = Some(parse_rename_rule(&value, span)?);
                 }
                 InterfaceEntry::Mutable(span) => {
-                    if mutable {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `mutable` in `#[js_interface(..)]`",
-                        ));
-                    }
-                    mutable = true;
+                    set_once(&mut mutable, span, (), "mutable", "js_interface")?;
                 }
                 InterfaceEntry::Extends(bases) => {
-                    for base in bases {
-                        let key = quote!(#base).to_string();
-                        if seen_extends.contains(&key) {
-                            return Err(syn::Error::new(
-                                base.span(),
-                                "duplicate base type in `extends` of `#[js_interface(..)]`",
-                            ));
-                        }
-                        seen_extends.push(key);
-                        extends.push(base);
-                    }
+                    push_extends_bases(&mut extends, &mut seen_extends, bases, "js_interface")?;
                 }
                 InterfaceEntry::Crate(span, path) => {
-                    if crate_path.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `crate` in `#[js_interface(..)]`",
-                        ));
-                    }
-                    crate_path = Some(path);
+                    set_once(&mut crate_path, span, path, "crate", "js_interface")?;
                 }
             }
         }
@@ -245,7 +132,7 @@ impl Parse for InterfaceAttr {
         Ok(Self {
             ts,
             rename_all,
-            mutable,
+            mutable: mutable.is_some(),
             extends,
             crate_path,
         })
@@ -264,33 +151,20 @@ impl Parse for FieldJsEntry {
         let key: Ident = input.parse()?;
         match key.to_string().as_str() {
             "rename" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`rename` in field `#[js(..)]` requires a JavaScript property name \
-                         string, e.g. `#[js(rename = \"data-id\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
+                let lit = parse_required_str(
+                    key.span(),
+                    input,
+                    "`rename` in field `#[js(..)]` requires a JavaScript property name \
+                     string, e.g. `#[js(rename = \"data-id\")]`",
+                )?;
                 Ok(Self::Rename(lit.span(), lit.value()))
             }
             "mutable" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`mutable` in field `#[js(..)]` takes no value",
-                    ));
-                }
+                reject_flag_value(key.span(), input, "mutable", Some("js"))?;
                 Ok(Self::Mutable(key.span()))
             }
             "readonly" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`readonly` in field `#[js(..)]` takes no value",
-                    ));
-                }
+                reject_flag_value(key.span(), input, "readonly", Some("js"))?;
                 Ok(Self::Readonly(key.span()))
             }
             other => Err(syn::Error::new(
@@ -335,16 +209,10 @@ fn parse_field_js_opts(attrs: &[Attribute]) -> syn::Result<FieldJsOpts> {
                     opts.rename = Some((span, value));
                 }
                 FieldJsEntry::Mutable(span) => {
-                    if opts.mutable.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `mutable` in `#[js(..)]`"));
-                    }
-                    opts.mutable = Some(span);
+                    set_once(&mut opts.mutable, span, span, "mutable", "js")?;
                 }
                 FieldJsEntry::Readonly(span) => {
-                    if opts.readonly.is_some() {
-                        return Err(syn::Error::new(span, "duplicate `readonly` in `#[js(..)]`"));
-                    }
-                    opts.readonly = Some(span);
+                    set_once(&mut opts.readonly, span, span, "readonly", "js")?;
                 }
             }
         }
@@ -479,7 +347,7 @@ fn type_mentions_any_param(ty: &Type, type_params: &BTreeSet<String>) -> bool {
     if type_params.is_empty() {
         return false;
     }
-    match unwrap_type(ty) {
+    match unwrap_type_parens(ty) {
         Type::Path(type_path) => {
             if let Some(qself) = &type_path.qself {
                 if type_mentions_any_param(&qself.ty, type_params) {
@@ -547,7 +415,7 @@ fn type_mentions_any_param(ty: &Type, type_params: &BTreeSet<String>) -> bool {
 
 /// Classifies how a field's core (non-`Option`) type converts to `JsValue`.
 fn classify_field_lowering(core_ty: &Type, type_params: &BTreeSet<String>) -> FieldValueLowering {
-    if let Type::Path(type_path) = unwrap_type(core_ty) {
+    if let Type::Path(type_path) = unwrap_type_parens(core_ty) {
         if type_path.qself.is_none() {
             if let Some(last) = type_path.path.segments.last() {
                 let ident = last.ident.to_string();
@@ -612,19 +480,13 @@ fn parse_one_field(
         .ident
         .clone()
         .expect("named field in `#[js_interface]` struct has an identifier");
-    let full_name = ident.to_string();
-    let raw_name = full_name
-        .strip_prefix("r#")
-        .unwrap_or(&full_name)
-        .to_owned();
+    let raw_name = strip_raw_ident(&ident);
     let opts = parse_field_js_opts(&field.attrs)?;
-    let js_key = if let Some((_, renamed)) = opts.rename {
-        renamed
-    } else if let Some(rule) = args.rename_all {
-        rule.apply(&raw_name)
-    } else {
-        raw_name.clone()
-    };
+    let js_key = resolve_js_name(
+        &ident,
+        opts.rename.as_ref().map(|(_, s)| s.as_str()),
+        args.rename_all,
+    );
     let mutable = opts.mutable.is_some() || (args.mutable && opts.readonly.is_none());
     let option_inner = extract_option_inner(&field.ty).cloned();
     let core_ty = option_inner.as_ref().unwrap_or(&field.ty);
@@ -649,21 +511,9 @@ fn parse_one_field(
     })
 }
 
-/// Unwraps invisible proc-macro `Type::Group` and `Type::Paren` wrappers around `ty`.
-fn unwrap_type(mut ty: &Type) -> &Type {
-    loop {
-        ty = unwrap_type_group(ty);
-        if let Type::Paren(paren) = ty {
-            ty = &paren.elem;
-        } else {
-            return ty;
-        }
-    }
-}
-
 /// If `ty` syntactically names `Option<Inner>` (with one type argument), returns `Some(Inner)`.
 fn extract_option_inner(ty: &Type) -> Option<&Type> {
-    let Type::Path(type_path) = unwrap_type(ty) else {
+    let Type::Path(type_path) = unwrap_type_parens(ty) else {
         return None;
     };
     if type_path.qself.is_some() {
@@ -687,7 +537,7 @@ fn extract_option_inner(ty: &Type) -> Option<&Type> {
 
 /// If `ty` syntactically names `Result<Ok, Err>` (with two type arguments), returns `Some(Ok)`.
 fn extract_result_ok(ty: &Type) -> Option<&Type> {
-    let Type::Path(type_path) = unwrap_type(ty) else {
+    let Type::Path(type_path) = unwrap_type_parens(ty) else {
         return None;
     };
     if type_path.qself.is_some() {
@@ -702,55 +552,6 @@ fn extract_result_ok(ty: &Type) -> Option<&Type> {
         return None;
     }
     type_args.first().copied()
-}
-
-/// Inspects existing `#[repr(..)]` attributes on the struct, rejecting conflicting reprs and
-/// returning whether `#[repr(transparent)]` is already present.
-fn check_existing_repr(attrs: &[Attribute]) -> syn::Result<bool> {
-    let mut has_transparent = false;
-    for attr in attrs {
-        if !attr.path().is_ident("repr") {
-            continue;
-        }
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("transparent") {
-                has_transparent = true;
-                Ok(())
-            } else {
-                Err(syn::Error::new(
-                    meta.path.span(),
-                    "`#[js_interface]` requires `#[repr(transparent)]` and conflicts with \
-                     existing `#[repr(..)]`",
-                ))
-            }
-        })?;
-    }
-    Ok(has_transparent)
-}
-
-/// Inspects existing `#[derive(..)]` attributes and returns `(has_clone, has_copy)`.
-fn check_existing_clone_copy(attrs: &[Attribute]) -> (bool, bool) {
-    let mut has_clone = false;
-    let mut has_copy = false;
-    for attr in attrs {
-        if !attr.path().is_ident("derive") {
-            continue;
-        }
-        let Ok(paths) = attr.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
-        for path in paths {
-            if let Some(last) = path.segments.last() {
-                if last.ident == "Clone" {
-                    has_clone = true;
-                } else if last.ident == "Copy" {
-                    has_copy = true;
-                }
-            }
-        }
-    }
-    (has_clone, has_copy)
 }
 
 /// Formats a TypeScript object property key, quoting names that are not plain JS identifiers.
@@ -773,7 +574,7 @@ fn ts_array_type(inner: String) -> String {
 
 /// Whether `ty` is the unit tuple `()`.
 fn is_unit_type(ty: &Type) -> bool {
-    matches!(unwrap_type(ty), Type::Tuple(tuple) if tuple.elems.is_empty())
+    matches!(unwrap_type_parens(ty), Type::Tuple(tuple) if tuple.elems.is_empty())
 }
 
 /// Extracts angle-bracketed type arguments from the last path segment.
@@ -795,7 +596,7 @@ fn angle_type_args(args: &PathArguments) -> Vec<&Type> {
 /// `DisposableCallback`.
 fn format_ts_fn_type(type_args: &[&Type], type_params: &BTreeSet<String>) -> String {
     let params = match type_args.first() {
-        Some(args_ty) => match unwrap_type(args_ty) {
+        Some(args_ty) => match unwrap_type_parens(args_ty) {
             Type::Tuple(tuple) => tuple
                 .elems
                 .iter()
@@ -817,7 +618,7 @@ fn format_ts_fn_type(type_args: &[&Type], type_params: &BTreeSet<String>) -> Str
 
 /// Synthesizes a TypeScript type spelling for a Rust field type without requiring `TyCtxt`.
 fn rust_type_to_ts(ty: &Type, type_params: &BTreeSet<String>) -> String {
-    match unwrap_type(ty) {
+    match unwrap_type_parens(ty) {
         Type::Never(_) => "never".to_owned(),
         Type::Tuple(tuple) if tuple.elems.is_empty() => "undefined".to_owned(),
         Type::Tuple(tuple) => {
@@ -830,7 +631,7 @@ fn rust_type_to_ts(ty: &Type, type_params: &BTreeSet<String>) -> String {
         }
         Type::Reference(reference) => {
             if reference.mutability.is_none() {
-                match unwrap_type(&reference.elem) {
+                match unwrap_type_parens(&reference.elem) {
                     Type::Path(p) if p.qself.is_none() && p.path.is_ident("str") => {
                         return "string".to_owned();
                     }
@@ -1269,16 +1070,6 @@ fn emit_builder(
     }
 }
 
-/// Returns `base` with an additional `where` predicate appended.
-fn where_clause_with_predicate(
-    base: Option<&WhereClause>,
-    predicate: WherePredicate,
-) -> WhereClause {
-    let mut clause = base.cloned().unwrap_or_else(|| syn::parse_quote!(where));
-    clause.predicates.push(predicate);
-    clause
-}
-
 /// Whether `extends` already explicitly includes `JsObject` (so we avoid a duplicate `From` impl).
 fn extends_contains_js_object(extends: &[TypePath]) -> bool {
     extends.iter().any(|base| {
@@ -1287,50 +1078,6 @@ fn extends_contains_js_object(extends: &[TypePath]) -> bool {
                 seg.ident == "JsObject" && matches!(seg.arguments, PathArguments::None)
             })
     })
-}
-
-/// Emits zero-cost safe `From<Self> for Base` upcast impls for each `extends` base type.
-fn emit_extends_impls(
-    ident: &Ident,
-    generics: &Generics,
-    extends: &[TypePath],
-) -> syn::Result<Vec<TokenStream>> {
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    let self_rendered = quote!(#ident #ty_generics).to_string();
-    let mut impls = Vec::with_capacity(extends.len());
-    for base in extends {
-        let is_self = base.qself.is_none()
-            && (base.path.is_ident(ident)
-                || (base.path.segments.len() == 1
-                    && base.path.segments[0].ident == *ident
-                    && quote!(#base).to_string() == self_rendered));
-        if is_self {
-            return Err(syn::Error::new(
-                base.span(),
-                format!("`#[js_interface]` type `{ident}` cannot extend itself"),
-            ));
-        }
-        let needs_angle_brackets = base.qself.is_some()
-            || base
-                .path
-                .segments
-                .iter()
-                .any(|seg| !matches!(seg.arguments, PathArguments::None));
-        let from_call = if needs_angle_brackets {
-            quote! { <#base>::from_value_unchecked(value.as_value()) }
-        } else {
-            quote! { #base::from_value_unchecked(value.as_value()) }
-        };
-        impls.push(quote! {
-            impl #impl_generics ::core::convert::From<#ident #ty_generics> for #base #where_clause {
-                #[inline]
-                fn from(value: #ident #ty_generics) -> Self {
-                    #from_call
-                }
-            }
-        });
-    }
-    Ok(impls)
 }
 
 /// Emits `#[derive(..)]` (for non-generic structs) or manual `Clone`/`Copy` impls (for generic
@@ -1484,7 +1231,7 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         }
     }
 
-    let has_transparent = check_existing_repr(&item_struct.attrs)?;
+    let has_transparent = check_existing_repr(&item_struct.attrs, "#[js_interface]")?;
     let repr_attr = if has_transparent {
         quote! {}
     } else {
@@ -1505,7 +1252,13 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         synthesize_ts_interface(&fields, &args.extends, &parsed_generics.type_param_names)
     });
 
-    let extends_impls = emit_extends_impls(ident, generics, &args.extends)?;
+    let extends_impls = emit_extends_impls(
+        ident,
+        generics,
+        &args.extends,
+        "#[js_interface]",
+        ExtendsFromStyle::Inline,
+    )?;
     let from_js_object_impl = if extends_contains_js_object(&args.extends) {
         quote! {}
     } else {
@@ -1564,7 +1317,7 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         args.extends.iter().map(|base| quote! { #base }).collect();
     for field in &fields {
         let ty = &field.ty;
-        if !matches!(unwrap_type(ty), Type::Reference(_) | Type::Slice(_)) {
+        if !matches!(unwrap_type_parens(ty), Type::Reference(_) | Type::Slice(_)) {
             ts_dep_tys.push(quote! { #ty });
         }
     }
@@ -1664,7 +1417,7 @@ mod tests {
             + marker.len();
         let rest = &expanded[start..];
         let end = rest.find(" ;").expect("const ends with semicolon");
-        let lit: LitStr = syn::parse_str(rest[..end].trim()).expect("TS literal parses");
+        let lit: syn::LitStr = syn::parse_str(rest[..end].trim()).expect("TS literal parses");
         lit.value()
     }
 

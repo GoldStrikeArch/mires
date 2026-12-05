@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::effects::{self, Summaries};
-use crate::analysis::heap::HeapPlan;
+use crate::analysis::heap::{HeapIncrementalSets, HeapPlan};
 use crate::item::{write_program, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::origin::OriginTable;
@@ -72,9 +72,11 @@ impl OGroupCache {
         if self.byte_views == byte_views && &self.heap == heap {
             return;
         }
+        let (old_globals, old_sets) = self.heap.split_cache_key();
+        let (new_globals, new_sets) = heap.split_cache_key();
         if self.round_state.dirty_items.is_none()
             || self.byte_views != byte_views
-            || heap_globals_changed(&self.heap, heap)
+            || old_globals != new_globals
         {
             self.byte_views = byte_views;
             self.heap = heap.clone();
@@ -82,40 +84,42 @@ impl OGroupCache {
             return;
         }
         if let Some(dirty) = self.round_state.dirty_items.as_mut() {
-            let mut changed_defs: HashSet<DefinitionId> = HashSet::new();
-            for def in self.heap.boxed_defs.symmetric_difference(&heap.boxed_defs) {
-                changed_defs.insert(*def);
-            }
-            for def in self
-                .heap
-                .raw_field_projected_defs
-                .symmetric_difference(&heap.raw_field_projected_defs)
-            {
-                changed_defs.insert(*def);
-            }
-            let mut changed_tys: HashSet<TypeId> = HashSet::new();
-            for ty in self
-                .heap
-                .packed_arr_vec_types
-                .symmetric_difference(&heap.packed_arr_vec_types)
-            {
-                changed_tys.insert(*ty);
-            }
-            for (ty, _) in self
-                .heap
-                .smi_u32_fields
-                .symmetric_difference(&heap.smi_u32_fields)
-            {
-                changed_tys.insert(*ty);
-            }
+            let HeapIncrementalSets {
+                boxed_defs: old_boxed_defs,
+                raw_field_projected_defs: old_raw_defs,
+                smi_u32_fields: old_smi_u32,
+                packed_arr_vec_types: old_packed_vecs,
+                identity_free_array_params: old_id_free,
+            } = old_sets;
+            let HeapIncrementalSets {
+                boxed_defs: new_boxed_defs,
+                raw_field_projected_defs: new_raw_defs,
+                smi_u32_fields: new_smi_u32,
+                packed_arr_vec_types: new_packed_vecs,
+                identity_free_array_params: new_id_free,
+            } = new_sets;
+            let changed_defs: HashSet<DefinitionId> = old_boxed_defs
+                .symmetric_difference(new_boxed_defs)
+                .chain(old_raw_defs.symmetric_difference(new_raw_defs))
+                .copied()
+                .collect();
+            let changed_tys: HashSet<TypeId> = old_packed_vecs
+                .symmetric_difference(new_packed_vecs)
+                .copied()
+                .chain(
+                    old_smi_u32
+                        .symmetric_difference(new_smi_u32)
+                        .map(|(ty, _)| *ty),
+                )
+                .collect();
             let mut changed_id_free_fns: HashSet<&str> = HashSet::new();
-            for (name, mask) in &self.heap.identity_free_array_params {
-                if heap.identity_free_array_params.get(name) != Some(mask) {
+            for (name, mask) in old_id_free {
+                if new_id_free.get(name) != Some(mask) {
                     changed_id_free_fns.insert(name.as_str());
                 }
             }
-            for (name, mask) in &heap.identity_free_array_params {
-                if self.heap.identity_free_array_params.get(name) != Some(mask) {
+            for (name, mask) in new_id_free {
+                if old_id_free.get(name) != Some(mask) {
                     changed_id_free_fns.insert(name.as_str());
                 }
             }
@@ -157,22 +161,6 @@ impl OGroupCache {
         self.byte_views = byte_views;
         self.heap = heap.clone();
     }
-}
-
-fn heap_globals_changed(old: &HeapPlan, new: &HeapPlan) -> bool {
-    old.typed_heap_enabled != new.typed_heap_enabled
-        || old.native_string_enabled != new.native_string_enabled
-        || old.native_vec_enabled != new.native_vec_enabled
-        || old.raw_alloc_reachable != new.raw_alloc_reachable
-        || old.non_rc_raw_alloc_reachable != new.non_rc_raw_alloc_reachable
-        || old.any_boxed != new.any_boxed
-        || old.all_non_adt_boxed != new.all_non_adt_boxed
-        || old.all_adts_boxed != new.all_adts_boxed
-        || old.fat_str != new.fat_str
-        || old.boxed_non_adt_keys != new.boxed_non_adt_keys
-        || old.raw_field_projected_non_adt_keys != new.raw_field_projected_non_adt_keys
-        || old.all_zst_fields_observed != new.all_zst_fields_observed
-        || old.observed_zst_fields != new.observed_zst_fields
 }
 
 fn for_each_child_type(desc: &TypeDescriptor, mut f: impl FnMut(TypeId)) {

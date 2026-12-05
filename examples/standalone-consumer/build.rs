@@ -1,7 +1,7 @@
 fn main() {
-    mires_build::BuildConfig::new("client/app.rs")
+    mires_build::SingleFile::new("client/app.rs")
         .profile(mires_build::Profile::ReleaseSpeed)
         .output_name("client.js")
-        .render()
+        .build()
         .expect("compile the framework-independent Rust client");
 }

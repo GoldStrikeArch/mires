@@ -34,6 +34,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     BlockId, Body, BodyKind, BodySemantic, BorrowKind, Call, CallSemantic, Callee, CastKind,
@@ -47,6 +48,10 @@ use rcgjs_object::jir::types::{
 };
 use rcgjs_object::object::ItemKind;
 
+use crate::analysis::type_escape::{
+    build_global_type_map, descriptor_escape_flags, is_js_boundary_item, lookup_desc, peel_global,
+    transparent_step, visit_type_closure, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
+};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::{OptimizerPass, Opts};
@@ -353,9 +358,9 @@ pub fn collect_item_signature_types(
             continue;
         };
         for &input in &body.signature.arguments {
-            walk_type_id(input, interns, &global_types, out, &mut visited);
+            visit_type_closure(input, interns, &global_types, out, &mut visited);
         }
-        walk_type_id(
+        visit_type_closure(
             body.signature.result,
             interns,
             &global_types,
@@ -392,57 +397,25 @@ pub fn specialize_table_with_body_undo(
     }
 
     let mut global_types = build_global_type_map(table);
-    let (
-        excluded_enums,
-        host_boundary_types,
-        newtype_excluded,
-        vtable_concretes,
-        cast_pairs,
-        mutated_enums,
-        unsafe_cell_types,
-        mut smi_u32_fields,
-    ) = {
+    let (audit, cast_pairs, mut smi_u32_fields) = {
         let mut scanner =
             EnumBoundaryScanner::new(table, offered, extra_excluded, &global_types, opts);
         let live_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
         scanner.scan_live_items(&live_set);
         scanner.exclude_boundary_host_hashmap_entry_options();
-        let smi_u32_fields = scanner.smi.select(&global_types, &scanner.excluded_enums);
-        (
-            scanner.excluded_enums,
-            scanner.host_boundary_types,
-            scanner.newtype_excluded,
-            scanner.vtable_concretes,
-            scanner.cast_pairs,
-            scanner.mutated_enums,
-            scanner.unsafe_cell_types,
-            smi_u32_fields,
-        )
+        let smi_u32_fields = scanner.smi.select(&global_types, &scanner.audit);
+        (scanner.audit, scanner.cast_pairs, smi_u32_fields)
     };
 
     // Erase eligible single-non-ZST-field newtypes BEFORE enum niche selection so `Option<Wrap>`
     // sees the exact inner payload type and preserves niche / `SentinelNiche` soundness.
-    let newtype_erasures = select_newtype_erasures(
-        &global_types,
-        &excluded_enums,
-        &newtype_excluded,
-        &cast_pairs,
-    );
+    let newtype_erasures = select_newtype_erasures(&global_types, &audit, &cast_pairs);
     if !newtype_erasures.is_empty() {
         apply_newtype_erasures_to_global(&mut global_types, &newtype_erasures);
         smi_u32_fields.retain(|(ty, _)| !newtype_erasures.contains_key(ty));
     }
 
-    let mut plan = select_enum_reprs(
-        table,
-        &global_types,
-        &excluded_enums,
-        &host_boundary_types,
-        &vtable_concretes,
-        &mutated_enums,
-        &unsafe_cell_types,
-        opts,
-    );
+    let mut plan = select_enum_reprs(table, &global_types, &audit, opts);
     plan.newtype_erasure_count = newtype_erasures.len();
     plan.newtype_erasures = newtype_erasures;
     plan.smi_u32_fields = smi_u32_fields;
@@ -466,16 +439,8 @@ struct EnumBoundaryScanner<'a> {
     drop_glue_by_ty: BTreeMap<TypeId, &'a str>,
     global_types: &'a BTreeMap<TypeId, TypeDescriptor>,
     opts: &'a Opts,
-    excluded_enums: BTreeSet<TypeId>,
-    host_boundary_types: BTreeSet<TypeId>,
-    newtype_excluded: BTreeSet<TypeId>,
-    vtable_concretes: BTreeSet<TypeId>,
+    audit: TypeEscapeAudit,
     cast_pairs: Vec<(TypeId, TypeId)>,
-    mutated_enums: BTreeSet<TypeId>,
-    unsafe_cell_types: BTreeSet<TypeId>,
-    visited_excl: BTreeSet<TypeId>,
-    visited_host: BTreeSet<TypeId>,
-    visited_mutated: BTreeSet<TypeId>,
     smi: SmiScanState,
 }
 
@@ -511,10 +476,9 @@ impl<'a> EnumBoundaryScanner<'a> {
             })
             .collect();
 
-        let mut excluded_enums = extra_excluded.clone();
-        let mut visited_excl = BTreeSet::new();
+        let mut audit = TypeEscapeAudit::default();
         for &ty in extra_excluded {
-            walk_type_id_global(ty, global_types, &mut excluded_enums, &mut visited_excl);
+            audit.mark_closure_global(ty, TypeEscapeFlags::UNLOWERED_REF, global_types);
         }
 
         // Protect any struct that appears as a field of a compiler-recognized container,
@@ -523,13 +487,12 @@ impl<'a> EnumBoundaryScanner<'a> {
         // fields of generic boundary enums (`BoundaryKind::Option` / `Result`), whose payloads
         // are arbitrary user/stdlib types (such as `Rc<T>`, `Arc<T>`, user newtypes) that
         // lowering never opens by hardcoded struct field names.
-        let mut newtype_excluded = BTreeSet::new();
         for desc in global_types.values() {
             if desc.meta.candidate.is_special_repr()
                 || desc.meta.boundary_kind != BoundaryKind::None
                 || desc.meta.iterator != IteratorIdentity::None
             {
-                newtype_excluded.insert(desc.id);
+                audit.mark_direct(desc.id, TypeEscapeFlags::NEWTYPE_PINNED);
                 if matches!(
                     desc.kind,
                     TypeKind::Adt {
@@ -538,14 +501,20 @@ impl<'a> EnumBoundaryScanner<'a> {
                     }
                 ) {
                     for field in &desc.js.fields {
-                        newtype_excluded.insert(field.ty);
-                        newtype_excluded.insert(peel_global(field.ty, global_types));
+                        audit.mark_direct(field.ty, TypeEscapeFlags::NEWTYPE_PINNED);
+                        audit.mark_direct(
+                            peel_global(field.ty, global_types),
+                            TypeEscapeFlags::NEWTYPE_PINNED,
+                        );
                     }
                     if let TypeKind::Adt { variants, .. } = &desc.kind {
                         for v in variants {
                             for f in &v.fields {
-                                newtype_excluded.insert(f.ty);
-                                newtype_excluded.insert(peel_global(f.ty, global_types));
+                                audit.mark_direct(f.ty, TypeEscapeFlags::NEWTYPE_PINNED);
+                                audit.mark_direct(
+                                    peel_global(f.ty, global_types),
+                                    TypeEscapeFlags::NEWTYPE_PINNED,
+                                );
                             }
                         }
                     }
@@ -560,28 +529,15 @@ impl<'a> EnumBoundaryScanner<'a> {
             drop_glue_by_ty,
             global_types,
             opts,
-            excluded_enums,
-            host_boundary_types: BTreeSet::new(),
-            newtype_excluded,
-            vtable_concretes: BTreeSet::new(),
+            audit,
             cast_pairs: Vec::new(),
-            mutated_enums: BTreeSet::new(),
-            unsafe_cell_types: BTreeSet::new(),
-            visited_excl,
-            visited_host: BTreeSet::new(),
-            visited_mutated: BTreeSet::new(),
             smi: SmiScanState::default(),
         }
     }
 
     fn walk_mutated(&mut self, ty: TypeId, interns: &Interns) {
-        walk_type_id(
-            ty,
-            interns,
-            self.global_types,
-            &mut self.mutated_enums,
-            &mut self.visited_mutated,
-        );
+        self.audit
+            .mark_closure(ty, TypeEscapeFlags::MUTATED, interns, self.global_types);
     }
 
     fn mark_place_mutated(
@@ -597,44 +553,48 @@ impl<'a> EnumBoundaryScanner<'a> {
     }
 
     fn walk_excluded(&mut self, ty: TypeId, interns: &Interns) {
-        walk_type_id(
+        self.audit.mark_closure(
             ty,
+            TypeEscapeFlags::UNLOWERED_REF,
             interns,
             self.global_types,
-            &mut self.excluded_enums,
-            &mut self.visited_excl,
         );
     }
 
     fn walk_both(&mut self, ty: TypeId, interns: &Interns) {
-        walk_type_id(
+        self.audit.mark_closure(
             ty,
+            TypeEscapeFlags::HOST_BOUNDARY,
             interns,
             self.global_types,
-            &mut self.excluded_enums,
-            &mut self.visited_excl,
         );
-        walk_type_id(
-            ty,
+    }
+
+    fn walk_signature_exported(&mut self, body: &Body, interns: &Interns) {
+        self.audit.mark_signature_closure(
+            body,
+            TypeEscapeFlags::EXPORTED | TypeEscapeFlags::HOST_BOUNDARY,
             interns,
             self.global_types,
-            &mut self.host_boundary_types,
-            &mut self.visited_host,
         );
     }
 
     fn walk_signature_both(&mut self, body: &Body, interns: &Interns) {
-        for &input in &body.signature.arguments {
-            self.walk_both(input, interns);
-        }
-        self.walk_both(body.signature.result, interns);
+        self.audit.mark_signature_closure(
+            body,
+            TypeEscapeFlags::HOST_BOUNDARY,
+            interns,
+            self.global_types,
+        );
     }
 
     fn walk_signature_excluded(&mut self, body: &Body, interns: &Interns) {
-        for &input in &body.signature.arguments {
-            self.walk_excluded(input, interns);
-        }
-        self.walk_excluded(body.signature.result, interns);
+        self.audit.mark_signature_closure(
+            body,
+            TypeEscapeFlags::UNLOWERED_REF,
+            interns,
+            self.global_types,
+        );
     }
 
     fn scan_live_items(&mut self, live_set: &BTreeSet<&str>) {
@@ -653,7 +613,10 @@ impl<'a> EnumBoundaryScanner<'a> {
     /// specialization.
     fn exclude_boundary_host_hashmap_entry_options(&mut self) {
         let mut val_tys: BTreeSet<TypeId> = BTreeSet::new();
-        for &ty in &self.visited_excl {
+        for ty in self
+            .audit
+            .types_with_closure_flags(TypeEscapeFlags::BOUNDARY_WALK)
+        {
             let Some(desc) = self.global_types.get(&ty) else {
                 continue;
             };
@@ -706,7 +669,8 @@ impl<'a> EnumBoundaryScanner<'a> {
                     |f| matches!(f.key, FieldKey::Name(id) if interns.str(id) == Some("value")),
                 ) {
                     let opt_ty = peel_global(field.ty, self.global_types);
-                    self.excluded_enums.insert(opt_ty);
+                    self.audit
+                        .mark_direct(opt_ty, TypeEscapeFlags::UNLOWERED_REF);
                 }
             }
         }
@@ -732,8 +696,10 @@ impl<'a> EnumBoundaryScanner<'a> {
                     .iter()
                     .any(|v| v.fields.len() == 1 && val_tys.contains(&v.fields[0].ty));
             if matches_val {
-                self.excluded_enums
-                    .insert(peel_global(id, self.global_types));
+                self.audit.mark_direct(
+                    peel_global(id, self.global_types),
+                    TypeEscapeFlags::UNLOWERED_REF,
+                );
             }
         }
     }
@@ -748,17 +714,28 @@ impl<'a> EnumBoundaryScanner<'a> {
         // walking internal `#[repr(C)]` wrappers such as `alloc::sync::ArcInner<T>`, `RcInner<T>`,
         // or `#[repr(C, align(64))] CacheLine<T>`, which are pure internal Rust layout headers;
         // any `#[repr(C)]` type that actually crosses an export/import/host/unoffered boundary is
-        // walked transitively by `walk_signature_both` / `walk_signature_excluded` / `is_host_boundary`).
-        // Also protect standard range/container helper structs whose field keys
-        // (`start`/`end`/`inner`/`value`) are matched by name in lowering, and mark `UnsafeCell`
-        // descriptors mutated for deep-immutability analysis.
+        // walked transitively by `walk_signature_exported` / `walk_signature_excluded` /
+        // `is_host_boundary`). Also protect standard range/container helper structs whose field
+        // keys (`start`/`end`/`inner`/`value`) are matched by name in lowering, and mark
+        // `UnsafeCell` descriptors mutated for deep-immutability analysis.
         for desc in local.descriptors() {
-            if desc.meta.abi == NominalAbi::C {
-                self.excluded_enums.insert(desc.id);
-                self.newtype_excluded.insert(desc.id);
-            } else if desc.meta.boundary == PinnedBoundary::Host {
-                self.excluded_enums.insert(desc.id);
-                self.host_boundary_types.insert(desc.id);
+            let dflags = descriptor_escape_flags(desc, interns);
+            if dflags.contains(TypeEscapeFlags::REPR_C) {
+                self.audit.mark_direct(
+                    desc.id,
+                    TypeEscapeFlags::REPR_C | TypeEscapeFlags::NEWTYPE_PINNED,
+                );
+            }
+            if dflags.contains(TypeEscapeFlags::HOST_BOUNDARY) {
+                self.audit
+                    .mark_direct(desc.id, TypeEscapeFlags::HOST_BOUNDARY);
+            }
+            if dflags.contains(TypeEscapeFlags::UNSAFE_CELL) {
+                self.audit.mark_direct(
+                    desc.id,
+                    TypeEscapeFlags::UNSAFE_CELL | TypeEscapeFlags::NEWTYPE_PINNED,
+                );
+                self.walk_mutated(desc.id, interns);
             }
             if let TypeKind::Adt {
                 form: NominalForm::Struct,
@@ -767,19 +744,19 @@ impl<'a> EnumBoundaryScanner<'a> {
             } = &desc.kind
             {
                 if let [variant] = variants.as_slice() {
-                    match interns.str(variant.name) {
+                    if matches!(
+                        interns.str(variant.name),
                         Some(
-                            "RangeFrom" | "RangeTo" | "RangeToInclusive" | "MapEntry" | "RawVec"
-                            | "RawVecInner",
-                        ) => {
-                            self.newtype_excluded.insert(desc.id);
-                        }
-                        Some("UnsafeCell") => {
-                            self.newtype_excluded.insert(desc.id);
-                            self.unsafe_cell_types.insert(desc.id);
-                            self.walk_mutated(desc.id, interns);
-                        }
-                        _ => {}
+                            "RangeFrom"
+                                | "RangeTo"
+                                | "RangeToInclusive"
+                                | "MapEntry"
+                                | "RawVec"
+                                | "RawVecInner"
+                        )
+                    ) {
+                        self.audit
+                            .mark_direct(desc.id, TypeEscapeFlags::NEWTYPE_PINNED);
                     }
                 }
             }
@@ -798,34 +775,26 @@ impl<'a> EnumBoundaryScanner<'a> {
             }
             BodyKind::Vtable { concrete, .. } => {
                 let peeled = peel_global(*concrete, self.global_types);
-                self.newtype_excluded.insert(*concrete);
-                self.newtype_excluded.insert(peeled);
-                self.vtable_concretes.insert(*concrete);
-                self.vtable_concretes.insert(peeled);
+                let vt_flags = TypeEscapeFlags::VTABLE_CONCRETE | TypeEscapeFlags::NEWTYPE_PINNED;
+                self.audit.mark_direct(*concrete, vt_flags);
+                self.audit.mark_direct(peeled, vt_flags);
             }
             BodyKind::Function { .. } => {}
         }
 
         if item.kind == ItemKind::Static {
-            self.smi
-                .record_static(body.signature.result, interns, self.global_types);
+            SmiScanState::record_static(
+                body.signature.result,
+                interns,
+                self.global_types,
+                &mut self.audit,
+            );
         }
 
         // 2. Exported / imported / DTS-bearing / async export-out items cross the JS boundary.
-        let is_js_boundary_item = item.linkage.exported
-            || item.kind == ItemKind::Import
-            || item.dts.is_some()
-            || matches!(
-                body.semantic,
-                BodySemantic::JsExportOut
-                    | BodySemantic::JsMarshalToJs
-                    | BodySemantic::JsMarshalFromJs
-                    | BodySemantic::JsCodecToJs
-                    | BodySemantic::JsCodecFromJs
-            );
         let item_is_offered = self.offered_set.contains(item.name.as_str());
-        if is_js_boundary_item {
-            self.walk_signature_both(body, interns);
+        if is_js_boundary_item(item) {
+            self.walk_signature_exported(body, interns);
         } else if !item_is_offered {
             self.walk_signature_excluded(body, interns);
         }
@@ -877,8 +846,14 @@ impl<'a> EnumBoundaryScanner<'a> {
                         result,
                     } => {
                         self.scan_operand_consts(op, local, interns);
-                        self.smi
-                            .record_cast(*kind, op, *result, local, interns, self.global_types);
+                        self.smi.record_cast(
+                            *kind,
+                            op,
+                            *result,
+                            interns,
+                            self.global_types,
+                            &mut self.audit,
+                        );
                         if matches!(
                             kind,
                             CastKind::PointerCoercion
@@ -935,8 +910,13 @@ impl<'a> EnumBoundaryScanner<'a> {
                         ) {
                             self.mark_place_mutated(ref_place, locals, interns);
                         }
-                        self.smi
-                            .record_ref_place(ref_place, locals, local, self.global_types);
+                        self.smi.record_ref_place(
+                            ref_place,
+                            locals,
+                            local,
+                            self.global_types,
+                            &mut self.audit,
+                        );
                     }
                     Rvalue::Reborrow {
                         place: ref_place,
@@ -945,15 +925,25 @@ impl<'a> EnumBoundaryScanner<'a> {
                         if *mutable {
                             self.mark_place_mutated(ref_place, locals, interns);
                         }
-                        self.smi
-                            .record_ref_place(ref_place, locals, local, self.global_types);
+                        self.smi.record_ref_place(
+                            ref_place,
+                            locals,
+                            local,
+                            self.global_types,
+                            &mut self.audit,
+                        );
                     }
                     Rvalue::RawPointer {
                         place: ref_place, ..
                     } => {
                         self.mark_place_mutated(ref_place, locals, interns);
-                        self.smi
-                            .record_ref_place(ref_place, locals, local, self.global_types);
+                        self.smi.record_ref_place(
+                            ref_place,
+                            locals,
+                            local,
+                            self.global_types,
+                            &mut self.audit,
+                        );
                     }
                     Rvalue::Discriminant(_) | Rvalue::CopyForDeref(_) => {}
                 }
@@ -1032,19 +1022,31 @@ impl<'a> EnumBoundaryScanner<'a> {
         }
 
         let map_marker = match &call.host {
-            Some(HostPayload::Map { marker }) => interns.str(*marker),
-            Some(HostPayload::Marker { section, .. }) => interns
-                .str(*section)
-                .and_then(|s| s.strip_prefix("rcgjs.map.")),
+            Some(HostPayload::Map { marker }) => {
+                interns.str(*marker).and_then(MapIntrinsic::from_marker)
+            }
+            Some(HostPayload::Marker { section, .. }) => {
+                interns.str(*section).and_then(MapIntrinsic::from_section)
+            }
             _ => None,
         };
         if let Some(marker) = map_marker {
-            let stored_ty = if matches!(marker, "try_get" | "try_getmut") {
-                option_ref_inner_pointee(local, self.global_types, call.destination.ty)
-            } else if marker == "values" {
-                slice_of_ref_pointee(local, self.global_types, call.destination.ty)
-            } else {
-                None
+            let stored_ty = match marker {
+                MapIntrinsic::TryGet | MapIntrinsic::TryGetMut => {
+                    option_ref_inner_pointee(local, self.global_types, call.destination.ty)
+                }
+                MapIntrinsic::Values => {
+                    slice_of_ref_pointee(local, self.global_types, call.destination.ty)
+                }
+                MapIntrinsic::New
+                | MapIntrinsic::Len
+                | MapIntrinsic::Clear
+                | MapIntrinsic::Has
+                | MapIntrinsic::Set
+                | MapIntrinsic::Del
+                | MapIntrinsic::Get
+                | MapIntrinsic::GetMut
+                | MapIntrinsic::Keys => None,
             };
             if let Some(stored_ty) = stored_ty {
                 let peeled = peel_global(stored_ty, self.global_types);
@@ -1053,22 +1055,21 @@ impl<'a> EnumBoundaryScanner<'a> {
                     .get(&peeled)
                     .is_some_and(|d| d.js.enum_repr.is_some())
                 {
-                    self.excluded_enums.insert(peeled);
+                    self.audit
+                        .mark_direct(peeled, TypeEscapeFlags::UNLOWERED_REF);
                 }
             }
             return;
         }
 
         self.smi
-            .record_call(call, local, interns, self.global_types);
+            .record_call(call, interns, self.global_types, &mut self.audit);
 
         if item_is_offered {
             if let Some(HostPayload::Marker { section, .. }) = &call.host {
-                if let Some(marker) = interns
-                    .str(*section)
-                    .and_then(|s| s.strip_prefix("rcgjs.host."))
+                if let Some(intrinsic) = interns.str(*section).and_then(HostIntrinsic::from_section)
                 {
-                    if self.handle_opaque_host_marker(marker, call, interns) {
+                    if self.handle_opaque_host_marker(intrinsic, call, interns) {
                         return;
                     }
                 }
@@ -1210,14 +1211,21 @@ impl<'a> EnumBoundaryScanner<'a> {
     /// Handles closure-taking and async-driver `rcgjs.host.*` markers whose JS host wrappers store
     /// a Rust closure environment or coroutine future opaquely without inspecting its captured
     /// fields or saved locals.
-    fn handle_opaque_host_marker(&mut self, marker: &str, call: &Call, interns: &Interns) -> bool {
+    fn handle_opaque_host_marker(
+        &mut self,
+        intrinsic: HostIntrinsic,
+        call: &Call,
+        interns: &Interns,
+    ) -> bool {
         // 0. Module-level constant hoisting (`init`, `once`) and dynamic chunk loading
         // (`importchunk`). `init`/`once` invoke an offered zero-capture Rust initializer whose
         // return value flows directly back to Rust without crossing the JS host boundary.
-        if matches!(marker, "init" | "once") && call.arguments.len() == 1 {
+        if matches!(intrinsic, HostIntrinsic::Init | HostIntrinsic::Once)
+            && call.arguments.len() == 1
+        {
             return self.is_offered_module_init_callee(call.arguments[0].ty, interns);
         }
-        if marker == "importchunk" && call.arguments.len() == 1 {
+        if intrinsic == HostIntrinsic::ImportChunk && call.arguments.len() == 1 {
             self.walk_both(call.arguments[0].ty, interns);
             self.walk_both(call.destination.ty, interns);
             return true;
@@ -1226,8 +1234,10 @@ impl<'a> EnumBoundaryScanner<'a> {
         // 1a. Scoped two-closure markers: JS receives `(f, scope)` and returns `scope(wrapped)`
         // verbatim back to the offered Rust caller without inspecting `Out`.
         if matches!(
-            marker,
-            "callbackscoped" | "callbackscopedmut" | "callbackscopedonce"
+            intrinsic,
+            HostIntrinsic::CallbackScoped
+                | HostIntrinsic::CallbackScopedMut
+                | HostIntrinsic::CallbackScopedOnce
         ) && call.arguments.len() == 2
         {
             let Some((f_body, f_interns)) =
@@ -1251,19 +1261,34 @@ impl<'a> EnumBoundaryScanner<'a> {
         }
 
         // 1b. Single-closure markers: JS receives `(...$a) => body(env, ...$a)`.
-        let closure_idx = match marker {
-            "callback0" | "callback1" | "callback2" | "callback3" | "callback4"
-            | "callbackonce" | "callbackmut" | "callbackdisposable" | "promise" | "localwaker"
-            | "microtask" | "task" | "try"
+        let closure_idx = match intrinsic {
+            HostIntrinsic::Callback0
+            | HostIntrinsic::Callback1
+            | HostIntrinsic::Callback2
+            | HostIntrinsic::Callback3
+            | HostIntrinsic::Callback4
+            | HostIntrinsic::CallbackOnce
+            | HostIntrinsic::CallbackMut
+            | HostIntrinsic::CallbackDisposable
+            | HostIntrinsic::Promise
+            | HostIntrinsic::LocalWaker
+            | HostIntrinsic::Microtask
+            | HostIntrinsic::Task
+            | HostIntrinsic::Try
                 if call.arguments.len() == 1 =>
             {
                 Some(0usize)
             }
-            "settled" if call.arguments.len() == 2 => Some(1usize),
+            HostIntrinsic::Settled if call.arguments.len() == 2 => Some(1usize),
             _ => None,
         };
         if let Some(c_idx) = closure_idx {
-            let check_drop = matches!(marker, "try" | "callbackonce" | "callbackdisposable");
+            let check_drop = matches!(
+                intrinsic,
+                HostIntrinsic::Try
+                    | HostIntrinsic::CallbackOnce
+                    | HostIntrinsic::CallbackDisposable
+            );
             let Some((c_body, c_interns)) =
                 self.resolve_offered_closure(call.arguments[c_idx].ty, check_drop)
             else {
@@ -1284,11 +1309,10 @@ impl<'a> EnumBoundaryScanner<'a> {
         }
 
         // 2. Async-driver markers: JS stores `state.future` opaquely.
-        let (is_promise, expected_args) = match marker {
-            "futurepromise" | "futurenativepromise" => (true, 1usize),
-            "spawn" => (false, 1usize),
-            "spawnowner" | "spawnowner.v2" => (false, 2usize),
-            "spawnscoped" => (false, 5usize),
+        let (is_promise, expected_args) = match intrinsic {
+            HostIntrinsic::FuturePromise | HostIntrinsic::FutureNativePromise => (true, 1usize),
+            HostIntrinsic::Spawn => (false, 1usize),
+            HostIntrinsic::SpawnScoped => (false, 5usize),
             _ => return false,
         };
         if !self.opts.applies(OptimizerPass::FuturePoller) || call.arguments.len() != expected_args
@@ -1422,8 +1446,9 @@ impl<'a> EnumBoundaryScanner<'a> {
             let peeled = peel_global(cur, self.global_types);
             match step {
                 StaticStep::Field(field_name) => {
-                    self.newtype_excluded.insert(cur);
-                    self.newtype_excluded.insert(peeled);
+                    self.audit.mark_direct(cur, TypeEscapeFlags::NEWTYPE_PINNED);
+                    self.audit
+                        .mark_direct(peeled, TypeEscapeFlags::NEWTYPE_PINNED);
                     let wanted = interns.str(*field_name);
                     let next =
                         lookup_desc(peeled, &s_interns.types, self.global_types).and_then(|desc| {
@@ -1444,13 +1469,11 @@ impl<'a> EnumBoundaryScanner<'a> {
                             }
                         });
                     let Some(next_ty) = next else {
-                        let mut visited = BTreeSet::new();
-                        walk_type_id(
+                        self.audit.mark_closure(
                             s_body.signature.result,
+                            TypeEscapeFlags::NEWTYPE_PINNED,
                             s_interns,
                             self.global_types,
-                            &mut self.newtype_excluded,
-                            &mut visited,
                         );
                         return;
                     };
@@ -1468,13 +1491,11 @@ impl<'a> EnumBoundaryScanner<'a> {
                             }
                         });
                     let Some(next_ty) = next else {
-                        let mut visited = BTreeSet::new();
-                        walk_type_id(
+                        self.audit.mark_closure(
                             s_body.signature.result,
+                            TypeEscapeFlags::NEWTYPE_PINNED,
                             s_interns,
                             self.global_types,
-                            &mut self.newtype_excluded,
-                            &mut visited,
                         );
                         return;
                     };
@@ -1494,8 +1515,9 @@ impl<'a> EnumBoundaryScanner<'a> {
     ) {
         if depth > 64 {
             let peeled = peel_global(ty, self.global_types);
-            self.newtype_excluded.insert(ty);
-            self.newtype_excluded.insert(peeled);
+            self.audit.mark_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED);
+            self.audit
+                .mark_direct(peeled, TypeEscapeFlags::NEWTYPE_PINNED);
             return;
         }
         match tree {
@@ -1576,8 +1598,9 @@ impl<'a> EnumBoundaryScanner<'a> {
                             && single_non_zst_field(&variants[0].fields, self.global_types).is_some()
                     );
                     if !valid_erased_newtype {
-                        self.newtype_excluded.insert(ty);
-                        self.newtype_excluded.insert(peeled);
+                        self.audit.mark_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED);
+                        self.audit
+                            .mark_direct(peeled, TypeEscapeFlags::NEWTYPE_PINNED);
                     }
                     match &desc.kind {
                         TypeKind::Array { element, .. } => {
@@ -1607,8 +1630,9 @@ impl<'a> EnumBoundaryScanner<'a> {
                         _ => {}
                     }
                 } else {
-                    self.newtype_excluded.insert(ty);
-                    self.newtype_excluded.insert(peeled);
+                    self.audit.mark_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED);
+                    self.audit
+                        .mark_direct(peeled, TypeEscapeFlags::NEWTYPE_PINNED);
                 }
             }
             ConstTree::Variant { variant, fields } => {
@@ -1639,8 +1663,10 @@ impl<'a> EnumBoundaryScanner<'a> {
                 vtable,
             } => {
                 let peeled = peel_global(*concrete, self.global_types);
-                self.vtable_concretes.insert(*concrete);
-                self.vtable_concretes.insert(peeled);
+                self.audit
+                    .mark_direct(*concrete, TypeEscapeFlags::VTABLE_CONCRETE);
+                self.audit
+                    .mark_direct(peeled, TypeEscapeFlags::VTABLE_CONCRETE);
                 if let ConstTree::Reference(inner) = data.as_ref() {
                     self.scan_const_tree(inner, *concrete, local, interns, depth + 1);
                 } else {
@@ -1683,15 +1709,15 @@ impl<'a> EnumBoundaryScanner<'a> {
 /// never cross a boundary or `ConstTree::Aggregate`.
 fn select_newtype_erasures(
     global_types: &BTreeMap<TypeId, TypeDescriptor>,
-    excluded_enums: &BTreeSet<TypeId>,
-    newtype_excluded: &BTreeSet<TypeId>,
+    audit: &TypeEscapeAudit,
     cast_pairs: &[(TypeId, TypeId)],
 ) -> BTreeMap<TypeId, TransparentField> {
     let mut cands: BTreeMap<TypeId, TransparentField> = BTreeMap::new();
     for (&id, desc) in global_types {
-        if excluded_enums.contains(&id)
-            || newtype_excluded.contains(&id)
-            || desc.meta.abi != NominalAbi::Rust
+        if audit.intersects(
+            id,
+            TypeEscapeFlags::ENUM_PINNED | TypeEscapeFlags::NEWTYPE_PINNED,
+        ) || desc.meta.abi != NominalAbi::Rust
             || desc.meta.boundary != PinnedBoundary::None
             || desc.meta.boundary_kind != BoundaryKind::None
             || desc.meta.candidate.is_special_repr()
@@ -1752,28 +1778,20 @@ fn select_newtype_erasures(
         );
     }
 
-    // Drop any cycle or excessively deep wrapper chain.
+    // Drop any wrapper cycle so topological erasure order is guaranteed acyclic.
     let cyclic: Vec<TypeId> = cands
         .keys()
         .copied()
         .filter(|&start| {
             let mut cur = start;
-            for _ in 0..16 {
+            let mut seen = TypeCycleGuard::default();
+            while seen.insert(cur) {
                 let next = if let Some(tf) = cands.get(&cur) {
                     Some(tf.ty)
-                } else if let Some(desc) = global_types.get(&cur) {
-                    if let Some(tf) = desc.js.transparent {
-                        Some(tf.ty)
-                    } else if let TypeKind::Pattern(base) = desc.kind {
-                        Some(base)
-                    } else {
-                        None
-                    }
                 } else {
-                    None
+                    global_types.get(&cur).and_then(transparent_step)
                 };
                 match next {
-                    Some(n) if n == start => return true,
                     Some(n) => cur = n,
                     None => return false,
                 }
@@ -1923,7 +1941,8 @@ fn newtype_chain_depth(
 ) -> u32 {
     let mut cur = start;
     let mut depth = 0u32;
-    for _ in 0..16 {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(cur) {
         let next = erasures
             .get(&cur)
             .map(|tf| tf.ty)
@@ -1949,14 +1968,7 @@ fn apply_newtype_erasures_to_global(
         .iter()
         .map(|(&id, &tf)| {
             let depth = newtype_chain_depth(id, erasures, |t| {
-                let d = global_types.get(&t)?;
-                if let Some(inner) = d.js.transparent {
-                    Some(inner.ty)
-                } else if let TypeKind::Pattern(base) = d.kind {
-                    Some(base)
-                } else {
-                    None
-                }
+                global_types.get(&t).and_then(transparent_step)
             });
             (depth, id, tf)
         })
@@ -2043,18 +2055,10 @@ struct NicheCandidate {
 }
 
 /// Computes canonical bottom-up enum representation decisions over `global_types`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "borrows immutable scan sets directly without bundling an intermediate struct"
-)]
 fn select_enum_reprs(
     table: &BTreeMap<JsName, LinkItem>,
     global_types: &BTreeMap<TypeId, TypeDescriptor>,
-    excluded_enums: &BTreeSet<TypeId>,
-    host_boundary_types: &BTreeSet<TypeId>,
-    vtable_concretes: &BTreeSet<TypeId>,
-    mutated_enums: &BTreeSet<TypeId>,
-    unsafe_cell_types: &BTreeSet<TypeId>,
+    audit: &TypeEscapeAudit,
     opts: &Opts,
 ) -> EnumReprPlan {
     let mut plan = EnumReprPlan::default();
@@ -2063,7 +2067,7 @@ fn select_enum_reprs(
     let mut candidates: Vec<TypeId> = Vec::new();
     let mut niche_candidates: Vec<NicheCandidate> = Vec::new();
     for (&id, desc) in global_types {
-        if excluded_enums.contains(&id)
+        if audit.is_enum_pinned(id)
             || desc.meta.abi == NominalAbi::C
             || desc.meta.boundary != PinnedBoundary::None
             || desc.js.transparent.is_some()
@@ -2205,14 +2209,9 @@ fn select_enum_reprs(
         .flatten();
     niche_candidates.sort_by_key(|c| (c.depth, c.id));
     for cand in niche_candidates {
-        let is_vtable_concrete = vtable_concretes.contains(&cand.id);
+        let is_vtable_concrete = audit.has(cand.id, TypeEscapeFlags::VTABLE_CONCRETE);
         if cand.some_field == 0
-            && !may_inhabit_null(
-                cand.payload_ty,
-                global_types,
-                host_boundary_types,
-                &plan.decisions,
-            )
+            && !may_inhabit_null(cand.payload_ty, global_types, audit, &plan.decisions)
             && (!is_vtable_concrete
                 || payload_is_non_object_primitive(cand.payload_ty, global_types, &plan.decisions))
         {
@@ -2257,7 +2256,7 @@ fn select_enum_reprs(
 
     // Pass D: Identify deeply immutable `>=2`-variant `IntTag { fieldless: false }` enums so
     // lowering can set `needs_clone = false` and hoist fieldless variants to shared singletons.
-    collect_immutable_int_tag_enums(&mut plan, global_types, mutated_enums, unsafe_cell_types);
+    collect_immutable_int_tag_enums(&mut plan, global_types, audit);
 
     plan
 }
@@ -2272,13 +2271,13 @@ fn select_enum_reprs(
 fn collect_immutable_int_tag_enums(
     plan: &mut EnumReprPlan,
     global_types: &BTreeMap<TypeId, TypeDescriptor>,
-    mutated_enums: &BTreeSet<TypeId>,
-    unsafe_cell_types: &BTreeSet<TypeId>,
+    audit: &TypeEscapeAudit,
 ) {
     let effective_direct_immutable = |ty: TypeId| -> bool {
         let mut cur = ty;
-        for _ in 0..16 {
-            if unsafe_cell_types.contains(&cur) {
+        let mut seen = TypeCycleGuard::default();
+        while seen.insert(cur) {
+            if audit.has(cur, TypeEscapeFlags::UNSAFE_CELL) {
                 return false;
             }
             let Some(d) = global_types.get(&cur) else {
@@ -2287,17 +2286,9 @@ fn collect_immutable_int_tag_enums(
             if d.layout.zst {
                 return true;
             }
-            if let Some(tf) = d.js.transparent {
-                if tf.ty != cur {
-                    cur = tf.ty;
-                    continue;
-                }
-            }
-            if let TypeKind::Pattern(base) = d.kind {
-                if base != cur {
-                    cur = base;
-                    continue;
-                }
+            if let Some(next) = transparent_step(d) {
+                cur = next;
+                continue;
             }
             match plan.decisions.get(&cur).copied().or(d.js.enum_repr) {
                 Some(EnumRepr::IntTag { fieldless: true }) => return true,
@@ -2353,7 +2344,9 @@ fn collect_immutable_int_tag_enums(
     };
 
     for (&id, &repr) in &plan.decisions {
-        if !matches!(repr, EnumRepr::IntTag { fieldless: false }) || mutated_enums.contains(&id) {
+        if !matches!(repr, EnumRepr::IntTag { fieldless: false })
+            || audit.has(id, TypeEscapeFlags::MUTATED)
+        {
             continue;
         }
         let Some(desc) = global_types.get(&id) else {
@@ -2771,46 +2764,6 @@ fn rewrite_const_tree(
     changed
 }
 
-fn build_global_type_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<TypeId, TypeDescriptor> {
-    let mut out = BTreeMap::new();
-    let mut seen_interns: BTreeSet<usize> = BTreeSet::new();
-    for item in table.values() {
-        let Some(interns) = item.jir.interns() else {
-            continue;
-        };
-        let key = interns as *const Interns as usize;
-        if !seen_interns.insert(key) {
-            continue;
-        }
-        for desc in interns.types.descriptors() {
-            out.entry(desc.id).or_insert_with(|| desc.clone());
-        }
-    }
-    out
-}
-
-pub(crate) fn lookup_desc<'a>(
-    ty: TypeId,
-    local: &'a TypeTable,
-    global: &'a BTreeMap<TypeId, TypeDescriptor>,
-) -> Option<&'a TypeDescriptor> {
-    local.get(ty).or_else(|| global.get(&ty))
-}
-
-pub(crate) fn peel_global(mut ty: TypeId, global: &BTreeMap<TypeId, TypeDescriptor>) -> TypeId {
-    for _ in 0..16 {
-        let Some(desc) = global.get(&ty) else {
-            break;
-        };
-        if desc.js.peeled != ty {
-            ty = desc.js.peeled;
-        } else {
-            break;
-        }
-    }
-    ty
-}
-
 fn is_zst_global(ty: TypeId, global: &BTreeMap<TypeId, TypeDescriptor>) -> bool {
     global.get(&ty).is_some_and(|d| d.layout.zst)
 }
@@ -2882,18 +2835,14 @@ fn single_non_zst_field(
 /// `Option<Option<T>>` / `Option<ManuallyDrop<Option<T>>>`.
 fn transparent_enum_depth(mut ty: TypeId, global: &BTreeMap<TypeId, TypeDescriptor>) -> u32 {
     let mut depth = 0u32;
-    for _ in 0..16 {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(ty) {
         let Some(desc) = global.get(&ty) else {
             break;
         };
-        if let Some(inner) = desc.js.transparent {
+        if let Some(next) = transparent_step(desc) {
             depth += 1;
-            ty = inner.ty;
-            continue;
-        }
-        if let TypeKind::Pattern(base) = desc.kind {
-            depth += 1;
-            ty = base;
+            ty = next;
             continue;
         }
         if let TypeKind::Adt {
@@ -2922,17 +2871,18 @@ fn transparent_enum_depth(mut ty: TypeId, global: &BTreeMap<TypeId, TypeDescript
 fn may_inhabit_null(
     mut ty: TypeId,
     global: &BTreeMap<TypeId, TypeDescriptor>,
-    host_boundary_types: &BTreeSet<TypeId>,
+    audit: &TypeEscapeAudit,
     decisions: &BTreeMap<TypeId, EnumRepr>,
 ) -> bool {
-    for _ in 0..16 {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(ty) {
         let Some(desc) = global.get(&ty) else {
             return true;
         };
         if desc.meta.boundary != PinnedBoundary::None {
             return true;
         }
-        if desc.js.transparent.is_some() && host_boundary_types.contains(&ty) {
+        if desc.js.transparent.is_some() && audit.has(ty, TypeEscapeFlags::HOST_BOUNDARY) {
             return true;
         }
         if matches!(
@@ -2950,12 +2900,8 @@ fn may_inhabit_null(
         ) {
             return true;
         }
-        if let Some(inner) = desc.js.transparent {
-            ty = inner.ty;
-            continue;
-        }
-        if let TypeKind::Pattern(base) = desc.kind {
-            ty = base;
+        if let Some(next) = transparent_step(desc) {
+            ty = next;
             continue;
         }
         return false;
@@ -2971,21 +2917,14 @@ fn payload_is_non_object_primitive(
     global: &BTreeMap<TypeId, TypeDescriptor>,
     decisions: &BTreeMap<TypeId, EnumRepr>,
 ) -> bool {
-    for _ in 0..16 {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(ty) {
         let Some(desc) = global.get(&ty) else {
             return false;
         };
-        if let Some(inner) = desc.js.transparent {
-            if inner.ty != ty {
-                ty = inner.ty;
-                continue;
-            }
-        }
-        if let TypeKind::Pattern(base) = desc.kind {
-            if base != ty {
-                ty = base;
-                continue;
-            }
+        if let Some(next) = transparent_step(desc) {
+            ty = next;
+            continue;
         }
         if matches!(
             decisions.get(&ty).copied().or(desc.js.enum_repr),
@@ -3019,7 +2958,8 @@ fn may_inhabit_sentinel_none(
     global: &BTreeMap<TypeId, TypeDescriptor>,
     decisions: &BTreeMap<TypeId, EnumRepr>,
 ) -> bool {
-    for _ in 0..16 {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(ty) {
         let Some(desc) = global.get(&ty) else {
             return true;
         };
@@ -3048,12 +2988,8 @@ fn may_inhabit_sentinel_none(
             }
             _ => {}
         }
-        if let Some(inner) = desc.js.transparent {
-            ty = inner.ty;
-            continue;
-        }
-        if let TypeKind::Pattern(base) = desc.kind {
-            ty = base;
+        if let Some(next) = transparent_step(desc) {
+            ty = next;
             continue;
         }
         return false;
@@ -3101,102 +3037,6 @@ fn slice_of_ref_pointee(
         TypeKind::Reference { pointee, .. } => Some(pointee),
         _ => None,
     }
-}
-
-pub(crate) fn walk_type_id(
-    ty: TypeId,
-    interns: &Interns,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    out: &mut BTreeSet<TypeId>,
-    visited: &mut BTreeSet<TypeId>,
-) {
-    if !visited.insert(ty) {
-        return;
-    }
-    out.insert(ty);
-    let Some(desc) = lookup_desc(ty, &interns.types, global) else {
-        return;
-    };
-    if desc.js.peeled != ty {
-        walk_type_id(desc.js.peeled, interns, global, out, visited);
-    }
-    if let Some(inner) = desc.js.transparent {
-        walk_type_id(inner.ty, interns, global, out, visited);
-    }
-    if let Some(tail) = desc.js.unsized_tail {
-        walk_type_id(tail.ty, interns, global, out, visited);
-    }
-    for field in &desc.js.fields {
-        walk_type_id(field.ty, interns, global, out, visited);
-    }
-    match &desc.kind {
-        TypeKind::Reference { pointee, .. }
-        | TypeKind::RawPointer { pointee, .. }
-        | TypeKind::Slice(pointee)
-        | TypeKind::Array {
-            element: pointee, ..
-        }
-        | TypeKind::Pattern(pointee) => {
-            walk_type_id(*pointee, interns, global, out, visited);
-        }
-        TypeKind::Tuple(elems) => {
-            for &e in elems {
-                walk_type_id(e, interns, global, out, visited);
-            }
-        }
-        TypeKind::Adt { args, variants, .. } => {
-            for &a in args {
-                walk_type_id(a, interns, global, out, visited);
-            }
-            for v in variants {
-                for f in &v.fields {
-                    walk_type_id(f.ty, interns, global, out, visited);
-                }
-            }
-        }
-        TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
-            for &u in upvars {
-                walk_type_id(u, interns, global, out, visited);
-            }
-        }
-        TypeKind::Coroutine {
-            upvars,
-            saved_locals,
-            variants,
-            ..
-        } => {
-            for &u in upvars {
-                walk_type_id(u, interns, global, out, visited);
-            }
-            for &(_, t) in saved_locals {
-                walk_type_id(t, interns, global, out, visited);
-            }
-            for v in variants {
-                for f in &v.fields {
-                    walk_type_id(f.ty, interns, global, out, visited);
-                }
-            }
-        }
-        TypeKind::FnDef { sig, .. } | TypeKind::FnPtr { sig } => {
-            if let Some(sig_desc) = interns.sig(*sig) {
-                for &i in &sig_desc.inputs {
-                    walk_type_id(i, interns, global, out, visited);
-                }
-                walk_type_id(sig_desc.output, interns, global, out, visited);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn walk_type_id_global(
-    ty: TypeId,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    out: &mut BTreeSet<TypeId>,
-    visited: &mut BTreeSet<TypeId>,
-) {
-    let empty = Interns::default();
-    walk_type_id(ty, &empty, global, out, visited);
 }
 
 fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BTreeSet<BlockId> {
@@ -3365,14 +3205,7 @@ fn apply_decisions_to_table(
             .filter(|(&id, _)| table.get(id).is_some())
             .map(|(&id, &tf)| {
                 let depth = newtype_chain_depth(id, newtype_erasures, |t| {
-                    let d = table.get(t)?;
-                    if let Some(inner) = d.js.transparent {
-                        Some(inner.ty)
-                    } else if let TypeKind::Pattern(base) = d.kind {
-                        Some(base)
-                    } else {
-                        None
-                    }
+                    table.get(t).and_then(transparent_step)
                 });
                 (depth, id, tf)
             })
@@ -4873,7 +4706,7 @@ mod tests {
             .unwrap()
             .linkage = crate::item::Linkage::exported("exported_fn".to_owned()).with_chunk(
             "island".to_owned(),
-            rcgjs_object::artifact::EntryRole::Island,
+            mires_jsast::artifact::EntryRole::Island,
         );
         let plan_discovered = specialize_table(
             &mut t_discovered,
@@ -6794,7 +6627,7 @@ mod tests {
             &BTreeSet::new(),
         );
         assert_eq!(lowered.len(), 1);
-        let printed = rcgjs_object::jsast::program_to_string(&[lowered[0].1.decl.clone()]);
+        let printed = mires_jsast::jsast::program_to_string(&[lowered[0].1.decl.clone()]);
         assert!(
             printed.contains("case 0:") && !printed.contains("\"Var0\""),
             "clone helper must use reachable specialized IntTag, got:\n{printed}"
@@ -7560,7 +7393,7 @@ mod tests {
 
         // Lower rewritten AND defense-in-depth un-rewritten constants to JS and verify in Node.
         let updated_interns = table[&fn_name].jir.interns().unwrap();
-        let mut fb = rcgjs_object::jir::repr::FuncBuilder::new(
+        let mut fb = mires_jir_ssa::repr::FuncBuilder::new(
             ItemId {
                 definition: DefinitionId {
                     crate_id: 1,
@@ -7575,8 +7408,8 @@ mod tests {
             },
         );
         fb.terminate(
-            rcgjs_object::jir::repr::FuncBuilder::ENTRY,
-            rcgjs_object::jir::repr::RTerm::Return(None),
+            mires_jir_ssa::repr::FuncBuilder::ENTRY,
+            mires_jir_ssa::repr::RTerm::Return(None),
         );
         let dummy_func = fb.finish();
         let plan_fn = crate::lower::fuse::plan(
@@ -7650,8 +7483,8 @@ mod tests {
                 t_trans,
             )
             .expect("const_i64_pair through transparent Aggregate");
-        assert_eq!(rcgjs_object::jsast::expr_to_string(&lo), "5");
-        assert_eq!(rcgjs_object::jsast::expr_to_string(&hi), "1");
+        assert_eq!(mires_jsast::jsast::expr_to_string(&lo), "5");
+        assert_eq!(mires_jsast::jsast::expr_to_string(&hi), "1");
 
         let js_check = format!(
             "const a = {};\n\
@@ -7663,11 +7496,11 @@ mod tests {
                throw new Error(JSON.stringify({{ a, b: String(b), c, d, e }}));\n\
              }}\n\
              console.log('CONST_AGG_OK');\n",
-            rcgjs_object::jsast::expr_to_string(&e_lazy),
-            rcgjs_object::jsast::expr_to_string(&e_trans),
-            rcgjs_object::jsast::expr_to_string(&e_tagged_raw),
-            rcgjs_object::jsast::expr_to_string(&e_outer),
-            rcgjs_object::jsast::expr_to_string(&e_c_wrap),
+            mires_jsast::jsast::expr_to_string(&e_lazy),
+            mires_jsast::jsast::expr_to_string(&e_trans),
+            mires_jsast::jsast::expr_to_string(&e_tagged_raw),
+            mires_jsast::jsast::expr_to_string(&e_outer),
+            mires_jsast::jsast::expr_to_string(&e_c_wrap),
         );
         let output = std::process::Command::new("node")
             .arg("-e")

@@ -1491,8 +1491,8 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
     use crate::lower::js::host::{ItemEntry, ItemIndex};
     use crate::lower::{lower_func, LowerInput};
     use crate::opts::Opts;
+    use mires_jsast::jsast;
     use rcgjs_object::jir::SigId;
-    use rcgjs_object::jsast;
     use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
     use std::collections::{BTreeMap, BTreeSet};
 

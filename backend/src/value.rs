@@ -32,7 +32,7 @@
 
 use rcgjs_object::jir::interns::Interns;
 pub(crate) use rcgjs_object::jir::types::IntRepr;
-use rcgjs_object::jir::types::{EnumRepr as JirEnumRepr, FieldKey};
+use rcgjs_object::jir::types::{EnumRepr, FieldKey};
 use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants, FIRST_VARIANT};
 use rustc_middle::ty::{self, AdtDef, Ty, TyCtxt};
 
@@ -224,46 +224,6 @@ pub(crate) fn unsized_tail<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'
 /// called `TAG`, so a struct variant can never collide with it.
 pub(crate) const TAG: &str = "TAG";
 
-/// How the variants of an enum are told apart in JavaScript.
-///
-/// The shape follows from the enum's own declaration, never from how a value of it is used, so
-/// every part of the backend can ask this question of a type and get the same answer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum EnumRepr {
-    /// **The discriminant, as a plain JavaScript number.** A fieldless enum with an integer `repr`
-    /// is nothing but its discriminant, and the `repr` is the promise that the number is the
-    /// discriminant itself rather than a spelling the backend chose. That is what makes a
-    /// `transmute` between such an enum and that integer a move with no shape change at all, and
-    /// what lets a buffer of one-byte ones be read as text. `Ordering`, `AsciiChar` and the enum
-    /// inside `mem::Alignment` are all this shape.
-    Number,
-    /// **The variant's name, as a JavaScript string.** `fieldless` says where that string sits: a
-    /// value of an enum whose every variant carries nothing *is* the string, and a value of one
-    /// with a payload-carrying variant is an object holding it under [`TAG`], beside the fields of
-    /// the active variant.
-    ///
-    /// A mixed enum keeps the object form for its *fieldless* variants too, and deliberately:
-    /// `Option<T>` is `{ TAG: "None" }` rather than `"None"`. An enum with a payload is
-    /// [indirect](is_indirect), so a reference to one is the object itself and `*p = v` overwrites
-    /// that object in place; a bare string has no identity to overwrite, and `Option::take` --
-    /// every `&mut Option<T>` in `core` -- writes exactly that value through exactly such a
-    /// reference. The encoding stays **total** either way: the empty variant is a value, never an
-    /// absent one.
-    Tag {
-        /// Whether every variant of the enum carries no fields.
-        fieldless: bool,
-    },
-    /// **The state's index, as a plain JavaScript number under [`TAG`].** A coroutine after
-    /// `StateTransform` is an enum in everything but [`ty::TyKind`]: its layout is
-    /// [`Variants::Multiple`], its states are variants and its saved locals are per-variant
-    /// fields. What it does not have is variant *names*, so its tag is the state's index.
-    ///
-    /// Always an object, never the bare number: a coroutine holds its upvars beside the tag from
-    /// the moment it is built, and it is only ever reached through a `&mut` (`Future::poll` takes
-    /// `Pin<&mut Self>`), so a value with no identity to write through would be wrong.
-    State,
-}
-
 /// The width in bits and the signedness of an [`EnumRepr::Number`] enum's discriminant.
 ///
 /// `None` unless `ty` is a fieldless enum with an integer `repr` whose layout stores the
@@ -311,11 +271,11 @@ pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(u64, 
 ///
 /// The type is asked in the shape its JavaScript value has, so a transparent wrapper around an enum
 /// answers the way the enum does.
-pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<JirEnumRepr> {
+pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<EnumRepr> {
     let peeled = peel_transparent(tcx, ty);
-    // A coroutine is an enum over its states; see [`JirEnumRepr::State`].
+    // A coroutine is an enum over its states; see [`EnumRepr::State`].
     if let ty::Coroutine(..) = peeled.kind() {
-        return Some(JirEnumRepr::State);
+        return Some(EnumRepr::State);
     }
     let ty::Adt(def, _) = peeled.kind() else {
         return None;
@@ -324,7 +284,7 @@ pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Jir
         return None;
     }
     if let Some((bits, signed)) = direct_tag(tcx, peeled) {
-        return Some(JirEnumRepr::Number {
+        return Some(EnumRepr::Number {
             bits: bits as u32,
             signed,
         });
@@ -333,17 +293,7 @@ pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Jir
         .variants()
         .iter()
         .all(|variant| variant.fields.is_empty());
-    Some(JirEnumRepr::Tag { fieldless })
-}
-
-/// How `ty`'s variants are told apart, projected onto [`EnumRepr`] for `.d.ts` synthesis.
-pub(crate) fn enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<EnumRepr> {
-    Some(match jir_enum_repr(tcx, ty)? {
-        JirEnumRepr::Number { .. } => EnumRepr::Number,
-        JirEnumRepr::Tag { fieldless } => EnumRepr::Tag { fieldless },
-        JirEnumRepr::State => EnumRepr::State,
-        _ => return None,
-    })
+    Some(EnumRepr::Tag { fieldless })
 }
 
 /// Whether values of `ty` are an enum whose JavaScript value is a **primitive**: a number or a
@@ -354,7 +304,7 @@ pub(crate) fn enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<EnumRep
 pub(crate) fn is_primitive_enum<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     matches!(
         jir_enum_repr(tcx, ty),
-        Some(JirEnumRepr::Number { .. } | JirEnumRepr::Tag { fieldless: true })
+        Some(EnumRepr::Number { .. } | EnumRepr::Tag { fieldless: true })
     ) && !is_zst(tcx, ty)
 }
 

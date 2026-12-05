@@ -2376,7 +2376,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
 
 fn is_slice_ref(func: &Func, table: &TypeTable, value: ValueId) -> Option<bool> {
     let def = func.values.get(value)?;
-    if !matches!(def.carrier, Carrier::Baseline | Carrier::SliceView) {
+    if def.carrier != Carrier::Baseline {
         return None;
     }
     let TypeKind::Reference { mutable, .. } = &table.get(def.ty)?.kind else {

@@ -1,16 +1,26 @@
 //! The abstract heap and the place navigation both interpreters share.
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::semantic::TypeId;
 use rcgjs_object::jir::types::{TypeKind, TypeTable};
 
 use super::value::{HeapId, Location, Step, Value};
 use super::Trap;
 
+/// The `(type, optional downcast variant)` recorded for one path step when creating aggregate
+/// storage on write.
+pub type CreatedStep = (TypeId, Option<u32>);
+
+#[derive(Clone, Debug)]
+struct HeapEntry {
+    value: Value,
+    written: bool,
+}
+
 /// The heap: every local, cell, SSA value slot, and constant lives in one object.
 #[derive(Clone, Debug, Default)]
 pub struct Heap {
-    objects: Vec<Value>,
-    written: Vec<bool>,
+    objects: IndexVec<HeapId, HeapEntry>,
 }
 
 impl Heap {
@@ -19,26 +29,24 @@ impl Heap {
     }
 
     pub fn alloc(&mut self, value: Value) -> HeapId {
-        let id = HeapId(self.objects.len() as u32);
-        self.objects.push(value);
-        self.written.push(false);
-        id
+        self.objects.push(HeapEntry {
+            value,
+            written: false,
+        })
     }
 
     /// Whether mutable access or storage reconstruction has occurred since allocation.
     /// Writing the same value or restoring an earlier value does not erase this history.
     pub fn was_written(&self, object: HeapId) -> bool {
-        self.written
-            .get(object.0 as usize)
-            .copied()
-            .unwrap_or(false)
+        self.objects.get(object).is_some_and(|entry| entry.written)
     }
 
     pub fn get(&self, location: &Location) -> Result<&Value, Trap> {
-        let mut current = self
+        let mut current = &self
             .objects
-            .get(location.heap.0 as usize)
-            .ok_or(Trap::Ub("dangling pointer"))?;
+            .get(location.heap)
+            .ok_or(Trap::Ub("dangling pointer"))?
+            .value;
         for step in &location.path {
             current = match (current, step) {
                 (Value::Aggregate { fields, .. }, Step::Field(index)) => fields
@@ -65,16 +73,16 @@ impl Heap {
     pub fn slot(
         &mut self,
         location: &Location,
-        created: Option<&[(TypeId, Option<u32>)]>,
-        table: &TypeTable,
+        created: Option<(&[CreatedStep], &TypeTable)>,
     ) -> Result<HeapSlot<'_>, Trap> {
-        let mut current = self
+        let entry = self
             .objects
-            .get_mut(location.heap.0 as usize)
+            .get_mut(location.heap)
             .ok_or(Trap::Ub("dangling pointer"))?;
-        let written = &mut self.written[location.heap.0 as usize];
+        let mut current = &mut entry.value;
+        let written = &mut entry.written;
         for (position, step) in location.path.iter().enumerate() {
-            if let Some(created) = created {
+            if let Some((created, table)) = created {
                 let (ty, variant) = created
                     .get(position)
                     .copied()
@@ -110,7 +118,7 @@ impl Heap {
     }
 
     pub fn write(&mut self, location: &Location, value: Value) -> Result<(), Trap> {
-        *self.slot(location, None, &TypeTable::new())? = value;
+        *self.slot(location, None)? = value;
         Ok(())
     }
 }
@@ -241,7 +249,7 @@ pub enum PathStep {
 pub struct Navigated {
     pub place: PlaceRef,
     pub ty: TypeId,
-    pub created: Vec<(TypeId, Option<u32>)>,
+    pub created: Vec<CreatedStep>,
 }
 
 impl Heap {

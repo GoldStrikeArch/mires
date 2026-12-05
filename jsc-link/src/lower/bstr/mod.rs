@@ -25,6 +25,7 @@
 //! the two representations.
 
 mod convert;
+pub mod fat_bodies;
 mod opt;
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,10 @@ use super::js::value;
 pub use convert::host_convert;
 pub use convert::{
     host_convert_carrier_for, host_convert_for, reaches_str, synthesize_converters_for, Crossing,
+};
+pub use fat_bodies::{
+    build_fat_str_fast_op_body, build_fat_str_nstr_bridge_body, fat_slice_to_bstr,
+    is_fat_str_bridged_nstr_op,
 };
 #[allow(
     unused_imports,

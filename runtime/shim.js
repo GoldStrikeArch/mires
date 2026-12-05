@@ -977,9 +977,10 @@ globalThis.__rt.addr = (p, size) => {
   return (base + byteOff) >>> 0;
 };
 
-// addr_diff(a, b): exact `((addr(a, 1) >>> 0) - (addr(b, 1) >>> 0)) >>> 0` without
+// addr_diff(a, b, es): exact `((addr(a, step) >>> 0) - (addr(b, step) >>> 0)) >>> 0` without
 // minting synthetic addresses when both pointers name the same plain buffer.
-globalThis.__rt.addr_diff = (a, b) => {
+globalThis.__rt.addr_diff = (a, b, es) => {
+  const step = es === undefined ? 1 : es;
   if (a === b) {
     if (a === null || typeof a === "number" || (typeof a === "object" && (a.$b !== undefined || !("$b" in a)))) {
       return 0;
@@ -987,8 +988,7 @@ globalThis.__rt.addr_diff = (a, b) => {
   }
   if (
     a !== null && b !== null && typeof a === "object" && typeof b === "object" &&
-    a.$b === b.$b && a.$s === b.$s &&
-    a.$es === b.$es && (a.$es === undefined || a.$es === 1) &&
+    a.$b === b.$b && a.$s === b.$s && a.$es === b.$es &&
     a.$w === undefined && b.$w === undefined &&
     a.$f === undefined && b.$f === undefined &&
     a.$pr === undefined && b.$pr === undefined &&
@@ -1004,10 +1004,19 @@ globalThis.__rt.addr_diff = (a, b) => {
         (ArrayBuffer.isView(buf) && !(buf instanceof DataView)) ||
         (Array.isArray(buf) && !(_has_boxed && buf.length === 1 && globalThis.__rt._boxed.has(buf))))
     ) {
-      return (ao - bo) >>> 0;
+      if (a.$s !== undefined || a.$es === 1 || (a.$es === undefined && step === 1)) {
+        return (ao - bo) >>> 0;
+      }
+      const eff = a.$es !== undefined ? a.$es : step;
+      if (typeof eff === "number" && (eff | 0) === eff && eff > 1 && eff <= 0x100000) {
+        const blk = globalThis.__rt._blk_get(buf);
+        if (blk === undefined || blk.typed === undefined || buf === blk.typed || blk.hdr !== undefined) {
+          return Math.imul(ao - bo, eff) >>> 0;
+        }
+      }
     }
   }
-  return (((globalThis.__rt.addr(a, 1) >>> 0) - (globalThis.__rt.addr(b, 1) >>> 0)) >>> 0);
+  return (((globalThis.__rt.addr(a, step) >>> 0) - (globalThis.__rt.addr(b, step) >>> 0)) >>> 0);
 };
 
 // The synthetic address space. A usize is 32 bits, so every base has to fit in
@@ -1632,9 +1641,9 @@ globalThis.__rt.ptr_eq = (a, b) => {
   while (l.$pr !== undefined) l = l.$pr;
   while (r.$pr !== undefined) r = r.$pr;
   let lb = l.$b, lo = typeof l.$o === "number" ? l.$o : 0, lKey = typeof l.$o === "number" ? undefined : l.$o;
-  let lInB = l.$s !== undefined, lEs = l.$s !== undefined ? l.$s : l.$es, lFlat = 1;
+  let lInB = l.$s !== undefined, lEs = l.$s !== undefined ? l.$s : l.$es, lFlat = 1, lPev = undefined, lPevOff = 0;
   let rb = r.$b, ro = typeof r.$o === "number" ? r.$o : 0, rKey = typeof r.$o === "number" ? undefined : r.$o;
-  let rInB = r.$s !== undefined, rEs = r.$s !== undefined ? r.$s : r.$es, rFlat = 1;
+  let rInB = r.$s !== undefined, rEs = r.$s !== undefined ? r.$s : r.$es, rFlat = 1, rPev = undefined, rPevOff = 0;
   while (typeof lb === "object" && lb !== null) {
     if (globalThis.__rt._chunk_view_of !== null) {
       const cv = globalThis.__rt._chunk_view_of.get(lb);
@@ -1654,6 +1663,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
     if (globalThis.__rt._pod_elem_view_of !== null) {
       const pev = globalThis.__rt._pod_elem_view_of.get(lb);
       if (pev !== undefined) {
+        if (!lInB && lPev === undefined) { lPev = pev; lPevOff = lo; }
         if (pev.key !== undefined) { lKey = pev.key; lo = 0; }
         else lFlat *= pev.count;
         lb = pev.buf;
@@ -1769,6 +1779,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
     if (globalThis.__rt._pod_elem_view_of !== null) {
       const pev = globalThis.__rt._pod_elem_view_of.get(rb);
       if (pev !== undefined) {
+        if (!rInB && rPev === undefined) { rPev = pev; rPevOff = ro; }
         if (pev.key !== undefined) { rKey = pev.key; ro = 0; }
         else rFlat *= pev.count;
         rb = pev.buf;
@@ -1886,6 +1897,10 @@ globalThis.__rt.ptr_eq = (a, b) => {
       lKey === undefined && !lInB && lo === 0 && globalThis.__rt._boxed.has(lb) &&
       Object.prototype.hasOwnProperty.call(r.$b, r.$o) && r.$b[r.$o] === lb[0]) {
     return true;
+  }
+  if (globalThis.__rt._pod_elem_view_of !== null && (lPev !== undefined || rPev !== undefined)) {
+    if (lPev !== undefined && !rInB && globalThis.__rt._pev_matches_slot(lPev, lPevOff, rb, rKey, ro)) return true;
+    if (rPev !== undefined && !lInB && globalThis.__rt._pev_matches_slot(rPev, rPevOff, lb, lKey, lo)) return true;
   }
   if (typeof lb === "number" || typeof rb === "number") {
     let la = typeof lb === "number" ? lb : globalThis.__rt._dangling_of.get(lb);
@@ -4674,6 +4689,24 @@ globalThis.__rt._bv_enable = (() => {
             Object.prototype.hasOwnProperty.call(b.$b, b.$o) && b.$b[b.$o] === lu.buf[0]) {
           return true;
         }
+        if (globalThis.__rt._pod_elem_view_of !== null) {
+          let ap = a;
+          while (ap.$pr !== undefined) ap = ap.$pr;
+          let bp = b;
+          while (bp.$pr !== undefined) bp = bp.$pr;
+          const aPev = ap.$s === undefined && typeof ap.$o === "number" && ap.$b !== null && typeof ap.$b === "object"
+            ? globalThis.__rt._pod_elem_view_of.get(ap.$b)
+            : undefined;
+          const bPev = bp.$s === undefined && typeof bp.$o === "number" && bp.$b !== null && typeof bp.$b === "object"
+            ? globalThis.__rt._pod_elem_view_of.get(bp.$b)
+            : undefined;
+          if (aPev !== undefined && !ru.inBytes && globalThis.__rt._pev_matches_slot(aPev, ap.$o, ru.buf, ru.key, ru.off)) {
+            return true;
+          }
+          if (bPev !== undefined && !lu.inBytes && globalThis.__rt._pev_matches_slot(bPev, bp.$o, lu.buf, lu.key, lu.off)) {
+            return true;
+          }
+        }
         return false;
       }
       const lFlat = lu.flatMul || 1;
@@ -6431,6 +6464,53 @@ globalThis.__rt.pod_unbyte_ref = (arr, size, dag) => {
 // (e.g. `generic_array::GenericArray<i32, U4>` <-> `[i32; 4]` / `&[i32]`).
 globalThis.__rt._pod_elem_views = null;
 globalThis.__rt._pod_elem_view_of = null;
+
+globalThis.__rt._pev_matches_slot = (pev, off, otherBuf, otherKey, otherOff) => {
+  if (off < 0 || pev.count <= 0) return false;
+  let val, rem;
+  if (pev.key !== undefined) {
+    if (off >= pev.count) return false;
+    val = pev.buf[pev.key];
+    rem = off;
+  } else {
+    const elem = Math.floor(off / pev.count);
+    if (elem < 0 || elem >= pev.buf.length) return false;
+    val = pev.buf[elem];
+    rem = off - elem * pev.count;
+  }
+  const dag = pev.dag;
+  let nid = dag.length - 1;
+  while (val !== null && typeof val === "object") {
+    const n = dag[nid];
+    if (typeof n === "number") return false;
+    if (n[0] === "a") {
+      const idx = Math.floor(rem / n[2]);
+      if (typeof dag[n[1]] === "number") {
+        return otherKey === undefined && val === otherBuf && idx === otherOff;
+      }
+      rem -= idx * n[2];
+      val = val[idx];
+      nid = n[1];
+      continue;
+    }
+    let next = undefined;
+    for (let i = 2; i < n.length; i++) {
+      const f = n[i];
+      if (rem >= f[0] && rem < f[0] + f[3]) {
+        if (typeof dag[f[2]] === "number") {
+          return otherKey !== undefined && val === otherBuf && f[1] === otherKey;
+        }
+        rem -= f[0];
+        val = val[f[1]];
+        nid = f[2];
+        next = true;
+        break;
+      }
+    }
+    if (next === undefined) return false;
+  }
+  return false;
+};
 globalThis.__rt._pod_unelems = null;
 globalThis.__rt._pod_unelem_of = null;
 globalThis.__rt._unelem_elem_of = null;
@@ -12817,9 +12897,8 @@ globalThis.__rt.js_getrandom_bytes = (ptr, len) => {
   return 0;
 };
 
-// Fast closure-free HostBox value read (`rcgjs.host.boxval`), zero-copy NativeVec -> JS Array
-// (`rcgjs.host.vecarr` / `rcgjs.host.ssrjoin`), and compiled React 19 SSR HTML escaping
-// (`rcgjs.host.ssresc`). Append below, do not reorder.
+// Fast closure-free HostBox value read (`rcgjs.host.boxval`) and zero-copy NativeVec -> JS Array
+// (`rcgjs.host.vecarr`). Append below, do not reorder.
 globalThis.__rt.box_val = (cell) => {
   if (!cell || typeof cell.$b !== "number") throw new TypeError("invalid mires HostBox handle");
   if (cell.$b === -2) throw new Error("mires HostBox value was already taken or dropped");
@@ -12840,33 +12919,117 @@ globalThis.__rt.nv_to_arr = (v) => {
   if (b.length !== n) b.length = n;
   return b;
 };
-globalThis.__rt.nv_ssr_join = (v) => {
-  const n = v.len;
-  if (n === 0) return "";
-  const b = v.buf;
-  if (b.length !== n) b.length = n;
-  return b.join("");
-};
-const _ssr_esc_re = /[&<>"']/;
-globalThis.__rt.ssr_esc = (s) => {
-  const str = typeof s === "string" ? s : "" + s;
-  const m = _ssr_esc_re.exec(str);
-  if (m === null) return str;
-  let out = "";
-  let last = 0;
-  for (let i = m.index, n = str.length; i < n; i++) {
-    let esc;
-    switch (str.charCodeAt(i)) {
-      case 34: esc = "&quot;"; break;
-      case 38: esc = "&amp;"; break;
-      case 39: esc = "&#x27;"; break;
-      case 60: esc = "&lt;"; break;
-      case 62: esc = "&gt;"; break;
-      default: continue;
+
+// Bit-exact IEEE-754 `fmaf32(a, b, c)` via exact f64 product, Knuth TwoSum,
+// and Boldo-Melquiond round-to-odd before Math.fround.
+globalThis.__rt.fmaf32 = (a, b, c) => {
+  const xy = a * b;
+  const s = xy + c;
+  if (!Number.isFinite(s) || s === 0) return Math.fround(s);
+  const av = s - c;
+  const bv = s - av;
+  const e = (xy - av) + (c - bv);
+  if (e === 0) return Math.fround(s);
+  const dv = globalThis.__rt._num_dv;
+  dv.setFloat64(0, s, false);
+  const lo = dv.getUint32(4, false);
+  if ((lo & 1) === 0) {
+    if ((s > 0) === (e > 0)) {
+      dv.setUint32(4, (lo + 1) >>> 0, false);
+    } else if (lo === 0) {
+      dv.setUint32(0, (dv.getUint32(0, false) - 1) >>> 0, false);
+      dv.setUint32(4, 0xffffffff, false);
+    } else {
+      dv.setUint32(4, (lo - 1) >>> 0, false);
     }
-    if (last !== i) out += str.slice(last, i);
-    out += esc;
-    last = i + 1;
+    return Math.fround(dv.getFloat64(0, false));
   }
-  return last !== str.length ? out + str.slice(last) : out;
+  return Math.fround(s);
+};
+
+// Bit-exact IEEE-754 `fmaf64(a, b, c)` via exponent normalization, Dekker-Veltkamp
+// exact product, Boldo-Melquiond round-to-odd summation, and single-rounded subnormal rescaling.
+globalThis.__rt.fmaf64 = (a, b, c) => {
+  if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)) {
+    if (Number.isFinite(a) && Number.isFinite(b) && (c === Infinity || c === -Infinity)) return c;
+    return a * b + c;
+  }
+  if (a === 0 || b === 0) return a * b + c;
+  if (c === 0) return a * b;
+  const dv = globalThis.__rt._num_dv;
+  const norm = (x) => {
+    dv.setFloat64(0, x, false);
+    let hi = dv.getUint32(0, false);
+    let e = (hi >>> 20) & 0x7ff;
+    if (e === 0) {
+      dv.setFloat64(0, x * 18014398509481984, false);
+      hi = dv.getUint32(0, false);
+      e = ((hi >>> 20) & 0x7ff) - 54;
+    }
+    dv.setUint32(0, ((hi & 0x800fffff) | 0x3ff00000) >>> 0, false);
+    return [dv.getFloat64(0, false), e - 1023];
+  };
+  const pow2 = (e) => {
+    dv.setUint32(0, ((e + 1023) << 20) >>> 0, false);
+    dv.setUint32(4, 0, false);
+    return dv.getFloat64(0, false);
+  };
+  const rto = (x, er) => {
+    if (er === 0) return x;
+    dv.setFloat64(0, x, false);
+    const rl = dv.getUint32(4, false);
+    if ((rl & 1) !== 0) return x;
+    if ((x > 0) === (er > 0)) {
+      dv.setUint32(4, (rl + 1) >>> 0, false);
+    } else if (rl === 0) {
+      dv.setUint32(0, (dv.getUint32(0, false) - 1) >>> 0, false);
+      dv.setUint32(4, 0xffffffff, false);
+    } else {
+      dv.setUint32(4, (rl - 1) >>> 0, false);
+    }
+    return dv.getFloat64(0, false);
+  };
+  const na = norm(a), nb = norm(b), nc = norm(c);
+  const as = na[0], bs = nb[0], cn = nc[0];
+  const eab = na[1] + nb[1];
+  const d = nc[1] - eab;
+  if (d >= 58) return c;
+  const cs = d <= -110 ? (cn > 0 ? pow2(-110) : -pow2(-110)) : cn * pow2(d);
+  const p = as * bs;
+  const ca = 134217729 * as, ah = ca - (ca - as), al = as - ah;
+  const cb = 134217729 * bs, bh = cb - (cb - bs), bl = bs - bh;
+  const pe = (((ah * bh - p) + ah * bl) + al * bh) + al * bl;
+  const a1 = p + cs, ab = a1 - p, a2 = (p - (a1 - ab)) + (cs - ab);
+  const b1 = pe + a2, bb = b1 - pe, b2 = (pe - (b1 - bb)) + (a2 - bb);
+  const br = rto(b1, b2);
+  const hi = a1 + br, hb = hi - a1, lo = (a1 - (hi - hb)) + (br - hb);
+  if (hi === 0) return 0;
+  dv.setFloat64(0, hi, false);
+  const hiu = dv.getUint32(0, false);
+  const eres = (((hiu >>> 20) & 0x7ff) - 1023) + eab;
+  if (eres > 1023) return hi > 0 ? Infinity : -Infinity;
+  if (eres >= -1022) {
+    const s1 = eab >> 1;
+    return (hi * pow2(s1)) * pow2(eab - s1);
+  }
+  if (eres < -1075) return hi < 0 ? -0 : 0;
+  if (eres === -1023) {
+    const hl = dv.getUint32(4, false);
+    let res = hi;
+    if ((hl & 1) !== 0) {
+      if (lo !== 0 ? (hi > 0) === (lo > 0) : (hl & 2) !== 0) {
+        if (hl === 0xffffffff) {
+          dv.setUint32(0, (hiu + 1) >>> 0, false);
+          dv.setUint32(4, 0, false);
+        } else {
+          dv.setUint32(4, (hl + 1) >>> 0, false);
+        }
+      } else {
+        dv.setUint32(4, (hl - 1) >>> 0, false);
+      }
+      res = dv.getFloat64(0, false);
+    }
+    return (res * pow2(eab + 1022)) * 2.2250738585072014e-308;
+  }
+  return (rto(hi, lo) * pow2(eab + 1022)) * 2.2250738585072014e-308;
 };

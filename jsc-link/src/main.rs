@@ -103,7 +103,7 @@ fn run_verify_artifacts(path: &Path) -> ExitCode {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    match rcgjs_object::artifact::ArtifactManifest::read(path)
+    match mires_jsast::artifact::ArtifactManifest::read(path)
         .and_then(|manifest| manifest.verify(directory))
     {
         Ok(()) => ExitCode::SUCCESS,

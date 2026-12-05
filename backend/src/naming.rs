@@ -34,11 +34,10 @@
 use std::cell::RefCell;
 
 use mires_marker_abi::export::{
-    parse_export_schema, ExportFieldFlags, ExportFieldWire, ExportSchemaWire,
-    EXPORT_FIELDS_CONST_NAME, EXPORT_SCHEMA_CONST_NAME, EXPORT_TAG_CONST_NAME,
-    FROM_JS_SCHEMA_CONST_NAME, TO_JS_SCHEMA_CONST_NAME,
+    parse_export_schema, ExportSchemaWire, EXPORT_SCHEMA_CONST_NAME, FROM_JS_SCHEMA_CONST_NAME,
+    TO_JS_SCHEMA_CONST_NAME,
 };
-use rcgjs_object::host::{extern_import_name, readable_ident};
+use rcgjs_object::ident::{self, extern_import_name, readable_ident};
 use rustc_abi::{FieldIdx, Size};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
@@ -52,16 +51,14 @@ use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty, TyCtxt};
 
 use crate::item::{JsName, Linkage};
-use crate::jsast;
 use crate::opts::NameStyle;
 
 /// Evaluated unified export/codec schema for one ADT together with its provenance.
 #[derive(Clone, Debug)]
 pub(crate) struct LoadedExportSchema {
     pub(crate) schema: ExportSchemaWire,
-    /// `true` when loaded from `#[js_export]` metadata (`__MIRES_EXPORT_SCHEMA` or legacy
-    /// `__MIRES_EXPORT_FIELDS`/`__MIRES_EXPORT_TAG`), `false` when loaded from derive-only
-    /// `__MIRES_TO_JS_SCHEMA` / `__MIRES_FROM_JS_SCHEMA`.
+    /// `true` when loaded from `#[js_export]` metadata (`__MIRES_EXPORT_SCHEMA`), `false` when
+    /// loaded from derive-only `__MIRES_TO_JS_SCHEMA` / `__MIRES_FROM_JS_SCHEMA`.
     pub(crate) from_js_export: bool,
 }
 
@@ -92,7 +89,7 @@ impl<'tcx> Namer<'tcx> {
         match self.style {
             NameStyle::Mangled => {
                 debug_assert!(
-                    jsast::is_plain_ident(symbol),
+                    ident::is_plain_ident(symbol),
                     "`{symbol}` is not a JS identifier"
                 );
                 JsName::new(symbol.to_owned())
@@ -303,7 +300,7 @@ impl<'tcx> Namer<'tcx> {
         } else if name == crate::value::TAG {
             format!("{name}_")
         } else {
-            jsast::sanitize_ident(name)
+            ident::sanitize_ident(name)
         }
     }
 
@@ -320,11 +317,11 @@ impl<'tcx> Namer<'tcx> {
     /// Looks up a safe internal JS property rename for `field` of `def_id`, memoizing the
     /// underlying `tcx.const_eval_poly` query per `DefId`.
     ///
-    /// Only applies renames originating from `#[js_export]` metadata (`__MIRES_EXPORT_SCHEMA` /
-    /// legacy `__MIRES_EXPORT_FIELDS`) whose target is a plain unquoted JS identifier distinct
-    /// from [`crate::value::TAG`] and collision-free within the variant. Unsafe or derive-only
-    /// wire renames stay out of internal property names and are carried in
-    /// `ExportFieldSchema::js_name` for boundary/codec marshaling instead.
+    /// Only applies renames originating from `#[js_export]` metadata (`__MIRES_EXPORT_SCHEMA`)
+    /// whose target is a plain unquoted JS identifier distinct from [`crate::value::TAG`] and
+    /// collision-free within the variant. Unsafe or derive-only wire renames stay out of internal
+    /// property names and are carried in `ExportFieldSchema::js_name` for boundary/codec
+    /// marshaling instead.
     pub(crate) fn export_field_rename(
         &self,
         def_id: DefId,
@@ -435,7 +432,7 @@ impl<'tcx> Namer<'tcx> {
         if !self.has_fixed_name(def_id) {
             return None;
         }
-        if !jsast::is_plain_ident(symbol) {
+        if !ident::is_plain_ident(symbol) {
             self.tcx.dcx().span_err(
                 self.tcx.def_span(def_id),
                 format!(
@@ -443,7 +440,7 @@ impl<'tcx> Namer<'tcx> {
                      exported name by rustc_codegen_js"
                 ),
             );
-            return Some(JsName::new(jsast::sanitize_ident(symbol)));
+            return Some(JsName::new(ident::sanitize_ident(symbol)));
         }
         Some(JsName::new(symbol.to_owned()))
     }
@@ -454,7 +451,7 @@ impl<'tcx> Namer<'tcx> {
             NameStyle::Mangled => {
                 // v0 and legacy symbols are already plain identifiers, and already unique.
                 debug_assert!(
-                    jsast::is_plain_ident(symbol),
+                    ident::is_plain_ident(symbol),
                     "`{symbol}` is not a JS identifier"
                 );
                 JsName::new(symbol.to_owned())
@@ -492,9 +489,9 @@ pub(crate) fn eval_str_const_item(tcx: TyCtxt<'_>, item_def_id: DefId) -> Option
 
 /// Evaluates a hidden inherent associated `&'static str` constant named `const_name` on `def_id`.
 ///
-/// Used across crate boundaries to read `#[js_opaque]` (`__MIRES_TS_TYPE`) and `#[js_export]`
-/// struct/enum field rename tables (`__MIRES_EXPORT_FIELDS`) without requiring custom rustc
-/// attributes.
+/// Used across crate boundaries to read `#[js_opaque]` (`__MIRES_TS_TYPE`) and `#[js_export]` /
+/// codec schema tables (`__MIRES_EXPORT_SCHEMA`, `__MIRES_TO_JS_SCHEMA`, `__MIRES_FROM_JS_SCHEMA`)
+/// without requiring custom rustc attributes.
 pub(crate) fn eval_str_const(tcx: TyCtxt<'_>, def_id: DefId, const_name: &str) -> Option<String> {
     let item_def_id = find_inherent_const(tcx, def_id, const_name)?;
     eval_str_const_item(tcx, item_def_id)
@@ -504,7 +501,6 @@ pub(crate) fn eval_str_const(tcx: TyCtxt<'_>, def_id: DefId, const_name: &str) -
 /// 1. `__MIRES_EXPORT_SCHEMA` (`#[js_export]`)
 /// 2. `__MIRES_TO_JS_SCHEMA` (`#[derive(ToJs)]`)
 /// 3. `__MIRES_FROM_JS_SCHEMA` (`#[derive(FromJs)]`)
-/// 4. Legacy `__MIRES_EXPORT_FIELDS` + `__MIRES_EXPORT_TAG`
 fn load_export_schema(tcx: TyCtxt<'_>, def_id: DefId) -> Option<LoadedExportSchema> {
     if let Some(raw) = eval_str_const(tcx, def_id, EXPORT_SCHEMA_CONST_NAME) {
         if let Some(schema) = parse_export_schema(&raw) {
@@ -530,51 +526,7 @@ fn load_export_schema(tcx: TyCtxt<'_>, def_id: DefId) -> Option<LoadedExportSche
             });
         }
     }
-    let legacy_fields = eval_str_const(tcx, def_id, EXPORT_FIELDS_CONST_NAME);
-    let legacy_tag = eval_str_const(tcx, def_id, EXPORT_TAG_CONST_NAME);
-    parse_legacy_export_schema(legacy_fields, legacy_tag).map(|schema| LoadedExportSchema {
-        schema,
-        from_js_export: true,
-    })
-}
-
-fn parse_legacy_export_schema(
-    legacy_fields: Option<String>,
-    legacy_tag: Option<String>,
-) -> Option<ExportSchemaWire> {
-    if legacy_fields.is_none() && legacy_tag.is_none() {
-        return None;
-    }
-    let tag = legacy_tag.filter(|t| !t.is_empty());
-    let mut fields = Vec::new();
-    if let Some(encoded) = legacy_fields {
-        for line in encoded.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            if key.is_empty() || value.is_empty() || value.contains('=') {
-                continue;
-            }
-            let (variant, rust_field) = match key.split_once('.') {
-                Some((v, f)) if !v.is_empty() && !f.is_empty() => {
-                    (Some(v.to_owned()), f.to_owned())
-                }
-                Some(_) => continue,
-                None => (None, key.to_owned()),
-            };
-            fields.push(ExportFieldWire {
-                variant,
-                rust_field,
-                js_name: Some(value.to_owned()),
-                flags: ExportFieldFlags::default(),
-            });
-        }
-    }
-    Some(ExportSchemaWire {
-        tag,
-        variants: Vec::new(),
-        fields,
-    })
+    None
 }
 
 /// Loads the unified JS export/codec schema for `def_id` across crate boundaries.
@@ -595,7 +547,7 @@ pub(crate) fn has_derived_from_js(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
 /// Whether `name` is safe to use as an unquoted internal JS property identifier on a Rust struct
 /// or enum object without risking syntax errors or clobbering the enum discriminant key `"TAG"`.
 fn is_safe_internal_field_name(name: &str) -> bool {
-    jsast::is_plain_ident(name) && name != crate::value::TAG
+    ident::is_plain_ident(name) && name != crate::value::TAG
 }
 
 /// Resolves an internal JS property rename from `schema` for `(variant, field)`, returning `None`
@@ -702,7 +654,7 @@ impl<'tcx> Namer<'tcx> {
 
 /// The local a `#[js_extern]` import binds, stable across crates and unique per (module, name).
 ///
-/// Shared with `jsc-link` through [`rcgjs_object::host::extern_import_name`].
+/// Shared with `jsc-link` through [`rcgjs_object::ident::extern_import_name`].
 pub(crate) fn extern_import(module: &str, name: &str) -> String {
     extern_import_name(module, name)
 }
@@ -710,7 +662,7 @@ pub(crate) fn extern_import(module: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgjs_object::host::fnv1a64;
+    use rcgjs_object::ident::fnv1a64;
 
     #[test]
     fn readable_names_satisfy_the_link_invariants() {
@@ -726,7 +678,7 @@ mod tests {
             "let",
         ] {
             let name = readable_ident(path, path);
-            assert!(jsast::is_plain_ident(&name), "{path} -> {name}");
+            assert!(ident::is_plain_ident(&name), "{path} -> {name}");
             assert!(!name.starts_with('$'), "{path} -> {name}");
             assert_ne!(name, "bb");
             assert!(
@@ -776,28 +728,5 @@ mod tests {
         assert!(!is_safe_internal_field_name("0leading"));
         assert!(!is_safe_internal_field_name("class"));
         assert!(!is_safe_internal_field_name("default"));
-    }
-
-    #[test]
-    fn legacy_export_schema_reconstruction_handles_fields_tags_and_enums() {
-        assert_eq!(parse_legacy_export_schema(None, None), None);
-
-        let tag_only = parse_legacy_export_schema(None, Some("kind".to_owned()))
-            .expect("tag-only legacy schema parses");
-        assert_eq!(tag_only.tag.as_deref(), Some("kind"));
-        assert!(tag_only.fields.is_empty());
-
-        let combined = parse_legacy_export_schema(
-            Some("user_name=userName\nClick.client_x=clientX\n=bad\nbad=a=b\n".to_owned()),
-            Some("type".to_owned()),
-        )
-        .expect("combined legacy schema parses");
-        assert_eq!(combined.tag.as_deref(), Some("type"));
-        assert_eq!(combined.field_js_name(None, "user_name"), Some("userName"));
-        assert_eq!(
-            combined.field_js_name(Some("Click"), "client_x"),
-            Some("clientX")
-        );
-        assert_eq!(combined.field_js_name(None, "bad"), None);
     }
 }

@@ -6,12 +6,23 @@
 
 use std::fmt;
 
+use rcgjs_object::index_vec::Idx;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::semantic::TypeId;
 
 /// A heap object: an index into the interpreter's [`super::heap::Heap`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct HeapId(pub u32);
+
+impl Idx for HeapId {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("HeapId overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// One step down into an aggregate: a field of a struct, tuple, or enum payload, or an element of
 /// an array.

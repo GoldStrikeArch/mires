@@ -564,7 +564,7 @@ fn append_test_main_export(
     {
         if let Some(artifact) = program.artifacts.get_mut(file) {
             artifact.bytes = program.text.len() as u64;
-            artifact.sha256 = rcgjs_object::artifact::sha256(program.text.as_bytes());
+            artifact.sha256 = mires_jsast::artifact::sha256(program.text.as_bytes());
             artifact.exports.insert("main".to_owned());
         }
     }
@@ -1130,7 +1130,7 @@ fn layout<'a>(table: &'a BTreeMap<JsName, LinkItem>, reachable: &'a [JsName]) ->
 mod tests {
     use std::path::PathBuf;
 
-    use rcgjs_object::artifact::{ArtifactManifest, EntryRole, ARTIFACT_SCHEMA};
+    use mires_jsast::artifact::{ArtifactManifest, EntryRole, ARTIFACT_SCHEMA};
 
     use crate::item::{ItemMap, Linkage, FORMAT_VERSION};
     use crate::jir::conflict::ConflictRelation;
@@ -1192,7 +1192,7 @@ mod tests {
 
     #[test]
     fn semantic_preparation_follows_lazy_objects_without_retaining_unused_edges() {
-        use crate::item::{JirItem, JsItem, JsItemJir, ObjectIdentity};
+        use crate::item::{JirItem, JsItemJir, ObjectIdentity};
         use crate::jir::interns::Interns;
         use crate::jir::origin::OriginTable;
         use crate::jir::semantic::*;
@@ -1265,10 +1265,10 @@ mod tests {
                 item_path,
                 root: None,
             };
-            let item = JsItem::new(
+            let item = crate::jsast::js_item_from_stmt(
                 JsName::new(name.to_owned()),
                 ItemKind::Vtable,
-                crate::jsast::const_(
+                &crate::jsast::const_(
                     name,
                     crate::jsast::array(
                         baseline
@@ -1391,7 +1391,7 @@ mod tests {
         semantic: crate::jir::semantic::BodySemantic,
         default_fn_name: &str,
     ) -> LinkItem {
-        use crate::item::{JirItem, JsItem, JsItemJir, ObjectIdentity};
+        use crate::item::{JirItem, JsItemJir, ObjectIdentity};
         use crate::jir::interns::Interns;
         use crate::jir::origin::OriginTable;
         use crate::jir::semantic::*;
@@ -1501,10 +1501,10 @@ mod tests {
             item_path,
             root: None,
         };
-        let item = JsItem::new(
+        let item = crate::jsast::js_item_from_stmt(
             JsName::new(name.to_owned()),
             ItemKind::Fn,
-            crate::jsast::function(name, vec!["_1".to_owned()], vec![]),
+            &crate::jsast::function(name, vec!["_1".to_owned()], vec![]),
             vec![],
             Linkage::exported(name.to_owned()),
             name.to_owned(),
@@ -1528,7 +1528,7 @@ mod tests {
     }
 
     fn plain_lazy_fn(name: &str, baseline_ref: Option<&str>) -> LinkItem {
-        use crate::item::{JirItem, JsItem, JsItemJir, ObjectIdentity};
+        use crate::item::{JirItem, JsItemJir, ObjectIdentity};
         use crate::jir::interns::Interns;
         use crate::jir::origin::OriginTable;
         use crate::jir::semantic::*;
@@ -1589,10 +1589,10 @@ mod tests {
                 ))]
             })
             .unwrap_or_default();
-        let item = JsItem::new(
+        let item = crate::jsast::js_item_from_stmt(
             JsName::new(name.to_owned()),
             ItemKind::Fn,
-            crate::jsast::function(name, vec![], stmts),
+            &crate::jsast::function(name, vec![], stmts),
             vec![],
             Linkage::internal(),
             name.to_owned(),
@@ -3220,10 +3220,10 @@ assert.strictEqual(get_drops(), 2);
         fs::create_dir_all(&dir).expect("create temp dir");
 
         let make_fn_item = |name: &str, ret: f64, linkage: Linkage, with_dts: bool| {
-            let mut item = crate::item::JsItem::new(
+            let mut item = crate::jsast::js_item_from_stmt(
                 JsName::new(name.to_owned()),
                 ItemKind::Fn,
-                crate::jsast::function(
+                &crate::jsast::function(
                     name,
                     Vec::new(),
                     vec![crate::jsast::ret(crate::jsast::num(ret))],
@@ -3233,7 +3233,7 @@ assert.strictEqual(get_drops(), 2);
                 name.to_owned(),
             );
             if with_dts {
-                item = item.with_dts(Some(rcgjs_object::dts::Dts {
+                item = item.with_dts(Some(mires_jsast::dts::Dts {
                     params: Vec::new(),
                     ret: "number".to_owned(),
                     types: BTreeMap::new(),

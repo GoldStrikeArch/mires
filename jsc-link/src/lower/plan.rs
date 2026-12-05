@@ -31,9 +31,9 @@
 //!   `(from, to)` the listed assignments run in order, `dst = src`, after every op of `from` and
 //!   before control transfers. They are already sequentialized (a cycle is broken through a
 //!   temporary named in [`Plan::copy_temps`]), so a straight run of assignments is correct. The
-//!   structurizer payload says where they go: a [`BlockPayload`] with `edge: Some((a, b))` runs
-//!   `copies[&(a, b)]` after its `ops`. A `Goto` block carries its own edge; a `Switch` edge with
-//!   copies gets a synthesized payload of its own (`block: None`, no ops) on that edge.
+//!   structurizer payload says where they go: a [`BlockPayload::Block`] with
+//!   `trailing_edge: Some(b)` runs `copies[&(id, b)]` after its ops, and a `Switch` or `Invoke`
+//!   edge with copies gets a synthesized [`BlockPayload::EdgeSplit`] on that edge.
 //! * **Entry parameters** are `Func.params` in order; the trailing one is the caller `Location`
 //!   when `sig.abi.caller_location` (named [`CALLER_LOCATION_NAME`]). A spread tuple arrives as its
 //!   `arity` parameters and the SSA form rebuilds the tuple as an `Aggregate` in the entry block. A
@@ -82,13 +82,6 @@ pub const NO_ORIGIN: OriginId = OriginId(u32::MAX);
 /// `intrinsics::CALLER_LOCATION_PARAM`).
 pub const CALLER_LOCATION_NAME: &str = "$loc";
 
-/// An op inside a JIR-R block, by position: `func.blocks[block].op(index)`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct OpRef {
-    pub block: RBlockId,
-    pub index: u32,
-}
-
 /// One side of an edge copy: a value's name, or a temporary the sequentialization introduced
 /// (an index into [`Plan::copy_temps`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,22 +98,49 @@ pub struct EdgeCopy {
 }
 
 /// The statement payload of one structurizer block.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BlockPayload {
-    /// The JIR-R block whose ops run here; `None` for a payload synthesized on a switch edge,
-    /// which carries copies only.
-    pub block: Option<RBlockId>,
-    /// The ops, in order. Every op of `block` (inline definitions included: the emitter skips
-    /// those).
-    pub ops: Vec<OpRef>,
-    /// The edge whose copies ([`Plan::copies`]) run after `ops`, before the block's jump.
-    pub edge: Option<(RBlockId, RBlockId)>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockPayload {
+    /// A JIR-R block whose ops `0..op_count` run in order (inline definitions included: the
+    /// emitter skips those), followed by its terminator statements and optional trailing `Goto`
+    /// edge copies `(id, target)`.
+    Block {
+        id: RBlockId,
+        op_count: u32,
+        trailing_edge: Option<RBlockId>,
+    },
+    /// A synthesized critical-edge split block carrying only the edge copies `(from, to)`.
+    EdgeSplit { from: RBlockId, to: RBlockId },
+}
+
+impl BlockPayload {
+    /// The `(from, to)` edge whose copies ([`Plan::copies`]) run at the end of this payload.
+    pub fn edge(self) -> Option<(RBlockId, RBlockId)> {
+        match self {
+            Self::Block {
+                id,
+                trailing_edge: Some(to),
+                ..
+            } => Some((id, to)),
+            Self::Block {
+                trailing_edge: None,
+                ..
+            } => None,
+            Self::EdgeSplit { from, to } => Some((from, to)),
+        }
+    }
 }
 
 impl structurizer::Payload for BlockPayload {
     /// One unit per op, one for a copy run: how much duplicating this block would duplicate.
     fn cost(&self) -> i32 {
-        self.ops.len() as i32 + i32::from(self.edge.is_some())
+        match *self {
+            Self::Block {
+                op_count,
+                trailing_edge,
+                ..
+            } => op_count as i32 + i32::from(trailing_edge.is_some()),
+            Self::EdgeSplit { .. } => 1,
+        }
     }
 }
 

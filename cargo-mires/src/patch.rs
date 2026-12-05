@@ -4,7 +4,9 @@
 //! identically on macOS, Linux, and Windows with zero external shell tools.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+use mires_config::SafeRelPath;
 
 use crate::error::{io_err, MiresError, Result};
 
@@ -172,30 +174,14 @@ fn parse_header_path_p1(raw: &str) -> Result<Option<PathBuf>> {
         )));
     }
 
-    let rel = PathBuf::from(stripped);
-    validate_relative_path(&rel)?;
-    Ok(Some(rel))
-}
-
-fn validate_relative_path(path: &Path) -> Result<()> {
-    if path.is_absolute() {
-        return Err(MiresError::Patch(format!(
-            "patch target `{}` must be a relative path",
-            path.display()
-        )));
-    }
-    for component in path.components() {
-        match component {
-            Component::Normal(_) | Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(MiresError::Patch(format!(
-                    "unsafe path traversal component in patch target `{}`",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
+    let rel = SafeRelPath::parse_normalized(stripped)
+        .map_err(|err| MiresError::Patch(format!("invalid patch target `{stripped}`: {err}")))?
+        .ok_or_else(|| {
+            MiresError::Patch(format!(
+                "patch path `{unquoted}` resolves to empty target after `-p1` stripping"
+            ))
+        })?;
+    Ok(Some(rel.into_path_buf()))
 }
 
 fn parse_hunk(lines: &[&str], start_index: usize) -> Result<(Hunk, usize)> {

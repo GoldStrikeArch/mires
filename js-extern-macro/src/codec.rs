@@ -1,269 +1,20 @@
 //! `#[derive(ToJs)]` and `#[derive(FromJs)]` zero-`serde` JS-native codec derives.
 
 use mires_marker_abi::export::{
-    encode_export_schema, ExportFieldFlags, ExportFieldWire, ExportSchemaWire, ExportVariantWire,
-    RenameRule, FROM_JS_SCHEMA_CONST_NAME, TO_JS_SCHEMA_CONST_NAME,
+    encode_export_schema, ExportFieldWire, ExportSchemaWire, ExportVariantWire, RenameRule,
+    FROM_JS_SCHEMA_CONST_NAME, TO_JS_SCHEMA_CONST_NAME,
 };
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-    parse::{Parse, ParseStream},
-    punctuated::Punctuated,
-    spanned::Spanned,
-    Attribute, Data, DataEnum, DataStruct, DeriveInput, Fields, FieldsNamed, FieldsUnnamed,
-    GenericParam, Generics, Ident, LitStr, Path, Token, Variant,
+    spanned::Spanned, Data, DataEnum, DataStruct, DeriveInput, Fields, FieldsNamed, FieldsUnnamed,
+    GenericParam, Generics, Ident, Variant,
 };
 
-use crate::export::rt_support_path;
-
-#[derive(Default)]
-struct ContainerOpts {
-    rename_all: Option<RenameRule>,
-    tag: Option<(Span, String)>,
-    crate_path: Option<Path>,
-}
-
-#[derive(Default)]
-struct VariantOpts {
-    rename: Option<String>,
-    rename_all: Option<RenameRule>,
-}
-
-#[derive(Default)]
-struct FieldOpts {
-    rename: Option<String>,
-    default: bool,
-    skip: bool,
-    skip_serializing_if_none: bool,
-}
-
-enum AttrEntry {
-    Crate(Span, Path),
-    KeyVal(Ident, LitStr),
-    Flag(Ident),
-}
-
-impl Parse for AttrEntry {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.peek(Token![crate]) {
-            let kw = input.parse::<Token![crate]>()?;
-            input.parse::<Token![=]>()?;
-            let path: Path = input.parse()?;
-            return Ok(Self::Crate(kw.span(), path));
-        }
-        let key: Ident = input.parse()?;
-        if input.peek(Token![=]) {
-            input.parse::<Token![=]>()?;
-            let val: LitStr = input.parse()?;
-            Ok(Self::KeyVal(key, val))
-        } else {
-            Ok(Self::Flag(key))
-        }
-    }
-}
-
-fn parse_js_entries(attrs: &[Attribute]) -> syn::Result<Vec<AttrEntry>> {
-    let mut entries = Vec::new();
-    for attr in attrs {
-        if !attr.path().is_ident("js") {
-            continue;
-        }
-        let parsed = attr.parse_args_with(Punctuated::<AttrEntry, Token![,]>::parse_terminated)?;
-        entries.extend(parsed);
-    }
-    Ok(entries)
-}
-
-fn parse_container_opts(attrs: &[Attribute]) -> syn::Result<ContainerOpts> {
-    let mut opts = ContainerOpts::default();
-    for entry in parse_js_entries(attrs)? {
-        match entry {
-            AttrEntry::Crate(span, path) => {
-                if opts.crate_path.is_some() {
-                    return Err(syn::Error::new(span, "duplicate `crate` in `#[js(..)]`"));
-                }
-                opts.crate_path = Some(path);
-            }
-            AttrEntry::KeyVal(key, val) => match key.to_string().as_str() {
-                "rename_all" => {
-                    if opts.rename_all.is_some() {
-                        return Err(syn::Error::new(
-                            key.span(),
-                            "duplicate `rename_all` in `#[js(..)]`",
-                        ));
-                    }
-                    let rule = RenameRule::parse(&val.value()).ok_or_else(|| {
-                        syn::Error::new(
-                            val.span(),
-                            format!(
-                                "unknown `rename_all` rule `{}`; expected `camelCase`, \
-                                 `snake_case`, `PascalCase`, `kebab-case`, or \
-                                 `SCREAMING_SNAKE_CASE`",
-                                val.value()
-                            ),
-                        )
-                    })?;
-                    opts.rename_all = Some(rule);
-                }
-                "tag" => {
-                    if opts.tag.is_some() {
-                        return Err(syn::Error::new(
-                            key.span(),
-                            "duplicate `tag` in `#[js(..)]`",
-                        ));
-                    }
-                    let tag = val.value();
-                    if tag.is_empty() {
-                        return Err(syn::Error::new(
-                            val.span(),
-                            "`tag` in `#[js(tag = \"..\")]` must not be empty",
-                        ));
-                    }
-                    opts.tag = Some((key.span(), tag));
-                }
-                other => {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        format!(
-                            "unknown container `#[js(..)]` attribute `{other}`; expected \
-                             `rename_all`, `tag`, or `crate`"
-                        ),
-                    ));
-                }
-            },
-            AttrEntry::Flag(key) => {
-                return Err(syn::Error::new(
-                    key.span(),
-                    format!("unknown container `#[js(..)]` flag `{key}`"),
-                ));
-            }
-        }
-    }
-    Ok(opts)
-}
-
-fn parse_variant_opts(attrs: &[Attribute]) -> syn::Result<VariantOpts> {
-    let mut opts = VariantOpts::default();
-    for entry in parse_js_entries(attrs)? {
-        match entry {
-            AttrEntry::KeyVal(key, val) => match key.to_string().as_str() {
-                "rename" => {
-                    if opts.rename.is_some() {
-                        return Err(syn::Error::new(
-                            key.span(),
-                            "duplicate `rename` in `#[js(..)]`",
-                        ));
-                    }
-                    opts.rename = Some(val.value());
-                }
-                "rename_all" => {
-                    if opts.rename_all.is_some() {
-                        return Err(syn::Error::new(
-                            key.span(),
-                            "duplicate `rename_all` in `#[js(..)]`",
-                        ));
-                    }
-                    let rule = RenameRule::parse(&val.value()).ok_or_else(|| {
-                        syn::Error::new(
-                            val.span(),
-                            format!("unknown `rename_all` rule `{}`", val.value()),
-                        )
-                    })?;
-                    opts.rename_all = Some(rule);
-                }
-                other => {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        format!("unknown variant `#[js(..)]` attribute `{other}`"),
-                    ));
-                }
-            },
-            AttrEntry::Flag(key) => {
-                return Err(syn::Error::new(
-                    key.span(),
-                    format!("unknown variant `#[js(..)]` flag `{key}`"),
-                ));
-            }
-            AttrEntry::Crate(span, _) => {
-                return Err(syn::Error::new(
-                    span,
-                    "`crate = ..` must be placed on the struct or enum, not on a variant",
-                ));
-            }
-        }
-    }
-    Ok(opts)
-}
-
-fn parse_field_opts(attrs: &[Attribute]) -> syn::Result<FieldOpts> {
-    let mut opts = FieldOpts::default();
-    for entry in parse_js_entries(attrs)? {
-        match entry {
-            AttrEntry::KeyVal(key, val) => match key.to_string().as_str() {
-                "rename" => {
-                    if opts.rename.is_some() {
-                        return Err(syn::Error::new(
-                            key.span(),
-                            "duplicate `rename` in `#[js(..)]`",
-                        ));
-                    }
-                    opts.rename = Some(val.value());
-                }
-                other => {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        format!("unknown field `#[js(..)]` attribute `{other}`"),
-                    ));
-                }
-            },
-            AttrEntry::Flag(key) => match key.to_string().as_str() {
-                "default" => opts.default = true,
-                "skip" => opts.skip = true,
-                "skip_serializing_if_none" => opts.skip_serializing_if_none = true,
-                other => {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        format!(
-                            "unknown field `#[js(..)]` flag `{other}`; expected `default`, \
-                             `skip`, or `skip_serializing_if_none`"
-                        ),
-                    ));
-                }
-            },
-            AttrEntry::Crate(span, _) => {
-                return Err(syn::Error::new(
-                    span,
-                    "`crate = ..` must be placed on the struct or enum, not on a field",
-                ));
-            }
-        }
-    }
-    Ok(opts)
-}
-
-fn field_js_name(ident: &Ident, opts: &FieldOpts, rename_all: Option<RenameRule>) -> String {
-    if let Some(rename) = &opts.rename {
-        return rename.clone();
-    }
-    let raw = ident.to_string();
-    let trimmed = raw.strip_prefix("r#").unwrap_or(&raw);
-    match rename_all {
-        Some(rule) => rule.apply(trimmed),
-        None => trimmed.to_owned(),
-    }
-}
-
-fn variant_js_name(ident: &Ident, opts: &VariantOpts, rename_all: Option<RenameRule>) -> String {
-    if let Some(rename) = &opts.rename {
-        return rename.clone();
-    }
-    let raw = ident.to_string();
-    let trimmed = raw.strip_prefix("r#").unwrap_or(&raw);
-    match rename_all {
-        Some(rule) => rule.apply(trimmed),
-        None => trimmed.to_owned(),
-    }
-}
+use crate::attr_common::{
+    emit_schema_const, parse_js_container_opts, parse_js_field_opts, parse_js_variant_opts,
+    resolve_js_name, rt_support_path, strip_raw_ident, JsContainerOpts,
+};
 
 fn generics_with_trait_bound(generics: &Generics, trait_path: &TokenStream) -> Generics {
     let type_idents: Vec<Ident> = generics
@@ -284,11 +35,6 @@ fn generics_with_trait_bound(generics: &Generics, trait_path: &TokenStream) -> G
     generics
 }
 
-fn strip_raw_ident(ident: &Ident) -> String {
-    let raw = ident.to_string();
-    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
-}
-
 fn push_named_field_schema(
     fields: &FieldsNamed,
     variant: Option<&str>,
@@ -296,15 +42,15 @@ fn push_named_field_schema(
     out: &mut Vec<ExportFieldWire>,
 ) -> syn::Result<()> {
     for field in &fields.named {
-        let fopts = parse_field_opts(&field.attrs)?;
+        let fopts = parse_js_field_opts(&field.attrs)?;
         let fid = field.ident.as_ref().expect("named field has ident");
         let rust_field = strip_raw_ident(fid);
-        let js_name = field_js_name(fid, &fopts, rename_all);
-        let flags = ExportFieldFlags {
-            skip: fopts.skip,
-            default: fopts.default,
-            skip_if_none: fopts.skip_serializing_if_none,
-        };
+        let js_name = resolve_js_name(
+            fid,
+            fopts.rename.as_ref().map(|(_, s)| s.as_str()),
+            rename_all,
+        );
+        let flags = fopts.flags();
         let renamed = (js_name != rust_field).then_some(js_name);
         if renamed.is_some() || !flags.is_empty() {
             out.push(ExportFieldWire {
@@ -324,12 +70,8 @@ fn push_unnamed_field_schema(
     out: &mut Vec<ExportFieldWire>,
 ) -> syn::Result<()> {
     for (idx, field) in fields.unnamed.iter().enumerate() {
-        let fopts = parse_field_opts(&field.attrs)?;
-        let flags = ExportFieldFlags {
-            skip: fopts.skip,
-            default: fopts.default,
-            skip_if_none: fopts.skip_serializing_if_none,
-        };
+        let fopts = parse_js_field_opts(&field.attrs)?;
+        let flags = fopts.flags();
         if !flags.is_empty() {
             out.push(ExportFieldWire {
                 variant: variant.map(str::to_owned),
@@ -342,7 +84,11 @@ fn push_unnamed_field_schema(
     Ok(())
 }
 
-fn build_codec_schema(derive: &DeriveInput, opts: &ContainerOpts) -> syn::Result<ExportSchemaWire> {
+fn build_codec_schema(
+    derive: &DeriveInput,
+    opts: &JsContainerOpts,
+) -> syn::Result<ExportSchemaWire> {
+    let container_rename = opts.rename_all.map(|(_, r)| r);
     let mut schema = ExportSchemaWire {
         tag: opts.tag.as_ref().map(|(_, t)| t.clone()),
         variants: Vec::new(),
@@ -351,7 +97,7 @@ fn build_codec_schema(derive: &DeriveInput, opts: &ContainerOpts) -> syn::Result
     match &derive.data {
         Data::Struct(data) => match &data.fields {
             Fields::Named(fields) => {
-                push_named_field_schema(fields, None, opts.rename_all, &mut schema.fields)?;
+                push_named_field_schema(fields, None, container_rename, &mut schema.fields)?;
             }
             Fields::Unnamed(fields) => {
                 push_unnamed_field_schema(fields, None, &mut schema.fields)?;
@@ -360,9 +106,13 @@ fn build_codec_schema(derive: &DeriveInput, opts: &ContainerOpts) -> syn::Result
         },
         Data::Enum(data) => {
             for variant in &data.variants {
-                let vopts = parse_variant_opts(&variant.attrs)?;
+                let vopts = parse_js_variant_opts(&variant.attrs)?;
                 let rust_variant = strip_raw_ident(&variant.ident);
-                let v_js_name = variant_js_name(&variant.ident, &vopts, opts.rename_all);
+                let v_js_name = resolve_js_name(
+                    &variant.ident,
+                    vopts.rename.as_ref().map(|(_, s)| s.as_str()),
+                    container_rename,
+                );
                 if v_js_name != rust_variant {
                     schema.variants.push(ExportVariantWire {
                         rust_variant: rust_variant.clone(),
@@ -374,7 +124,7 @@ fn build_codec_schema(derive: &DeriveInput, opts: &ContainerOpts) -> syn::Result
                         push_named_field_schema(
                             fields,
                             Some(&rust_variant),
-                            vopts.rename_all,
+                            vopts.rename_all.map(|(_, r)| r),
                             &mut schema.fields,
                         )?;
                     }
@@ -395,28 +145,10 @@ fn build_codec_schema(derive: &DeriveInput, opts: &ContainerOpts) -> syn::Result
     Ok(schema)
 }
 
-fn emit_codec_schema_const(
-    ident: &Ident,
-    generics: &Generics,
-    const_name: &str,
-    reason: &str,
-    encoded_schema: &str,
-) -> TokenStream {
-    let const_ident = Ident::new(const_name, Span::call_site());
-    let (orig_impl_generics, orig_ty_generics, orig_where_clause) = generics.split_for_impl();
-    quote! {
-        #[doc(hidden)]
-        #[allow(dead_code, reason = #reason)]
-        impl #orig_impl_generics #ident #orig_ty_generics #orig_where_clause {
-            pub const #const_ident: &'static str = #encoded_schema;
-        }
-    }
-}
-
 /// Entry point for `#[derive(ToJs)]`.
 pub(crate) fn expand_derive_to_js(input: TokenStream) -> syn::Result<TokenStream> {
     let derive: DeriveInput = syn::parse2(input)?;
-    let opts = parse_container_opts(&derive.attrs)?;
+    let opts = parse_js_container_opts(&derive.attrs)?;
     let rt = rt_support_path(opts.crate_path.as_ref());
     let ident = &derive.ident;
 
@@ -440,7 +172,7 @@ pub(crate) fn expand_derive_to_js(input: TokenStream) -> syn::Result<TokenStream
     };
 
     let encoded_schema = encode_export_schema(&build_codec_schema(&derive, &opts)?);
-    let schema_const = emit_codec_schema_const(
+    let schema_const = emit_schema_const(
         ident,
         &derive.generics,
         TO_JS_SCHEMA_CONST_NAME,
@@ -468,7 +200,7 @@ pub(crate) fn expand_derive_to_js(input: TokenStream) -> syn::Result<TokenStream
 /// Entry point for `#[derive(FromJs)]`.
 pub(crate) fn expand_derive_from_js(input: TokenStream) -> syn::Result<TokenStream> {
     let derive: DeriveInput = syn::parse2(input)?;
-    let opts = parse_container_opts(&derive.attrs)?;
+    let opts = parse_js_container_opts(&derive.attrs)?;
     let rt = rt_support_path(opts.crate_path.as_ref());
     let ident = &derive.ident;
 
@@ -492,7 +224,7 @@ pub(crate) fn expand_derive_from_js(input: TokenStream) -> syn::Result<TokenStre
     };
 
     let encoded_schema = encode_export_schema(&build_codec_schema(&derive, &opts)?);
-    let schema_const = emit_codec_schema_const(
+    let schema_const = emit_schema_const(
         ident,
         &derive.generics,
         FROM_JS_SCHEMA_CONST_NAME,
@@ -519,12 +251,14 @@ pub(crate) fn expand_derive_from_js(input: TokenStream) -> syn::Result<TokenStre
 
 fn expand_struct_to_js(
     data: &DataStruct,
-    opts: &ContainerOpts,
+    opts: &JsContainerOpts,
     rt: &TokenStream,
 ) -> syn::Result<TokenStream> {
     match &data.fields {
         Fields::Unit => Ok(quote! { #rt::JsValue::null() }),
-        Fields::Named(fields) => expand_named_fields_to_js(fields, opts.rename_all, rt, false),
+        Fields::Named(fields) => {
+            expand_named_fields_to_js(fields, opts.rename_all.map(|(_, r)| r), rt, false)
+        }
         Fields::Unnamed(fields) => expand_unnamed_fields_to_js(fields, rt, false),
     }
 }
@@ -537,18 +271,22 @@ fn expand_named_fields_to_js(
 ) -> syn::Result<TokenStream> {
     let mut setters = Vec::with_capacity(fields.named.len());
     for field in &fields.named {
-        let fopts = parse_field_opts(&field.attrs)?;
-        if fopts.skip {
+        let fopts = parse_js_field_opts(&field.attrs)?;
+        if fopts.skip.is_some() {
             continue;
         }
         let fid = field.ident.as_ref().expect("named field has ident");
-        let js_key = field_js_name(fid, &fopts, rename_all);
+        let js_key = resolve_js_name(
+            fid,
+            fopts.rename.as_ref().map(|(_, s)| s.as_str()),
+            rename_all,
+        );
         let access = if bound_locals {
             quote! { #fid }
         } else {
             quote! { &self.#fid }
         };
-        if fopts.skip_serializing_if_none {
+        if fopts.skip_serializing_if_none.is_some() {
             setters.push(quote! {
                 if !#rt::IsNoneCheck::__mires_is_none(#access) {
                     __mires_obj.set_typed(#js_key, #access);
@@ -574,8 +312,8 @@ fn expand_unnamed_fields_to_js(
 ) -> syn::Result<TokenStream> {
     let mut active = Vec::new();
     for (idx, field) in fields.unnamed.iter().enumerate() {
-        let fopts = parse_field_opts(&field.attrs)?;
-        if !fopts.skip {
+        let fopts = parse_js_field_opts(&field.attrs)?;
+        if fopts.skip.is_none() {
             active.push(idx);
         }
     }
@@ -614,7 +352,7 @@ fn expand_unnamed_fields_to_js(
 fn expand_struct_from_js(
     ident: &Ident,
     data: &DataStruct,
-    opts: &ContainerOpts,
+    opts: &JsContainerOpts,
     rt: &TokenStream,
 ) -> syn::Result<TokenStream> {
     match &data.fields {
@@ -629,7 +367,7 @@ fn expand_struct_from_js(
             })
         }
         Fields::Named(fields) => {
-            let inits = expand_named_fields_from_js(fields, opts.rename_all, rt)?;
+            let inits = expand_named_fields_from_js(fields, opts.rename_all.map(|(_, r)| r), rt)?;
             Ok(quote! {
                 let __mires_obj = #rt::JsObject::from_js(value)?;
                 ::core::result::Result::Ok(Self { #(#inits),* })
@@ -646,14 +384,18 @@ fn expand_named_fields_from_js(
 ) -> syn::Result<Vec<TokenStream>> {
     let mut inits = Vec::with_capacity(fields.named.len());
     for field in &fields.named {
-        let fopts = parse_field_opts(&field.attrs)?;
+        let fopts = parse_js_field_opts(&field.attrs)?;
         let fid = field.ident.as_ref().expect("named field has ident");
-        if fopts.skip {
+        if fopts.skip.is_some() {
             inits.push(quote! { #fid: ::core::default::Default::default() });
             continue;
         }
-        let js_key = field_js_name(fid, &fopts, rename_all);
-        if fopts.default {
+        let js_key = resolve_js_name(
+            fid,
+            fopts.rename.as_ref().map(|(_, s)| s.as_str()),
+            rename_all,
+        );
+        if fopts.default.is_some() {
             inits.push(quote! {
                 #fid: {
                     if !__mires_obj.has_own(#js_key) {
@@ -685,14 +427,14 @@ fn expand_unnamed_struct_from_js_body(
 ) -> syn::Result<TokenStream> {
     let mut parsed_opts = Vec::with_capacity(fields.unnamed.len());
     for field in &fields.unnamed {
-        parsed_opts.push(parse_field_opts(&field.attrs)?);
+        parsed_opts.push(parse_js_field_opts(&field.attrs)?);
     }
 
     if fields.unnamed.len() == 1 {
         let fopts = &parsed_opts[0];
-        return if fopts.skip {
+        return if fopts.skip.is_some() {
             Ok(quote! { ::core::result::Result::Ok(#ctor(::core::default::Default::default())) })
-        } else if fopts.default {
+        } else if fopts.default.is_some() {
             Ok(quote! {
                 let __mires_v0 = if value.is_null() || value.is_undefined() {
                     ::core::default::Default::default()
@@ -708,18 +450,18 @@ fn expand_unnamed_struct_from_js_body(
         };
     }
 
-    let expected_len = parsed_opts.iter().filter(|o| !o.skip).count();
+    let expected_len = parsed_opts.iter().filter(|o| o.skip.is_none()).count();
     let msg = format!("expected {expected_len}-element array");
     let mut slot = 0usize;
     let mut elem_exprs = Vec::with_capacity(fields.unnamed.len());
     for fopts in &parsed_opts {
-        if fopts.skip {
+        if fopts.skip.is_some() {
             elem_exprs.push(quote! { ::core::default::Default::default() });
             continue;
         }
         let idx = slot;
         slot += 1;
-        if fopts.default {
+        if fopts.default.is_some() {
             elem_exprs.push(quote! {{
                 let __mires_raw = __mires_arr.get(#idx);
                 if __mires_raw.is_null() || __mires_raw.is_undefined() {
@@ -748,15 +490,20 @@ fn expand_unnamed_struct_from_js_body(
 
 fn expand_enum_to_js(
     data: &DataEnum,
-    opts: &ContainerOpts,
+    opts: &JsContainerOpts,
     rt: &TokenStream,
 ) -> syn::Result<TokenStream> {
+    let container_rename = opts.rename_all.map(|(_, r)| r);
     if let Some((_, tag)) = &opts.tag {
-        return expand_tagged_enum_to_js(data, opts.rename_all, tag, rt);
+        return expand_tagged_enum_to_js(data, container_rename, tag, rt);
     }
     let mut arms = Vec::with_capacity(data.variants.len());
     for variant in &data.variants {
-        arms.push(expand_external_variant_to_js(variant, opts.rename_all, rt)?);
+        arms.push(expand_external_variant_to_js(
+            variant,
+            container_rename,
+            rt,
+        )?);
     }
     Ok(quote! {
         match self {
@@ -770,9 +517,13 @@ fn expand_external_variant_to_js(
     container_rename: Option<RenameRule>,
     rt: &TokenStream,
 ) -> syn::Result<TokenStream> {
-    let vopts = parse_variant_opts(&variant.attrs)?;
+    let vopts = parse_js_variant_opts(&variant.attrs)?;
     let vident = &variant.ident;
-    let vname = variant_js_name(vident, &vopts, container_rename);
+    let vname = resolve_js_name(
+        vident,
+        vopts.rename.as_ref().map(|(_, s)| s.as_str()),
+        container_rename,
+    );
     match &variant.fields {
         Fields::Unit => Ok(quote! {
             Self::#vident => #rt::JsValue::erase(#vname),
@@ -797,7 +548,8 @@ fn expand_external_variant_to_js(
                 .iter()
                 .map(|f| f.ident.as_ref().expect("named field has ident"))
                 .collect();
-            let payload = expand_named_fields_to_js(fields, vopts.rename_all, rt, true)?;
+            let payload =
+                expand_named_fields_to_js(fields, vopts.rename_all.map(|(_, r)| r), rt, true)?;
             Ok(quote! {
                 Self::#vident { #(#binds),* } => {
                     let __mires_outer = #rt::JsObject::new();
@@ -818,9 +570,14 @@ fn expand_tagged_enum_to_js(
 ) -> syn::Result<TokenStream> {
     let mut arms = Vec::with_capacity(data.variants.len());
     for variant in &data.variants {
-        let vopts = parse_variant_opts(&variant.attrs)?;
+        let vopts = parse_js_variant_opts(&variant.attrs)?;
         let vident = &variant.ident;
-        let vname = variant_js_name(vident, &vopts, container_rename);
+        let vname = resolve_js_name(
+            vident,
+            vopts.rename.as_ref().map(|(_, s)| s.as_str()),
+            container_rename,
+        );
+        let field_rename = vopts.rename_all.map(|(_, r)| r);
         match &variant.fields {
             Fields::Unit => {
                 arms.push(quote! {
@@ -839,13 +596,17 @@ fn expand_tagged_enum_to_js(
                     .collect();
                 let mut setters = Vec::with_capacity(fields.named.len());
                 for field in &fields.named {
-                    let fopts = parse_field_opts(&field.attrs)?;
-                    if fopts.skip {
+                    let fopts = parse_js_field_opts(&field.attrs)?;
+                    if fopts.skip.is_some() {
                         continue;
                     }
                     let fid = field.ident.as_ref().expect("named field has ident");
-                    let js_key = field_js_name(fid, &fopts, vopts.rename_all);
-                    if fopts.skip_serializing_if_none {
+                    let js_key = resolve_js_name(
+                        fid,
+                        fopts.rename.as_ref().map(|(_, s)| s.as_str()),
+                        field_rename,
+                    );
+                    if fopts.skip_serializing_if_none.is_some() {
                         setters.push(quote! {
                             if !#rt::IsNoneCheck::__mires_is_none(#fid) {
                                 __mires_obj.set_typed(#js_key, #fid);
@@ -884,19 +645,24 @@ fn expand_tagged_enum_to_js(
 fn expand_enum_from_js(
     ident: &Ident,
     data: &DataEnum,
-    opts: &ContainerOpts,
+    opts: &JsContainerOpts,
     rt: &TokenStream,
 ) -> syn::Result<TokenStream> {
+    let container_rename = opts.rename_all.map(|(_, r)| r);
     if let Some((_, tag)) = &opts.tag {
-        return expand_tagged_enum_from_js(ident, data, opts.rename_all, tag, rt);
+        return expand_tagged_enum_from_js(ident, data, container_rename, tag, rt);
     }
 
     let mut unit_arms = Vec::new();
     let mut payload_checks = Vec::new();
     for variant in &data.variants {
-        let vopts = parse_variant_opts(&variant.attrs)?;
+        let vopts = parse_js_variant_opts(&variant.attrs)?;
         let vident = &variant.ident;
-        let vname = variant_js_name(vident, &vopts, opts.rename_all);
+        let vname = resolve_js_name(
+            vident,
+            vopts.rename.as_ref().map(|(_, s)| s.as_str()),
+            container_rename,
+        );
         match &variant.fields {
             Fields::Unit => {
                 unit_arms.push(quote! { #vname => ::core::result::Result::Ok(Self::#vident), });
@@ -915,7 +681,8 @@ fn expand_enum_from_js(
                 });
             }
             Fields::Named(fields) => {
-                let inits = expand_named_fields_from_js(fields, vopts.rename_all, rt)?;
+                let inits =
+                    expand_named_fields_from_js(fields, vopts.rename_all.map(|(_, r)| r), rt)?;
                 payload_checks.push(quote! {
                     if __mires_outer.has_own(#vname) {
                         let __mires_inner = __mires_outer.get(#vname);
@@ -963,15 +730,20 @@ fn expand_tagged_enum_from_js(
 ) -> syn::Result<TokenStream> {
     let mut arms = Vec::with_capacity(data.variants.len());
     for variant in &data.variants {
-        let vopts = parse_variant_opts(&variant.attrs)?;
+        let vopts = parse_js_variant_opts(&variant.attrs)?;
         let vident = &variant.ident;
-        let vname = variant_js_name(vident, &vopts, container_rename);
+        let vname = resolve_js_name(
+            vident,
+            vopts.rename.as_ref().map(|(_, s)| s.as_str()),
+            container_rename,
+        );
         match &variant.fields {
             Fields::Unit => {
                 arms.push(quote! { #vname => ::core::result::Result::Ok(Self::#vident), });
             }
             Fields::Named(fields) => {
-                let inits = expand_named_fields_from_js(fields, vopts.rename_all, rt)?;
+                let inits =
+                    expand_named_fields_from_js(fields, vopts.rename_all.map(|(_, r)| r), rt)?;
                 arms.push(quote! {
                     #vname => ::core::result::Result::Ok(Self::#vident { #(#inits),* }),
                 });
@@ -1070,7 +842,7 @@ mod tests {
         "#;
         let ts: TokenStream = src.parse().unwrap();
         let derive: DeriveInput = syn::parse2(ts).unwrap();
-        let opts = parse_container_opts(&derive.attrs).unwrap();
+        let opts = parse_js_container_opts(&derive.attrs).unwrap();
         let schema = build_codec_schema(&derive, &opts).unwrap();
         let encoded = encode_export_schema(&schema);
         let decoded = parse_export_schema(&encoded).expect("schema round-trips");
@@ -1123,7 +895,7 @@ mod tests {
         // Tuple struct with skip/default flags and tagged enum with variant + field renames.
         let tuple_src = "pub struct Pair(#[js(skip)] pub usize, #[js(default)] pub i32);";
         let tuple_derive: DeriveInput = syn::parse2(tuple_src.parse().unwrap()).unwrap();
-        let tuple_opts = parse_container_opts(&tuple_derive.attrs).unwrap();
+        let tuple_opts = parse_js_container_opts(&tuple_derive.attrs).unwrap();
         let tuple_schema = parse_export_schema(&encode_export_schema(
             &build_codec_schema(&tuple_derive, &tuple_opts).unwrap(),
         ))
@@ -1144,7 +916,7 @@ mod tests {
             }
         "#;
         let enum_derive: DeriveInput = syn::parse2(enum_src.parse().unwrap()).unwrap();
-        let enum_opts = parse_container_opts(&enum_derive.attrs).unwrap();
+        let enum_opts = parse_js_container_opts(&enum_derive.attrs).unwrap();
         let enum_schema = parse_export_schema(&encode_export_schema(
             &build_codec_schema(&enum_derive, &enum_opts).unwrap(),
         ))

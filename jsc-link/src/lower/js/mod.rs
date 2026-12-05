@@ -92,15 +92,15 @@ pub(crate) fn pass_disabled(pass: &str) -> bool {
     set.contains(pass)
 }
 
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, Root, ValueId};
+use mires_jsast::jsast::{self, Expr, Loc, Stmt};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{FlatZombie, JsName, ZombieKind};
 use rcgjs_object::jir::decline::{Decline, LowerDecline, OpClass};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::{OriginId, OriginTable, SourceFact, SourceFactId};
-use rcgjs_object::jir::repr::{CellId, Func, Op, OpKind, RBlockId, Root, ValueId};
 use rcgjs_object::jir::summary::ItemSummary;
 use rcgjs_object::jir::types::{TypeId, TypeTable};
-use rcgjs_object::jsast::{self, Expr, Loc, Stmt};
 use rcgjs_object::opts::Opts;
 
 use super::plan::Plan;
@@ -182,27 +182,6 @@ pub(super) struct VirtualNicheProduct {
     pub rep: VirtualNicheProductRep,
 }
 
-type NicheCandidateMap = BTreeMap<
-    ValueId,
-    (
-        crate::plan::abi_flat::NicheProductResultShape,
-        SentinelCandKind,
-    ),
->;
-type NicheCandidateSet = (
-    Option<crate::plan::abi_flat::NicheProductResultShape>,
-    NicheCandidateMap,
-);
-
-fn niche_variant_valid(
-    shape: &crate::plan::abi_flat::NicheProductResultShape,
-    variant: u32,
-    field_count: usize,
-) -> bool {
-    variant == shape.none_variant
-        || (variant == shape.some_variant && (shape.some_field as usize) < field_count)
-}
-
 /// How a virtual [`crate::plan::abi_flat::SentinelResultShape`] value is represented in [`JsCx`].
 #[derive(Clone, Debug)]
 pub(super) enum VirtualSentinelRep {
@@ -225,34 +204,232 @@ pub(super) struct VirtualSentinel {
     pub rep: VirtualSentinelRep,
 }
 
-type SentinelCandidateMap =
-    BTreeMap<ValueId, (crate::plan::abi_flat::SentinelResultShape, SentinelCandKind)>;
-type SentinelCandidateSet = (
-    Option<crate::plan::abi_flat::SentinelResultShape>,
-    SentinelCandidateMap,
-);
+/// Scalarized local SoA element reference (`&T` / `&mut T`) kept in `(buf, off)` form.
+#[derive(Clone, Debug)]
+pub(super) struct SoaElemRef {
+    pub buf: Expr,
+    pub off: Expr,
+}
+
+/// Scalarized local SoA nested sub-aggregate reference (`&Sub` / `&mut Sub`).
+#[derive(Clone, Debug)]
+pub(super) struct SoaSubFieldRef {
+    pub buf: Expr,
+    pub off: Expr,
+    pub elem_ty: TypeId,
+    pub sub_path: Vec<u32>,
+}
+
+/// Scalarized local SoA `bool` field reference (`&bool` / `&mut bool`).
+#[derive(Clone, Debug)]
+pub(super) struct SoaBoolRef {
+    pub buf: Expr,
+    pub col: String,
+    pub off: Expr,
+}
+
+/// Unified scalarized SoA reference binding for an SSA [`ValueId`].
+///
+/// Keeping all three scalarized SoA forms in one sum type makes it structurally impossible for a
+/// single `ValueId` to appear in multiple SoA maps simultaneously.
+#[derive(Clone, Debug)]
+pub(super) enum SoaBinding {
+    Elem(SoaElemRef),
+    SubField(SoaSubFieldRef),
+    BoolElem(SoaBoolRef),
+}
+
+/// Non-default SSA value representation overlay stored in [`EmitState::special_values`].
+///
+/// Unifies the mutually-exclusive virtual carrier and split-value representations for an SSA
+/// [`ValueId`] so lowering dispatches via one exhaustive `match` instead of probing separate maps.
+#[derive(Clone, Debug)]
+pub(super) enum SpecialValueRepr {
+    /// Virtual `SentinelResult` value kept unboxed across calls, phis, and returns.
+    VirtualSentinel(VirtualSentinel),
+    /// Virtual `NicheProduct` value kept unboxed across calls, phis, and returns.
+    VirtualNicheProduct(VirtualNicheProduct),
+    /// Non-inline `Field(v, some_variant, some_field)` unwrap of a `VirtualNicheProduct` whose
+    /// uses are all unboxed and which transitions to [`Self::TaggedExpr`] when lowered.
+    VirtualNichePayload,
+    /// Tagged direct-call result or unwrapped niche payload kept as a virtual canonical object
+    /// description backed by captured scalar locals.
+    TaggedExpr(Expr),
+    /// Normalized signed-`Int32` `(lo, hi)` pair expressions for a 64-bit integer value.
+    I64Pair { lo: Expr, hi: Expr },
+    /// Carried 64-bit `*WithOverflow` result `(lo, hi, overflow_flag)` keyed by the pair value.
+    I64Overflow { lo: Expr, hi: Expr, ovf: Expr },
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum SentinelCandKind {
+enum VirtualCandKind {
     Call,
     Phi,
     Construct,
     Alias(ValueId),
 }
 
-fn sentinel_variant_valid(
-    shape: crate::plan::abi_flat::SentinelResultShape,
-    variant: u32,
-    field_count: usize,
-) -> bool {
-    (variant == shape.ok_variant
-        && shape
-            .ok_field
-            .is_none_or(|(fi, _)| (fi as usize) < field_count))
-        || (variant == shape.err_variant
-            && shape
-                .err_field
+type VirtualCandMap<S> = BTreeMap<ValueId, (S, VirtualCandKind)>;
+
+struct VirtualCandidates<S> {
+    target: Option<S>,
+    cands: VirtualCandMap<S>,
+}
+
+/// Parameterizes virtual-carrier candidate collection, alias/use fixpoint pruning, and slot
+/// materialization across `SentinelResultShape` and `NicheProductResultShape`.
+trait VirtualCarrierShape: Clone + PartialEq {
+    type Virtual;
+
+    fn ty(&self) -> TypeId;
+    fn target_shape(env: &LowerEnv<'_>) -> Option<Self>;
+    fn call_shape(env: &LowerEnv<'_>, op: &Op) -> Option<Self>;
+    fn variant_valid(&self, variant: u32, field_count: usize) -> bool;
+    fn payload_needs_clone(&self, table: &TypeTable) -> bool;
+    fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool;
+    fn build_slot(
+        self,
+        primary: String,
+        env: &LowerEnv<'_>,
+        state: &mut EmitState,
+    ) -> Self::Virtual;
+    fn build_inline_construct(self) -> Self::Virtual;
+    fn build_inline_alias(self, src: ValueId) -> Self::Virtual;
+}
+
+impl VirtualCarrierShape for crate::plan::abi_flat::SentinelResultShape {
+    type Virtual = VirtualSentinel;
+
+    fn ty(&self) -> TypeId {
+        self.ty
+    }
+
+    fn target_shape(env: &LowerEnv<'_>) -> Option<Self> {
+        env.target_abi
+            .and_then(|sig| sig.result.as_ref())
+            .and_then(|result| result.sentinel())
+    }
+
+    fn call_shape(env: &LowerEnv<'_>, op: &Op) -> Option<Self> {
+        env.sentinel_call_shape(op)
+    }
+
+    fn variant_valid(&self, variant: u32, field_count: usize) -> bool {
+        (variant == self.ok_variant
+            && self
+                .ok_field
                 .is_none_or(|(fi, _)| (fi as usize) < field_count))
+            || (variant == self.err_variant
+                && self
+                    .err_field
+                    .is_none_or(|(fi, _)| (fi as usize) < field_count))
+    }
+
+    fn payload_needs_clone(&self, table: &TypeTable) -> bool {
+        self.ok_field.is_some_and(|(_, t)| table.needs_clone(t))
+            || self.err_field.is_some_and(|(_, t)| table.needs_clone(t))
+    }
+
+    fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool {
+        (variant == self.ok_variant && (self.ok_field.is_some_and(|(f, _)| f == field) || res_zst))
+            || (variant == self.err_variant
+                && (self.err_field.is_some_and(|(f, _)| f == field) || res_zst))
+    }
+
+    fn build_slot(
+        self,
+        primary: String,
+        env: &LowerEnv<'_>,
+        state: &mut EmitState,
+    ) -> Self::Virtual {
+        let err_var = self.err_field.map(|_| state.alloc_temp(&env.plan.globals));
+        VirtualSentinel {
+            shape: self,
+            rep: VirtualSentinelRep::Slot {
+                val_var: primary,
+                err_var,
+            },
+        }
+    }
+
+    fn build_inline_construct(self) -> Self::Virtual {
+        VirtualSentinel {
+            shape: self,
+            rep: VirtualSentinelRep::InlineConstruct,
+        }
+    }
+
+    fn build_inline_alias(self, src: ValueId) -> Self::Virtual {
+        VirtualSentinel {
+            shape: self,
+            rep: VirtualSentinelRep::InlineAlias(src),
+        }
+    }
+}
+
+impl VirtualCarrierShape for crate::plan::abi_flat::NicheProductResultShape {
+    type Virtual = VirtualNicheProduct;
+
+    fn ty(&self) -> TypeId {
+        self.ty
+    }
+
+    fn target_shape(env: &LowerEnv<'_>) -> Option<Self> {
+        env.target_abi
+            .and_then(|sig| sig.result.as_ref())
+            .and_then(|result| result.niche_product())
+            .cloned()
+    }
+
+    fn call_shape(env: &LowerEnv<'_>, op: &Op) -> Option<Self> {
+        env.niche_product_call_shape(op)
+    }
+
+    fn variant_valid(&self, variant: u32, field_count: usize) -> bool {
+        variant == self.none_variant
+            || (variant == self.some_variant && (self.some_field as usize) < field_count)
+    }
+
+    fn payload_needs_clone(&self, table: &TypeTable) -> bool {
+        crate::plan::abi_flat::niche_payload_needs_clone(table, &self.payload)
+    }
+
+    fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool {
+        (variant == self.some_variant && (field == self.some_field || res_zst))
+            || (variant == self.none_variant && res_zst)
+    }
+
+    fn build_slot(
+        self,
+        primary: String,
+        env: &LowerEnv<'_>,
+        state: &mut EmitState,
+    ) -> Self::Virtual {
+        let lane_count = self.fields() as usize;
+        let mut lane_vars = Vec::with_capacity(lane_count);
+        lane_vars.push(primary);
+        for _ in 1..lane_count {
+            lane_vars.push(state.alloc_temp(&env.plan.globals));
+        }
+        VirtualNicheProduct {
+            shape: self,
+            rep: VirtualNicheProductRep::Slot { lane_vars },
+        }
+    }
+
+    fn build_inline_construct(self) -> Self::Virtual {
+        VirtualNicheProduct {
+            shape: self,
+            rep: VirtualNicheProductRep::InlineConstruct,
+        }
+    }
+
+    fn build_inline_alias(self, src: ValueId) -> Self::Virtual {
+        VirtualNicheProduct {
+            shape: self,
+            rep: VirtualNicheProductRep::InlineAlias(src),
+        }
+    }
 }
 
 /// Optional whole-program driver and analysis plans passed into [`JsCx::with_plans`].
@@ -369,6 +546,12 @@ pub struct LowerEnv<'a> {
     /// (bitwise, shifts, 32-bit wrapping arithmetic, narrow casts), so they may stay in signed
     /// `Int32` without a trailing `>>> 0`.
     int32_only: BTreeSet<ValueId>,
+    /// Unsigned 32-bit (`u32`/`usize`) SSA values statically proven to lie in `[0, i32::MAX]`
+    /// under optimization (`opts.is_optimized()`), where `| 0` is bit-identical to `>>> 0`.
+    smi_i31_u32: BTreeSet<ValueId>,
+    /// Per-function typed SSA `PtrToInt` lowering plan (`ptr_align_mask`, `addr_zero_eq`,
+    /// `addr_diff`).
+    ptr_to_int: ptr::PtrToIntAnalysis,
     /// `u32` SSA values read from `heap.smi_u32_fields` whose consumers all accept strictly
     /// normalized signed `Int32` (`-2^31..=2^31-1`), computed at construction from `plans.heap`.
     strict_i32_u32: BTreeSet<ValueId>,
@@ -379,35 +562,28 @@ pub struct LowerEnv<'a> {
     /// reads (`has`/`get`/`getmut`/`set`/`del`) when optimized (`opts.is_optimized()`), allowing
     /// the `[k]` box array to be elided completely.
     unboxed_map_keys: (BTreeSet<CellId>, BTreeMap<ValueId, CellId>),
+    /// Per-function typed `i64`/`u64` SSA analyses: non-escaping `[u64; N]`/`[i64; N]` pair-array
+    /// scalarization, BigInt-native passthrough values, and same-block `Div`+`Rem` fusion.
+    i64_analysis: i64_pair::I64FuncAnalysis,
 }
 
 /// Mutable per-function emission state accumulated while lowering a body.
 #[derive(Default)]
 pub(super) struct EmitState {
-    /// Scalarized local SoA element references (`&T` / `&mut T`): maps SSA value to `(buf, off)`.
-    pub(super) soa_refs: BTreeMap<ValueId, (Expr, Expr)>,
-    /// Scalarized local SoA nested sub-aggregate references (`&Sub` / `&mut Sub`): maps SSA value
-    /// to `(buf, off, elem_ty, sub_path)`.
-    pub(super) soa_sub_refs: BTreeMap<ValueId, (Expr, Expr, TypeId, Vec<u32>)>,
-    /// Scalarized local SoA `bool` field references (`&bool` / `&mut bool`): `(buf, col, off)`.
-    pub(super) soa_bool_refs: BTreeMap<ValueId, (Expr, String, Expr)>,
+    /// Scalarized local SoA references (`&T`, `&Sub`, `&bool` and `&mut` siblings).
+    pub(super) soa_bindings: BTreeMap<ValueId, SoaBinding>,
     /// The inline expression of every value the plan inlined, once its op has been lowered.
     pub(super) exprs: BTreeMap<ValueId, Expr>,
-    /// Normalized signed-`Int32` `(lo, hi)` pair expressions for 64-bit integer (`i64`/`u64`)
-    /// parameters, inlined values, and cached temporaries.
-    pub(super) pair_exprs: BTreeMap<ValueId, (Expr, Expr)>,
-    /// Carried 64-bit `*WithOverflow` results `(lo, hi, overflow_flag)` keyed by the pair value.
-    pub(super) carried_i64_overflow: BTreeMap<ValueId, (Expr, Expr, Expr)>,
+    /// Non-default SSA value representation overlays (virtual sentinels, virtual niche products,
+    /// unwrapped niche payloads, virtual tagged descriptions, `i64` pairs, and carried `i64`
+    /// overflow tuples).
+    pub(super) special_values: BTreeMap<ValueId, SpecialValueRepr>,
+    /// Whether virtual `SentinelResult` / `NicheProduct` carriers have been lazily populated into
+    /// `special_values` (delayed until first query so temp allocation order matches emission).
+    virtual_carriers_initialized: bool,
     /// Exact JavaScript formal parameter names in the emitted `function` signature (excluding
     /// expanded logical parameter names whose formal lanes are `<name>$lo`/`$buf`/etc.).
     pub(super) formal_param_names: HashSet<String>,
-    /// Tagged direct-call results kept as virtual `tag, payload...` products.
-    ///
-    /// Their expressions are canonical object *descriptions*, but are never assigned as objects:
-    /// field/discriminant reads and prepared-call projections fold their members back to the
-    /// captured scalar locals. Move/Copy aliases share the same description because tagged ABI
-    /// admission has already proved every use field-only or a whole-value direct-call forward.
-    pub(super) tagged_exprs: BTreeMap<ValueId, Expr>,
     /// Allocation-bearing expressions paired with the JIR value that produced them. The final
     /// JavaScript allocation walker uses these only for provenance; they never affect emission.
     pub(super) allocation_origins: Vec<(ValueId, Expr)>,
@@ -421,26 +597,20 @@ pub(super) struct EmitState {
     pub(super) origin: Option<OriginId>,
     /// The payload the last returning block parked for the `Region::Return` that follows it.
     pub(super) pending_return: Option<PendingReturn>,
-    /// Virtual `SentinelResult` values kept unboxed across calls, phis, and returns (populated
-    /// lazily on first query so temp allocation order matches emission order).
-    pub(super) virtual_sentinels: Option<BTreeMap<ValueId, VirtualSentinel>>,
-    /// Error-payload companion temps for `CopyOperand::Temp` edge-copy cycles on virtual sentinels.
-    pub(super) copy_temp_errs: BTreeMap<u32, String>,
-    /// Virtual `NicheProduct` values kept unboxed across calls, phis, and returns.
-    pub(super) virtual_niche_products: Option<BTreeMap<ValueId, VirtualNicheProduct>>,
-    /// Non-inline `Field(v, some_variant, some_field)` unwraps of `virtual_niche_products` whose
-    /// uses are all unboxed (field/discriminant/slice/flat-arg) and therefore stay in snapshot
-    /// scalar locals via `bind_tagged_expr` without allocating the payload object.
-    pub(super) virtual_niche_payloads: Option<BTreeSet<ValueId>>,
     /// Companion lane temps (`(temp_index, lane_idx >= 1)`) for `CopyOperand::Temp` edge-copy
-    /// cycles on virtual niche products.
-    pub(super) copy_temp_niche_lanes: BTreeMap<(u32, usize), String>,
+    /// cycles on multi-lane virtual carriers (sentinels use lane 1; niche products use `1..k`).
+    pub(super) copy_temp_lanes: BTreeMap<(u32, usize), String>,
     /// Single-use `Cast(&T -> *const T)` values feeding a constant-1 `copy`/`copy_nonoverlapping`
     /// under Tier A without raw allocs; lowered without `__rt.box` (populated lazily on first use).
     pub(super) direct_ref_copy_casts: Option<BTreeSet<ValueId>>,
     /// Single-use `Cast(&mut T -> *mut T)` / `RawView` values feeding only a direct bare-aggregate
     /// `typed_swap_nonoverlapping` intrinsic; lowered without `__rt.box` (populated lazily).
     pub(super) direct_swap_bare_args: Option<BTreeSet<ValueId>>,
+    /// Lazily-built O(N) per-function SSA use & pointer-cast seed index for `ptr.rs` analyses.
+    ptr_use_index: Option<ptr::PtrUseIndex>,
+    /// Precomputed `(lo, hi)` partner expressions for the second op of a fused same-block
+    /// `i64`/`u64` `Div`+`Rem` pair when the partner was not eagerly assigned at the first op.
+    pub(super) fused_divrem_pairs: BTreeMap<ValueId, (Expr, Expr)>,
 }
 
 impl EmitState {
@@ -455,6 +625,85 @@ impl EmitState {
         }
         self.temps.push(name.clone());
         name
+    }
+
+    /// Returns the unified scalarized SoA reference binding for `v`, if any.
+    pub(super) fn soa_binding(&self, v: ValueId) -> Option<&SoaBinding> {
+        self.soa_bindings.get(&v)
+    }
+
+    /// Returns the scalarized SoA element reference `(buf, off)` for `v`, if any.
+    pub(super) fn soa_ref(&self, v: ValueId) -> Option<&SoaElemRef> {
+        match self.soa_bindings.get(&v) {
+            Some(SoaBinding::Elem(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns the scalarized SoA nested sub-aggregate reference for `v`, if any.
+    pub(super) fn soa_sub_ref(&self, v: ValueId) -> Option<&SoaSubFieldRef> {
+        match self.soa_bindings.get(&v) {
+            Some(SoaBinding::SubField(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns the scalarized SoA `bool` field reference for `v`, if any.
+    #[allow(
+        dead_code,
+        reason = "canonical typed accessor alongside soa_ref/soa_sub_ref on EmitState"
+    )]
+    pub(super) fn soa_bool_ref(&self, v: ValueId) -> Option<&SoaBoolRef> {
+        match self.soa_bindings.get(&v) {
+            Some(SoaBinding::BoolElem(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is bound to a scalarized SoA element or nested sub-aggregate reference.
+    pub(super) fn has_soa_elem_or_sub(&self, v: ValueId) -> bool {
+        matches!(
+            self.soa_bindings.get(&v),
+            Some(SoaBinding::Elem(_) | SoaBinding::SubField(_))
+        )
+    }
+
+    /// Records a scalarized SoA binding for `v`.
+    pub(super) fn bind_soa(&mut self, v: ValueId, binding: SoaBinding) {
+        self.soa_bindings.insert(v, binding);
+    }
+
+    /// Records a carried 64-bit `*WithOverflow` result `(lo, hi, ovf)` for `v`.
+    pub(super) fn bind_i64_overflow(&mut self, v: ValueId, lo: Expr, hi: Expr, ovf: Expr) {
+        self.special_values
+            .insert(v, SpecialValueRepr::I64Overflow { lo, hi, ovf });
+    }
+
+    /// Returns the cached `(lo, hi)` pair for a 64-bit SSA value, if bound.
+    pub(super) fn i64_pair(&self, v: ValueId) -> Option<(&Expr, &Expr)> {
+        match self.special_values.get(&v) {
+            Some(SpecialValueRepr::I64Pair { lo, hi }) => Some((lo, hi)),
+            _ => None,
+        }
+    }
+
+    /// Returns the carried 64-bit `*WithOverflow` triple `(lo, hi, ovf)` for `v`, if bound.
+    pub(super) fn i64_overflow(&self, v: ValueId) -> Option<(&Expr, &Expr, &Expr)> {
+        match self.special_values.get(&v) {
+            Some(SpecialValueRepr::I64Overflow { lo, hi, ovf }) => Some((lo, hi, ovf)),
+            _ => None,
+        }
+    }
+
+    /// Lazily builds and returns the per-function O(N) pointer use & cast-seed index.
+    fn ptr_use_index(
+        &mut self,
+        func: &Func,
+        table: &TypeTable,
+        interns: &Interns,
+    ) -> &mut ptr::PtrUseIndex {
+        self.ptr_use_index
+            .get_or_insert_with(|| ptr::PtrUseIndex::build(func, table, interns))
     }
 }
 
@@ -514,7 +763,7 @@ fn compute_unboxed_map_keys(
     interns: &Interns,
     opts: &Opts,
 ) -> (BTreeSet<CellId>, BTreeMap<ValueId, CellId>) {
-    use rcgjs_object::jir::repr::{Carrier, Proj, Root};
+    use mires_jir_ssa::repr::{Carrier, Proj, Root};
     use rcgjs_object::jir::semantic::{Callee, DropGlue, HostPayload};
     let mut cells_out = BTreeSet::new();
     let mut views_out = BTreeMap::new();
@@ -795,6 +1044,22 @@ impl<'a> LowerEnv<'a> {
         self.int32_only.contains(&value)
     }
 
+    /// Whether `value` is a 32-bit unsigned SSA value proven in `[0, i32::MAX]` under optimization.
+    pub(super) fn is_smi_i31_u32(&self, value: ValueId) -> bool {
+        self.smi_i31_u32.contains(&value)
+    }
+
+    /// Per-function typed SSA `PtrToInt` lowering plan (`ptr_align_mask`, `addr_zero_eq`,
+    /// `addr_diff`).
+    fn ptr_to_int(&self) -> &ptr::PtrToIntAnalysis {
+        &self.ptr_to_int
+    }
+
+    /// Whether `value` is a deferred `PtrToInt` root or alias whose `let` binding can be skipped.
+    pub(super) fn is_skipped_ptr_to_int_decl(&self, value: ValueId) -> bool {
+        self.ptr_to_int.is_skipped_decl(value)
+    }
+
     /// Whether byte-slice references need the `__rt.byte_slice_ref` runtime barrier.
     ///
     /// Under Tier A (`typed_heap_enabled`) with no non-RC raw heap allocations and no wide-to-byte
@@ -813,7 +1078,7 @@ impl<'a> LowerEnv<'a> {
         self.func
             .values
             .iter()
-            .all(|v| v.carrier == rcgjs_object::jir::repr::Carrier::Baseline)
+            .all(|v| v.carrier == mires_jir_ssa::repr::Carrier::Baseline)
     }
 
     /// Returns the active whole-program [`crate::analysis::heap::HeapPlan`] (conservative default
@@ -855,9 +1120,31 @@ impl<'a> LowerEnv<'a> {
         i64_pair::is_i64(self.table, ty)
     }
 
-    /// Whether `v`'s type is a 64-bit integer lowered to signed-`Int32` `(lo, hi)` lanes.
+    /// Whether `v`'s type is a 64-bit integer (`i64`/`u64` or transparent wrapper).
     pub(super) fn is_i64_value(&self, v: ValueId) -> bool {
         self.func.ty(v).is_some_and(|ty| self.is_i64_ty(ty))
+    }
+
+    /// Whether `v` is a 64-bit integer SSA value kept as canonical JS `BigInt` end-to-end
+    /// because both its producer and every consumer are BigInt-native.
+    pub(super) fn is_bigint_native(&self, v: ValueId) -> bool {
+        self.i64_analysis.bigint_native.contains(&v)
+    }
+
+    /// Whether `v` is a 64-bit integer SSA value lowered to signed-`Int32` `(lo, hi)` lanes
+    /// (excludes BigInt-native passthrough values).
+    pub(super) fn is_i64_pair_value(&self, v: ValueId) -> bool {
+        self.is_i64_value(v) && !self.is_bigint_native(v)
+    }
+
+    /// Same-block `Div` + `Rem` fusion role for a 64-bit `BinaryOp::{Div, Rem}` result, if any.
+    fn fused_divrem_role(&self, v: ValueId) -> Option<i64_pair::FusedDivRemRole> {
+        self.i64_analysis.fused_divrem.get(&v).copied()
+    }
+
+    /// Per-function scalarization plan for non-escaping `[u64; N]` / `[i64; N]` arrays.
+    fn pair_arrays(&self) -> &i64_pair::PairArrayAnalysis {
+        &self.i64_analysis.pair_arrays
     }
 
     /// Returns the low 32-bit signed-`Int32` value when `v` is defined by a constant scalar integer.
@@ -1011,7 +1298,7 @@ impl<'a> LowerEnv<'a> {
     /// escaping in this function (so it may stay virtual via `Lowered::Virtual` instead of
     /// materializing once via `Lowered::Value`).
     pub(super) fn is_flat_result_unboxed_at_site(&self, value: ValueId, is_slice: bool) -> bool {
-        use rcgjs_object::jir::repr::{Proj, RTerm};
+        use mires_jir_ssa::repr::{Proj, RTerm};
         use rcgjs_object::jir::semantic::{Callee, CastKind, DropGlue, UnaryOp};
 
         let Some(def) = self.func.values.get(value) else {
@@ -1179,24 +1466,36 @@ impl<'a> LowerEnv<'a> {
         })
     }
 
-    fn collect_sentinel_candidates(&self) -> Option<SentinelCandidateSet> {
-        use crate::plan::abi_flat::SentinelResultShape;
-        use rcgjs_object::jir::repr::{Carrier, RBlockId};
+    fn analyze_virtual_carriers<S: VirtualCarrierShape>(
+        &self,
+        state: &mut EmitState,
+    ) -> BTreeMap<ValueId, S::Virtual> {
+        if self.sentinel_err_expr().is_none() {
+            return BTreeMap::new();
+        }
+        let Some(mut collected) = self.collect_virtual_carrier_candidates::<S>() else {
+            return BTreeMap::new();
+        };
+        self.propagate_virtual_carrier_aliases(collected.target.as_ref(), &mut collected.cands);
+        self.build_virtual_carriers(collected.cands, state)
+    }
+
+    fn collect_virtual_carrier_candidates<S: VirtualCarrierShape>(
+        &self,
+    ) -> Option<VirtualCandidates<S>> {
+        use mires_jir_ssa::repr::{Carrier, RBlockId};
         use rcgjs_object::jir::semantic::ConstTree;
 
-        let target_sentinel = self
-            .target_abi
-            .and_then(|sig| sig.result.as_ref())
-            .and_then(|result| result.sentinel());
-        let mut call_shapes: BTreeMap<ValueId, SentinelResultShape> = BTreeMap::new();
-        let mut relevant_shapes: BTreeMap<TypeId, SentinelResultShape> = BTreeMap::new();
-        if let Some(shape) = target_sentinel {
-            relevant_shapes.insert(shape.ty, shape);
+        let target = S::target_shape(self);
+        let mut call_shapes: BTreeMap<ValueId, S> = BTreeMap::new();
+        let mut relevant_shapes: BTreeMap<TypeId, S> = BTreeMap::new();
+        if let Some(ref shape) = target {
+            relevant_shapes.insert(shape.ty(), shape.clone());
         }
         for block in &self.func.blocks {
             for op in block.all_ops() {
-                if let Some(shape) = self.sentinel_call_shape(op) {
-                    relevant_shapes.insert(shape.ty, shape);
+                if let Some(shape) = S::call_shape(self, op) {
+                    relevant_shapes.insert(shape.ty(), shape.clone());
                     if let Some(res) = op.result {
                         call_shapes.insert(res, shape);
                     }
@@ -1207,19 +1506,19 @@ impl<'a> LowerEnv<'a> {
             return None;
         }
 
-        let mut cands: BTreeMap<ValueId, (SentinelResultShape, SentinelCandKind)> = BTreeMap::new();
+        let mut cands: VirtualCandMap<S> = BTreeMap::new();
         let has_slot_or_inline = |v: ValueId| self.is_inline(v) || self.name_of(v).is_some();
 
-        for (&res, &shape) in &call_shapes {
+        for (res, shape) in call_shapes {
             let Some(def) = self.func.values.get(res) else {
                 continue;
             };
-            if def.ty == shape.ty
+            if def.ty == shape.ty()
                 && def.carrier == Carrier::Baseline
                 && has_slot_or_inline(res)
                 && self.byte_view(res).is_none()
             {
-                cands.insert(res, (shape, SentinelCandKind::Call));
+                cands.insert(res, (shape, VirtualCandKind::Call));
             }
         }
         for block in &self.func.blocks {
@@ -1230,7 +1529,7 @@ impl<'a> LowerEnv<'a> {
                 let Some(def) = self.func.values.get(param) else {
                     continue;
                 };
-                let Some(&shape) = relevant_shapes.get(&def.ty) else {
+                let Some(shape) = relevant_shapes.get(&def.ty) else {
                     continue;
                 };
                 if def.carrier == Carrier::Baseline
@@ -1239,7 +1538,7 @@ impl<'a> LowerEnv<'a> {
                     && self.byte_view(param).is_none()
                     && self.name_of(param).is_some()
                 {
-                    cands.insert(param, (shape, SentinelCandKind::Phi));
+                    cands.insert(param, (shape.clone(), VirtualCandKind::Phi));
                 }
             }
         }
@@ -1258,7 +1557,7 @@ impl<'a> LowerEnv<'a> {
                 if def.carrier != Carrier::Baseline {
                     continue;
                 }
-                let Some(&shape) = relevant_shapes.get(&def.ty) else {
+                let Some(shape) = relevant_shapes.get(&def.ty) else {
                     continue;
                 };
                 match &op.kind {
@@ -1267,75 +1566,67 @@ impl<'a> LowerEnv<'a> {
                         variant,
                         active_field: None,
                         fields,
-                    } if *ty == shape.ty
-                        && sentinel_variant_valid(shape, *variant, fields.len())
+                    } if *ty == shape.ty()
+                        && shape.variant_valid(*variant, fields.len())
                         && fields.iter().all(|&f| self.byte_view(f).is_none()) =>
                     {
-                        cands.insert(res, (shape, SentinelCandKind::Construct));
+                        cands.insert(res, (shape.clone(), VirtualCandKind::Construct));
                     }
                     OpKind::Const(ConstTree::Variant { variant, fields })
-                        if sentinel_variant_valid(shape, *variant, fields.len()) =>
+                        if shape.variant_valid(*variant, fields.len()) =>
                     {
-                        cands.insert(res, (shape, SentinelCandKind::Construct));
+                        cands.insert(res, (shape.clone(), VirtualCandKind::Construct));
                     }
                     OpKind::Move(src) => {
-                        cands.insert(res, (shape, SentinelCandKind::Alias(*src)));
+                        cands.insert(res, (shape.clone(), VirtualCandKind::Alias(*src)));
                     }
-                    OpKind::Copy(src) => {
-                        let payload_needs_clone = shape
-                            .ok_field
-                            .is_some_and(|(_, t)| self.table.needs_clone(t))
-                            || shape
-                                .err_field
-                                .is_some_and(|(_, t)| self.table.needs_clone(t));
-                        if !payload_needs_clone {
-                            cands.insert(res, (shape, SentinelCandKind::Alias(*src)));
-                        }
+                    OpKind::Copy(src) if !shape.payload_needs_clone(self.table) => {
+                        cands.insert(res, (shape.clone(), VirtualCandKind::Alias(*src)));
                     }
                     _ => {}
                 }
             }
         }
 
-        Some((target_sentinel, cands))
+        Some(VirtualCandidates { target, cands })
     }
 
-    fn resolves_to_inline_sentinel_construct(
+    fn resolves_to_inline_virtual_construct<S>(
         &self,
         mut v: ValueId,
-        cands: &BTreeMap<ValueId, (crate::plan::abi_flat::SentinelResultShape, SentinelCandKind)>,
+        cands: &VirtualCandMap<S>,
     ) -> bool {
         for _ in 0..32 {
             match cands.get(&v) {
-                Some((_, SentinelCandKind::Construct)) => return self.is_inline(v),
-                Some((_, SentinelCandKind::Alias(src))) if self.is_inline(v) => v = *src,
+                Some((_, VirtualCandKind::Construct)) => return self.is_inline(v),
+                Some((_, VirtualCandKind::Alias(src))) if self.is_inline(v) => v = *src,
                 _ => return false,
             }
         }
         true
     }
 
-    fn sentinel_op_use_allowed(
+    fn virtual_carrier_op_use_allowed<S: VirtualCarrierShape>(
         &self,
         op: &Op,
         u: ValueId,
-        shape: crate::plan::abi_flat::SentinelResultShape,
-        kind: SentinelCandKind,
-        cands: &BTreeMap<ValueId, (crate::plan::abi_flat::SentinelResultShape, SentinelCandKind)>,
+        shape: &S,
+        kind: VirtualCandKind,
+        cands: &VirtualCandMap<S>,
         construct_used: &mut BTreeSet<ValueId>,
     ) -> bool {
         use rcgjs_object::jir::semantic::DropGlue;
 
         match &op.kind {
             OpKind::Discriminant(base) if *base == u => {
-                !self.resolves_to_inline_sentinel_construct(u, cands)
+                !self.resolves_to_inline_virtual_construct(u, cands)
             }
             OpKind::Field {
                 base,
                 variant,
                 field,
             } if *base == u => {
-                if self.resolves_to_inline_sentinel_construct(u, cands)
+                if self.resolves_to_inline_virtual_construct(u, cands)
                     || op.result.is_some_and(|r| self.byte_view(r).is_some())
                 {
                     return false;
@@ -1345,16 +1636,13 @@ impl<'a> LowerEnv<'a> {
                     .result
                     .and_then(|r| self.func.ty(r))
                     .is_some_and(|t| self.table.is_zst(t));
-                (vi == shape.ok_variant
-                    && (shape.ok_field.is_some_and(|(f, _)| f == *field) || res_zst))
-                    || (vi == shape.err_variant
-                        && (shape.err_field.is_some_and(|(f, _)| f == *field) || res_zst))
+                shape.field_read_allowed(vi, *field, res_zst)
             }
             OpKind::Move(src) | OpKind::Copy(src) if *src == u => {
                 let ok = op
                     .result
-                    .is_some_and(|r| cands.get(&r).is_some_and(|(rs, _)| *rs == shape));
-                if ok && kind == SentinelCandKind::Construct {
+                    .is_some_and(|r| cands.get(&r).is_some_and(|(rs, _)| rs == shape));
+                if ok && kind == VirtualCandKind::Construct {
                     construct_used.insert(u);
                 }
                 ok
@@ -1368,15 +1656,12 @@ impl<'a> LowerEnv<'a> {
         }
     }
 
-    fn propagate_sentinel_aliases(
+    fn propagate_virtual_carrier_aliases<S: VirtualCarrierShape>(
         &self,
-        target_sentinel: Option<crate::plan::abi_flat::SentinelResultShape>,
-        cands: &mut BTreeMap<
-            ValueId,
-            (crate::plan::abi_flat::SentinelResultShape, SentinelCandKind),
-        >,
+        target: Option<&S>,
+        cands: &mut VirtualCandMap<S>,
     ) {
-        use rcgjs_object::jir::repr::{RBlockId, RTerm};
+        use mires_jir_ssa::repr::{RBlockId, RTerm};
 
         let block_index: BTreeMap<RBlockId, RBlockId> = self
             .func
@@ -1386,8 +1671,8 @@ impl<'a> LowerEnv<'a> {
             .collect();
         let mut incoming: BTreeMap<RBlockId, Vec<&[ValueId]>> = BTreeMap::new();
         for block in &self.func.blocks {
-            for (target, args) in block.term.edges() {
-                incoming.entry(target).or_default().push(args);
+            for (target_block, args) in block.term.edges() {
+                incoming.entry(target_block).or_default().push(args);
             }
         }
 
@@ -1401,371 +1686,7 @@ impl<'a> LowerEnv<'a> {
                 }
                 let edges = incoming.get(&block.id);
                 for (pos, &param) in block.params.iter().enumerate() {
-                    let Some(&(shape, SentinelCandKind::Phi)) = cands.get(&param) else {
-                        continue;
-                    };
-                    let Some(edges) = edges.filter(|e| !e.is_empty()) else {
-                        remove.insert(param);
-                        continue;
-                    };
-                    let all_ok = edges.iter().all(|args| {
-                        args.get(pos)
-                            .and_then(|arg| cands.get(arg))
-                            .is_some_and(|(s, _)| *s == shape)
-                    });
-                    if !all_ok {
-                        remove.insert(param);
-                    }
-                }
-            }
-
-            // 2. Prune Aliases whose source is no longer a matching candidate.
-            for (&v, &(shape, kind)) in cands.iter() {
-                if let SentinelCandKind::Alias(src) = kind {
-                    if !cands.get(&src).is_some_and(|(s, _)| *s == shape) {
-                        remove.insert(v);
-                    }
-                }
-            }
-
-            // 3. Prune any candidate that has a disallowed use (and track Construct uses).
-            let mut construct_used: BTreeSet<ValueId> = BTreeSet::new();
-            for block in &self.func.blocks {
-                for op in block.all_ops() {
-                    for u in op.kind.uses() {
-                        let Some(&(shape, kind)) = cands.get(&u) else {
-                            continue;
-                        };
-                        if !self.sentinel_op_use_allowed(
-                            op,
-                            u,
-                            shape,
-                            kind,
-                            cands,
-                            &mut construct_used,
-                        ) {
-                            remove.insert(u);
-                        }
-                    }
-                }
-                match &block.term {
-                    RTerm::Return(Some(u)) => {
-                        if let Some(&(shape, kind)) = cands.get(u) {
-                            if target_sentinel != Some(shape) {
-                                remove.insert(*u);
-                            } else if kind == SentinelCandKind::Construct {
-                                construct_used.insert(*u);
-                            }
-                        }
-                    }
-                    RTerm::Switch { scrut, .. } if cands.contains_key(scrut) => {
-                        remove.insert(*scrut);
-                    }
-                    RTerm::Throw(Some(u)) if cands.contains_key(u) => {
-                        remove.insert(*u);
-                    }
-                    _ => {}
-                }
-                for (target, args) in block.term.edges() {
-                    let target_params = block_index
-                        .get(&target)
-                        .map(|&bi| self.func.blocks[bi].params.as_slice());
-                    for (pos, arg) in args.iter().enumerate() {
-                        let Some(&(shape, kind)) = cands.get(arg) else {
-                            continue;
-                        };
-                        let ok = target != RBlockId(0)
-                            && target_params
-                                .and_then(|ps| ps.get(pos))
-                                .and_then(|p| cands.get(p))
-                                .is_some_and(|(ps, _)| *ps == shape);
-                        if !ok {
-                            remove.insert(*arg);
-                        } else if kind == SentinelCandKind::Construct {
-                            construct_used.insert(*arg);
-                        }
-                    }
-                }
-            }
-
-            // 4. Do not virtualize Construct values that never flow to a virtual Alias/Phi/Return.
-            for (&v, &(_, kind)) in cands.iter() {
-                if kind == SentinelCandKind::Construct && !construct_used.contains(&v) {
-                    remove.insert(v);
-                }
-            }
-
-            if remove.is_empty() {
-                break;
-            }
-            for v in remove {
-                cands.remove(&v);
-            }
-        }
-    }
-
-    fn build_virtual_sentinels(
-        &self,
-        cands: BTreeMap<ValueId, (crate::plan::abi_flat::SentinelResultShape, SentinelCandKind)>,
-        state: &mut EmitState,
-    ) -> BTreeMap<ValueId, VirtualSentinel> {
-        let mut out = BTreeMap::new();
-        for (v, (shape, kind)) in cands {
-            let mut slot_rep = || {
-                let val_var = self.name_of(v).expect("checked name").to_owned();
-                let err_var = shape
-                    .err_field
-                    .map(|_| state.alloc_temp(&self.plan.globals));
-                VirtualSentinelRep::Slot { val_var, err_var }
-            };
-            let rep = match kind {
-                SentinelCandKind::Call => {
-                    let val_var = if self.is_inline(v) {
-                        state.alloc_temp(&self.plan.globals)
-                    } else {
-                        self.name_of(v).expect("checked name").to_owned()
-                    };
-                    let err_var = shape
-                        .err_field
-                        .map(|_| state.alloc_temp(&self.plan.globals));
-                    VirtualSentinelRep::Slot { val_var, err_var }
-                }
-                SentinelCandKind::Phi => slot_rep(),
-                SentinelCandKind::Construct => {
-                    if self.is_inline(v) {
-                        VirtualSentinelRep::InlineConstruct
-                    } else {
-                        slot_rep()
-                    }
-                }
-                SentinelCandKind::Alias(src) => {
-                    if self.is_inline(v) {
-                        VirtualSentinelRep::InlineAlias(src)
-                    } else {
-                        slot_rep()
-                    }
-                }
-            };
-            out.insert(v, VirtualSentinel { shape, rep });
-        }
-        out
-    }
-
-    fn collect_niche_product_candidates(&self) -> Option<NicheCandidateSet> {
-        use crate::plan::abi_flat::NicheProductResultShape;
-        use rcgjs_object::jir::repr::{Carrier, RBlockId};
-        use rcgjs_object::jir::semantic::ConstTree;
-
-        let target_niche = self
-            .target_abi
-            .and_then(|sig| sig.result.as_ref())
-            .and_then(|result| result.niche_product())
-            .cloned();
-        let mut call_shapes: BTreeMap<ValueId, NicheProductResultShape> = BTreeMap::new();
-        let mut relevant_shapes: BTreeMap<TypeId, NicheProductResultShape> = BTreeMap::new();
-        if let Some(ref shape) = target_niche {
-            relevant_shapes.insert(shape.ty, shape.clone());
-        }
-        for block in &self.func.blocks {
-            for op in block.all_ops() {
-                if let Some(shape) = self.niche_product_call_shape(op) {
-                    relevant_shapes.insert(shape.ty, shape.clone());
-                    if let Some(res) = op.result {
-                        call_shapes.insert(res, shape);
-                    }
-                }
-            }
-        }
-        if relevant_shapes.is_empty() {
-            return None;
-        }
-
-        let mut cands: NicheCandidateMap = BTreeMap::new();
-        let has_slot_or_inline = |v: ValueId| self.is_inline(v) || self.name_of(v).is_some();
-
-        for (res, shape) in call_shapes {
-            let Some(def) = self.func.values.get(res) else {
-                continue;
-            };
-            if def.ty == shape.ty
-                && def.carrier == Carrier::Baseline
-                && has_slot_or_inline(res)
-                && self.byte_view(res).is_none()
-            {
-                cands.insert(res, (shape, SentinelCandKind::Call));
-            }
-        }
-        for block in &self.func.blocks {
-            if block.id == RBlockId(0) {
-                continue;
-            }
-            for &param in &block.params {
-                let Some(def) = self.func.values.get(param) else {
-                    continue;
-                };
-                let Some(shape) = relevant_shapes.get(&def.ty) else {
-                    continue;
-                };
-                if def.carrier == Carrier::Baseline
-                    && !self.plan.physical_slices.contains(&param)
-                    && !self.plan.physical_slots.contains(&param)
-                    && self.byte_view(param).is_none()
-                    && self.name_of(param).is_some()
-                {
-                    cands.insert(param, (shape.clone(), SentinelCandKind::Phi));
-                }
-            }
-        }
-        for block in &self.func.blocks {
-            for op in block.all_ops() {
-                let Some(res) = op.result else { continue };
-                if cands.contains_key(&res)
-                    || !has_slot_or_inline(res)
-                    || self.byte_view(res).is_some()
-                {
-                    continue;
-                }
-                let Some(def) = self.func.values.get(res) else {
-                    continue;
-                };
-                if def.carrier != Carrier::Baseline {
-                    continue;
-                }
-                let Some(shape) = relevant_shapes.get(&def.ty) else {
-                    continue;
-                };
-                match &op.kind {
-                    OpKind::Aggregate {
-                        ty,
-                        variant,
-                        active_field: None,
-                        fields,
-                    } if *ty == shape.ty
-                        && niche_variant_valid(shape, *variant, fields.len())
-                        && fields.iter().all(|&f| self.byte_view(f).is_none()) =>
-                    {
-                        cands.insert(res, (shape.clone(), SentinelCandKind::Construct));
-                    }
-                    OpKind::Const(ConstTree::Variant { variant, fields })
-                        if niche_variant_valid(shape, *variant, fields.len()) =>
-                    {
-                        cands.insert(res, (shape.clone(), SentinelCandKind::Construct));
-                    }
-                    OpKind::Move(src) => {
-                        cands.insert(res, (shape.clone(), SentinelCandKind::Alias(*src)));
-                    }
-                    OpKind::Copy(src)
-                        if !crate::plan::abi_flat::niche_payload_needs_clone(
-                            self.table,
-                            &shape.payload,
-                        ) =>
-                    {
-                        cands.insert(res, (shape.clone(), SentinelCandKind::Alias(*src)));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        Some((target_niche, cands))
-    }
-
-    fn resolves_to_inline_niche_construct(
-        &self,
-        mut v: ValueId,
-        cands: &NicheCandidateMap,
-    ) -> bool {
-        for _ in 0..32 {
-            match cands.get(&v) {
-                Some((_, SentinelCandKind::Construct)) => return self.is_inline(v),
-                Some((_, SentinelCandKind::Alias(src))) if self.is_inline(v) => v = *src,
-                _ => return false,
-            }
-        }
-        true
-    }
-
-    fn niche_op_use_allowed(
-        &self,
-        op: &Op,
-        u: ValueId,
-        shape: &crate::plan::abi_flat::NicheProductResultShape,
-        kind: SentinelCandKind,
-        cands: &NicheCandidateMap,
-        construct_used: &mut BTreeSet<ValueId>,
-    ) -> bool {
-        use rcgjs_object::jir::semantic::DropGlue;
-
-        match &op.kind {
-            OpKind::Discriminant(base) if *base == u => {
-                !self.resolves_to_inline_niche_construct(u, cands)
-            }
-            OpKind::Field {
-                base,
-                variant,
-                field,
-            } if *base == u => {
-                if self.resolves_to_inline_niche_construct(u, cands)
-                    || op.result.is_some_and(|r| self.byte_view(r).is_some())
-                {
-                    return false;
-                }
-                let vi = variant.unwrap_or(0);
-                let res_zst = op
-                    .result
-                    .and_then(|r| self.func.ty(r))
-                    .is_some_and(|t| self.table.is_zst(t));
-                (vi == shape.some_variant && (*field == shape.some_field || res_zst))
-                    || (vi == shape.none_variant && res_zst)
-            }
-            OpKind::Move(src) | OpKind::Copy(src) if *src == u => {
-                let ok = op
-                    .result
-                    .is_some_and(|r| cands.get(&r).is_some_and(|(rs, _)| rs == shape));
-                if ok && kind == SentinelCandKind::Construct {
-                    construct_used.insert(u);
-                }
-                ok
-            }
-            OpKind::Drop {
-                root: Root::Value(r),
-                path,
-                glue: DropGlue::None,
-            } if *r == u && path.is_empty() => true,
-            _ => false,
-        }
-    }
-
-    fn propagate_niche_product_aliases(
-        &self,
-        target_niche: Option<&crate::plan::abi_flat::NicheProductResultShape>,
-        cands: &mut NicheCandidateMap,
-    ) {
-        use rcgjs_object::jir::repr::{RBlockId, RTerm};
-
-        let block_index: BTreeMap<RBlockId, RBlockId> = self
-            .func
-            .blocks
-            .iter_enumerated()
-            .map(|(i, b)| (b.id, i))
-            .collect();
-        let mut incoming: BTreeMap<RBlockId, Vec<&[ValueId]>> = BTreeMap::new();
-        for block in &self.func.blocks {
-            for (target, args) in block.term.edges() {
-                incoming.entry(target).or_default().push(args);
-            }
-        }
-
-        loop {
-            let mut remove: BTreeSet<ValueId> = BTreeSet::new();
-
-            for block in &self.func.blocks {
-                if block.id == RBlockId(0) {
-                    continue;
-                }
-                let edges = incoming.get(&block.id);
-                for (pos, &param) in block.params.iter().enumerate() {
-                    let Some((shape, SentinelCandKind::Phi)) = cands.get(&param) else {
+                    let Some((shape, VirtualCandKind::Phi)) = cands.get(&param) else {
                         continue;
                     };
                     let Some(edges) = edges.filter(|e| !e.is_empty()) else {
@@ -1783,14 +1704,16 @@ impl<'a> LowerEnv<'a> {
                 }
             }
 
+            // 2. Prune Aliases whose source is no longer a matching candidate.
             for (&v, (shape, kind)) in cands.iter() {
-                if let SentinelCandKind::Alias(src) = *kind {
+                if let VirtualCandKind::Alias(src) = *kind {
                     if !cands.get(&src).is_some_and(|(s, _)| s == shape) {
                         remove.insert(v);
                     }
                 }
             }
 
+            // 3. Prune any candidate that has a disallowed use (and track Construct uses).
             let mut construct_used: BTreeSet<ValueId> = BTreeSet::new();
             for block in &self.func.blocks {
                 for op in block.all_ops() {
@@ -1798,7 +1721,7 @@ impl<'a> LowerEnv<'a> {
                         let Some((shape, kind)) = cands.get(&u) else {
                             continue;
                         };
-                        if !self.niche_op_use_allowed(
+                        if !self.virtual_carrier_op_use_allowed(
                             op,
                             u,
                             shape,
@@ -1813,9 +1736,9 @@ impl<'a> LowerEnv<'a> {
                 match &block.term {
                     RTerm::Return(Some(u)) => {
                         if let Some((shape, kind)) = cands.get(u) {
-                            if target_niche != Some(shape) {
+                            if target != Some(shape) {
                                 remove.insert(*u);
-                            } else if *kind == SentinelCandKind::Construct {
+                            } else if *kind == VirtualCandKind::Construct {
                                 construct_used.insert(*u);
                             }
                         }
@@ -1828,30 +1751,31 @@ impl<'a> LowerEnv<'a> {
                     }
                     _ => {}
                 }
-                for (target, args) in block.term.edges() {
+                for (target_block, args) in block.term.edges() {
                     let target_params = block_index
-                        .get(&target)
+                        .get(&target_block)
                         .map(|&bi| self.func.blocks[bi].params.as_slice());
                     for (pos, arg) in args.iter().enumerate() {
                         let Some((shape, kind)) = cands.get(arg) else {
                             continue;
                         };
-                        let ok = target != RBlockId(0)
+                        let ok = target_block != RBlockId(0)
                             && target_params
                                 .and_then(|ps| ps.get(pos))
                                 .and_then(|p| cands.get(p))
                                 .is_some_and(|(ps, _)| ps == shape);
                         if !ok {
                             remove.insert(*arg);
-                        } else if *kind == SentinelCandKind::Construct {
+                        } else if *kind == VirtualCandKind::Construct {
                             construct_used.insert(*arg);
                         }
                     }
                 }
             }
 
+            // 4. Do not virtualize Construct values that never flow to a virtual Alias/Phi/Return.
             for (&v, (_, kind)) in cands.iter() {
-                if *kind == SentinelCandKind::Construct && !construct_used.contains(&v) {
+                if *kind == VirtualCandKind::Construct && !construct_used.contains(&v) {
                     remove.insert(v);
                 }
             }
@@ -1865,53 +1789,34 @@ impl<'a> LowerEnv<'a> {
         }
     }
 
-    fn build_virtual_niche_products(
+    fn build_virtual_carriers<S: VirtualCarrierShape>(
         &self,
-        cands: NicheCandidateMap,
+        cands: VirtualCandMap<S>,
         state: &mut EmitState,
-    ) -> BTreeMap<ValueId, VirtualNicheProduct> {
+    ) -> BTreeMap<ValueId, S::Virtual> {
         let mut out = BTreeMap::new();
         for (v, (shape, kind)) in cands {
-            let lane_count = shape.fields() as usize;
-            let alloc_slot = |primary: String, state: &mut EmitState| -> VirtualNicheProductRep {
-                let mut lane_vars = Vec::with_capacity(lane_count);
-                lane_vars.push(primary);
-                for _ in 1..lane_count {
-                    lane_vars.push(state.alloc_temp(&self.plan.globals));
-                }
-                VirtualNicheProductRep::Slot { lane_vars }
-            };
-            let rep = match kind {
-                SentinelCandKind::Call => {
+            let virt = match kind {
+                VirtualCandKind::Call => {
                     let primary = if self.is_inline(v) {
                         state.alloc_temp(&self.plan.globals)
                     } else {
                         self.name_of(v).expect("checked name").to_owned()
                     };
-                    alloc_slot(primary, state)
+                    shape.build_slot(primary, self, state)
                 }
-                SentinelCandKind::Phi => {
+                VirtualCandKind::Phi => {
                     let primary = self.name_of(v).expect("checked name").to_owned();
-                    alloc_slot(primary, state)
+                    shape.build_slot(primary, self, state)
                 }
-                SentinelCandKind::Construct => {
-                    if self.is_inline(v) {
-                        VirtualNicheProductRep::InlineConstruct
-                    } else {
-                        let primary = self.name_of(v).expect("checked name").to_owned();
-                        alloc_slot(primary, state)
-                    }
-                }
-                SentinelCandKind::Alias(src) => {
-                    if self.is_inline(v) {
-                        VirtualNicheProductRep::InlineAlias(src)
-                    } else {
-                        let primary = self.name_of(v).expect("checked name").to_owned();
-                        alloc_slot(primary, state)
-                    }
+                VirtualCandKind::Construct if self.is_inline(v) => shape.build_inline_construct(),
+                VirtualCandKind::Alias(src) if self.is_inline(v) => shape.build_inline_alias(src),
+                VirtualCandKind::Construct | VirtualCandKind::Alias(_) => {
+                    let primary = self.name_of(v).expect("checked name").to_owned();
+                    shape.build_slot(primary, self, state)
                 }
             };
-            out.insert(v, VirtualNicheProduct { shape, rep });
+            out.insert(v, virt);
         }
         out
     }
@@ -1921,7 +1826,7 @@ impl<'a> LowerEnv<'a> {
         virtuals: &BTreeMap<ValueId, VirtualNicheProduct>,
     ) -> BTreeSet<ValueId> {
         use crate::plan::abi_flat::{LaneComponent, NichePayloadShape, ProductNode};
-        use rcgjs_object::jir::repr::{Proj, RTerm};
+        use mires_jir_ssa::repr::{Proj, RTerm};
         use rcgjs_object::jir::semantic::{Callee, CastKind, DropGlue, UnaryOp};
 
         let mut out = BTreeSet::new();
@@ -2167,6 +2072,11 @@ impl<'a> JsCx<'a> {
         }
         let carried_pairs = rvalue::carried_overflow_pairs(func, table);
         let int32_only = rvalue::int32_only_values(func, table, interns, &carried_pairs);
+        let smi_i31_u32 = if opts.is_optimized() {
+            crate::opt::range::nonneg_i31_u32_values(func, table, interns)
+        } else {
+            BTreeSet::new()
+        };
         let effective_heap = plans
             .heap
             .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN);
@@ -2193,7 +2103,25 @@ impl<'a> JsCx<'a> {
         } else {
             BTreeMap::new()
         };
+        let ptr_to_int = ptr::analyze_ptr_to_int(
+            func,
+            plan,
+            table,
+            interns,
+            &defs,
+            &byte_string_views,
+            &carried_pairs,
+        );
         let unboxed_map_keys = compute_unboxed_map_keys(func, plan, table, interns, opts);
+        let i64_analysis = i64_pair::analyze_i64_function(
+            func,
+            plan,
+            table,
+            &defs,
+            &carried_pairs,
+            plans.abi,
+            plans.target_abi,
+        );
         JsCx {
             env: LowerEnv {
                 func,
@@ -2222,9 +2150,12 @@ impl<'a> JsCx<'a> {
                 defs,
                 carried_pairs,
                 int32_only,
+                smi_i31_u32,
+                ptr_to_int,
                 strict_i32_u32,
                 byte_string_views,
                 unboxed_map_keys,
+                i64_analysis,
             },
             state: EmitState::default(),
         }
@@ -2280,6 +2211,7 @@ impl<'a> JsCx<'a> {
         );
         self.state.direct_ref_copy_casts = None;
         self.state.direct_swap_bare_args = None;
+        self.state.ptr_use_index = None;
         self
     }
 
@@ -2338,12 +2270,16 @@ impl<'a> JsCx<'a> {
     /// Gives a proven field-only tagged value its virtual canonical description.
     pub(super) fn bind_tagged_expr(&mut self, value: ValueId, expression: Expr) {
         self.state.exprs.insert(value, expression.clone());
-        self.state.tagged_exprs.insert(value, expression);
+        self.state
+            .special_values
+            .insert(value, SpecialValueRepr::TaggedExpr(expression));
     }
 
     /// Binds a 64-bit integer SSA value to its normalized signed-`Int32` `(lo, hi)` pair.
     pub(super) fn bind_pair(&mut self, value: ValueId, lo: Expr, hi: Expr) {
-        self.state.pair_exprs.insert(value, (lo, hi));
+        self.state
+            .special_values
+            .insert(value, SpecialValueRepr::I64Pair { lo, hi });
     }
 
     /// Records the exact JavaScript formal parameter names in the emitted signature.
@@ -2358,8 +2294,32 @@ impl<'a> JsCx<'a> {
 
     /// Returns the normalized signed-`Int32` `(lo, hi)` expressions for a 64-bit SSA value.
     pub fn pair_of(&mut self, v: ValueId) -> Res<(Expr, Expr)> {
-        if let Some(pair) = self.state.pair_exprs.get(&v) {
-            return Ok(pair.clone());
+        if let Some((lo, hi)) = self.state.i64_pair(v) {
+            return Ok((lo.clone(), hi.clone()));
+        }
+        if self.env.is_bigint_native(v) {
+            let expr = self.expr_of(v)?;
+            if i64_pair::is_trivial(&expr) {
+                return Ok(i64_pair::unpack_bigint_exprs(expr));
+            }
+            return Err(decline(
+                OpClass::Operand,
+                format!(
+                    "BigInt-native 64-bit value {} requires trivial expression for pair_of fallback",
+                    v.0
+                ),
+            ));
+        }
+        if !self.env.i64_analysis.setfield_bases.contains(&v) {
+            if let Some(Op {
+                kind: OpKind::Const(tree),
+                ..
+            }) = self.env.def_of(v)
+            {
+                if let Some(pair) = self.const_i64_pair(tree, self.env.ty_of(v)?) {
+                    return Ok(pair);
+                }
+            }
         }
         if self.env.plan.inline.contains(&v) {
             let Some(def) = self.env.def_of(v) else {
@@ -2372,7 +2332,7 @@ impl<'a> JsCx<'a> {
                 OpKind::Const(tree) => {
                     let ty = self.env.ty_of(v)?;
                     if let Some(pair) = self.const_i64_pair(tree, ty) {
-                        self.state.pair_exprs.insert(v, pair.clone());
+                        self.bind_pair(v, pair.0.clone(), pair.1.clone());
                         return Ok(pair);
                     }
                 }
@@ -2391,7 +2351,7 @@ impl<'a> JsCx<'a> {
                             _ => break,
                         }
                     }
-                    if let Some((lo, hi, _)) = self.state.carried_i64_overflow.get(&root) {
+                    if let Some((lo, hi, _)) = self.state.i64_overflow(root) {
                         return Ok((lo.clone(), hi.clone()));
                     }
                 }
@@ -2412,7 +2372,7 @@ impl<'a> JsCx<'a> {
                     ),
                 ));
             };
-            self.state.pair_exprs.insert(v, pair.clone());
+            self.bind_pair(v, pair.0.clone(), pair.1.clone());
             return Ok(pair);
         }
         match self.env.plan.names.get(&v) {
@@ -2427,11 +2387,6 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// The virtual tagged description already established for `value`.
-    pub(super) fn tagged_expr(&self, value: ValueId) -> Option<Expr> {
-        self.state.tagged_exprs.get(&value).cloned()
-    }
-
     /// The JavaScript expression of an SSA value: the inline expression the plan chose, or the
     /// name the value was declared under.
     ///
@@ -2443,18 +2398,20 @@ impl<'a> JsCx<'a> {
         if let Some(expr) = self.state.exprs.get(&v) {
             return Ok(expr.clone());
         }
-        if let Some(signed) = self
-            .env
-            .func
-            .ty(v)
-            .and_then(|ty| i64_pair::i64_signedness(self.env.table, ty))
-        {
-            let (lo, hi) = self.pair_of(v)?;
-            let packed = i64_pair::pack_bigint(signed, lo, hi);
-            if self.env.plan.inline.contains(&v) {
-                self.state.exprs.insert(v, packed.clone());
+        if !self.env.is_bigint_native(v) {
+            if let Some(signed) = self
+                .env
+                .func
+                .ty(v)
+                .and_then(|ty| i64_pair::i64_signedness(self.env.table, ty))
+            {
+                let (lo, hi) = self.pair_of(v)?;
+                let packed = i64_pair::pack_bigint(signed, lo, hi);
+                if self.env.plan.inline.contains(&v) {
+                    self.state.exprs.insert(v, packed.clone());
+                }
+                return Ok(packed);
             }
-            return Ok(packed);
         }
         // Every zero-sized value is `undefined`, whatever defined it and whatever it is called:
         // naming one would only spell `x = undefined; .. x ..` where v1 spells `undefined`.
@@ -2558,138 +2515,121 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// Companion error-payload temp for `CopyOperand::Temp(index)` during parallel edge-copy cycles.
-    pub(super) fn copy_temp_err_var(&mut self, temp_index: u32) -> String {
-        if let Some(existing) = self.state.copy_temp_errs.get(&temp_index) {
-            return existing.clone();
-        }
-        let name = self.alloc_temp();
-        self.state.copy_temp_errs.insert(temp_index, name.clone());
-        name
-    }
-
-    /// Returns virtual `SentinelResult` metadata for `v`, if `v` is kept unboxed in this body.
-    pub(super) fn virtual_sentinel(&mut self, v: ValueId) -> Option<VirtualSentinel> {
-        self.ensure_virtual_sentinels().get(&v).cloned()
-    }
-
-    /// Returns the `SentinelResultShape` of `v`, if `v` is kept unboxed in this body.
-    pub(super) fn virtual_sentinel_shape(
-        &mut self,
-        v: ValueId,
-    ) -> Option<crate::plan::abi_flat::SentinelResultShape> {
-        self.ensure_virtual_sentinels().get(&v).map(|vs| vs.shape)
-    }
-
-    /// Follows any `InlineAlias` chain to its backing `Slot` or `InlineConstruct` value.
-    pub(super) fn resolve_virtual_sentinel(&mut self, mut v: ValueId) -> ValueId {
-        let map = self.ensure_virtual_sentinels();
-        for _ in 0..32 {
-            match map.get(&v).map(|vs| &vs.rep) {
-                Some(VirtualSentinelRep::InlineAlias(src)) => v = *src,
-                _ => break,
-            }
-        }
-        v
-    }
-
-    fn ensure_virtual_sentinels(&mut self) -> &BTreeMap<ValueId, VirtualSentinel> {
-        if self.state.virtual_sentinels.is_none() {
-            let map = if self.env.sentinel_err_expr().is_none() {
-                BTreeMap::new()
-            } else if let Some((target_sentinel, mut cands)) =
-                self.env.collect_sentinel_candidates()
-            {
-                self.env
-                    .propagate_sentinel_aliases(target_sentinel, &mut cands);
-                self.env.build_virtual_sentinels(cands, &mut self.state)
-            } else {
-                BTreeMap::new()
-            };
-            self.state.virtual_sentinels = Some(map);
-        }
-        self.state
-            .virtual_sentinels
-            .as_ref()
-            .expect("populated above")
-    }
-
     /// Companion lane temp (`lane_idx >= 1`) for `CopyOperand::Temp(index)` during parallel
-    /// edge-copy cycles on virtual niche products.
-    pub(super) fn copy_temp_niche_lane_var(&mut self, temp_index: u32, lane_idx: usize) -> String {
-        if let Some(existing) = self
-            .state
-            .copy_temp_niche_lanes
-            .get(&(temp_index, lane_idx))
-        {
+    /// edge-copy cycles on multi-lane virtual carriers (sentinels use lane 1; niche products use
+    /// `1..k`).
+    pub(super) fn copy_temp_lane_var(&mut self, temp_index: u32, lane_idx: usize) -> String {
+        if let Some(existing) = self.state.copy_temp_lanes.get(&(temp_index, lane_idx)) {
             return existing.clone();
         }
         let name = self.alloc_temp();
         self.state
-            .copy_temp_niche_lanes
+            .copy_temp_lanes
             .insert((temp_index, lane_idx), name.clone());
         name
     }
 
-    /// Returns virtual `NicheProduct` metadata for `v`, if `v` is kept unboxed in this body.
-    pub(super) fn virtual_niche_product(&mut self, v: ValueId) -> Option<VirtualNicheProduct> {
-        self.ensure_virtual_niche_products().get(&v).cloned()
+    /// Lazily populates virtual `SentinelResult` and `NicheProduct` carriers (plus unwrapped
+    /// niche payload markers) into [`EmitState::special_values`] once per function.
+    fn ensure_virtual_carriers(&mut self) {
+        if self.state.virtual_carriers_initialized {
+            return;
+        }
+        self.state.virtual_carriers_initialized = true;
+        let sentinels = self
+            .env
+            .analyze_virtual_carriers::<crate::plan::abi_flat::SentinelResultShape>(
+                &mut self.state,
+            );
+        for (v, vs) in sentinels {
+            debug_assert!(
+                !self.state.special_values.contains_key(&v),
+                "SSA value {:?} cannot hold both a VirtualSentinel and another SpecialValueRepr",
+                v
+            );
+            self.state
+                .special_values
+                .insert(v, SpecialValueRepr::VirtualSentinel(vs));
+        }
+        let niche_products = self
+            .env
+            .analyze_virtual_carriers::<crate::plan::abi_flat::NicheProductResultShape>(
+                &mut self.state,
+            );
+        let niche_payloads = self.env.compute_virtual_niche_payloads(&niche_products);
+        for (v, vnp) in niche_products {
+            debug_assert!(
+                !self.state.special_values.contains_key(&v),
+                "SSA value {:?} cannot hold both a VirtualNicheProduct and another SpecialValueRepr",
+                v
+            );
+            self.state
+                .special_values
+                .insert(v, SpecialValueRepr::VirtualNicheProduct(vnp));
+        }
+        for x in niche_payloads {
+            debug_assert!(
+                !self.state.special_values.contains_key(&x),
+                "SSA value {:?} cannot hold both a VirtualNichePayload and another SpecialValueRepr",
+                x
+            );
+            self.state
+                .special_values
+                .insert(x, SpecialValueRepr::VirtualNichePayload);
+        }
     }
 
-    /// Returns the `NicheProductResultShape` of `v`, if `v` is kept unboxed in this body.
-    pub(super) fn virtual_niche_product_shape(
-        &mut self,
-        v: ValueId,
-    ) -> Option<crate::plan::abi_flat::NicheProductResultShape> {
-        self.ensure_virtual_niche_products()
-            .get(&v)
-            .map(|vnp| vnp.shape.clone())
+    /// Returns the unified special representation overlay for `v`, initializing virtual carriers
+    /// lazily on first query.
+    pub(super) fn special_value(&mut self, v: ValueId) -> Option<&SpecialValueRepr> {
+        self.ensure_virtual_carriers();
+        self.state.special_values.get(&v)
     }
 
-    /// Whether `x = Field(v, some_variant, some_field)` on a `VirtualNicheProduct` stays unboxed
-    /// in snapshot locals via `bind_tagged_expr`.
-    pub(super) fn is_virtual_niche_payload(&mut self, x: ValueId) -> bool {
-        let _ = self.ensure_virtual_niche_products();
-        self.state
-            .virtual_niche_payloads
-            .as_ref()
-            .is_some_and(|set| set.contains(&x))
+    /// Returns virtual `SentinelResult` metadata for `v`, if `v` is kept unboxed in this body.
+    pub(super) fn virtual_sentinel(&mut self, v: ValueId) -> Option<VirtualSentinel> {
+        match self.special_value(v) {
+            Some(SpecialValueRepr::VirtualSentinel(vs)) => Some(vs.clone()),
+            _ => None,
+        }
     }
 
     /// Follows any `InlineAlias` chain to its backing `Slot` or `InlineConstruct` value.
-    pub(super) fn resolve_virtual_niche_product(&mut self, mut v: ValueId) -> ValueId {
-        let map = self.ensure_virtual_niche_products();
+    pub(super) fn resolve_virtual_sentinel(&mut self, mut v: ValueId) -> ValueId {
+        self.ensure_virtual_carriers();
         for _ in 0..32 {
-            match map.get(&v).map(|vnp| &vnp.rep) {
-                Some(VirtualNicheProductRep::InlineAlias(src)) => v = *src,
+            match self.state.special_values.get(&v) {
+                Some(SpecialValueRepr::VirtualSentinel(VirtualSentinel {
+                    rep: VirtualSentinelRep::InlineAlias(src),
+                    ..
+                })) => v = *src,
                 _ => break,
             }
         }
         v
     }
 
-    fn ensure_virtual_niche_products(&mut self) -> &BTreeMap<ValueId, VirtualNicheProduct> {
-        if self.state.virtual_niche_products.is_none() {
-            let map = if self.env.sentinel_err_expr().is_none() {
-                BTreeMap::new()
-            } else if let Some((target_niche, mut cands)) =
-                self.env.collect_niche_product_candidates()
-            {
-                self.env
-                    .propagate_niche_product_aliases(target_niche.as_ref(), &mut cands);
-                self.env
-                    .build_virtual_niche_products(cands, &mut self.state)
-            } else {
-                BTreeMap::new()
-            };
-            let payloads = self.env.compute_virtual_niche_payloads(&map);
-            self.state.virtual_niche_payloads = Some(payloads);
-            self.state.virtual_niche_products = Some(map);
+    /// Returns virtual `NicheProduct` metadata for `v`, if `v` is kept unboxed in this body.
+    pub(super) fn virtual_niche_product(&mut self, v: ValueId) -> Option<VirtualNicheProduct> {
+        match self.special_value(v) {
+            Some(SpecialValueRepr::VirtualNicheProduct(vnp)) => Some(vnp.clone()),
+            _ => None,
         }
-        self.state
-            .virtual_niche_products
-            .as_ref()
-            .expect("populated above")
+    }
+
+    /// Follows any `InlineAlias` chain to its backing `Slot` or `InlineConstruct` value.
+    pub(super) fn resolve_virtual_niche_product(&mut self, mut v: ValueId) -> ValueId {
+        self.ensure_virtual_carriers();
+        for _ in 0..32 {
+            match self.state.special_values.get(&v) {
+                Some(SpecialValueRepr::VirtualNicheProduct(VirtualNicheProduct {
+                    rep: VirtualNicheProductRep::InlineAlias(src),
+                    ..
+                })) => v = *src,
+                _ => break,
+            }
+        }
+        v
     }
 
     /// The hoisted temporaries allocated so far.

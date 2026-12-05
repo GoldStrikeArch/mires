@@ -4,15 +4,15 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::jir::interns::{BytesId, Interns, SigId, StrId};
-use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId};
+use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFactId};
 use crate::jir::repr::{Func, OpKind, Proj, RTerm};
 use crate::jir::semantic::{
     Callee, ConstTree, DirectItemRef, DropGlue, GlobalReference, HostPayload, StaticStep,
 };
 use crate::jir::summary::ItemSummary;
 use crate::jir::types::{
-    ExportFieldSchema, ExportSchema, FieldDescriptor, FieldKey, SigAbi, SigDescriptor,
-    TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
+    ExportFieldSchema, ExportSchema, FieldDescriptor, FieldKey, SigAbi, TypeDescriptor, TypeId,
+    TypeKind, VariantDescriptor,
 };
 use rcgjs_object::object::Header;
 
@@ -40,60 +40,6 @@ impl Metadata<'_> {
             }
             (None, None) => std::ptr::eq(self.universe, provider.universe),
             _ => false,
-        }
-    }
-}
-
-/// One mutable `Interns` whose internal dedup indices stay synced across rollback-safe
-/// cross-object imports, keeping `Interns::contains_str` O(log N) during measurement probes.
-struct IndexedInterns {
-    interns: Interns,
-}
-
-impl IndexedInterns {
-    fn from_base(base: &Interns) -> Self {
-        let mut interns = base.clone();
-        interns.rebuild_indices();
-        Self { interns }
-    }
-
-    fn intern_str(&mut self, value: &str) -> StrId {
-        self.interns.intern_str(value)
-    }
-
-    fn intern_bytes(&mut self, value: &[u8]) -> BytesId {
-        self.interns.intern_bytes(value)
-    }
-
-    fn intern_sig(&mut self, sig: SigDescriptor) -> SigId {
-        self.interns.intern_sig(sig)
-    }
-
-    fn intern_source_fact(&mut self, fact: SourceFact) -> SourceFactId {
-        self.interns.intern_source_fact(fact)
-    }
-
-    fn checkpoint(&self) -> (usize, usize, usize, usize) {
-        (
-            self.interns.strings.len(),
-            self.interns.bytes.len(),
-            self.interns.sigs.descriptors.len(),
-            self.interns.source_facts.len(),
-        )
-    }
-
-    fn rollback(&mut self, mark: (usize, usize, usize, usize)) {
-        let (saved_strings, saved_bytes, saved_sigs, saved_facts) = mark;
-        let changed = self.interns.strings.len() != saved_strings
-            || self.interns.bytes.len() != saved_bytes
-            || self.interns.sigs.descriptors.len() != saved_sigs
-            || self.interns.source_facts.len() != saved_facts;
-        if changed {
-            self.interns.strings.truncate(saved_strings);
-            self.interns.bytes.truncate(saved_bytes);
-            self.interns.sigs.descriptors.truncate(saved_sigs);
-            self.interns.source_facts.truncate(saved_facts);
-            self.interns.rebuild_indices();
         }
     }
 }
@@ -287,7 +233,7 @@ impl SameUnivIndex {
 /// Same-universe imports skip cloning and remapping `Interns` completely; cross-universe imports
 /// clone and index each caller universe at most once per inliner run instead of once per site.
 pub(crate) struct InternsPool {
-    universes: BTreeMap<usize, IndexedInterns>,
+    universes: BTreeMap<usize, Interns>,
     same_univ_cache: BTreeMap<(usize, usize), SameUnivIndex>,
     cross_univ_verified: BTreeMap<(usize, usize, usize), HashSet<TypeId>>,
 }
@@ -302,12 +248,12 @@ impl InternsPool {
     }
 
     fn interns_from<'a>(
-        universes: &'a BTreeMap<usize, IndexedInterns>,
+        universes: &'a BTreeMap<usize, Interns>,
         meta: &'a Metadata<'_>,
     ) -> &'a Interns {
         if matches!(meta.interns, Cow::Borrowed(_)) {
             if let Some(indexed) = universes.get(&Self::universe_key(meta)) {
-                return &indexed.interns;
+                return indexed;
             }
         }
         meta.interns.as_ref()
@@ -325,7 +271,7 @@ impl InternsPool {
 
     /// Removes and returns a finalized committed universe table (its indices are kept synced).
     pub(crate) fn finalize_universe(&mut self, uk: usize) -> Option<Interns> {
-        self.universes.remove(&uk).map(|indexed| indexed.interns)
+        self.universes.remove(&uk)
     }
 
     /// Pre-validates a same-universe callee or pre-remaps a cross-universe callee's body,
@@ -362,7 +308,7 @@ impl InternsPool {
         let mut target = if let Some(existing) = self.universes.remove(&caller_uk) {
             existing
         } else {
-            IndexedInterns::from_base(caller.interns.as_ref())
+            caller.interns.as_ref().clone()
         };
         let mark = target.checkpoint();
         let source_ptr = std::ptr::from_ref(Self::interns_from(&self.universes, provider)) as usize;
@@ -398,10 +344,10 @@ impl InternsPool {
         match result {
             Ok((func, origins, new_types, new_export_schemas, verified_ids)) => {
                 for ty in new_types {
-                    target.interns.intern_type(ty);
+                    target.intern_type(ty);
                 }
                 for (id, schema) in new_export_schemas {
-                    target.interns.intern_export_schema(id, schema);
+                    target.intern_export_schema(id, schema);
                 }
                 self.universes.insert(caller_uk, target);
                 self.cross_univ_verified
@@ -527,7 +473,7 @@ impl InternsPool {
         let mut target = if let Some(existing) = self.universes.remove(&caller_uk) {
             existing
         } else {
-            IndexedInterns::from_base(caller.interns.as_ref())
+            caller.interns.as_ref().clone()
         };
         let mark = target.checkpoint();
         let source_ptr = std::ptr::from_ref(Self::interns_from(&self.universes, provider)) as usize;
@@ -569,10 +515,10 @@ impl InternsPool {
         match result {
             Ok((body, origins, new_types, new_export_schemas, verified_ids)) => {
                 for ty in new_types {
-                    target.interns.intern_type(ty);
+                    target.intern_type(ty);
                 }
                 for (id, schema) in new_export_schemas {
-                    target.interns.intern_export_schema(id, schema);
+                    target.intern_export_schema(id, schema);
                 }
                 self.universes.insert(caller_uk, target);
                 self.cross_univ_verified
@@ -614,7 +560,7 @@ fn same_universe_metadata<'m>(
     }
 }
 
-/// Scans `body` for disallowed ops (`Zombie`, `Convert`/`SpillRead`/`SpillWrite`) and emits every
+/// Scans `body` for disallowed ops (`Zombie`, `SpillRead`/`SpillWrite`) and emits every
 /// direct [`TypeId`] referenced by `body`.
 fn visit_body_types(body: &Func, mut push: impl FnMut(TypeId)) -> Res<()> {
     for &ty in &body.sig.arguments {
@@ -668,7 +614,7 @@ fn visit_body_types(body: &Func, mut push: impl FnMut(TypeId)) -> Res<()> {
                     }
                 }
                 OpKind::Zombie(_) => return Err(InlineDecline::Zombie),
-                OpKind::Convert { .. } | OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
+                OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
                     return Err(InlineDecline::CarrierBoundary);
                 }
                 _ => {}
@@ -989,7 +935,7 @@ fn remap_origins_cross_universe<'m>(
 
 struct Remap<'a> {
     source: &'a Interns,
-    target: &'a mut IndexedInterns,
+    target: &'a mut Interns,
     pending: Vec<TypeId>,
     seen: HashSet<TypeId>,
     already_verified: Option<&'a HashSet<TypeId>>,
@@ -1175,7 +1121,7 @@ impl Remap<'_> {
                     }
                     OpKind::Zombie(_) => return Err(InlineDecline::Zombie),
                     OpKind::Host { payload, .. } => self.host(payload)?,
-                    OpKind::Convert { .. } | OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
+                    OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
                         return Err(InlineDecline::CarrierBoundary)
                     }
                     OpKind::Copy(_)
@@ -1190,8 +1136,7 @@ impl Remap<'_> {
                     | OpKind::CellStore { .. }
                     | OpKind::SliceView { .. }
                     | OpKind::Deref(_)
-                    | OpKind::StoreThrough { .. }
-                    | OpKind::Materialize(_) => {}
+                    | OpKind::StoreThrough { .. } => {}
                 }
             }
         }
@@ -1394,7 +1339,7 @@ impl Remap<'_> {
                 self.need(field.ty);
             }
             self.fields(&mut ty.js.fields)?;
-            if let Some(existing) = self.target.interns.ty(id) {
+            if let Some(existing) = self.target.ty(id) {
                 // Diagnostic type names may be absent in one producer. Every semantic and
                 // representation field must agree under the same stable TypeId.
                 ty.name = existing.name;
@@ -1406,7 +1351,7 @@ impl Remap<'_> {
             }
             if let Some(schema) = self.source.export_schema(id) {
                 let remapped = self.export_schema(schema)?;
-                if self.target.interns.export_schema(id).is_none() {
+                if self.target.export_schema(id).is_none() {
                     self.new_export_schemas.push((id, remapped));
                 }
             }

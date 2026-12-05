@@ -1,9 +1,12 @@
 [workspace]
 resolver = "2"
-exclude = ["experiments", "experiments-pro", "recovery", "legacy", "mires-std", "mires-test", "oracle"]
+exclude = ["ecosystem", "experiments", "experiments-pro", "recovery", "legacy", "mires-std", "mires-test", "oracle"]
 members = [
     "backend",
     "rcgjs-object",
+    "mires-jir-ssa",
+    "mires-jsast",
+    "jsc-runtime",
     "rcgjs-interp",
     "jsc-link",
     "mires-build",
@@ -12,10 +15,6 @@ members = [
     "structurizer",
     "mires-js",
     "mires",
-    "mires-web",
-    "mires-react-macro",
-    "mires-react",
-    "mires-bindgen",
     "cargo-mires",
     "js-extern-macro",
     "js-macro",

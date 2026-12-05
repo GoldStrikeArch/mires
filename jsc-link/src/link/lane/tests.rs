@@ -688,9 +688,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
     use crate::jir::{Interns, OriginId};
     use crate::opts::{OptimizerMode, Opts};
     use rcgjs_object::index_vec::IndexVec;
-    use rcgjs_object::item::{
-        read_object, write_object, JirItem, JsItem, JsItemJir, ObjectIdentity,
-    };
+    use rcgjs_object::item::{read_object, write_object, JirItem, JsItemJir, ObjectIdentity};
 
     const U32: TypeId = TypeId(1);
     const PAIR: TypeId = TypeId(2);
@@ -1169,10 +1167,10 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
     let push_origins = body_origins(push_name, &vec_push_body);
 
     let js_items = vec![
-        JsItem::new(
+        jsast::js_item_from_stmt(
             JsName::new("caller$h1".to_owned()),
             ItemKind::Fn,
-            caller_decl,
+            &caller_decl,
             Vec::new(),
             Linkage::exported("caller$h1".to_owned()),
             "test::caller$h1".to_owned(),
@@ -1181,10 +1179,10 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
             body: caller_body,
             origins: caller_origins,
         })),
-        JsItem::new(
+        jsast::js_item_from_stmt(
             JsName::new("flat_callee$h2".to_owned()),
             ItemKind::Fn,
-            stub_decl("flat_callee$h2"),
+            &stub_decl("flat_callee$h2"),
             Vec::new(),
             Linkage::internal(),
             "test::flat_callee$h2".to_owned(),
@@ -1193,10 +1191,10 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
             body: flat_body,
             origins: flat_origins,
         })),
-        JsItem::new(
+        jsast::js_item_from_stmt(
             JsName::new("vec_push$h3".to_owned()),
             ItemKind::Fn,
-            stub_decl("vec_push$h3"),
+            &stub_decl("vec_push$h3"),
             Vec::new(),
             Linkage::internal(),
             "test::vec_push$h3".to_owned(),
@@ -1298,9 +1296,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     use crate::jir::{Interns, OriginId};
     use crate::opts::{OptimizerMode, Opts};
     use rcgjs_object::index_vec::IndexVec;
-    use rcgjs_object::item::{
-        read_object, write_object, JirItem, JsItem, JsItemJir, ObjectIdentity,
-    };
+    use rcgjs_object::item::{read_object, write_object, JirItem, JsItemJir, ObjectIdentity};
 
     const UNIT: TypeId = TypeId(1);
     const FN_EMPTY: TypeId = TypeId(2);
@@ -1580,10 +1576,10 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     let empty_origins = make_origins(empty_str, &empty_body);
 
     let js_items = vec![
-        JsItem::new(
+        jsast::js_item_from_stmt(
             JsName::new("caller$h1".to_owned()),
             ItemKind::Fn,
-            caller_decl,
+            &caller_decl,
             Vec::new(),
             Linkage::exported("caller$h1".to_owned()),
             "test::caller$h1".to_owned(),
@@ -1592,10 +1588,10 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
             body: caller_body,
             origins: caller_origins,
         })),
-        JsItem::new(
+        jsast::js_item_from_stmt(
             JsName::new("wrapper$h2".to_owned()),
             ItemKind::Fn,
-            wrapper_decl,
+            &wrapper_decl,
             Vec::new(),
             Linkage::internal(),
             "test::wrapper$h2".to_owned(),
@@ -1604,10 +1600,10 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
             body: wrapper_body,
             origins: wrapper_origins,
         })),
-        JsItem::new(
+        jsast::js_item_from_stmt(
             JsName::new("empty_drop$h3".to_owned()),
             ItemKind::Fn,
-            stub_decl("empty_drop$h3"),
+            &stub_decl("empty_drop$h3"),
             Vec::new(),
             Linkage::internal(),
             "test::empty_drop$h3".to_owned(),

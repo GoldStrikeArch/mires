@@ -1,16 +1,16 @@
 //! One item as a top level declaration: a function (`base.rs::codegen_fn` and `codegen_body`),
 //! a `static` (`base.rs::codegen_static`), or a vtable (`vtable.rs`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use mires_jir_ssa::repr::Func;
+use mires_jsast::jsast::{self, Expr, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::decline::{Decline, OpClass};
-use rcgjs_object::jir::repr::Func;
 use rcgjs_object::jir::semantic::{BodyKind, BodySemantic, VtableEntry};
-use rcgjs_object::jsast::{self, Expr, Stmt};
-use rcgjs_object::ptr;
 use structurizer::Region;
 
 use crate::opts::OptimizerPass;
@@ -27,57 +27,8 @@ pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_stmts;
 #[cfg(test)]
 pub(super) use super::fn_opt::fuse_local_bytes_str;
-#[allow(
-    unused_imports,
-    reason = "re-exported for sibling lowering modules and tests"
-)]
-pub(super) use super::fn_opt::{
-    cse_slice_loads, fold_offset_slot_derefs, fold_sfp_deref_only, fold_zero_offset_arith,
-    fuse_local_bytes_str_with,
-};
-
-/// MIR-derived per-function type and ownership facts passed into downstream JS AST passes
-/// (`loop_opt`, `i64_pair`) through a scoped thread-local without widening external pass APIs.
-#[derive(Clone, Debug, Default)]
-pub(super) struct LoweringFacts {
-    /// Formal JS params for `&[u32; N]`/`&mut [u32; N]` or flat `&[u32]`/`&mut [u32]` `$buf`
-    /// parameters. Because small or non-uniform array literals lower to plain JS `Array`s while
-    /// repeated/Vec buffers use `Uint32Array`, demoting writes requires a cold
-    /// `!ArrayBuffer.isView(p)` normalization guard at function exits.
-    pub(super) u32_slice_params: HashSet<String>,
-    /// Formal JS params for `&[i32; N]`/`&mut [i32; N]` or flat `&[i32]`/`&mut [i32]` `$buf`.
-    pub(super) i32_slice_params: HashSet<String>,
-    /// Formal JS params for unflattened fat `{ $b, $o, $l }` `&[u32]`/`&mut [u32]` slices.
-    pub(super) u32_fat_slice_params: HashSet<String>,
-    /// Formal JS params for unflattened fat `{ $b, $o, $l }` `&[i32]`/`&mut [i32]` slices.
-    pub(super) i32_fat_slice_params: HashSet<String>,
-    /// Formal JS params for guaranteed TypedArray-backed `NativeVec<u32|i32>` (`p.buf` is always
-    /// a `Uint32Array`/`Int32Array`, never a plain JS `Array`).
-    pub(super) ta_i32_u32_vec_params: HashSet<String>,
-    /// Owned (by-value) `NativeVec<T>` formal JS params -> TypedArray suffix (`"u8"`, `"u32"`, ...).
-    pub(super) owned_ta_native_vec_params: HashMap<String, &'static str>,
-    /// Formal JS params known by MIR to be unsigned 32-bit-or-narrower integers (`u8`..`usize`).
-    pub(super) u32_int_params: HashSet<String>,
-    /// Formal JS params known by MIR to be signed 32-bit-or-narrower integers (`i8`..`isize`).
-    pub(super) i32_int_params: HashSet<String>,
-    /// True when no `i64`/`i128`/`u128` type appears anywhere in this function's signature,
-    /// values, or cells — so every `BigInt` value is already canonical unsigned `u64` (`[0, 2^64)`).
-    pub(super) all_bigints_u64: bool,
-    /// Dual of `all_bigints_u64`: no `u64`/`u128`/`i128` in this function, so every `BigInt` is
-    /// canonical signed `i64`.
-    pub(super) all_bigints_i64: bool,
-    /// Struct field names whose type across the function's type table is exclusively `u64`.
-    pub(super) u64_only_fields: HashSet<String>,
-    /// Struct field names whose type across the function's type table is exclusively `i64`.
-    pub(super) i64_only_fields: HashSet<String>,
-    /// Formal JS params proven to hold canonical `u64` `BigInt` values.
-    pub(super) u64_bigint_params: HashSet<String>,
-    /// Formal JS params proven to hold canonical `i64` `BigInt` values.
-    pub(super) i64_bigint_params: HashSet<String>,
-}
 
 thread_local! {
-    static CURRENT_LOWERING_FACTS: RefCell<LoweringFacts> = RefCell::new(LoweringFacts::default());
     static INLINE_SIZING_PROBE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -104,31 +55,6 @@ pub(crate) fn with_inline_sizing_probe<R>(f: impl FnOnce() -> R) -> R {
 
 fn is_inline_sizing_probe() -> bool {
     INLINE_SIZING_PROBE.with(Cell::get)
-}
-
-struct LoweringFactsGuard(LoweringFacts);
-
-impl Drop for LoweringFactsGuard {
-    fn drop(&mut self) {
-        let prev = std::mem::take(&mut self.0);
-        CURRENT_LOWERING_FACTS.with(|slot| {
-            *slot.borrow_mut() = prev;
-        });
-    }
-}
-
-/// Executes `f` with `facts` installed as the thread-local [`LoweringFacts`], restoring the prior
-/// value even if `f` unwinds.
-pub(super) fn with_lowering_facts<R>(facts: LoweringFacts, f: impl FnOnce() -> R) -> R {
-    let prev =
-        CURRENT_LOWERING_FACTS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), facts));
-    let _guard = LoweringFactsGuard(prev);
-    f()
-}
-
-/// Reads the thread-local [`LoweringFacts`] active during post-lowering AST optimization.
-pub(super) fn with_current_lowering_facts<R>(f: impl FnOnce(&LoweringFacts) -> R) -> R {
-    CURRENT_LOWERING_FACTS.with(|slot| f(&slot.borrow()))
 }
 
 struct LoweredParams {
@@ -280,8 +206,6 @@ fn lower_boundary_helper(
         Vec::new(),
         input.bigints,
         &HashSet::new(),
-        &LoweringFacts::default(),
-        true,
         std::collections::BTreeMap::new(),
     )
 }
@@ -383,8 +307,6 @@ fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
         Vec::new(),
         input.bigints,
         &HashSet::new(),
-        &LoweringFacts::default(),
-        true,
         std::collections::BTreeMap::new(),
     )
 }
@@ -564,7 +486,7 @@ fn setup_flat_abi_params(
                 ));
             };
             cx.bind_expr(*param, value);
-        } else if cx.is_i64_ty(cx.ty_of(*param)?) {
+        } else if cx.is_i64_pair_value(*param) {
             let (lo, hi) = super::i64_pair::pair_names(name);
             params.push(name.to_owned());
             cx.bind_pair(*param, jsast::id(lo.clone()), jsast::id(hi.clone()));
@@ -655,12 +577,30 @@ fn lower_body_regions(
     let mut declarations: Vec<(String, Option<Expr>)> = Vec::new();
     let mut declared: HashSet<String> = HashSet::new();
     for v in &plan.declared_order {
+        if cx.pair_arrays().is_skipped_decl(*v) || cx.is_skipped_ptr_to_int_decl(*v) {
+            continue;
+        }
         let Some(name) = cx.name_of(*v) else {
             return Err(decline(
                 OpClass::Other,
                 format!("declared value {} has no name in the plan", v.0),
             ));
         };
+        if cx.is_i64_pair_value(*v) {
+            let (lo, hi) = super::i64_pair::pair_names(name);
+            for lane in [lo, hi] {
+                if !formal_param_names.contains(&lane) && declared.insert(lane.clone()) {
+                    declarations.push((lane, None));
+                }
+            }
+            continue;
+        }
+        if cx.is_bigint_native(*v) {
+            if !formal_param_names.contains(name) && declared.insert(name.to_owned()) {
+                declarations.push((name.to_owned(), None));
+            }
+            continue;
+        }
         if param_names.contains(name) {
             continue;
         }
@@ -678,13 +618,6 @@ fn lower_body_regions(
                     declarations.push((lane, None));
                 }
             }
-        } else if cx.is_i64_ty(cx.ty_of(*v)?) {
-            let (lo, hi) = super::i64_pair::pair_names(name);
-            for lane in [lo, hi] {
-                if declared.insert(lane.clone()) {
-                    declarations.push((lane, None));
-                }
-            }
         } else if declared.insert(name.to_owned()) {
             declarations.push((name.to_owned(), None));
         }
@@ -695,6 +628,13 @@ fn lower_body_regions(
         }
     }
     for (cell, name) in &plan.cell_names {
+        if cx
+            .pair_arrays()
+            .get(super::i64_pair::PairArrayRoot::Cell(*cell))
+            .is_some()
+        {
+            continue;
+        }
         if formal_param_names.contains(name) {
             continue;
         }
@@ -703,6 +643,26 @@ fn lower_body_regions(
         }
         let init = cx.cell_boxed(*cell).then(|| jsast::array(Vec::new()));
         declarations.push((name.clone(), init));
+    }
+    for info in cx.pair_arrays().arrays.values() {
+        match &info.storage {
+            super::i64_pair::PairArrayStorage::ScalarSlots { slots } => {
+                for (lo, hi) in slots.values() {
+                    for lane in [lo, hi] {
+                        if declared.insert(lane.clone()) {
+                            declarations.push((lane.clone(), None));
+                        }
+                    }
+                }
+            }
+            super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } => {
+                for lane in [lo_arr, hi_arr] {
+                    if declared.insert(lane.clone()) {
+                        declarations.push((lane.clone(), None));
+                    }
+                }
+            }
+        }
     }
     for name in plan.invoke_names.values().chain(plan.exception_name.iter()) {
         if declared.insert(name.clone()) {
@@ -746,9 +706,6 @@ fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: 
                 ast_dce: input.opts.applies(OptimizerPass::AstDce),
                 needs_byte_slice_ref: cx.needs_byte_slice_ref(),
                 bstr_enabled: cx.bstr_enabled() && !super::pass_disabled("bstr_opt"),
-                cse_slice_loads: input.opts.is_optimized()
-                    && !cx.byte_views.raw_byte_derefs
-                    && cx.byte_views.elide_scale_scalar,
             },
         );
     }
@@ -805,7 +762,6 @@ fn build_function_decl(
             }
         }
     }
-    let (facts, has_bigint_ty) = collect_lowering_facts(cx, input, func, plan, &formal_param_names);
     let allocation_origins = if input.final_lowering && input.opts.needs_lane_telemetry() {
         crate::analysis::js_alloc::Origin::many(
             cx.take_allocation_origins(),
@@ -824,215 +780,8 @@ fn build_function_decl(
         allocation_origins,
         input.bigints,
         &immutable_slices,
-        &facts,
-        has_bigint_ty,
         cx.take_hoisted_consts(),
     )
-}
-
-fn collect_lowering_facts(
-    cx: &JsCx<'_>,
-    input: &LowerInput<'_>,
-    func: &Func,
-    plan: &Plan,
-    formal_param_names: &HashSet<String>,
-) -> (LoweringFacts, bool) {
-    use rcgjs_object::jir::types::TypeKind;
-
-    let mut facts = LoweringFacts::default();
-    let table = input.table;
-
-    let mut has_u64 = false;
-    let mut has_i64 = false;
-    let mut has_128 = false;
-    let mut observe_ty = |ty: rcgjs_object::jir::semantic::TypeId| {
-        if let Some((signed, bits)) = table.int_info(table.peeled(ty)) {
-            if bits == 64 {
-                if signed {
-                    has_i64 = true;
-                } else {
-                    has_u64 = true;
-                }
-            } else if bits > 64 {
-                has_128 = true;
-            }
-        }
-    };
-    for &arg_ty in &func.sig.arguments {
-        observe_ty(arg_ty);
-    }
-    observe_ty(func.sig.result);
-    for def in &func.values {
-        observe_ty(def.ty);
-    }
-    for cell in &func.cells {
-        observe_ty(cell.ty);
-    }
-    let has_bigint_ty = has_u64 || has_i64 || has_128;
-    facts.all_bigints_u64 = has_u64 && !has_i64 && !has_128;
-    facts.all_bigints_i64 = has_i64 && !has_u64 && !has_128;
-
-    // Non-final probes never run `loop_opt` (`with_current_lowering_facts`); they only consult
-    // the 4 BigInt fields inside `i64_pair::elide_dead_bigint_unpack_repack_with_table`.
-    if !input.final_lowering {
-        if has_bigint_ty
-            && input.opts.applies(OptimizerPass::AstDce)
-            && input.opts.is_optimized()
-            && !super::pass_disabled("i64_pair")
-        {
-            for &param in &func.params {
-                let Ok(ty) = cx.ty_of(param) else { continue };
-                let Some(name) = cx.name_of(param) else {
-                    continue;
-                };
-                if !formal_param_names.contains(name) || table.is_indirect(ty) {
-                    continue;
-                }
-                let is_boxed_param = plan
-                    .param_cells
-                    .iter()
-                    .any(|(cell, p)| *p == param && cx.cell_boxed(*cell));
-                if is_boxed_param {
-                    continue;
-                }
-                match table.int_info(table.peeled(ty)) {
-                    Some((false, 64)) => {
-                        facts.u64_bigint_params.insert(name.to_owned());
-                    }
-                    Some((true, 64)) => {
-                        facts.i64_bigint_params.insert(name.to_owned());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        return (facts, has_bigint_ty);
-    }
-
-    let native_vec_enabled = input.heap.is_some_and(|h| h.native_vec_enabled);
-
-    for &param in &func.params {
-        let Ok(ty) = cx.ty_of(param) else { continue };
-        let Some(name) = cx.name_of(param) else {
-            continue;
-        };
-        let is_boxed_param = plan
-            .param_cells
-            .iter()
-            .any(|(cell, p)| *p == param && cx.cell_boxed(*cell));
-        if is_boxed_param {
-            continue;
-        }
-        let peeled_ty = table.peeled(ty);
-        match table.get(peeled_ty).map(|d| &d.kind) {
-            Some(TypeKind::Reference { pointee, .. }) => {
-                let peeled_pointee = table.peeled(*pointee);
-                match table.get(peeled_pointee).map(|d| &d.kind) {
-                    Some(TypeKind::Array { element, .. }) => {
-                        if !plan.physical_slots.contains(&param)
-                            && !plan.physical_slices.contains(&param)
-                            && formal_param_names.contains(name)
-                            && !table.is_indirect(*element)
-                        {
-                            match table.int_info(table.peeled(*element)) {
-                                Some((false, 32)) => {
-                                    facts.u32_slice_params.insert(name.to_owned());
-                                }
-                                Some((true, 32)) => {
-                                    facts.i32_slice_params.insert(name.to_owned());
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Some(TypeKind::Slice(elem)) => {
-                        if !table.is_indirect(*elem) {
-                            let buf_name = format!("{name}$buf");
-                            match table.int_info(table.peeled(*elem)) {
-                                Some((false, 32)) => {
-                                    if formal_param_names.contains(&buf_name) {
-                                        facts.u32_slice_params.insert(buf_name);
-                                    } else if formal_param_names.contains(name) {
-                                        facts.u32_fat_slice_params.insert(name.to_owned());
-                                    }
-                                }
-                                Some((true, 32)) => {
-                                    if formal_param_names.contains(&buf_name) {
-                                        facts.i32_slice_params.insert(buf_name);
-                                    } else if formal_param_names.contains(name) {
-                                        facts.i32_fat_slice_params.insert(name.to_owned());
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {
-                        if native_vec_enabled
-                            && formal_param_names.contains(name)
-                            && crate::analysis::heap::is_global_vec_ty(table, *pointee)
-                        {
-                            if let Some(elem) =
-                                crate::analysis::heap::global_vec_elem_ty(table, *pointee)
-                            {
-                                if matches!(
-                                    crate::analysis::heap::native_vec_ta_kind(
-                                        table,
-                                        input.interns,
-                                        elem
-                                    ),
-                                    Some(4 | 5)
-                                ) {
-                                    facts.ta_i32_u32_vec_params.insert(name.to_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                if native_vec_enabled
-                    && formal_param_names.contains(name)
-                    && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
-                {
-                    if let Some(elem) = crate::analysis::heap::global_vec_elem_ty(table, ty) {
-                        if let Some(kind) =
-                            crate::analysis::heap::native_vec_ta_kind(table, input.interns, elem)
-                        {
-                            facts.owned_ta_native_vec_params.insert(
-                                name.to_owned(),
-                                super::ast_util::TA_SUFFIXES[kind as usize],
-                            );
-                            if matches!(kind, 4 | 5) {
-                                facts.ta_i32_u32_vec_params.insert(name.to_owned());
-                            }
-                        }
-                    }
-                } else if formal_param_names.contains(name) && !table.is_indirect(ty) {
-                    match table.int_info(peeled_ty) {
-                        Some((false, bits)) if bits <= 32 => {
-                            facts.u32_int_params.insert(name.to_owned());
-                        }
-                        Some((true, bits)) if bits <= 32 => {
-                            facts.i32_int_params.insert(name.to_owned());
-                        }
-                        Some((false, 64)) => {
-                            facts.u64_bigint_params.insert(name.to_owned());
-                        }
-                        Some((true, 64)) => {
-                            facts.i64_bigint_params.insert(name.to_owned());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    // `u64_only_fields` / `i64_only_fields` are populated lazily inside
-    // `i64_pair::elide_dead_bigint_unpack_repack_with_table` only when the lowered body actually
-    // mentions `BigInt` and accesses struct fields, avoiding an O(|TypeTable|) scan per probe.
-    (facts, has_bigint_ty)
 }
 
 /// Host-delegated lowering for `core::slice::sort::{stable,unstable}::sort`
@@ -1045,7 +794,7 @@ fn try_lower_slice_sort(
     func: &Func,
     physical: Option<&crate::plan::abi_flat::FlatSig>,
 ) -> Result<Option<LoweredItem>, Decline> {
-    use rcgjs_object::jir::repr::OpKind;
+    use mires_jir_ssa::repr::OpKind;
     use rcgjs_object::jir::semantic::{CallSemantic, Callee, StandardOperation};
     use rcgjs_object::jir::types::TypeKind;
 
@@ -1086,8 +835,6 @@ fn try_lower_slice_sort(
             Vec::new(),
             input.bigints,
             &HashSet::new(),
-            &LoweringFacts::default(),
-            true,
             std::collections::BTreeMap::new(),
         )
         .map(Some);
@@ -1129,7 +876,7 @@ fn try_lower_slice_sort(
         // ascending order in C++/Torque, which is 100% spec-identical to Rust `Ord::cmp` for all
         // 8/16/32-bit signed and unsigned integer TypedArrays (no NaN / -0). Plain JS arrays or
         // mismatched buffer views fall back cleanly to `__rt.slice_sort_val`.
-        let v_off = jsast::member(jsast::id("_v"), rcgjs_object::ptr::OFF);
+        let v_off = jsast::member(jsast::id("_v"), mires_jsast::ptr::OFF);
         let fast_cond = jsast::binary(
             jsast::BinOp::And,
             jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![jsast::id("_b")]),
@@ -1162,12 +909,12 @@ fn try_lower_slice_sort(
             ],
         );
         vec![
-            jsast::let_("_l", jsast::member(jsast::id("_v"), rcgjs_object::ptr::LEN)),
+            jsast::let_("_l", jsast::member(jsast::id("_v"), mires_jsast::ptr::LEN)),
             jsast::if_(
                 jsast::binary(jsast::BinOp::Lt, jsast::id("_l"), jsast::num(2.0)),
                 vec![jsast::ret_void()],
             ),
-            jsast::let_("_b", jsast::member(jsast::id("_v"), rcgjs_object::ptr::BUF)),
+            jsast::let_("_b", jsast::member(jsast::id("_v"), mires_jsast::ptr::BUF)),
             jsast::if_(
                 fast_cond,
                 vec![jsast::expr_stmt(fast_sort), jsast::ret_void()],
@@ -1179,9 +926,9 @@ fn try_lower_slice_sort(
         let call = jsast::rt_call(
             "slice_sort_str",
             vec![
-                jsast::member(jsast::id("_v"), rcgjs_object::ptr::BUF),
-                jsast::member(jsast::id("_v"), rcgjs_object::ptr::OFF),
-                jsast::member(jsast::id("_v"), rcgjs_object::ptr::LEN),
+                jsast::member(jsast::id("_v"), mires_jsast::ptr::BUF),
+                jsast::member(jsast::id("_v"), mires_jsast::ptr::OFF),
+                jsast::member(jsast::id("_v"), mires_jsast::ptr::LEN),
                 jsast::boolean(is_native_str),
             ],
         );
@@ -1197,9 +944,9 @@ fn try_lower_slice_sort(
         let call = jsast::rt_call(
             helper,
             vec![
-                jsast::member(jsast::id("_v"), rcgjs_object::ptr::BUF),
-                jsast::member(jsast::id("_v"), rcgjs_object::ptr::OFF),
-                jsast::member(jsast::id("_v"), rcgjs_object::ptr::LEN),
+                jsast::member(jsast::id("_v"), mires_jsast::ptr::BUF),
+                jsast::member(jsast::id("_v"), mires_jsast::ptr::OFF),
+                jsast::member(jsast::id("_v"), mires_jsast::ptr::LEN),
                 jsast::id("_is_less"),
                 jsast::id(cmp_name),
             ],
@@ -1215,8 +962,6 @@ fn try_lower_slice_sort(
         Vec::new(),
         input.bigints,
         &HashSet::new(),
-        &LoweringFacts::default(),
-        true,
         std::collections::BTreeMap::new(),
     )
     .map(Some)
@@ -1235,7 +980,7 @@ fn try_lower_slice_sort(
 )]
 fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
     use jsast::{BinOp, CompoundOp};
-    use rcgjs_object::ptr::{BUF, LEN, OFF};
+    use mires_jsast::ptr::{BUF, LEN, OFF};
 
     fn id(s: &str) -> jsast::Expr {
         jsast::id(s)
@@ -1753,8 +1498,6 @@ pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, 
         Vec::new(),
         None,
         &HashSet::new(),
-        &LoweringFacts::default(),
-        true,
         cx.take_hoisted_consts(),
     )
 }
@@ -1797,8 +1540,6 @@ pub fn lower_vtable(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
         Vec::new(),
         None,
         &HashSet::new(),
-        &LoweringFacts::default(),
-        true,
         std::collections::BTreeMap::new(),
     )
 }
@@ -1830,8 +1571,6 @@ fn finish(
     js_alloc_origins: Vec<crate::analysis::js_alloc::Origin>,
     bigints: Option<&crate::lower::bigint::BigIntNames>,
     immutable_slices: &HashSet<String>,
-    facts: &LoweringFacts,
-    has_bigint_ty: bool,
     mut hoisted_consts: std::collections::BTreeMap<JsName, Expr>,
 ) -> Result<LoweredItem, Decline> {
     let inline_probe = !input.final_lowering && is_inline_sizing_probe();
@@ -1845,7 +1584,7 @@ fn finish(
         let speed_priority = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
         crate::profile::time("finish.sroa", || {
             if input.final_lowering {
-                rcgjs_object::sroa::optimize_jir_for_speed_tracked(
+                mires_jsast::sroa::optimize_jir_for_speed_tracked(
                     decl,
                     input.opts.optimizer,
                     input.opts.ecma_target,
@@ -1853,7 +1592,7 @@ fn finish(
                     speed_priority,
                 )
             } else {
-                rcgjs_object::sroa::optimize_jir_for_probe_tracked(
+                mires_jsast::sroa::optimize_jir_for_probe_tracked(
                     decl,
                     input.opts.optimizer,
                     input.opts.ecma_target,
@@ -1867,7 +1606,7 @@ fn finish(
     };
     let (mut decl, ast_opt_changed) = if input.opts.applies(OptimizerPass::AstDce) {
         crate::profile::time("finish.ast_opt", || {
-            rcgjs_object::optimizer::optimize_tracked(decl, input.opts.optimizer)
+            mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer)
         })
     } else {
         (decl, false)
@@ -1875,7 +1614,6 @@ fn finish(
     if input.opts.applies(OptimizerPass::AstDce) {
         let run_fn_opt = !super::pass_disabled("fn_opt");
         let run_post_opt = !super::pass_disabled("post_opt");
-        let run_i64_pair = !super::pass_disabled("i64_pair");
         if run_fn_opt
             && (input.final_lowering || sroa_changed || (!inline_probe && ast_opt_changed))
         {
@@ -1891,13 +1629,7 @@ fn finish(
                 } else {
                     super::post_opt::PostOptMode::SpeedFirst
                 };
-                with_lowering_facts(facts.clone(), || {
-                    super::post_opt::run_speed_post_opts_with_mode(
-                        &mut decl,
-                        mode,
-                        immutable_slices,
-                    );
-                });
+                super::post_opt::run_speed_post_opts_with_mode(&mut decl, mode, immutable_slices);
             } else if inline_probe {
                 if sroa_changed {
                     super::post_opt::run_inline_probe_fold_const(&mut decl);
@@ -1910,34 +1642,9 @@ fn finish(
                 );
             }
         }
-        if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
-            if run_i64_pair && input.opts.is_optimized() && (!inline_probe || has_bigint_ty) {
-                super::i64_pair::elide_dead_bigint_unpack_repack_with_table(
-                    body,
-                    facts,
-                    input.table,
-                    input.interns,
-                    input.final_lowering,
-                );
-                if input.final_lowering
-                    && input.opts.profile != Some(rcgjs_object::opts::Profile::ReleaseSize)
-                {
-                    super::i64_pair::specialize_i64_div_fast_paths(body);
-                }
-            }
-            if input.final_lowering {
-                if run_fn_opt {
-                    fn_opt::run_post_speed_cleanup(params, body);
-                }
-                if run_post_opt
-                    && input.opts.is_optimized()
-                    && crate::profile::time("post_opt.post_cleanup_clones", || {
-                        super::post_opt::elide_post_cleanup_shallow_clones(params, body)
-                    })
-                    && run_fn_opt
-                {
-                    fn_opt::run_post_speed_cleanup(params, body);
-                }
+        if input.final_lowering && run_fn_opt {
+            if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
+                fn_opt::run_post_speed_cleanup(params, body);
             }
         }
         if run_post_opt && input.final_lowering && input.opts.is_optimized() && !is_size_profile {
@@ -2105,9 +1812,9 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, RTerm};
     use rcgjs_object::jir::interns::{Interns, SigId};
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-    use rcgjs_object::jir::repr::{FuncBuilder, OpKind, RTerm};
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, CallSemantic, Callee, DefinitionId, DirectItemRef, ItemId, Signature,
         StandardOperation, TypeId,

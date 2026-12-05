@@ -192,18 +192,30 @@ impl Group {
     }
 }
 
-/// The tree of a multi way branch.
+/// Sorts and deduplicates [`crate::Term::Switch`] cases in place by case value,
+/// keeping the first target listed for any duplicate value.
 ///
-/// `cases` may be in any order and may repeat a value; the first target listed
-/// for a value wins.
-pub(crate) fn build_switch(cases: &[(u128, BlockId)], default: BlockId, opts: &Options) -> DTree {
-    let mut sorted: Vec<(u128, BlockId)> = cases.to_vec();
-    sorted.sort_by_key(|(v, _)| *v);
-    sorted.dedup_by_key(|(v, _)| *v);
+/// Already strictly ascending case lists return immediately without sorting.
+pub(crate) fn canonicalize_switch_cases(cases: &mut Vec<(u128, BlockId)>) {
+    if cases.windows(2).all(|w| w[0].0 < w[1].0) {
+        return;
+    }
+    cases.sort_by_key(|(v, _)| *v);
+    cases.dedup_by_key(|(v, _)| *v);
+}
+
+/// The tree of a multi way branch whose `cases` have already been canonicalized
+/// with [`canonicalize_switch_cases`] (strictly ascending values, no duplicates).
+pub(crate) fn build_switch_sorted(
+    cases: &[(u128, BlockId)],
+    default: BlockId,
+    opts: &Options,
+) -> DTree {
+    debug_assert!(cases.windows(2).all(|w| w[0].0 < w[1].0));
 
     // Group the contiguous cases that share a target.
     let mut runs: Vec<Run> = Vec::new();
-    for (v, t) in sorted {
+    for &(v, t) in cases {
         match runs.last_mut() {
             Some(r) if r.target == t && r.hi.checked_add(1) == Some(v) => r.hi = v,
             _ => runs.push(Run {
@@ -396,6 +408,12 @@ fn single_test(g: &Group) -> Option<Test> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_switch(cases: &[(u128, BlockId)], default: BlockId, opts: &Options) -> DTree {
+        let mut sorted = cases.to_vec();
+        canonicalize_switch_cases(&mut sorted);
+        build_switch_sorted(&sorted, default, opts)
+    }
 
     fn eval(tree: &DTree, v: u128) -> BlockId {
         match tree {

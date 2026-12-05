@@ -21,8 +21,10 @@
 
 pub mod candidates;
 pub(crate) mod cfg;
+pub(crate) mod copy_elide;
 pub mod dce;
 pub mod devirtualize;
+pub mod gvn;
 pub mod host_args;
 pub mod inline;
 pub mod partial_escape;

@@ -16,8 +16,8 @@
 //!
 //! # Fallback
 //!
-//! `structurizer::structure` fails only for a graph it cannot read; v1 retried once with
-//! `force_dispatch`, and so does this. A second failure is a `Decline` (never a panic).
+//! `structurizer::structure` handles `TooDeep` internally by falling back to a flat dispatch loop
+//! without rebuilding the CFG; any remaining error is a `Decline` (never a panic).
 
 #![allow(
     dead_code,
@@ -32,7 +32,7 @@ use crate::jir::decline::{Decline, LowerDecline, OpClass};
 use crate::jir::repr::{Func, RBlockId, RTerm};
 use crate::jir::types::{TypeKind, TypeTable};
 
-use super::plan::{encode, BlockPayload, OpRef, Plan, RScrut, Structured};
+use super::plan::{encode, BlockPayload, Plan, RScrut, Structured};
 
 /// Structures `func` under `plan`. `opts` is v1's `js-structure=trampoline` (`force_dispatch`)
 /// when set, the default options otherwise.
@@ -47,31 +47,12 @@ pub fn structure(
         force_dispatch,
         ..Options::default()
     };
-    match structurizer::structure(cfg, &options) {
-        Ok(structured) => Ok(Structured {
+    structurizer::structure(cfg, &options)
+        .map(|structured| Structured {
             region: structured.region,
             stats: structured.stats,
-        }),
-        Err(first) => {
-            if force_dispatch {
-                return Err(decline(format!("structurizer: {first}")));
-            }
-            let cfg = build_cfg(func, plan, table)?;
-            let options = Options {
-                force_dispatch: true,
-                ..Options::default()
-            };
-            match structurizer::structure(cfg, &options) {
-                Ok(structured) => Ok(Structured {
-                    region: structured.region,
-                    stats: structured.stats,
-                }),
-                Err(second) => Err(decline(format!(
-                    "structurizer: {first}; as a dispatch loop: {second}"
-                ))),
-            }
-        }
-    }
+        })
+        .map_err(|err| decline(format!("structurizer: {err}")))
 }
 
 fn decline(detail: String) -> Decline {
@@ -95,20 +76,14 @@ fn build_cfg(
     let mut blocks: Vec<Block<BlockPayload, RScrut>> = Vec::with_capacity(n);
     let mut splits: Vec<Block<BlockPayload, RScrut>> = Vec::new();
     for block in &func.blocks {
-        let ops: Vec<OpRef> = (0..block.op_count())
-            .map(|index| OpRef {
-                block: block.id,
-                index: index as u32,
-            })
-            .collect();
         let has_copies = |target: RBlockId| {
             plan.copies
                 .get(&(block.id, target))
                 .is_some_and(|copies| !copies.is_empty())
         };
-        let (edge, term) = match &block.term {
+        let (trailing_edge, term) = match &block.term {
             RTerm::Goto(target, _) => (
-                has_copies(*target).then_some((block.id, *target)),
+                has_copies(*target).then_some(*target),
                 Term::Goto(BlockId(target.0)),
             ),
             RTerm::Switch {
@@ -139,10 +114,9 @@ fn build_cfg(
                         }
                         let id = BlockId((n + splits.len()) as u32);
                         splits.push(Block {
-                            stmts: BlockPayload {
-                                block: None,
-                                ops: Vec::new(),
-                                edge: Some((block.id, target)),
+                            stmts: BlockPayload::EdgeSplit {
+                                from: block.id,
+                                to: target,
                             },
                             term: Term::Goto(BlockId(target.0)),
                         });
@@ -192,10 +166,9 @@ fn build_cfg(
                     if has_copies(*target) {
                         let id = BlockId((n + splits.len()) as u32);
                         splits.push(Block {
-                            stmts: BlockPayload {
-                                block: None,
-                                ops: Vec::new(),
-                                edge: Some((block.id, *target)),
+                            stmts: BlockPayload::EdgeSplit {
+                                from: block.id,
+                                to: *target,
                             },
                             term: Term::Goto(BlockId(target.0)),
                         });
@@ -218,10 +191,10 @@ fn build_cfg(
             RTerm::Throw(_) => (None, Term::Throw),
         };
         blocks.push(Block {
-            stmts: BlockPayload {
-                block: Some(block.id),
-                ops,
-                edge,
+            stmts: BlockPayload::Block {
+                id: block.id,
+                op_count: block.op_count() as u32,
+                trailing_edge,
             },
             term,
         });

@@ -31,12 +31,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::evaluation::OperandEvaluation;
+use mires_jsast::evaluation::OperandEvaluation;
+use mires_marker_abi::host::HostIntrinsic;
 
 use crate::jir::interns::Interns;
 use crate::jir::origin::{OriginId, OriginTable};
 use crate::jir::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
-use crate::jir::semantic::{BinaryOp, CastKind, HostPayload, TypeId, UnaryOp};
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, Callee, CastKind, HostPayload, TypeId, UnaryOp,
+};
 use crate::jir::types::{EnumRepr, PointerForm, TypeKind, TypeTable};
 use crate::jsast;
 use crate::opts::{NameStyle, Opts};
@@ -112,11 +115,32 @@ pub fn op_purity(kind: &OpKind) -> Purity {
         | OpKind::Host { .. }
         | OpKind::Drop { .. }
         | OpKind::Assert { .. }
-        | OpKind::Materialize(_)
-        | OpKind::Convert { .. }
         | OpKind::Zombie(_)
         | OpKind::SpillWrite { .. } => Purity::Effect,
     }
+}
+
+/// Like [`op_purity`], consulting `interns` to classify strictly pure sysroot runtime helpers
+/// (such as `__mires_math_*` and scalar numeric casts in [`crate::rt_helper`]) as [`Purity::Const`].
+fn op_purity_with_interns(kind: &OpKind, interns: &Interns) -> Purity {
+    if let OpKind::Call {
+        callee: Callee::Runtime {
+            member,
+            sysroot: true,
+        },
+        semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+        host: None,
+        ..
+    } = kind
+    {
+        if interns
+            .str(*member)
+            .is_some_and(crate::rt_helper::is_pure_runtime_member)
+        {
+            return Purity::Const;
+        }
+    }
+    op_purity(kind)
 }
 
 /// Where a value is used: the block, and a position that orders it against the block's ops (an
@@ -445,11 +469,7 @@ impl<'a> Planner<'a> {
                 };
                 if !matches!(
                     op.kind,
-                    OpKind::Call { .. }
-                        | OpKind::Intrinsic { .. }
-                        | OpKind::Host { .. }
-                        | OpKind::Materialize(_)
-                        | OpKind::Convert { .. }
+                    OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
                 ) && candidates.insert(result)
                 {
                     work.push(result);
@@ -663,7 +683,7 @@ impl<'a> Planner<'a> {
         for &block_id in &doms.rpo {
             let block = &self.func.blocks[block_id];
             for (index, op) in block.all_ops().enumerate() {
-                let mut purity = op_purity(&op.kind);
+                let mut purity = op_purity_with_interns(&op.kind, self.interns);
                 if purity != Purity::Effect {
                     op.kind.for_each_use(|v| {
                         let idx = v.0 as usize;
@@ -750,7 +770,7 @@ impl<'a> Planner<'a> {
     /// when the op sits between its definition and its use, since the op's evaluation — or the
     /// evaluation of what it inlines — happens there.
     fn bound(&mut self, op: &crate::jir::repr::Op, epoch: u32, depth: usize) -> Purity {
-        let mut purity = op_purity(&op.kind);
+        let mut purity = op_purity_with_interns(&op.kind, self.interns);
         if purity == Purity::Effect || depth > 32 {
             return Purity::Effect;
         }
@@ -899,30 +919,26 @@ impl<'a> Planner<'a> {
             ..
         } = &op.kind
         {
-            if let Some(marker) = self
+            if let Some(intrinsic) = self
                 .interns
                 .str(*section)
-                .and_then(|s| s.strip_prefix("rcgjs.host."))
+                .and_then(HostIntrinsic::from_section)
             {
-                let eval = if matches!(
-                    marker,
-                    "objlit"
-                        | "arrlit"
-                        | "slotget"
-                        | "slotset"
-                        | "propget"
-                        | "propset"
-                        | "rawpack"
-                        | "boxval"
-                        | "vecarr"
-                        | "ssrjoin"
-                        | "ssresc"
-                ) {
-                    OperandEvaluation::EagerOnce
-                } else {
-                    rcgjs_object::host::HostOperation::from_marker(marker)
+                let eval = match intrinsic {
+                    HostIntrinsic::ObjLit
+                    | HostIntrinsic::ArrLit
+                    | HostIntrinsic::SlotGet
+                    | HostIntrinsic::SlotSet
+                    | HostIntrinsic::PropGet
+                    | HostIntrinsic::PropSet
+                    | HostIntrinsic::RawToJs
+                    | HostIntrinsic::RawFromJs
+                    | HostIntrinsic::BoxVal
+                    | HostIntrinsic::VecArr => OperandEvaluation::EagerOnce,
+                    HostIntrinsic::Map(_) => OperandEvaluation::Materialize,
+                    other => mires_jsast::host::HostOperation::from_marker(other.marker_name())
                         .map(|operation| operation.evaluation())
-                        .unwrap_or(OperandEvaluation::Materialize)
+                        .unwrap_or(OperandEvaluation::Materialize),
                 };
                 return eval == OperandEvaluation::Materialize;
             }
@@ -2033,14 +2049,18 @@ mod tests {
         for string in strings {
             indexed.intern_str(string);
         }
-        // Filled by hand: the string index is empty and membership falls back to a search.
-        let mut hand_filled = Interns::new();
-        hand_filled.strings = strings.map(str::to_owned).to_vec();
+        // Built via `InternPool::from_entries`: lookup index is constructed automatically.
+        let from_entries = Interns {
+            strings: crate::jir::interns::InternPool::from_entries(
+                strings.map(str::to_owned).to_vec(),
+            ),
+            ..Interns::new()
+        };
         let mut appended = indexed.clone();
-        appended.strings.push("$invoke1".to_owned());
+        appended.intern_str("$invoke1");
         let empty = Interns::new();
         let earlier: [&[&str]; 3] = [&[], &["$invoke1", "$exception$1"], &["$caught$2"]];
-        for interns in [&indexed, &hand_filled, &appended, &empty] {
+        for interns in [&indexed, &from_entries, &appended, &empty] {
             for taken in earlier {
                 let mut eager = Planner::new(&func, None, &table, interns, &opts);
                 seed(&mut eager, taken);
@@ -2397,6 +2417,145 @@ mod tests {
         assert!(
             !p.inline.contains(&v_removed),
             "effectful call feeding DropGlue::None must stay materialized so its side effect is never dropped"
+        );
+    }
+
+    #[test]
+    fn pure_sysroot_runtime_call_fuses_across_effect_while_impure_does_not() {
+        use crate::jir::origin::OriginId;
+        use crate::jir::repr::FuncBuilder;
+        use crate::jir::semantic::{
+            AbiSignature, CallSemantic, Callee, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+        };
+        use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta};
+
+        let mut table = TypeTable::default();
+        let f64_ty = TypeId(0);
+        table.insert(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float { bits: 64 },
+            layout: LayoutFacts {
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: f64_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        let mut interns = Interns::new();
+        let math_tan = interns.intern_str("__mires_math_tan");
+        let rt_addr = interns.intern_str("addr");
+        let side_effect = interns.intern_str("side_effect");
+
+        let sig = Signature {
+            arguments: vec![f64_ty],
+            result: f64_ty,
+            abi: AbiSignature::default(),
+        };
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            sig,
+        );
+        let o = OriginId(0);
+        let b0 = FuncBuilder::ENTRY;
+        let x = b.param(f64_ty, o);
+        let v_pure = b.op(
+            b0,
+            OpKind::Call {
+                callee: Callee::Runtime {
+                    member: math_tan,
+                    sysroot: true,
+                },
+                function: None,
+                args: vec![x],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            f64_ty,
+            o,
+        );
+        let v_impure = b.op(
+            b0,
+            OpKind::Call {
+                callee: Callee::Runtime {
+                    member: rt_addr,
+                    sysroot: true,
+                },
+                function: None,
+                args: vec![x],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            f64_ty,
+            o,
+        );
+        // Intervening opaque effectful call blocks non-Const expressions from fusing across it.
+        b.effect(
+            b0,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 2,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: side_effect,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            o,
+        );
+        let v_sum = b.op(
+            b0,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v_pure,
+                r: v_impure,
+                ty: f64_ty,
+            },
+            f64_ty,
+            o,
+        );
+        let _ = ConstTree::Unit;
+        b.terminate(b0, RTerm::Return(Some(v_sum)));
+
+        let func = b.finish();
+        let p = plan(&func, None, &table, &interns, &Opts::default());
+        assert!(
+            p.inline.contains(&v_pure),
+            "pure sysroot __mires_math_tan should have Purity::Const and fuse across effects"
+        );
+        assert!(
+            !p.inline.contains(&v_impure),
+            "non-pure sysroot addr must stay Purity::Effect and not fuse across effects"
         );
     }
 }

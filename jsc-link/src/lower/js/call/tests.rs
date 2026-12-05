@@ -5,13 +5,12 @@
 
 use std::collections::BTreeSet;
 
+use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId};
+use mires_jsast::jsast;
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-use rcgjs_object::jir::repr::{
-    Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId,
-};
 use rcgjs_object::jir::semantic::{
     AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, Callee, ConstTree, DefinitionId,
     ItemId, Signature, StandardOperation,
@@ -22,7 +21,6 @@ use rcgjs_object::jir::types::{
     TypeKind, TypeMeta, VariantDescriptor,
 };
 use rcgjs_object::jir::ItemClass;
-use rcgjs_object::jsast;
 use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
 
 use crate::analysis::byte_views::ByteViewPlan;

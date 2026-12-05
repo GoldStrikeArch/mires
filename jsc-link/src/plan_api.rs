@@ -199,7 +199,7 @@ pub fn link_plan(plan: &LinkPlan) -> LinkResult {
     let manifest_path = if errors == 0 {
         plan.output
             .as_deref()
-            .map(rcgjs_object::artifact::manifest_path)
+            .map(mires_jsast::artifact::manifest_path)
     } else {
         None
     };
@@ -644,7 +644,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rcgjs_object::artifact::ArtifactManifest;
+    use mires_jsast::artifact::ArtifactManifest;
 
     use crate::item::{write_object, JsItem, JsName, Linkage, ObjectIdentity};
     use crate::jir::interns::Interns;
@@ -665,10 +665,10 @@ mod tests {
     }
 
     fn fn_item(name: &str, body: Vec<jsast::Stmt>, linkage: Linkage, debug_path: &str) -> JsItem {
-        JsItem::new(
+        jsast::js_item_from_stmt(
             JsName::new(name.to_owned()),
             ItemKind::Fn,
-            jsast::function(name, vec![], body),
+            &jsast::function(name, vec![], body),
             vec![],
             linkage,
             debug_path.to_owned(),

@@ -14,8 +14,14 @@ name = "jsc-link"
 path = "src/main.rs"
 
 [dependencies]
-# The shared contract: the object format, the JIR-S schema, the printer stack, the options.
+# The shared wire contract: the object format, JIR-S schema, and options.
 rcgjs-object = { path = "../rcgjs-object" }
+# Consumer-only JIR-R SSA IR, conflict autopsy, and lane reports.
+mires-jir-ssa = { path = "../mires-jir-ssa" }
+# Consumer-only JavaScript AST, printer, minifier, AST passes, source maps, .d.ts, and artifacts.
+mires-jsast = { path = "../mires-jsast" }
+# Bundled runtime/shim.js vocabulary, helper index, and pure-Rust runtime emitter.
+jsc-runtime = { path = "../jsc-runtime" }
 # The `js!{}` block and `#[js_extern]` descriptor wire formats shared with the proc-macro crates.
 mires-marker-abi = { path = "../mires-marker-abi" }
 # Decoding the manifest the backend hands over.

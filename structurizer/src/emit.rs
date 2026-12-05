@@ -6,7 +6,7 @@
 
 use crate::cfg::{BlockId, Cfg, Term};
 use crate::dom::Dom;
-use crate::dtree::{build_if, build_switch, DTree};
+use crate::dtree::{build_if, build_switch_sorted, DTree};
 use crate::order::Order;
 use crate::region::{Label, Region, Scrut, TmpId};
 use crate::{Options, StructureError, StructureStats};
@@ -399,7 +399,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
             Term::Throw => Branching::Throw,
             Term::Cond { then_, else_, .. } => Branching::Test(pc, build_if(*then_, *else_)),
             Term::Switch { cases, default, .. } => {
-                Branching::Test(pc, build_switch(cases, *default, self.opts))
+                Branching::Test(pc, build_switch_sorted(cases, *default, self.opts))
             }
         };
         Ok((pc, branch))

@@ -8,12 +8,12 @@
 
 use std::collections::BTreeMap;
 
+use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::types::{
     EnumRepr, FieldDescriptor, FieldKey, IntRepr, Niche, NominalForm, TypeId, TypeKind, TypeTable,
     VariantDescriptor,
 };
-use rcgjs_object::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 
 use super::unsize::POINTER_BITS;
 use super::{value, JsCx};
@@ -2289,13 +2289,13 @@ pub(crate) fn classify_common_pod_elem_dags(
 
 #[cfg(test)]
 mod tests {
+    use mires_jsast::jsast::{self, Style};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::semantic::DefinitionId;
     use rcgjs_object::jir::types::{
         EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, Niche,
         NominalForm, PointerForm, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
     };
-    use rcgjs_object::jsast::{self, Style};
     use rcgjs_object::opts::EcmaTarget;
 
     use super::*;
@@ -2717,9 +2717,9 @@ mod tests {
     #[test]
     fn classify_pod_byte_dag_accepts_one_byte_numeric_enum_and_elem_dag_handles_homogeneous_scalars(
     ) {
+        use mires_jsast::jsast::Style;
         use rcgjs_object::jir::semantic::DefinitionId;
         use rcgjs_object::jir::types::{FieldDescriptor, VariantDescriptor};
-        use rcgjs_object::jsast::Style;
 
         let mut interns = Interns::default();
         let i32_ty = TypeId(1);
@@ -2915,9 +2915,9 @@ mod tests {
     fn optimized_pod_transmute_and_float_raw_eq_use_shared_scratch_views() {
         use crate::lower::js::ItemSummary;
         use crate::lower::plan::Plan;
+        use mires_jir_ssa::repr::{Func, RBlock, RBlockId, RTerm};
         use rcgjs_object::index_vec::IndexVec;
         use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
-        use rcgjs_object::jir::repr::{Func, RBlock, RBlockId, RTerm};
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
         use rcgjs_object::jir::ItemClass;
         use rcgjs_object::object::BlobRef;

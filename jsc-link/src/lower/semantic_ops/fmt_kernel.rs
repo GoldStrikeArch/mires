@@ -15,8 +15,7 @@
 //! a proven site frees the consumer's edges to the machinery items, prices the machinery the
 //! commit would drop, and — when the destination labels native — **marks** the site in band by
 //! committing carriers onto the constructor calls' results (`Arguments::new` → the concatenated
-//! [`Carrier::HostString`]; each `Argument::new_display` → the argument's host text, at
-//! [`Carrier::StringBuilder`] when the display source is a committed builder; each single-use
+//! [`Carrier::HostString`]; each `Argument::new_display` → the argument's host text; each single-use
 //! rename between those results and their consumers, [`Site::renames`], → the mark of the value
 //! it renames). The marks travel
 //! with the `Func` through phase C's optimizer, so [`intercept`] — the emission hook in
@@ -2406,7 +2405,6 @@ fn format_text(
             None => jsast::member(jsast::rt_call("native_f32_to_string", vec![loaded]), "text"),
         },
         (ArgFormat::Display, DisplayKind::String) => match mark {
-            Carrier::StringBuilder => jsast::member(loaded, "text"),
             Carrier::HostString if cx.heap().native_string_enabled => jsast::member(loaded, "s"),
             _ => loaded,
         },

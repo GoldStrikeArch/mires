@@ -2,7 +2,7 @@
 
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp,
+    AssertMessage, BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp,
 };
 use rcgjs_object::jir::types::{EnumRepr, TypeKind, TypeTable};
 
@@ -996,5 +996,23 @@ pub fn intrinsic(
             Ok(Value::Unit)
         }
         _ => Err(Trap::Unsupported("intrinsic")),
+    }
+}
+
+/// Short human-readable label for a failed `Assert` terminator or op.
+pub(crate) fn assert_kind<V>(message: &AssertMessage<V>) -> &'static str {
+    match message {
+        AssertMessage::BoundsCheck { .. } => "bounds check",
+        AssertMessage::Overflow { .. } => "arithmetic overflow",
+        AssertMessage::OverflowNeg(_) => "negation overflow",
+        AssertMessage::DivisionByZero(_) => "division by zero",
+        AssertMessage::RemainderByZero(_) => "remainder by zero",
+        AssertMessage::ResumedAfterReturn(_) => "resumed after return",
+        AssertMessage::ResumedAfterPanic(_) => "resumed after panic",
+        AssertMessage::ResumedAfterDrop(_) => "resumed after drop",
+        AssertMessage::MisalignedPointer { .. } => "misaligned pointer",
+        AssertMessage::NullPointer => "null pointer",
+        AssertMessage::NullReference => "null reference",
+        AssertMessage::InvalidEnum(_) => "invalid enum",
     }
 }

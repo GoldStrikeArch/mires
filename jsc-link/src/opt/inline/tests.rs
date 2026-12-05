@@ -371,7 +371,7 @@ fn a_budget_overrun_declines_the_whole_site() {
 fn a_committed_carrier_boundary_is_refused() {
     let mut prog = Prog::new();
     let mut g = add_one(&mut prog);
-    g.values[ValueId(0)].carrier = Carrier::NativeVec;
+    g.values[ValueId(0)].carrier = Carrier::NativeBox;
     let f = calls_g(&mut prog);
     prog.add("g", g);
     prog.add("f", f);

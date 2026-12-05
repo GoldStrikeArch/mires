@@ -1,17 +1,17 @@
 //! Byte-string (`js-str=bytes`) `str` operations, fast `core::str` comparison/search hooks,
 //! and `[u8]` `starts_with`/`ends_with` byte-view search lowerings.
 
-use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jsast::jsast::{self, Expr, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::repr::{CellId, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{
     BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, ItemId, StandardOperation,
 };
 use rcgjs_object::jir::types::{TypeId, TypeKind};
-use rcgjs_object::jsast::{self, Expr, Stmt};
-use rcgjs_object::ptr;
 
 use crate::plan::abi_flat::{ByteStrParam, FlatParamKind, FlatResultKind};
 
@@ -31,6 +31,32 @@ enum FromUtf8ParamMode {
     FlatSlice { zero_offset: bool },
     ByteStrFull,
     ByteStrSub,
+}
+
+struct EncodeUtf8UseGraph<'a> {
+    op_uses: HashMap<ValueId, Vec<&'a Op>>,
+    term_uses: HashSet<ValueId>,
+}
+
+impl<'a> EncodeUtf8UseGraph<'a> {
+    fn build(func: &'a Func) -> Self {
+        let mut op_uses: HashMap<ValueId, Vec<&'a Op>> = HashMap::new();
+        let mut term_uses = HashSet::new();
+        for block in func.blocks.iter() {
+            for op in block.all_ops() {
+                op.kind.for_each_use(|u| {
+                    let list = op_uses.entry(u).or_default();
+                    if !list.last().is_some_and(|prev| std::ptr::eq(*prev, op)) {
+                        list.push(op);
+                    }
+                });
+            }
+            block.term.for_each_use(|u| {
+                term_uses.insert(u);
+            });
+        }
+        Self { op_uses, term_uses }
+    }
 }
 
 impl JsCx<'_> {
@@ -1109,9 +1135,9 @@ impl JsCx<'_> {
                         .map(|(_, ev)| ev.clone())
                 };
                 if let (Some(b), Some(o), Some(l)) = (
-                    field(rcgjs_object::ptr::BUF),
-                    field(rcgjs_object::ptr::OFF),
-                    field(rcgjs_object::ptr::LEN),
+                    field(mires_jsast::ptr::BUF),
+                    field(mires_jsast::ptr::OFF),
+                    field(mires_jsast::ptr::LEN),
                 ) {
                     let b = self.bind_atom(b, prelude);
                     let o = self.bind_atom(o, prelude);
@@ -1120,9 +1146,9 @@ impl JsCx<'_> {
                 }
             }
             let held = self.bind_atom(expr, prelude);
-            let b = self.bind_atom(jsast::member(held.clone(), rcgjs_object::ptr::BUF), prelude);
-            let o = self.bind_atom(jsast::member(held.clone(), rcgjs_object::ptr::OFF), prelude);
-            let l = self.bind_atom(jsast::member(held, rcgjs_object::ptr::LEN), prelude);
+            let b = self.bind_atom(jsast::member(held.clone(), mires_jsast::ptr::BUF), prelude);
+            let o = self.bind_atom(jsast::member(held.clone(), mires_jsast::ptr::OFF), prelude);
+            let l = self.bind_atom(jsast::member(held, mires_jsast::ptr::LEN), prelude);
             return Ok((b, o, l));
         }
         let base_expr = self.byte_view_base_expr(bv, v)?;
@@ -2253,123 +2279,158 @@ impl JsCx<'_> {
         false
     }
 
+    fn forwards_encoded_str(op: &Op, src_val: ValueId) -> bool {
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind:
+                    CastKind::PointerCoercion
+                    | CastKind::PtrToPtr
+                    | CastKind::Transmute
+                    | CastKind::Subtype,
+                v: src,
+                ..
+            } => *src == src_val,
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(src),
+                path,
+                ..
+            } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => *src == src_val,
+            _ => false,
+        }
+    }
+
+    fn forwards_scratch_ptr(op: &Op, src_val: ValueId, allow_mut_view: bool) -> bool {
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
+                v: src,
+                ..
+            } => *src == src_val,
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                mutable: true,
+            }
+            | OpKind::RawView {
+                root: Root::Value(src),
+                path,
+                mutable: true,
+            } if allow_mut_view && path.is_empty() => *src == src_val,
+            _ => false,
+        }
+    }
+
+    fn is_nonempty_byte_array_ty(&self, ty: TypeId) -> bool {
+        matches!(
+            value::kind(self.table, self.table.peeled(ty)),
+            Some(TypeKind::Array { element, length })
+                if *length > 0 && self.table.byte_element(*element)
+        )
+    }
+
     /// True iff `root_val` (an `encode_utf8_raw` result) is ONLY consumed by folded string
     /// predicates through inlined forwarding ops, so the `encode_utf8_raw` call itself can be
     /// completely elided without leaving any uninitialized local read.
-    fn all_uses_consumed_by_folded_str_pred(&self, root_val: ValueId) -> bool {
-        let mut tracked = BTreeSet::new();
-        tracked.insert(root_val);
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for block in self.func.blocks.iter() {
-                for op in block.all_ops() {
-                    let Some(res) = op.result else {
-                        continue;
-                    };
-                    if tracked.contains(&res) {
-                        continue;
-                    }
-                    let forwards_tracked = match &op.kind {
-                        OpKind::Copy(src)
-                        | OpKind::Move(src)
-                        | OpKind::Cast {
-                            kind:
-                                CastKind::PointerCoercion
-                                | CastKind::PtrToPtr
-                                | CastKind::Transmute
-                                | CastKind::Subtype,
-                            v: src,
-                            ..
-                        } => tracked.contains(src),
-                        OpKind::BorrowView {
-                            root: Root::Value(src),
-                            path,
-                            ..
-                        }
-                        | OpKind::RawView {
-                            root: Root::Value(src),
-                            path,
-                            ..
-                        } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => {
-                            tracked.contains(src)
-                        }
-                        _ => false,
-                    };
-                    if forwards_tracked {
-                        // Every intermediate forwarding value must be inlined so lowering never
-                        // emits a standalone statement reading the elided `root_val`.
-                        if !self.is_inline(res) {
-                            return false;
-                        }
-                        tracked.insert(res);
-                        changed = true;
-                    }
-                }
-            }
-        }
+    fn all_uses_consumed_by_folded_str_pred_in(
+        &self,
+        graph: &EncodeUtf8UseGraph<'_>,
+        root_val: ValueId,
+    ) -> bool {
+        let mut tracked = HashSet::from([root_val]);
+        let mut worklist = vec![root_val];
         let mut saw_consumer = false;
-        for block in self.func.blocks.iter() {
-            for op in block.all_ops() {
-                let mut uses_tracked = false;
-                op.kind.for_each_use(|u| {
-                    if tracked.contains(&u) {
-                        uses_tracked = true;
+        while let Some(v) = worklist.pop() {
+            if graph.term_uses.contains(&v) {
+                return false;
+            }
+            for &op in graph.op_uses.get(&v).into_iter().flatten() {
+                if Self::forwards_encoded_str(op, v) {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    // Every intermediate forwarding value must be inlined so lowering never
+                    // emits a standalone statement reading the elided `root_val`.
+                    if !self.is_inline(res) {
+                        return false;
                     }
-                });
-                if !uses_tracked {
-                    continue;
-                }
-                if op.result.is_some_and(|r| tracked.contains(&r)) {
-                    continue;
-                }
-                let mut all_ok = false;
-                for &t in &tracked {
-                    if self.is_folded_encoded_str_consumer(op, t) {
-                        all_ok = true;
-                        saw_consumer = true;
-                        break;
+                    if tracked.insert(res) {
+                        worklist.push(res);
                     }
-                }
-                if !all_ok {
+                } else if self.is_folded_encoded_str_consumer(op, v) {
+                    saw_consumer = true;
+                } else {
                     return false;
                 }
-            }
-            let mut term_uses_tracked = false;
-            block.term.for_each_use(|u| {
-                if tracked.contains(&u) {
-                    term_uses_tracked = true;
-                }
-            });
-            if term_uses_tracked {
-                return false;
             }
         }
         saw_consumer
     }
 
+    fn verify_dead_encode_utf8_scratch_ptrs(
+        &self,
+        initial: Vec<ValueId>,
+        allow_mut_view: bool,
+    ) -> bool {
+        let graph = EncodeUtf8UseGraph::build(self.func);
+        let mut tracked: HashSet<ValueId> = initial.iter().copied().collect();
+        let mut worklist = initial;
+        let mut saw_folded_call = false;
+        while let Some(v) = worklist.pop() {
+            if graph.term_uses.contains(&v) {
+                return false;
+            }
+            for &op in graph.op_uses.get(&v).into_iter().flatten() {
+                if Self::forwards_scratch_ptr(op, v, allow_mut_view) {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if tracked.insert(res) {
+                        worklist.push(res);
+                    }
+                } else if let Some((_, call_dst)) = self.encode_utf8_const_call(op) {
+                    if call_dst != v
+                        || !op.result.is_some_and(|r| {
+                            self.all_uses_consumed_by_folded_str_pred_in(&graph, r)
+                        })
+                    {
+                        return false;
+                    }
+                    saw_folded_call = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        saw_folded_call
+    }
+
     /// True iff `cell` is a `[u8; N]` scratch buffer whose only live uses are constant-char
     /// `encode_utf8_raw*` calls whose results are all folded away by string predicates.
     pub(in super::super) fn is_dead_encode_utf8_scratch_cell(&self, cell: CellId) -> bool {
-        if !self.opts.is_optimized() || !self.bstr_enabled() || self.fat_str {
+        if !self.opts.is_optimized()
+            || !self.bstr_enabled()
+            || self.fat_str
+            || self.plan.param_cells.contains_key(&cell)
+        {
             return false;
         }
-        if self.plan.param_cells.contains_key(&cell) {
+        if !self
+            .cell_ty(cell)
+            .ok()
+            .is_some_and(|ty| self.is_nonempty_byte_array_ty(ty))
+        {
             return false;
         }
-        let Ok(ty) = self.cell_ty(cell) else {
-            return false;
-        };
-        let is_byte_array = matches!(
-            value::kind(self.table, self.table.peeled(ty)),
-            Some(TypeKind::Array { element, length })
-                if *length > 0 && self.table.byte_element(*element)
-        );
-        if !is_byte_array {
-            return false;
-        }
-
-        let mut ptr_vals = BTreeSet::new();
+        let mut ptr_vals = Vec::new();
         for block in self.func.blocks.iter() {
             for op in block.all_ops() {
                 match &op.kind {
@@ -2395,7 +2456,7 @@ impl JsCx<'_> {
                         let Some(res) = op.result else {
                             return false;
                         };
-                        ptr_vals.insert(res);
+                        ptr_vals.push(res);
                     }
                     OpKind::CellLoad(c)
                     | OpKind::BorrowView {
@@ -2414,81 +2475,7 @@ impl JsCx<'_> {
                 }
             }
         }
-        if ptr_vals.is_empty() {
-            return false;
-        }
-
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for block in self.func.blocks.iter() {
-                for op in block.all_ops() {
-                    let Some(res) = op.result else {
-                        continue;
-                    };
-                    if ptr_vals.contains(&res) {
-                        continue;
-                    }
-                    let forwards = matches!(
-                        &op.kind,
-                        OpKind::Copy(src)
-                            | OpKind::Move(src)
-                            | OpKind::Cast {
-                                kind: CastKind::PointerCoercion
-                                    | CastKind::PtrToPtr
-                                    | CastKind::Subtype,
-                                v: src,
-                                ..
-                            } if ptr_vals.contains(src)
-                    );
-                    if forwards {
-                        ptr_vals.insert(res);
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        let mut saw_folded_call = false;
-        for block in self.func.blocks.iter() {
-            for op in block.all_ops() {
-                let mut uses_ptr = false;
-                op.kind.for_each_use(|u| {
-                    if ptr_vals.contains(&u) {
-                        uses_ptr = true;
-                    }
-                });
-                if !uses_ptr {
-                    continue;
-                }
-                if op.result.is_some_and(|r| ptr_vals.contains(&r)) {
-                    continue;
-                }
-                let Some((_, dst_v)) = self.encode_utf8_const_call(op) else {
-                    return false;
-                };
-                if !ptr_vals.contains(&dst_v) {
-                    return false;
-                }
-                if !op
-                    .result
-                    .is_some_and(|r| self.all_uses_consumed_by_folded_str_pred(r))
-                {
-                    return false;
-                }
-                saw_folded_call = true;
-            }
-            let mut term_uses_ptr = false;
-            block.term.for_each_use(|u| {
-                if ptr_vals.contains(&u) {
-                    term_uses_ptr = true;
-                }
-            });
-            if term_uses_ptr {
-                return false;
-            }
-        }
-        saw_folded_call
+        !ptr_vals.is_empty() && self.verify_dead_encode_utf8_scratch_ptrs(ptr_vals, false)
     }
 
     /// True iff `dst_v` traces back to an SSA-value `[u8; N]` pure constant scratch array (such as
@@ -2530,97 +2517,15 @@ impl JsCx<'_> {
         let Some(arr_v) = arr_val else {
             return false;
         };
-        let Ok(ty) = self.ty_of(arr_v) else {
-            return false;
-        };
-        let is_byte_array = matches!(
-            value::kind(self.table, self.table.peeled(ty)),
-            Some(TypeKind::Array { element, length })
-                if *length > 0 && self.table.byte_element(*element)
-        );
-        if !is_byte_array || !self.is_pure_const_u8_array_init(arr_v) {
+        if !self
+            .ty_of(arr_v)
+            .ok()
+            .is_some_and(|ty| self.is_nonempty_byte_array_ty(ty))
+            || !self.is_pure_const_u8_array_init(arr_v)
+        {
             return false;
         }
-        let mut tracked = BTreeSet::new();
-        tracked.insert(arr_v);
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for block in self.func.blocks.iter() {
-                for op in block.all_ops() {
-                    let Some(res) = op.result else {
-                        continue;
-                    };
-                    if tracked.contains(&res) {
-                        continue;
-                    }
-                    let forwards = match &op.kind {
-                        OpKind::Copy(src)
-                        | OpKind::Move(src)
-                        | OpKind::Cast {
-                            kind: CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
-                            v: src,
-                            ..
-                        } => tracked.contains(src),
-                        OpKind::BorrowView {
-                            root: Root::Value(src),
-                            path,
-                            mutable: true,
-                        }
-                        | OpKind::RawView {
-                            root: Root::Value(src),
-                            path,
-                            mutable: true,
-                        } if path.is_empty() => tracked.contains(src),
-                        _ => false,
-                    };
-                    if forwards {
-                        tracked.insert(res);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        let mut saw_folded_call = false;
-        for block in self.func.blocks.iter() {
-            for op in block.all_ops() {
-                let mut uses_tracked = false;
-                op.kind.for_each_use(|u| {
-                    if tracked.contains(&u) {
-                        uses_tracked = true;
-                    }
-                });
-                if !uses_tracked {
-                    continue;
-                }
-                if op.result.is_some_and(|r| tracked.contains(&r)) {
-                    continue;
-                }
-                let Some((_, call_dst)) = self.encode_utf8_const_call(op) else {
-                    return false;
-                };
-                if !tracked.contains(&call_dst) {
-                    return false;
-                }
-                if !op
-                    .result
-                    .is_some_and(|r| self.all_uses_consumed_by_folded_str_pred(r))
-                {
-                    return false;
-                }
-                saw_folded_call = true;
-            }
-            let mut term_uses_tracked = false;
-            block.term.for_each_use(|u| {
-                if tracked.contains(&u) {
-                    term_uses_tracked = true;
-                }
-            });
-            if term_uses_tracked {
-                return false;
-            }
-        }
-        saw_folded_call
+        self.verify_dead_encode_utf8_scratch_ptrs(vec![arr_v], true)
     }
 
     /// Lowers authenticated constant-char `core::char::methods::encode_utf8_raw*` / `encode_utf8`:
@@ -2637,13 +2542,10 @@ impl JsCx<'_> {
         let Some((ch, dst_v)) = self.encode_utf8_const_call(op) else {
             return Ok(None);
         };
-        if op
-            .result
-            .is_some_and(|r| self.all_uses_consumed_by_folded_str_pred(r))
-            && (self
-                .cell_of_encode_utf8_dst(dst_v)
-                .is_some_and(|cell| self.is_dead_encode_utf8_scratch_cell(cell))
-                || self.is_dead_encode_utf8_scratch_val(dst_v))
+        if self
+            .cell_of_encode_utf8_dst(dst_v)
+            .is_some_and(|cell| self.is_dead_encode_utf8_scratch_cell(cell))
+            || self.is_dead_encode_utf8_scratch_val(dst_v)
         {
             return Ok(Some(Lowered::value(jsast::undefined())));
         }
@@ -3209,11 +3111,11 @@ fn is_core_str_run_utf8_validation_link_name(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    use mires_jir_ssa::repr::{Carrier, CellDef, Func, RBlock, RBlockId, RTerm, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-    use rcgjs_object::jir::repr::{Carrier, CellDef, Func, RBlock, RBlockId, RTerm, ValueDef};
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, BodyKind, BodySemantic, DefinitionId, Signature,
     };
@@ -3821,7 +3723,7 @@ mod tests {
         reason = "end-to-end JIR fixture for RawView encode_utf8_raw folding and StrSliceUnchecked"
     )]
     fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
-        use rcgjs_object::jir::repr::{OpKind, Proj, Root};
+        use mires_jir_ssa::repr::{OpKind, Proj, Root};
         use rcgjs_object::jir::semantic::{
             CallSemantic, Callee, CastKind, ConstTree, StandardOperation,
         };

@@ -1,11 +1,11 @@
 //! Universal flat `Vec<T, Global>` call-site lowering (`StandardOperation::is_native_vec` and
 //! `StandardOperation::VecResize`).
 
-use rcgjs_object::jir::repr::{Op, OpKind, ValueId};
+use mires_jir_ssa::repr::{Op, OpKind, ValueId};
+use mires_jsast::jsast::{self, Expr};
+use mires_jsast::ptr;
 use rcgjs_object::jir::semantic::StandardOperation;
 use rcgjs_object::jir::types::{NominalForm, PointerForm, TypeId, TypeKind};
-use rcgjs_object::jsast::{self, Expr};
-use rcgjs_object::ptr;
 
 use super::super::ast_util::{TA_CTORS, TA_SUFFIXES};
 use super::super::{value, JsCx, Res};
@@ -1382,10 +1382,10 @@ mod v6_2d_tests {
     use super::*;
     use crate::analysis::heap::HeapPlan;
     use crate::lower::js::ProgramPlans;
+    use mires_jir_ssa::repr::{FuncBuilder, RTerm};
     use rcgjs_object::item::Linkage;
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::OriginId;
-    use rcgjs_object::jir::repr::{FuncBuilder, RTerm};
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
     use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
     use rcgjs_object::jir::types::{

@@ -12,8 +12,10 @@
 
 pub mod diag;
 pub mod plan_api;
-pub mod runtime_emit;
-pub(crate) mod runtime_shim;
+
+/// Bundled runtime vocabulary, shim index, and pure-Rust runtime emitter, shared via `jsc-runtime`.
+pub use jsc_runtime::runtime_emit;
+pub(crate) use jsc_runtime::{rt_helper, runtime_shim};
 
 /// The `js!{}` block and `#[js_extern]` descriptor formats, shared via `mires-marker-abi`.
 pub(crate) use mires_marker_abi::{block, descriptor};
@@ -28,10 +30,14 @@ mod plan;
 mod profile;
 mod report;
 
-/// The shared crate's modules, under the names the moved code already spells them by.
-pub(crate) use rcgjs_object::{
-    dts, item, jir, jsast, jslex, lane_report, manifest, minify, opts, ptr, sourcemap,
-};
+/// The shared wire and consumer modules, re-exported under canonical internal names.
+pub(crate) use mires_jir_ssa::lane_report;
+pub(crate) use mires_jsast::{dts, jsast, minify, ptr, sourcemap};
+pub(crate) use rcgjs_object::{item, jslex, manifest, opts};
+pub(crate) mod jir {
+    pub(crate) use mires_jir_ssa::{conflict, repr};
+    pub(crate) use rcgjs_object::jir::*;
+}
 
 pub use link::run;
 pub use opt::witness::StrictZeroFailuresGuard;

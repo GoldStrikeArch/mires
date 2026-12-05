@@ -11,10 +11,13 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::build;
-use crate::cli::{LinkCliOptions, LinkMinifyMode, OutputFormat, Profile, RuntimeMode};
+use crate::cli::{LinkCliOptions, MinifyMode, OutputFormat, Profile, RuntimeMode};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot;
 use crate::toolchain::{self, ToolchainSource};
+use crate::util::{
+    append_ext, find_artifact_manifest, find_dts_sidecar, print_program_artifact_summary,
+};
 
 /// Fully resolved settings for a `cargo mires link` invocation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,7 +33,7 @@ pub struct ResolvedLinkConfig {
     pub shim_module: Option<String>,
     pub profile: Option<Profile>,
     pub opt: bool,
-    pub minify: LinkMinifyMode,
+    pub minify: MinifyMode,
     pub dts: bool,
     pub source_map: bool,
     pub test_main: Option<String>,
@@ -118,7 +121,7 @@ pub fn run_link(opts: &LinkCliOptions) -> Result<()> {
                     build::emit_external_runtime(
                         &jsc_link,
                         cfg.format,
-                        cfg.minify != LinkMinifyMode::Off,
+                        cfg.minify.is_enabled(),
                         manifest,
                         &out_shim_path,
                     )?;
@@ -128,12 +131,22 @@ pub fn run_link(opts: &LinkCliOptions) -> Result<()> {
         }
     }
 
-    print_link_summary(
-        &cfg,
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    let header = format!(
+        "Linked {} object(s), {} rlib(s) ({}, {} runtime, opt={}, minify={}) in {elapsed_secs:.2}s:",
+        cfg.objects.len(),
+        cfg.rlibs.len(),
+        cfg.format,
+        cfg.runtime,
+        if cfg.opt { "on" } else { "off" },
+        cfg.minify,
+    );
+    print_program_artifact_summary(
+        &header,
+        &cfg.out,
         source_map.as_deref(),
         dts.as_deref(),
         runtime_file.as_deref(),
-        started.elapsed().as_secs_f64(),
     );
     Ok(())
 }
@@ -165,9 +178,9 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
     let release_default = profile.is_some_and(Profile::is_release);
     let opt = opts.opt.unwrap_or(release_default);
     let minify = opts.minify.unwrap_or(if release_default {
-        LinkMinifyMode::On
+        MinifyMode::All
     } else {
-        LinkMinifyMode::Off
+        MinifyMode::Off
     });
     let dts = opts.dts.unwrap_or(false);
     let source_map = opts.source_map.unwrap_or(false);
@@ -328,68 +341,6 @@ fn resolve_jsc_link_from_source(source: &ToolchainSource, verbose: bool) -> Resu
     }
 }
 
-fn append_ext(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn find_dts_sidecar(program_path: &Path) -> Option<PathBuf> {
-    let primary = match program_path.extension().and_then(|e| e.to_str()) {
-        Some("mjs") => program_path.with_extension("d.mts"),
-        _ => program_path.with_extension("d.ts"),
-    };
-    if primary.is_file() {
-        return Some(primary);
-    }
-    let fallback = program_path.with_extension("d.ts");
-    fallback.is_file().then_some(fallback)
-}
-
-fn find_artifact_manifest(program_path: &Path) -> Option<PathBuf> {
-    let candidate = append_ext(program_path, ".artifacts.json");
-    candidate.is_file().then_some(candidate)
-}
-
-fn print_link_summary(
-    cfg: &ResolvedLinkConfig,
-    source_map: Option<&Path>,
-    dts: Option<&Path>,
-    runtime_file: Option<&Path>,
-    elapsed_secs: f64,
-) {
-    println!(
-        "Linked {} object(s), {} rlib(s) ({}, {} runtime, opt={}, minify={}) in {elapsed_secs:.2}s:",
-        cfg.objects.len(),
-        cfg.rlibs.len(),
-        cfg.format,
-        cfg.runtime,
-        if cfg.opt { "on" } else { "off" },
-        cfg.minify,
-    );
-    let size_of = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    let mut emitted: Vec<(&Path, u64)> = vec![(&cfg.out, size_of(&cfg.out))];
-    if let Some(map) = source_map {
-        emitted.push((map, size_of(map)));
-    }
-    if let Some(decl) = dts {
-        emitted.push((decl, size_of(decl)));
-    }
-    if let Some(rt) = runtime_file {
-        emitted.push((rt, size_of(rt)));
-    }
-
-    let max_width = emitted
-        .iter()
-        .map(|(p, _)| p.display().to_string().len())
-        .max()
-        .unwrap_or(0);
-    for (path, bytes) in emitted {
-        let display = path.display().to_string();
-        println!("  {display:<max_width$}  {:>9}", build::format_size(bytes));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -426,7 +377,7 @@ mod tests {
         assert_eq!(cfg.shim_module, None);
         assert_eq!(cfg.profile, None);
         assert!(!cfg.opt);
-        assert_eq!(cfg.minify, LinkMinifyMode::Off);
+        assert_eq!(cfg.minify, MinifyMode::Off);
         assert!(!cfg.dts);
         assert!(!cfg.source_map);
 
@@ -438,20 +389,20 @@ mod tests {
         let rel_cfg = resolve_link_config(&rel).unwrap();
         assert_eq!(rel_cfg.profile, Some(Profile::ReleaseSpeed));
         assert!(rel_cfg.opt);
-        assert_eq!(rel_cfg.minify, LinkMinifyMode::On);
+        assert_eq!(rel_cfg.minify, MinifyMode::All);
 
         // Explicit `--opt off` and `--minify locals` override `--profile release-size`.
         let overridden = LinkCliOptions {
             profile: Some(Profile::ReleaseSize),
             opt: Some(false),
-            minify: Some(LinkMinifyMode::Locals),
+            minify: Some(MinifyMode::Locals),
             runtime: Some(RuntimeMode::External),
             ..base.clone()
         };
         let ov_cfg = resolve_link_config(&overridden).unwrap();
         assert_eq!(ov_cfg.profile, Some(Profile::ReleaseSize));
         assert!(!ov_cfg.opt);
-        assert_eq!(ov_cfg.minify, LinkMinifyMode::Locals);
+        assert_eq!(ov_cfg.minify, MinifyMode::Locals);
         assert_eq!(ov_cfg.shim_module.as_deref(), Some("./shim.mjs"));
 
         // Missing inputs and invalid chunk+script combinations are rejected.
@@ -482,7 +433,7 @@ mod tests {
             shim_module: Some("./rt.mjs".to_owned()),
             profile: Some(Profile::ReleaseSize),
             opt: Some(true),
-            minify: Some(LinkMinifyMode::On),
+            minify: Some(MinifyMode::All),
             dts: Some(true),
             source_map: Some(true),
             test_main: Some("my_crate".to_owned()),
